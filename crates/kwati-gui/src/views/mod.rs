@@ -36,7 +36,7 @@ use gpui::{
 };
 use kwati_core::{Location, SortColumn, SortDirection, ViewMode};
 
-use crate::actions::navigation::{SetViewCompact, SetViewDetails, SetViewGrid};
+use crate::actions::navigation::{SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems};
 use crate::actions::open_with::{launch_application, OpenWithPicker};
 use crate::actions::operations::{
     self, apply_undo_result, copy_locations_to_clipboard, cut_locations_to_clipboard,
@@ -746,6 +746,15 @@ impl MainView {
                 });
                 self.list.read(cx).focus_handle.focus(window);
             }
+            ContextMenuAction::ToggleGroupItems => {
+                self.app_state.update(cx, |state, cx| {
+                    if state.view_mode == ViewMode::Grid {
+                        state.toggle_group_items();
+                        cx.notify();
+                    }
+                });
+                self.list.read(cx).focus_handle.focus(window);
+            }
             ContextMenuAction::ToggleSidebar => {
                 self.app_state.update(cx, |state, cx| {
                     state.toggle_sidebar();
@@ -1058,6 +1067,14 @@ impl Render for MainView {
             .on_action(cx.listener(|this, _: &SetViewCompact, _, cx| {
                 this.set_view_mode(ViewMode::CompactList, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleGroupItems, _, cx| {
+                this.app_state.update(cx, |state, cx| {
+                    if state.view_mode == ViewMode::Grid {
+                        state.toggle_group_items();
+                        cx.notify();
+                    }
+                });
+            }))
             // Top Header (Address Bar + Nav)
             .child(self.header.clone())
             // Network banner (if active)
@@ -1234,11 +1251,14 @@ pub fn format_status_selection_metadata(state: &AppState) -> String {
         SortDirection::Ascending => "▲",
         SortDirection::Descending => "▼",
     };
-    if state.show_hidden {
-        format!("Sort: {col} {dir} · Hidden")
-    } else {
-        format!("Sort: {col} {dir}")
+    let mut meta = format!("Sort: {col} {dir}");
+    if state.is_grouped_grid() {
+        meta.push_str(" · Grouped");
     }
+    if state.show_hidden {
+        meta.push_str(" · Hidden");
+    }
+    meta
 }
 
 /// Drag payload of the sidebar's right edge.

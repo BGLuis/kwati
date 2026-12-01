@@ -146,6 +146,7 @@ icons! {
     Trash => "trash",
     ViewCompact => "view-compact",
     ViewGrid => "view-grid",
+    ViewGroups => "view-groups",
     ViewList => "view-list",
 }
 

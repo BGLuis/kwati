@@ -5,6 +5,7 @@ mod copy;
 mod delete;
 pub mod drives;
 mod ftp;
+pub mod grouping;
 pub mod icons;
 mod move_entry;
 pub mod open_with;
@@ -38,6 +39,7 @@ pub use copy::{
 pub use delete::{delete_permanently, Confirmed};
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
+pub use grouping::{build_entry_groups, sort_entries_grouped, EntryGroup};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
     is_symbolic_icon_path, list_installed_themes, normalize_type_key, IconColor, IconConfig,

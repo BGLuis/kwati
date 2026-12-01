@@ -45,6 +45,7 @@ pub enum SettingKey {
     DefaultSortDirection,
     FoldersFirst,
     HiddenLast,
+    GroupItems,
     ViewMode,
     FolderSettingsScope,
     MotionPreference,
@@ -144,6 +145,13 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
         label: "Modo de visualização (padrão)",
         description: "Exibe arquivos como detalhes, grade de ícones ou lista compacta por padrão.",
         kind: SettingControlKind::ViewMode,
+    },
+    SettingRowSpec {
+        key: SettingKey::GroupItems,
+        section: SettingsSectionId::General,
+        label: "Agrupar itens na grade (padrão)",
+        description: "Separa itens em grupos (data, nome, tamanho ou tipo) no modo Grade (Ctrl+G).",
+        kind: SettingControlKind::Toggle,
     },
     SettingRowSpec {
         key: SettingKey::FolderSettingsScope,
@@ -711,6 +719,11 @@ impl SettingsView {
                 state.set_hidden_last(next);
                 Ok(())
             }
+            SettingKey::GroupItems => {
+                let next = !state.settings.group_items;
+                state.set_group_items(next);
+                Ok(())
+            }
             SettingKey::RemotePollEnabled => {
                 let next = !state.settings.remote_poll_enabled;
                 let interval = state.settings.remote_poll_interval_secs;
@@ -1122,6 +1135,7 @@ impl SettingsView {
                     SettingKey::ShowSidebar => settings.show_sidebar,
                     SettingKey::FoldersFirst => settings.folders_first,
                     SettingKey::HiddenLast => settings.hidden_last,
+                    SettingKey::GroupItems => settings.group_items,
                     SettingKey::RemotePollEnabled => settings.remote_poll_enabled,
                     SettingKey::ThumbnailsEnabled => settings.thumbnails_enabled,
                     SettingKey::ThumbnailRemoteEnabled => settings.thumbnail_remote_enabled,

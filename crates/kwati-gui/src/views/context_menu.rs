@@ -48,6 +48,7 @@ pub enum ContextMenuAction {
     ToggleShowHidden,
     ToggleFoldersFirst,
     ToggleHiddenLast,
+    ToggleGroupItems,
     ToggleSidebar,
     TogglePreview,
     ApplyFolderSettingsToAll,
@@ -62,6 +63,7 @@ pub struct FolderMenuState {
     pub show_hidden: bool,
     pub folders_first: bool,
     pub hidden_last: bool,
+    pub group_items: bool,
     pub show_sidebar: bool,
     pub show_preview: bool,
 }
@@ -75,6 +77,7 @@ impl Default for FolderMenuState {
             show_hidden: false,
             folders_first: true,
             hidden_last: false,
+            group_items: false,
             show_sidebar: true,
             show_preview: false,
         }
@@ -253,6 +256,16 @@ pub fn build_context_menu_entries(
                         Some("Alt+P"),
                         folder_state.show_preview,
                     ),
+                    ContextMenuEntry::Separator,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::ToggleGroupItems,
+                        label: Cow::Borrowed("Show in Groups"),
+                        shortcut: Some("Ctrl+G"),
+                        enabled: folder_state.view_mode == ViewMode::Grid,
+                        destructive: false,
+                        checked: folder_state.view_mode == ViewMode::Grid
+                            && folder_state.group_items,
+                    },
                 ],
             ),
             submenu(
@@ -741,6 +754,7 @@ impl ContextMenuView {
                 show_hidden: state.show_hidden,
                 folders_first: state.folders_first,
                 hidden_last: state.hidden_last,
+                group_items: state.group_items,
                 show_sidebar: state.panels.sidebar_open,
                 show_preview: state.panels.preview_open,
             };
@@ -1041,6 +1055,7 @@ fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         | ContextMenuAction::ToggleShowHidden
         | ContextMenuAction::ToggleFoldersFirst
         | ContextMenuAction::ToggleHiddenLast
+        | ContextMenuAction::ToggleGroupItems
         | ContextMenuAction::ToggleSidebar
         | ContextMenuAction::TogglePreview
         | ContextMenuAction::ApplyFolderSettingsToAll => None,

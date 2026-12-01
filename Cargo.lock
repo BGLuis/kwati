@@ -3923,6 +3923,7 @@ name = "kwati-core"
 version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
+ "chrono",
  "dirs 7.0.0",
  "freedesktop-icons",
  "hayro",

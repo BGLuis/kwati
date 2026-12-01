@@ -30,6 +30,7 @@ actions!(
         SetViewDetails,
         SetViewGrid,
         SetViewCompact,
+        ToggleGroupItems,
     ]
 );
 

@@ -756,3 +756,200 @@ fn scrollbar_follows_scroll_and_supports_track_click_and_drag(cx: &mut TestAppCo
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid", 0);
+    let (main, cx) = open_window(cx, &dir);
+
+    let now = SystemTime::now();
+    let day = Duration::from_secs(86_400);
+    let entries = vec![
+        // Today (2 items)
+        Entry::new(
+            OsString::from("today_a.png"),
+            dir.join("today_a.png"),
+            false,
+        )
+        .with_size(120)
+        .with_modified(now),
+        Entry::new(
+            OsString::from("today_b.zip"),
+            dir.join("today_b.zip"),
+            false,
+        )
+        .with_size(240)
+        .with_modified(now - Duration::from_secs(60)),
+        // Yesterday (1 file)
+        Entry::new(OsString::from("yest.pdf"), dir.join("yest.pdf"), false)
+            .with_size(500)
+            .with_modified(now - day),
+        // 10 days ago ("Uma semana atrás"): 1 folder + 2 files -> folder must stay inside this group
+        Entry::new(OsString::from("week1_dir"), dir.join("week1_dir"), true)
+            .with_modified(now - day * 10 - Duration::from_secs(120)),
+        Entry::new(
+            OsString::from("week1_a.pdf"),
+            dir.join("week1_a.pdf"),
+            false,
+        )
+        .with_size(900)
+        .with_modified(now - day * 10),
+        Entry::new(
+            OsString::from("week1_b.pdf"),
+            dir.join("week1_b.pdf"),
+            false,
+        )
+        .with_size(900)
+        .with_modified(now - day * 10 - Duration::from_secs(30)),
+    ];
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            state.set_current_sort(SortColumn::Date, SortDirection::Descending);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // In Details mode (ungrouped), folders_first places week1_dir at index 0; Ctrl+G is a no-op outside Grid.
+    cx.simulate_keystrokes("ctrl-g");
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.view_mode, ViewMode::Details);
+        assert!(!state.group_items);
+        assert_eq!(state.entries[0].display_name(), "week1_dir");
+    });
+
+    // Switch to Grid and toggle grouping with Ctrl+G.
+    cx.simulate_keystrokes("ctrl-2 ctrl-g");
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert!(state.is_grouped_grid());
+        assert!(format_status_selection_metadata(state).contains("Grouped"));
+        // Entries are now grouped by date, with week1_dir inside "Uma semana atrás" before its files.
+        let names: Vec<String> = state.entries.iter().map(Entry::display_name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "today_a.png",
+                "today_b.zip",
+                "yest.pdf",
+                "week1_dir",
+                "week1_a.pdf",
+                "week1_b.pdf",
+            ]
+        );
+        let labels = main.list.read(cx).grouped_section_labels();
+        assert_eq!(labels.len(), 3);
+        assert!(labels[0].starts_with("Hoje ("));
+        assert!(labels[1].starts_with("Ontem ("));
+        assert!(labels[2].starts_with("Uma semana atrás ("));
+    });
+
+    // Keyboard navigation in grouped Grid:
+    // Group 0 row: [today_a.png (col 0), today_b.zip (col 1)]
+    // Group 1 row: [yest.pdf (col 0)]
+    // Group 2 row: [week1_dir (col 0), week1_a.pdf (col 1), week1_b.pdf (col 2)]
+    cx.simulate_keystrokes("home");
+    assert_eq!(selected_names(&main, cx), ["today_a.png"]);
+
+    // Right moves to col 1 in Group 0
+    cx.simulate_keystrokes("right");
+    assert_eq!(selected_names(&main, cx), ["today_b.zip"]);
+
+    // Down skips the Group 1 header and clamps col 1 -> col 0 ("yest.pdf")
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_names(&main, cx), ["yest.pdf"]);
+
+    // Down skips the Group 2 header and lands on col 0 ("week1_dir")
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_names(&main, cx), ["week1_dir"]);
+
+    // Right twice -> col 2 ("week1_b.pdf"), then Up clamps col 2 -> col 0 ("yest.pdf")
+    cx.simulate_keystrokes("right right up");
+    assert_eq!(selected_names(&main, cx), ["yest.pdf"]);
+
+    // Shift+Down extends selection across group boundary
+    cx.simulate_keystrokes("shift-down");
+    assert_eq!(selected_names(&main, cx), ["yest.pdf", "week1_dir"]);
+
+    // Switching back to Details restores flat folders_first order even though group_items stays saved.
+    cx.simulate_keystrokes("ctrl-1");
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.view_mode, ViewMode::Details);
+        assert!(state.group_items);
+        assert!(!state.is_grouped_grid());
+        assert_eq!(state.entries[0].display_name(), "week1_dir");
+    });
+
+    // Switching back to Grid re-applies grouped order automatically.
+    cx.simulate_keystrokes("ctrl-2");
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert!(state.is_grouped_grid());
+        assert_eq!(state.entries[0].display_name(), "today_a.png");
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grouped_grid_virtualizes_large_directory_and_switches_sort_columns(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_large", 0);
+    let (main, cx) = open_window(cx, &dir);
+
+    let entries: Vec<Entry> = (0..2_000)
+        .map(|i| {
+            let prefix = (b'a' + (i % 26) as u8) as char;
+            let name = format!("{prefix}_{i:04}.txt");
+            Entry::new(OsString::from(&name), dir.join(&name), i % 25 == 0)
+                .with_size((i as u64) * 1024)
+        })
+        .collect();
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_current_view_mode(ViewMode::Grid);
+            state.set_current_group_items(true);
+            state.set_entries(entries);
+            state.set_current_sort(SortColumn::Name, SortDirection::Ascending);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let labels = main.list.read(cx).grouped_section_labels();
+        assert_eq!(labels.len(), 26);
+        assert_eq!(labels.first().map(String::as_str), Some("A"));
+        assert_eq!(labels.last().map(String::as_str), Some("Z"));
+    });
+
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    let sel = selected_names(&main, cx);
+    assert_eq!(sel.len(), 1);
+    assert!(sel[0].starts_with('z'));
+
+    // Switch sort column to Type while grouped -> labels update to Pastas + TXT.
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_current_sort(SortColumn::Type, SortDirection::Ascending);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let labels = main.list.read(cx).grouped_section_labels();
+        assert_eq!(labels, vec!["Pastas", "TXT"]);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}

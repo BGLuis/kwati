@@ -12,16 +12,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, font, img, point, prelude::*, px, transparent_black, uniform_list, ClickEvent, Context,
-    CursorStyle, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, Hsla,
-    KeyDownEvent, LineFragment, LineWrapper, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollStrategy,
-    SharedString, Stateful, Task, UniformListScrollHandle, Window,
+    div, font, img, list, point, prelude::*, px, transparent_black, uniform_list, ClickEvent,
+    Context, CursorStyle, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font,
+    Hsla, KeyDownEvent, LineFragment, LineWrapper, ListAlignment, ListOffset, ListState, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
+    RenderImage, ScrollStrategy, SharedString, Stateful, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::thumbnail::{generate_thumbnail, wants_thumbnail};
 use kwati_core::{
-    Backend, Entry, IconPreferences, IconResolver, Location, RemoteFileCache, ResolvedIcon,
-    SortColumn, SortDirection, ViewMode,
+    build_entry_groups, Backend, Entry, IconPreferences, IconResolver, Location, RemoteFileCache,
+    ResolvedIcon, SortColumn, SortDirection, ViewMode,
 };
 
 use crate::actions::navigation::{
@@ -35,7 +35,8 @@ use crate::components::thumbnails::{
 };
 use crate::components::{
     fast_icon_for_entry, probe_entry_icon, render_resolved_icon, resolve_icon_color,
-    uniform_list_scroll_metrics, uniform_list_scrollbar, Ellipsize, IconMotion, IconName,
+    scroll_list_to_px, uniform_list_scroll_metrics, uniform_list_scrollbar,
+    variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize, IconMotion, IconName,
     ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
 use crate::motion::{
@@ -168,6 +169,155 @@ struct ReorderOffset {
     started_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+enum GroupedGridRow {
+    Header { label: SharedString, is_first: bool },
+    Tiles { start: usize, count: usize },
+}
+
+#[derive(Clone, Debug, Default)]
+struct GroupedGridLayout {
+    revision: u64,
+    sort_column: SortColumn,
+    cols: usize,
+    rows: Vec<GroupedGridRow>,
+    row_tops: Arc<Vec<f32>>,
+    entry_pos: Vec<(usize, usize)>,
+    tile_row_indices: Vec<usize>,
+    row_to_tile_row: Vec<Option<usize>>,
+}
+
+impl GroupedGridLayout {
+    fn build(entries: &[Entry], sort_column: SortColumn, revision: u64, cols: usize) -> Self {
+        let cols = cols.max(1);
+        let groups = build_entry_groups(entries, sort_column);
+        let mut rows = Vec::new();
+        let mut tops = Vec::new();
+        let mut entry_pos = vec![(0, 0); entries.len()];
+        let mut tile_row_indices = Vec::new();
+        let mut row_to_tile_row = Vec::new();
+        let mut y = 0.0f32;
+        let first_hdr_h = GROUP_HEADER_FIRST_HEIGHT / px(1.);
+        let hdr_h = GROUP_HEADER_HEIGHT / px(1.);
+        let grid_row_h = GRID_ROW_HEIGHT / px(1.);
+
+        for (group_ix, group) in groups.into_iter().enumerate() {
+            let is_first = group_ix == 0;
+            tops.push(y);
+            rows.push(GroupedGridRow::Header {
+                label: SharedString::from(group.label),
+                is_first,
+            });
+            row_to_tile_row.push(None);
+            y += if is_first { first_hdr_h } else { hdr_h };
+
+            let mut start = group.start;
+            while start < group.end {
+                let count = (group.end - start).min(cols);
+                let row_ix = rows.len();
+                let tile_row_idx = tile_row_indices.len();
+                tops.push(y);
+                rows.push(GroupedGridRow::Tiles { start, count });
+                tile_row_indices.push(row_ix);
+                row_to_tile_row.push(Some(tile_row_idx));
+                for c in 0..count {
+                    entry_pos[start + c] = (row_ix, c);
+                }
+                y += grid_row_h;
+                start += count;
+            }
+        }
+        tops.push(y);
+
+        Self {
+            revision,
+            sort_column,
+            cols,
+            rows,
+            row_tops: Arc::new(tops),
+            entry_pos,
+            tile_row_indices,
+            row_to_tile_row,
+        }
+    }
+
+    fn row_at_y(&self, y: f32) -> Option<usize> {
+        let count = self.rows.len();
+        if count == 0 || y < 0.0 || y >= *self.row_tops.last().unwrap_or(&0.0) {
+            return None;
+        }
+        let ix = self.row_tops[..count]
+            .partition_point(|&top| top <= y)
+            .saturating_sub(1);
+        (ix < count).then_some(ix)
+    }
+
+    fn vertical_step(&self, cursor: Option<usize>, down: bool) -> Option<usize> {
+        if self.entry_pos.is_empty() || self.tile_row_indices.is_empty() {
+            return None;
+        }
+        let Some(ix) = cursor else {
+            return Some(if down { 0 } else { self.entry_pos.len() - 1 });
+        };
+        let (row_ix, col) = *self.entry_pos.get(ix)?;
+        let tile_idx = self.row_to_tile_row.get(row_ix).copied().flatten()?;
+        let next_tile_idx = if down {
+            if tile_idx + 1 < self.tile_row_indices.len() {
+                tile_idx + 1
+            } else {
+                return Some(ix);
+            }
+        } else if tile_idx > 0 {
+            tile_idx - 1
+        } else {
+            return Some(ix);
+        };
+        let target_row_ix = self.tile_row_indices[next_tile_idx];
+        match self.rows[target_row_ix] {
+            GroupedGridRow::Tiles { start, count } => Some(start + col.min(count - 1)),
+            GroupedGridRow::Header { .. } => Some(ix),
+        }
+    }
+
+    fn page_step(&self, cursor: Option<usize>, viewport_h: f32, down: bool) -> Option<usize> {
+        if self.entry_pos.is_empty() || self.tile_row_indices.is_empty() {
+            return None;
+        }
+        let Some(ix) = cursor else {
+            return Some(if down { 0 } else { self.entry_pos.len() - 1 });
+        };
+        let (row_ix, col) = *self.entry_pos.get(ix)?;
+        let cur_y = self.row_tops.get(row_ix).copied().unwrap_or(0.0);
+        let span = viewport_h.max(GRID_ROW_HEIGHT / px(1.));
+        let max_y = (*self.row_tops.last().unwrap_or(&0.0) - 1.0).max(0.0);
+        let target_y = if down {
+            (cur_y + span).min(max_y)
+        } else {
+            (cur_y - span).max(0.0)
+        };
+        let mut r = self
+            .row_at_y(target_y)
+            .unwrap_or(if down { self.rows.len() - 1 } else { 0 });
+        if matches!(self.rows[r], GroupedGridRow::Header { .. }) {
+            if down {
+                if r + 1 < self.rows.len() {
+                    r += 1;
+                } else {
+                    r = r.saturating_sub(1);
+                }
+            } else if r > 0 {
+                r -= 1;
+            } else if r + 1 < self.rows.len() {
+                r += 1;
+            }
+        }
+        match self.rows.get(r) {
+            Some(GroupedGridRow::Tiles { start, count }) => Some(start + col.min(count - 1)),
+            _ => Some(ix),
+        }
+    }
+}
+
 /// Events emitted by [`ListView`] to [`super::MainView`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListViewEvent {
@@ -186,11 +336,14 @@ pub struct ListView {
     pub app_state: Entity<AppState>,
     pub focus_handle: FocusHandle,
     pub scroll_handle: UniformListScrollHandle,
+    pub grouped_list_state: ListState,
+    grouped_layout: GroupedGridLayout,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub row_height: Pixels,
     grid_columns: usize,
     last_view_mode: ViewMode,
+    last_grouped_grid: bool,
     rubber_band: Option<RubberBand>,
     dragging_locations: Arc<HashSet<Location>>,
     hovered_location: Option<Location>,
@@ -237,7 +390,14 @@ impl Focusable for ListView {
 impl ListView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         cx.observe(&app_state, |_, _, cx| cx.notify()).detach();
-        let (initial_rev, initial_loc, initial_entries, initial_mode, initial_icon_prefs) = {
+        let (
+            initial_rev,
+            initial_loc,
+            initial_entries,
+            initial_mode,
+            initial_grouped,
+            initial_icon_prefs,
+        ) = {
             let state = app_state.read(cx);
             let cur = state.current_location.clone();
             let snaps = state
@@ -250,6 +410,7 @@ impl ListView {
                 cur,
                 snaps,
                 state.view_mode,
+                state.is_grouped_grid(),
                 state.icon_config.active.clone(),
             )
         };
@@ -257,11 +418,14 @@ impl ListView {
             app_state,
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            grouped_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
+            grouped_layout: GroupedGridLayout::default(),
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             row_height: base_row_height(initial_mode),
             grid_columns: DEFAULT_GRID_COLUMNS,
             last_view_mode: initial_mode,
+            last_grouped_grid: initial_grouped,
             rubber_band: None,
             dragging_locations: Arc::new(HashSet::new()),
             hovered_location: None,
@@ -303,6 +467,18 @@ impl ListView {
         self.grid_columns
     }
 
+    /// Group section headings currently built for grouped grid mode.
+    pub fn grouped_section_labels(&self) -> Vec<String> {
+        self.grouped_layout
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                GroupedGridRow::Header { label, .. } => Some(label.to_string()),
+                GroupedGridRow::Tiles { .. } => None,
+            })
+            .collect()
+    }
+
     /// Grid thumbnails decoded and held in memory.
     pub fn ready_thumbnail_count(&self) -> usize {
         self.thumbnails.ready_count()
@@ -330,15 +506,54 @@ impl ListView {
         self.app_state.read(cx).view_mode
     }
 
-    fn active_grid_columns(&self) -> usize {
-        let width = self
-            .scroll_handle
-            .0
-            .borrow()
-            .base_handle
-            .bounds()
-            .size
-            .width;
+    fn is_grouped_grid(&self, cx: &gpui::App) -> bool {
+        self.app_state.read(cx).is_grouped_grid()
+    }
+
+    fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
+        let cols = cols.max(1);
+        let needs_rebuild = force_reset
+            || self.grouped_layout.revision != state.listing_revision
+            || self.grouped_layout.sort_column != state.sort_column
+            || self.grouped_layout.cols != cols
+            || self.grouped_layout.entry_pos.len() != state.entries.len();
+        if needs_rebuild {
+            self.grouped_layout = GroupedGridLayout::build(
+                &state.entries,
+                state.sort_column,
+                state.listing_revision,
+                cols,
+            );
+            self.grouped_list_state
+                .reset(self.grouped_layout.rows.len());
+        }
+    }
+
+    fn active_grid_columns(&self, grouped: bool) -> usize {
+        let primary = if grouped {
+            self.grouped_list_state.viewport_bounds().size.width
+        } else {
+            self.scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .width
+        };
+        let width = if primary > px(0.) {
+            primary
+        } else if grouped {
+            self.scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .width
+        } else {
+            self.grouped_list_state.viewport_bounds().size.width
+        };
         if width > px(0.) {
             grid_columns_for_width(width)
         } else {
@@ -381,6 +596,72 @@ impl ListView {
 
     /// Scrolls to bring the entry at index `ix` into view (converting to row index in Grid mode).
     pub fn scroll_to_item(&self, ix: usize) {
+        if self.last_grouped_grid {
+            if let Some(&(row_ix, _)) = self.grouped_layout.entry_pos.get(ix) {
+                let metrics = variable_list_scroll_metrics(
+                    &self.grouped_list_state,
+                    &self.grouped_layout.row_tops,
+                    6,
+                );
+                let item_top = px(self
+                    .grouped_layout
+                    .row_tops
+                    .get(row_ix)
+                    .copied()
+                    .unwrap_or(0.0));
+                let item_bottom = px(self
+                    .grouped_layout
+                    .row_tops
+                    .get(row_ix + 1)
+                    .copied()
+                    .unwrap_or(item_top / px(1.)));
+                if metrics.viewport_height <= px(0.) {
+                    let target_row = if row_ix > 0
+                        && matches!(
+                            self.grouped_layout.rows.get(row_ix - 1),
+                            Some(GroupedGridRow::Header { .. })
+                        ) {
+                        row_ix - 1
+                    } else {
+                        row_ix
+                    };
+                    self.grouped_list_state.scroll_to(ListOffset {
+                        item_ix: target_row,
+                        offset_in_item: px(0.),
+                    });
+                } else if item_top < metrics.scroll_px {
+                    let target_row = if row_ix > 0
+                        && matches!(
+                            self.grouped_layout.rows.get(row_ix - 1),
+                            Some(GroupedGridRow::Header { .. })
+                        ) {
+                        row_ix - 1
+                    } else {
+                        row_ix
+                    };
+                    let top_px = px(self
+                        .grouped_layout
+                        .row_tops
+                        .get(target_row)
+                        .copied()
+                        .unwrap_or(0.0));
+                    scroll_list_to_px(
+                        &self.grouped_list_state,
+                        &self.grouped_layout.row_tops,
+                        top_px.clamp(px(0.), metrics.max_scroll_px),
+                    );
+                } else if item_bottom > metrics.scroll_px + metrics.viewport_height {
+                    let target = (item_bottom - metrics.viewport_height)
+                        .clamp(px(0.), metrics.max_scroll_px);
+                    scroll_list_to_px(
+                        &self.grouped_list_state,
+                        &self.grouped_layout.row_tops,
+                        target,
+                    );
+                }
+            }
+            return;
+        }
         let row_ix = if self.last_view_mode == ViewMode::Grid {
             ix / self.grid_columns.max(1)
         } else {
@@ -392,12 +673,39 @@ impl ListView {
 
     /// Scrolls strictly to the top item.
     pub fn scroll_to_top(&self) {
+        if self.last_grouped_grid {
+            self.grouped_list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
         self.scroll_handle
             .scroll_to_item_strict(0, ScrollStrategy::Top);
     }
 
     /// Scrolls strictly to the bottom item.
     pub fn scroll_to_bottom(&self) {
+        if self.last_grouped_grid {
+            let metrics = variable_list_scroll_metrics(
+                &self.grouped_list_state,
+                &self.grouped_layout.row_tops,
+                6,
+            );
+            if metrics.can_scroll {
+                scroll_list_to_px(
+                    &self.grouped_list_state,
+                    &self.grouped_layout.row_tops,
+                    metrics.max_scroll_px,
+                );
+            } else if !self.grouped_layout.rows.is_empty() {
+                self.grouped_list_state.scroll_to(ListOffset {
+                    item_ix: self.grouped_layout.rows.len() - 1,
+                    offset_in_item: px(0.),
+                });
+            }
+            return;
+        }
         let total = self.scrollbar_state.total_items;
         if total > 0 {
             self.scroll_handle
@@ -517,11 +825,15 @@ impl ListView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
-        let (entry_count, view_mode) = {
+        let (entry_count, view_mode, grouped) = {
             let state = self.app_state.read(cx);
-            (state.entries.len(), state.view_mode)
+            (
+                state.entries.len(),
+                state.view_mode,
+                state.is_grouped_grid(),
+            )
         };
-        if let Some(ix) = self.entry_index_at(event.position, entry_count, view_mode) {
+        if let Some(ix) = self.entry_index_at(event.position, entry_count, view_mode, grouped) {
             if let Some(entry) = self.app_state.read(cx).entries.get(ix).cloned() {
                 self.on_entry_right_click(entry, event, window, cx);
                 return;
@@ -539,11 +851,55 @@ impl ListView {
     }
 
     pub fn open_context_menu_from_keyboard(&mut self, cx: &mut Context<Self>) {
-        let (entry_count, selected_ix, view_mode) = {
+        let (entry_count, selected_ix, view_mode, grouped) = {
             let state = self.app_state.read(cx);
-            (state.entries.len(), state.selected_index(), state.view_mode)
+            (
+                state.entries.len(),
+                state.selected_index(),
+                state.view_mode,
+                state.is_grouped_grid(),
+            )
         };
-        let cols = self.active_grid_columns();
+        let cols = self.active_grid_columns(grouped);
+        if grouped {
+            let state = self.app_state.read(cx);
+            self.sync_grouped_layout(state, cols, false);
+            let list_bounds = self.grouped_list_state.viewport_bounds();
+            let metrics = variable_list_scroll_metrics(
+                &self.grouped_list_state,
+                &self.grouped_layout.row_tops,
+                6,
+            );
+            let position = if list_bounds.size.width > px(0.) && list_bounds.size.height > px(0.) {
+                if let Some((row_ix, col)) =
+                    selected_ix.and_then(|ix| self.grouped_layout.entry_pos.get(ix).copied())
+                {
+                    let row_top = px(self
+                        .grouped_layout
+                        .row_tops
+                        .get(row_ix)
+                        .copied()
+                        .unwrap_or(0.0));
+                    let tile_x = list_bounds.left()
+                        + GRID_PAD_X
+                        + (GRID_TILE_WIDTH + GRID_GAP) * (col as f32)
+                        + GRID_TILE_WIDTH / 2.0;
+                    let tile_y = list_bounds.top() + row_top - metrics.scroll_px
+                        + GRID_GAP / 2.0
+                        + GRID_TILE_HEIGHT / 2.0;
+                    point(
+                        tile_x.clamp(list_bounds.left(), list_bounds.right()),
+                        tile_y.clamp(list_bounds.top(), list_bounds.bottom()),
+                    )
+                } else {
+                    point(list_bounds.left() + px(16.), list_bounds.top() + px(16.))
+                }
+            } else {
+                point(px(120.), px(120.))
+            };
+            cx.emit(ListViewEvent::OpenContextMenu { position });
+            return;
+        }
         let item_count = if view_mode == ViewMode::Grid {
             entry_count.div_ceil(cols)
         } else {
@@ -609,7 +965,48 @@ impl ListView {
         position: Point<Pixels>,
         entry_count: usize,
         view_mode: ViewMode,
+        grouped: bool,
     ) -> Option<usize> {
+        if grouped {
+            let list_bounds = self.grouped_list_state.viewport_bounds();
+            if position.x < list_bounds.left()
+                || position.x > list_bounds.right()
+                || position.y < list_bounds.top()
+                || position.y > list_bounds.bottom()
+            {
+                return None;
+            }
+            let metrics = variable_list_scroll_metrics(
+                &self.grouped_list_state,
+                &self.grouped_layout.row_tops,
+                6,
+            );
+            let rel_y = (position.y - list_bounds.top() + metrics.scroll_px) / px(1.);
+            let row_ix = self.grouped_layout.row_at_y(rel_y)?;
+            let GroupedGridRow::Tiles { start, count } = self.grouped_layout.rows[row_ix] else {
+                return None;
+            };
+            let in_row_y = px(rel_y - self.grouped_layout.row_tops[row_ix]);
+            let tile_top_pad = GRID_GAP / 2.0;
+            if in_row_y < tile_top_pad || in_row_y > tile_top_pad + GRID_TILE_HEIGHT {
+                return None;
+            }
+            let rel_x = position.x - list_bounds.left() - GRID_PAD_X;
+            if rel_x < px(0.) {
+                return None;
+            }
+            let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+            let col = (rel_x / stride_x).floor() as usize;
+            if col >= count {
+                return None;
+            }
+            let in_col_x = rel_x - stride_x * (col as f32);
+            if in_col_x > GRID_TILE_WIDTH {
+                return None;
+            }
+            let ix = start + col;
+            return (ix < entry_count).then_some(ix);
+        }
         let state = self.scroll_handle.0.borrow();
         let list_bounds = state.base_handle.bounds();
         let scroll_offset = state.base_handle.offset();
@@ -626,7 +1023,7 @@ impl ListView {
             return None;
         }
         if view_mode == ViewMode::Grid {
-            let cols = self.active_grid_columns();
+            let cols = self.active_grid_columns(false);
             let row_count = entry_count.div_ceil(cols);
             let row_h = self.effective_row_height(view_mode, row_count);
             if row_h <= px(0.) {
@@ -671,12 +1068,16 @@ impl ListView {
         if event.button != MouseButton::Left {
             return;
         }
-        let (entry_count, view_mode) = {
+        let (entry_count, view_mode, grouped) = {
             let state = self.app_state.read(cx);
-            (state.entries.len(), state.view_mode)
+            (
+                state.entries.len(),
+                state.view_mode,
+                state.is_grouped_grid(),
+            )
         };
         if self
-            .entry_index_at(event.position, entry_count, view_mode)
+            .entry_index_at(event.position, entry_count, view_mode, grouped)
             .is_some()
         {
             return;
@@ -725,21 +1126,101 @@ impl ListView {
 
         let (left, top, right, bottom) = rb.rect();
         let base_selection = rb.base_selection.clone();
-        let (list_bounds, scroll_offset) = {
+        let (entry_count, view_mode, grouped) = {
+            let state = self.app_state.read(cx);
+            (
+                state.entries.len(),
+                state.view_mode,
+                state.is_grouped_grid(),
+            )
+        };
+        let (list_bounds, scroll_offset) = if grouped {
+            let metrics = variable_list_scroll_metrics(
+                &self.grouped_list_state,
+                &self.grouped_layout.row_tops,
+                6,
+            );
+            (
+                self.grouped_list_state.viewport_bounds(),
+                point(px(0.), -metrics.scroll_px),
+            )
+        } else {
             let state = self.scroll_handle.0.borrow();
             (state.base_handle.bounds(), state.base_handle.offset())
-        };
-        let (entry_count, view_mode) = {
-            let state = self.app_state.read(cx);
-            (state.entries.len(), state.view_mode)
         };
 
         if list_bounds.size.width > px(0.)
             && right > list_bounds.left()
             && left < list_bounds.right()
         {
-            if view_mode == ViewMode::Grid {
-                let cols = self.active_grid_columns();
+            if grouped {
+                let row_count = self.grouped_layout.rows.len();
+                if row_count > 0 {
+                    let top_rel =
+                        ((top - list_bounds.top() - scroll_offset.y).max(px(0.))) / px(1.);
+                    let bottom_rel =
+                        ((bottom - list_bounds.top() - scroll_offset.y).max(px(0.))) / px(1.);
+                    let r_start = self.grouped_layout.row_tops[..row_count]
+                        .partition_point(|&t| t <= top_rel)
+                        .saturating_sub(1)
+                        .min(row_count - 1);
+                    let r_end = self.grouped_layout.row_tops[..row_count]
+                        .partition_point(|&t| t <= bottom_rel)
+                        .saturating_sub(1)
+                        .min(row_count - 1);
+                    let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+                    let mut touched = Vec::new();
+                    for r in r_start..=r_end {
+                        let GroupedGridRow::Tiles { start, count } = self.grouped_layout.rows[r]
+                        else {
+                            continue;
+                        };
+                        let tile_top = list_bounds.top()
+                            + px(self.grouped_layout.row_tops[r])
+                            + GRID_GAP / 2.0
+                            + scroll_offset.y;
+                        let tile_bottom = tile_top + GRID_TILE_HEIGHT;
+                        if tile_bottom <= top || tile_top >= bottom {
+                            continue;
+                        }
+                        for c in 0..count {
+                            let ix = start + c;
+                            if ix >= entry_count {
+                                break;
+                            }
+                            let tile_left = list_bounds.left() + GRID_PAD_X + stride_x * (c as f32);
+                            let tile_right = tile_left + GRID_TILE_WIDTH;
+                            if tile_right > left && tile_left < right {
+                                touched.push(ix);
+                            }
+                        }
+                    }
+                    let next = RubberBandSelection::Indices(touched);
+                    let changed = self
+                        .rubber_band
+                        .as_ref()
+                        .is_some_and(|rb| rb.last_touched.as_ref() != Some(&next));
+                    if changed {
+                        if let Some(rb) = self.rubber_band.as_mut() {
+                            rb.last_touched = Some(next);
+                        }
+                        if let Some(RubberBandSelection::Indices(indices)) = self
+                            .rubber_band
+                            .as_ref()
+                            .and_then(|rb| rb.last_touched.as_ref())
+                        {
+                            self.app_state.update(cx, |state, cx| {
+                                state.select_indices(
+                                    indices.iter().copied(),
+                                    base_selection.as_deref(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+            } else if view_mode == ViewMode::Grid {
+                let cols = self.active_grid_columns(false);
                 let row_count = entry_count.div_ceil(cols);
                 let row_h = self.effective_row_height(view_mode, row_count);
                 if row_h > px(0.) && row_count > 0 {
@@ -853,8 +1334,25 @@ impl ListView {
     }
 
     pub fn select_next(&mut self, cx: &mut Context<Self>) {
-        if self.current_view_mode(cx) == ViewMode::Grid {
-            let cols = self.active_grid_columns();
+        if self.is_grouped_grid(cx) {
+            let cols = self.active_grid_columns(true);
+            let target = {
+                let state = self.app_state.read(cx);
+                self.sync_grouped_layout(state, cols, false);
+                self.grouped_layout
+                    .vertical_step(state.selected_index(), true)
+            };
+            self.update_selection(
+                cx,
+                |s| {
+                    let ix = target?;
+                    s.select_index(ix);
+                    Some(ix)
+                },
+                Self::scroll_to_item,
+            );
+        } else if self.current_view_mode(cx) == ViewMode::Grid {
+            let cols = self.active_grid_columns(false);
             self.update_selection(cx, |s| s.select_down_by(cols), Self::scroll_to_item);
         } else {
             self.update_selection(cx, AppState::select_next, Self::scroll_to_item);
@@ -862,8 +1360,25 @@ impl ListView {
     }
 
     pub fn select_previous(&mut self, cx: &mut Context<Self>) {
-        if self.current_view_mode(cx) == ViewMode::Grid {
-            let cols = self.active_grid_columns();
+        if self.is_grouped_grid(cx) {
+            let cols = self.active_grid_columns(true);
+            let target = {
+                let state = self.app_state.read(cx);
+                self.sync_grouped_layout(state, cols, false);
+                self.grouped_layout
+                    .vertical_step(state.selected_index(), false)
+            };
+            self.update_selection(
+                cx,
+                |s| {
+                    let ix = target?;
+                    s.select_index(ix);
+                    Some(ix)
+                },
+                Self::scroll_to_item,
+            );
+        } else if self.current_view_mode(cx) == ViewMode::Grid {
+            let cols = self.active_grid_columns(false);
             self.update_selection(cx, |s| s.select_up_by(cols), Self::scroll_to_item);
         } else {
             self.update_selection(cx, AppState::select_previous, Self::scroll_to_item);
@@ -884,7 +1399,13 @@ impl ListView {
 
     fn shift_extend_selection(&mut self, key: &str, cx: &mut Context<Self>) {
         let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns();
+        let grouped = self.is_grouped_grid(cx);
+        let cols = self.active_grid_columns(grouped);
+        if grouped {
+            let state = self.app_state.read(cx);
+            self.sync_grouped_layout(state, cols, false);
+        }
+        let grouped_layout = grouped.then(|| self.grouped_layout.clone());
         let target_opt = self.app_state.update(cx, |state, cx| {
             let len = state.entries.len();
             if len == 0 {
@@ -895,18 +1416,26 @@ impl ListView {
                 (ViewMode::Grid, "right") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
                 (ViewMode::Grid, "left") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
                 (ViewMode::Grid, "down") => {
-                    let last_ix = len - 1;
-                    let last_row = last_ix / cols;
-                    cursor.map_or(0, |ix| {
-                        if ix / cols < last_row {
-                            (ix + cols).min(last_ix)
-                        } else {
-                            ix
-                        }
-                    })
+                    if let Some(ref layout) = grouped_layout {
+                        layout.vertical_step(cursor, true)?
+                    } else {
+                        let last_ix = len - 1;
+                        let last_row = last_ix / cols;
+                        cursor.map_or(0, |ix| {
+                            if ix / cols < last_row {
+                                (ix + cols).min(last_ix)
+                            } else {
+                                ix
+                            }
+                        })
+                    }
                 }
                 (ViewMode::Grid, "up") => {
-                    cursor.map_or(len - 1, |ix| if ix >= cols { ix - cols } else { ix })
+                    if let Some(ref layout) = grouped_layout {
+                        layout.vertical_step(cursor, false)?
+                    } else {
+                        cursor.map_or(len - 1, |ix| if ix >= cols { ix - cols } else { ix })
+                    }
                 }
                 (_, "down") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
                 (_, "up") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
@@ -931,8 +1460,32 @@ impl ListView {
     }
 
     pub fn select_page_up(&mut self, cx: &mut Context<Self>) {
+        if self.is_grouped_grid(cx) {
+            let cols = self.active_grid_columns(true);
+            let target = {
+                let state = self.app_state.read(cx);
+                self.sync_grouped_layout(state, cols, false);
+                let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
+                let fallback_h = (GRID_ROW_HEIGHT / px(1.)) * 6.0;
+                self.grouped_layout.page_step(
+                    state.selected_index(),
+                    if vp_h > 0.0 { vp_h } else { fallback_h },
+                    false,
+                )
+            };
+            self.update_selection(
+                cx,
+                |s| {
+                    let ix = target?;
+                    s.select_index(ix);
+                    Some(ix)
+                },
+                Self::scroll_to_item,
+            );
+            return;
+        }
         let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns();
+        let cols = self.active_grid_columns(false);
         let entry_count = self.app_state.read(cx).entries.len();
         let item_count = if view_mode == ViewMode::Grid {
             entry_count.div_ceil(cols)
@@ -948,8 +1501,32 @@ impl ListView {
     }
 
     pub fn select_page_down(&mut self, cx: &mut Context<Self>) {
+        if self.is_grouped_grid(cx) {
+            let cols = self.active_grid_columns(true);
+            let target = {
+                let state = self.app_state.read(cx);
+                self.sync_grouped_layout(state, cols, false);
+                let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
+                let fallback_h = (GRID_ROW_HEIGHT / px(1.)) * 6.0;
+                self.grouped_layout.page_step(
+                    state.selected_index(),
+                    if vp_h > 0.0 { vp_h } else { fallback_h },
+                    true,
+                )
+            };
+            self.update_selection(
+                cx,
+                |s| {
+                    let ix = target?;
+                    s.select_index(ix);
+                    Some(ix)
+                },
+                Self::scroll_to_item,
+            );
+            return;
+        }
         let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns();
+        let cols = self.active_grid_columns(false);
         let entry_count = self.app_state.read(cx).entries.len();
         let item_count = if view_mode == ViewMode::Grid {
             entry_count.div_ceil(cols)
@@ -1030,6 +1607,8 @@ pub const GRID_ICON_SIZE: Pixels = px(40.);
 pub const GRID_PAD_X: Pixels = space::S12;
 pub const GRID_GAP: Pixels = space::S8;
 pub const GRID_ROW_HEIGHT: Pixels = px(104.);
+pub const GROUP_HEADER_FIRST_HEIGHT: Pixels = px(28.);
+pub const GROUP_HEADER_HEIGHT: Pixels = px(36.);
 const DEFAULT_GRID_COLUMNS: usize = 4;
 // 104 px tile width - 8 px horizontal padding - 2 px border - 2 px subpixel safety margin.
 const GRID_LABEL_MAX_WIDTH: Pixels = px(92.);
@@ -1904,9 +2483,14 @@ impl ListView {
 
     fn is_pointer_over_dir(&self, position: Point<Pixels>, cx: &gpui::App) -> bool {
         let state = self.app_state.read(cx);
-        self.entry_index_at(position, state.entries.len(), state.view_mode)
-            .and_then(|ix| state.entries.get(ix))
-            .is_some_and(Entry::is_dir)
+        self.entry_index_at(
+            position,
+            state.entries.len(),
+            state.view_mode,
+            state.is_grouped_grid(),
+        )
+        .and_then(|ix| state.entries.get(ix))
+        .is_some_and(Entry::is_dir)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2487,24 +3071,25 @@ impl Render for ListView {
         let fonts = Fonts::get(cx);
         let now = Instant::now();
 
-        let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns();
+        let (view_mode, is_grouped_grid) = {
+            let state = self.app_state.read(cx);
+            (state.view_mode, state.is_grouped_grid())
+        };
+        let cols = self.active_grid_columns(is_grouped_grid);
         self.grid_columns = cols;
         self.row_height = base_row_height(view_mode);
 
-        if self.last_view_mode != view_mode {
+        let mode_changed =
+            self.last_view_mode != view_mode || self.last_grouped_grid != is_grouped_grid;
+        if mode_changed {
             self.last_view_mode = view_mode;
+            self.last_grouped_grid = is_grouped_grid;
             self.exiting_rows.clear();
             self.reorder_offsets.clear();
             self.hovered_location = None;
             self.pressed_location = None;
             if view_mode != ViewMode::Grid {
                 self.cancel_pending_thumbnails();
-            }
-            if let Some(ix) = self.app_state.read(cx).selected_index() {
-                self.scroll_to_item(ix);
-            } else {
-                self.scroll_to_top();
             }
         }
 
@@ -2526,17 +3111,30 @@ impl Render for ListView {
             let state: &AppState = self.app_state.read(cx);
             let r = is_reduced_motion(state.settings.motion_preference);
             let entry_count = state.entries.len();
-            let list_item_count = if view_mode == ViewMode::Grid {
+            if is_grouped_grid {
+                self.sync_grouped_layout(state, cols, mode_changed);
+            }
+            let list_item_count = if is_grouped_grid {
+                self.grouped_layout.rows.len()
+            } else if view_mode == ViewMode::Grid {
                 entry_count.div_ceil(cols)
             } else {
                 entry_count
             };
-            let scroll_metrics = uniform_list_scroll_metrics(
-                &self.scroll_handle,
-                self.row_height,
-                list_item_count,
-                fallback_visible,
-            );
+            let scroll_metrics = if is_grouped_grid {
+                variable_list_scroll_metrics(
+                    &self.grouped_list_state,
+                    &self.grouped_layout.row_tops,
+                    fallback_visible,
+                )
+            } else {
+                uniform_list_scroll_metrics(
+                    &self.scroll_handle,
+                    self.row_height,
+                    list_item_count,
+                    fallback_visible,
+                )
+            };
             self.sync_listing_transitions(
                 state,
                 view_mode,
@@ -2572,6 +3170,13 @@ impl Render for ListView {
                 scroll_metrics,
             )
         };
+        if mode_changed {
+            if let Some(ix) = self.app_state.read(cx).selected_index() {
+                self.scroll_to_item(ix);
+            } else {
+                self.scroll_to_top();
+            }
+        }
         if self.cached_theme.as_ref() != Some(&theme) {
             self.cached_theme = Some(theme);
             self.base_icon_color_cache.clear();
@@ -2766,7 +3371,18 @@ impl Render for ListView {
         let list_entity_ext_drag = cx.entity();
         let app_state_list_drag = self.app_state.clone();
         let app_state_list_ext_drag = self.app_state.clone();
-        let scroll_top_entry = if view_mode == ViewMode::Grid {
+        let scroll_top_entry = if is_grouped_grid {
+            self.grouped_layout
+                .rows
+                .get(current_top..)
+                .and_then(|tail| {
+                    tail.iter().find_map(|r| match r {
+                        GroupedGridRow::Tiles { start, .. } => Some(*start),
+                        GroupedGridRow::Header { .. } => None,
+                    })
+                })
+                .unwrap_or(0)
+        } else if view_mode == ViewMode::Grid {
             current_top * cols
         } else {
             current_top
@@ -3062,7 +3678,197 @@ impl Render for ListView {
                             .on_mouse_move(cx.listener(Self::on_list_mouse_move))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_list_mouse_up))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_list_mouse_up))
-                            .child(
+                            .child(if is_grouped_grid {
+                                let view_entity = cx.entity();
+                                list(
+                                    self.grouped_list_state.clone(),
+                                    move |row_ix, window, cx| {
+                                        view_entity.update(cx, |this, cx| {
+                                            let Some(row) =
+                                                this.grouped_layout.rows.get(row_ix).cloned()
+                                            else {
+                                                return div().into_any_element();
+                                            };
+                                            match row {
+                                                GroupedGridRow::Header { label, is_first } => {
+                                                    if is_first {
+                                                        div()
+                                                            .w_full()
+                                                            .h(GROUP_HEADER_FIRST_HEIGHT)
+                                                            .px(GRID_PAD_X)
+                                                            .pb(space::S4)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_end()
+                                                            .text_label()
+                                                            .text_color(theme_for_rows.text_muted)
+                                                            .child(label)
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .w_full()
+                                                            .h(GROUP_HEADER_HEIGHT)
+                                                            .pt(space::S8)
+                                                            .px(GRID_PAD_X)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(space::S4)
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(1.))
+                                                                    .bg(theme_for_rows.border),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_label()
+                                                                    .text_color(
+                                                                        theme_for_rows.text_muted,
+                                                                    )
+                                                                    .child(label),
+                                                            )
+                                                            .into_any_element()
+                                                    }
+                                                }
+                                                GroupedGridRow::Tiles { start, count } => {
+                                                    let (tile_metas, selected_count): (
+                                                        Vec<_>,
+                                                        usize,
+                                                    ) = {
+                                                        let state = this.app_state.read(cx);
+                                                        let sel = &state.selection;
+                                                        let end = (start + count).min(entry_count);
+                                                        let mut out =
+                                                            Vec::with_capacity(end - start);
+                                                        for ix in start..end {
+                                                            if let Some(entry) =
+                                                                entries_clone.get(ix)
+                                                            {
+                                                                let loc = entry_location(
+                                                                    &current, entry,
+                                                                );
+                                                                let is_selected =
+                                                                    sel.contains(&loc);
+                                                                let is_focused = list_focused
+                                                                    && focused_location.as_ref()
+                                                                        == Some(&loc);
+                                                                let is_cut = cut_sources
+                                                                    .as_deref()
+                                                                    .is_some_and(|s| {
+                                                                        s.contains(&loc)
+                                                                    });
+                                                                out.push((
+                                                                    ix,
+                                                                    loc,
+                                                                    is_selected,
+                                                                    is_focused,
+                                                                    is_cut,
+                                                                ));
+                                                            }
+                                                        }
+                                                        (out, sel.len())
+                                                    };
+                                                    let multi_drag =
+                                                        (!has_active_drag && selected_count > 1)
+                                                            .then(DragEntries::pending_selection);
+                                                    let mut row_tiles =
+                                                        Vec::with_capacity(tile_metas.len());
+                                                    for (
+                                                        ix,
+                                                        loc,
+                                                        is_selected,
+                                                        is_focused_row,
+                                                        is_cut,
+                                                    ) in tile_metas
+                                                    {
+                                                        if let Some(entry) = entries_clone.get(ix) {
+                                                            let is_dragged = has_active_drag
+                                                                && this
+                                                                    .dragging_locations
+                                                                    .contains(&loc);
+                                                            let vis = this.compute_item_visuals(
+                                                                ix,
+                                                                entry,
+                                                                &loc,
+                                                                is_selected,
+                                                                is_focused_row,
+                                                                is_cut,
+                                                                is_dragged,
+                                                                is_remote,
+                                                                base_icon_size,
+                                                                scroll_top_entry,
+                                                                now,
+                                                                reduced,
+                                                                &theme_for_rows,
+                                                                &icon_prefs_for_rows,
+                                                                &icon_resolver,
+                                                            );
+                                                            let drag_entries = if has_active_drag {
+                                                                None
+                                                            } else if is_selected {
+                                                                Some(
+                                                                    multi_drag
+                                                                        .clone()
+                                                                        .unwrap_or_else(|| {
+                                                                            Self::single_drag_entry(
+                                                                                entry, &loc,
+                                                                                vis.glyph,
+                                                                            )
+                                                                        }),
+                                                                )
+                                                            } else {
+                                                                Some(Self::single_drag_entry(
+                                                                    entry, &loc, vis.glyph,
+                                                                ))
+                                                            };
+                                                            let thumbnail = this.grid_thumbnail(
+                                                                entry, &loc, is_remote, cx,
+                                                            );
+                                                            row_tiles.push(this.render_grid_tile(
+                                                                ix,
+                                                                entry,
+                                                                loc,
+                                                                drag_entries,
+                                                                vis,
+                                                                thumbnail,
+                                                                &row_fonts,
+                                                                window,
+                                                                cx,
+                                                            ));
+                                                        }
+                                                    }
+                                                    this.flush_icon_probes(cx);
+                                                    this.flush_thumbnails(window, cx);
+                                                    if !this.requested_frame_in_render
+                                                        && request_frame_if_active(
+                                                            this.motion.has_active(now, reduced),
+                                                            window,
+                                                        )
+                                                    {
+                                                        this.requested_frame_in_render = true;
+                                                        this.animation_frame_requests += 1;
+                                                        this.last_frame_requested_view =
+                                                            Some(window.current_view());
+                                                    }
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_start()
+                                                        .w_full()
+                                                        .h(GRID_ROW_HEIGHT)
+                                                        .px(GRID_PAD_X)
+                                                        .py(GRID_GAP / 2.0)
+                                                        .gap(GRID_GAP)
+                                                        .children(row_tiles)
+                                                        .into_any_element()
+                                                }
+                                            }
+                                        })
+                                    },
+                                )
+                                .size_full()
+                                .into_any_element()
+                            } else {
                                 uniform_list(
                                     "directory_entries",
                                     list_item_count,
@@ -3353,14 +4159,18 @@ impl Render for ListView {
                                     ),
                                 )
                                 .track_scroll(self.scroll_handle.clone())
-                                .size_full(),
-                            )
+                                .size_full()
+                                .into_any_element()
+                            })
                             .children(exiting_elements)
                             .when_some(
                                 self.rubber_band.as_ref().filter(|rb| rb.is_drag()),
                                 |container, rb| {
-                                    let list_bounds =
-                                        self.scroll_handle.0.borrow().base_handle.bounds();
+                                    let list_bounds = if is_grouped_grid {
+                                        self.grouped_list_state.viewport_bounds()
+                                    } else {
+                                        self.scroll_handle.0.borrow().base_handle.bounds()
+                                    };
                                     let (left, top, right, bottom) = rb.rect();
                                     let rel_left = (left - list_bounds.left()).max(px(0.));
                                     let rel_top = (top - list_bounds.top()).max(px(0.));
@@ -3387,15 +4197,28 @@ impl Render for ListView {
                                 },
                             ),
                     )
-                    .child(uniform_list_scrollbar(
-                        self.scroll_handle.clone(),
-                        Rc::clone(&self.scrollbar_drag),
-                        self.row_height,
-                        list_item_count,
-                        fallback_visible,
-                        SCROLLBAR_WIDTH,
-                        &theme,
-                    )),
+                    .child(if is_grouped_grid {
+                        variable_list_scrollbar(
+                            self.grouped_list_state.clone(),
+                            Rc::clone(&self.scrollbar_drag),
+                            Arc::clone(&self.grouped_layout.row_tops),
+                            fallback_visible,
+                            SCROLLBAR_WIDTH,
+                            &theme,
+                        )
+                        .into_any_element()
+                    } else {
+                        uniform_list_scrollbar(
+                            self.scroll_handle.clone(),
+                            Rc::clone(&self.scrollbar_drag),
+                            self.row_height,
+                            list_item_count,
+                            fallback_visible,
+                            SCROLLBAR_WIDTH,
+                            &theme,
+                        )
+                        .into_any_element()
+                    }),
             );
 
         self.prune_list_motion(now, reduced);

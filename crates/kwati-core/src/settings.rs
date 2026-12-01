@@ -16,6 +16,7 @@ pub const DEFAULT_SHOW_HIDDEN: bool = false;
 pub const DEFAULT_SHOW_SIDEBAR: bool = true;
 pub const DEFAULT_FOLDERS_FIRST: bool = true;
 pub const DEFAULT_HIDDEN_LAST: bool = false;
+pub const DEFAULT_GROUP_ITEMS: bool = false;
 pub const DEFAULT_REFRESH_INTERVAL_SECS: u32 = 5;
 pub const MIN_REFRESH_INTERVAL_SECS: u32 = 1;
 pub const MAX_REFRESH_INTERVAL_SECS: u32 = 3600;
@@ -79,6 +80,7 @@ pub struct FolderPreferences {
     pub show_hidden: Option<bool>,
     pub folders_first: Option<bool>,
     pub hidden_last: Option<bool>,
+    pub group_items: Option<bool>,
 }
 
 impl FolderPreferences {
@@ -90,6 +92,7 @@ impl FolderPreferences {
             && self.show_hidden.is_none()
             && self.folders_first.is_none()
             && self.hidden_last.is_none()
+            && self.group_items.is_none()
     }
 }
 
@@ -102,6 +105,7 @@ pub struct ResolvedFolderSettings {
     pub show_hidden: bool,
     pub folders_first: bool,
     pub hidden_last: bool,
+    pub group_items: bool,
 }
 
 /// User settings. Features add their own options here, each with a default.
@@ -113,6 +117,7 @@ pub struct Settings {
     pub default_sort: SortOrder,
     pub folders_first: bool,
     pub hidden_last: bool,
+    pub group_items: bool,
     pub view_mode: ViewMode,
     pub folder_settings_scope: FolderSettingsScope,
     pub folder_preferences: BTreeMap<Location, FolderPreferences>,
@@ -149,6 +154,7 @@ impl Default for Settings {
             default_sort: SortOrder::default(),
             folders_first: DEFAULT_FOLDERS_FIRST,
             hidden_last: DEFAULT_HIDDEN_LAST,
+            group_items: DEFAULT_GROUP_ITEMS,
             view_mode: ViewMode::default(),
             folder_settings_scope: FolderSettingsScope::default(),
             folder_preferences: BTreeMap::new(),
@@ -565,6 +571,18 @@ fn take_folder_preferences(
             }
         };
 
+        let group_items = match t.remove("group_items") {
+            None => None,
+            Some(Value::Boolean(b)) => Some(b),
+            Some(_) => {
+                warnings.push(SettingsWarning {
+                    key: "folder_preferences",
+                    message: format!("group_items at index {idx} must be a boolean"),
+                });
+                None
+            }
+        };
+
         let prefs = FolderPreferences {
             view_mode,
             sort_column,
@@ -572,6 +590,7 @@ fn take_folder_preferences(
             show_hidden,
             folders_first,
             hidden_last,
+            group_items,
         };
         if !prefs.is_empty() {
             map.insert(location, prefs);
@@ -870,6 +889,12 @@ impl Settings {
             defaults.hidden_last,
             &mut warnings,
         );
+        let group_items = take_bool_or_default(
+            &mut table,
+            "group_items",
+            defaults.group_items,
+            &mut warnings,
+        );
         let view_mode = take_view_mode_or_default(&mut table, defaults.view_mode, &mut warnings);
         let folder_settings_scope = take_folder_settings_scope_or_default(
             &mut table,
@@ -1070,6 +1095,7 @@ impl Settings {
             default_sort,
             folders_first,
             hidden_last,
+            group_items,
             view_mode,
             folder_settings_scope,
             folder_preferences,
@@ -1112,6 +1138,9 @@ impl Settings {
             hidden_last: prefs
                 .and_then(|p| p.hidden_last)
                 .unwrap_or(self.hidden_last),
+            group_items: prefs
+                .and_then(|p| p.group_items)
+                .unwrap_or(self.group_items),
         }
     }
 
@@ -1173,6 +1202,11 @@ impl Settings {
         self.update_folder_preference(location, |p| p.hidden_last = Some(hidden_last));
     }
 
+    /// Stores a per-folder group-items override for `location`.
+    pub fn set_folder_group_items(&mut self, location: &Location, group_items: bool) {
+        self.update_folder_preference(location, |p| p.group_items = Some(group_items));
+    }
+
     /// Clears all per-folder `view_mode` overrides (used when applying a global change).
     pub fn clear_all_folder_view_mode_overrides(&mut self) {
         self.folder_preferences.retain(|_, p| {
@@ -1214,6 +1248,14 @@ impl Settings {
         });
     }
 
+    /// Clears all per-folder `group_items` overrides (used when applying a global change).
+    pub fn clear_all_folder_group_items_overrides(&mut self) {
+        self.folder_preferences.retain(|_, p| {
+            p.group_items = None;
+            !p.is_empty()
+        });
+    }
+
     /// Applies `resolved` as the global defaults and clears all per-folder overrides.
     pub fn apply_folder_settings_to_all(&mut self, resolved: ResolvedFolderSettings) {
         self.view_mode = resolved.view_mode;
@@ -1221,6 +1263,7 @@ impl Settings {
         self.show_hidden = resolved.show_hidden;
         self.folders_first = resolved.folders_first;
         self.hidden_last = resolved.hidden_last;
+        self.group_items = resolved.group_items;
         self.folder_preferences.clear();
     }
 
@@ -1371,6 +1414,7 @@ impl Settings {
         table.insert("default_sort".into(), Value::Table(sort_table));
         table.insert("folders_first".into(), Value::Boolean(self.folders_first));
         table.insert("hidden_last".into(), Value::Boolean(self.hidden_last));
+        table.insert("group_items".into(), Value::Boolean(self.group_items));
         table.insert(
             "view_mode".into(),
             Value::String(view_mode_str(self.view_mode).into()),
@@ -1429,6 +1473,9 @@ impl Settings {
                     }
                     if let Some(hidden_last) = prefs.hidden_last {
                         t.insert("hidden_last".into(), Value::Boolean(hidden_last));
+                    }
+                    if let Some(group_items) = prefs.group_items {
+                        t.insert("group_items".into(), Value::Boolean(group_items));
                     }
                     Value::Table(t)
                 })
@@ -1961,6 +2008,7 @@ mod tests {
         s.set_folder_sort(&folder_a, SortColumn::Created, SortDirection::Descending);
         s.set_folder_folders_first(&folder_a, false);
         s.set_folder_hidden_last(&folder_a, true);
+        s.set_folder_group_items(&folder_a, true);
         s.set_folder_show_hidden(&remote_c, true);
         s.save_to(&path).unwrap();
 
@@ -1981,6 +2029,7 @@ mod tests {
         assert!(!resolved_a.show_hidden);
         assert!(!resolved_a.folders_first);
         assert!(resolved_a.hidden_last);
+        assert!(resolved_a.group_items);
 
         let resolved_b = loaded.resolve_folder_settings(&folder_b);
         assert_eq!(resolved_b.view_mode, ViewMode::Details);
@@ -1989,6 +2038,7 @@ mod tests {
         assert!(!resolved_b.show_hidden);
         assert!(resolved_b.folders_first);
         assert!(!resolved_b.hidden_last);
+        assert!(!resolved_b.group_items);
 
         let resolved_c = loaded.resolve_folder_settings(&remote_c);
         assert_eq!(resolved_c.view_mode, ViewMode::Details);
@@ -2004,6 +2054,7 @@ mod tests {
         assert!(!applied.show_hidden);
         assert!(!applied.folders_first);
         assert!(applied.hidden_last);
+        assert!(applied.group_items);
         assert!(applied.folder_preferences.is_empty());
     }
 }

@@ -51,6 +51,8 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-2", navigation::SetViewGrid, None),
         KeyBinding::new("ctrl-3", navigation::SetViewCompact, None),
         KeyBinding::new("cmd-3", navigation::SetViewCompact, None),
+        KeyBinding::new("ctrl-g", navigation::ToggleGroupItems, None),
+        KeyBinding::new("cmd-g", navigation::ToggleGroupItems, None),
         // File operations
         KeyBinding::new("ctrl-c", operations::Copy, None),
         KeyBinding::new("cmd-c", operations::Copy, None),

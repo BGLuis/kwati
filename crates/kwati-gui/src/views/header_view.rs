@@ -13,7 +13,7 @@ use gpui::{
 
 use kwati_core::{ConnectionState, Location, ViewMode};
 
-use crate::actions::navigation::{TogglePreview, ToggleSidebar};
+use crate::actions::navigation::{ToggleGroupItems, TogglePreview, ToggleSidebar};
 use crate::actions::{DisconnectRemote, OpenSettings, ReconnectRemote, RefreshListing};
 use crate::components::interactive::hover_bg;
 use crate::components::{animated_icon_sized, IconMotion, IconName, TextInput, Tooltip};
@@ -38,6 +38,7 @@ enum HeaderControl {
     ViewDetails,
     ViewGrid,
     ViewCompact,
+    GroupItems,
     Search,
     Sidebar,
     Preview,
@@ -539,6 +540,7 @@ impl Render for HeaderView {
             preview_open,
             settings_open,
             view_mode,
+            group_items,
             remote_info,
             show_network_badge,
             can_go_up,
@@ -558,6 +560,7 @@ impl Render for HeaderView {
                 state.panels.preview_open,
                 state.settings_open,
                 state.view_mode,
+                state.group_items,
                 if state.trash_active {
                     None
                 } else {
@@ -618,6 +621,12 @@ impl Render for HeaderView {
             self.control_factors(HeaderControl::ViewGrid, true, now, reduced);
         let (view_compact_hover, view_compact_press) =
             self.control_factors(HeaderControl::ViewCompact, true, now, reduced);
+        let (group_hover, group_press) = self.control_factors(
+            HeaderControl::GroupItems,
+            view_mode == ViewMode::Grid,
+            now,
+            reduced,
+        );
         let (search_hover, search_press) =
             self.control_factors(HeaderControl::Search, true, now, reduced);
         let (sidebar_hover, sidebar_press) =
@@ -771,6 +780,27 @@ impl Render for HeaderView {
                 &theme,
                 cx,
             ));
+
+        let group_btn = (view_mode == ViewMode::Grid).then(|| {
+            self.icon_button(
+                "header-group-items",
+                HeaderControl::GroupItems,
+                IconName::ViewGroups,
+                true,
+                group_items,
+                group_hover,
+                group_press,
+                reduced,
+                &theme,
+                cx,
+            )
+            .tooltip(Tooltip::text(if group_items {
+                "Ungroup items (Ctrl+G)"
+            } else {
+                "Group items (Ctrl+G)"
+            }))
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleGroupItems), cx))
+        });
 
         let search_btn = self
             .icon_button(
@@ -1086,6 +1116,7 @@ impl Render for HeaderView {
                     .child(self.address_input.clone()),
             )
             .child(view_switcher)
+            .when_some(group_btn, |el, btn| el.child(btn))
             .child(search_btn)
             .child(sidebar_btn)
             .child(preview_btn)

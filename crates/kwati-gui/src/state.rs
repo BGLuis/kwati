@@ -9,13 +9,13 @@ use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{AsyncApp, Context, Task, WeakEntity};
 use kwati_core::{
-    default_icons_path, list_trash, settings_path, sort_entries_with, volume_kind, Backend,
-    BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry, FolderSettingsScope,
-    History, HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver, IconSource,
-    ListOptions, LocalBackend, Location, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
-    RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
-    SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
-    VolumeKind,
+    default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
+    volume_kind, Backend, BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry,
+    FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver,
+    IconSource, ListOptions, LocalBackend, Location, PlaceEntry, ReconnectingBackend,
+    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection,
+    Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack,
+    ViewMode, VolumeKind,
 };
 
 use crate::actions::remote_files::{
@@ -239,6 +239,7 @@ pub struct AppState {
     pub show_hidden: bool,
     pub folders_first: bool,
     pub hidden_last: bool,
+    pub group_items: bool,
     pub view_mode: ViewMode,
     pub panels: PanelLayout,
     pub dir_watcher: Option<DirWatcher>,
@@ -324,6 +325,7 @@ impl AppState {
             show_hidden: resolved.show_hidden,
             folders_first: resolved.folders_first,
             hidden_last: resolved.hidden_last,
+            group_items: resolved.group_items,
             view_mode: resolved.view_mode,
             panels: PanelLayout::default(),
             dir_watcher: None,
@@ -396,6 +398,7 @@ impl AppState {
         self.show_hidden = resolved.show_hidden;
         self.folders_first = resolved.folders_first;
         self.hidden_last = resolved.hidden_last;
+        self.group_items = resolved.group_items;
         self.sort_column = resolved.sort_column;
         self.sort_direction = resolved.sort_direction;
         self.view_mode = resolved.view_mode;
@@ -524,6 +527,7 @@ impl AppState {
         self.sort_direction = resolved.sort_direction;
         self.folders_first = resolved.folders_first;
         self.hidden_last = resolved.hidden_last;
+        self.group_items = resolved.group_items;
         if self.show_hidden != resolved.show_hidden {
             self.show_hidden = resolved.show_hidden;
             self.reload_entries();
@@ -1277,6 +1281,8 @@ impl AppState {
             _ => (target, arrival),
         };
         let target_settings = self.settings.resolve_folder_settings(&target);
+        let use_grouped_sort =
+            target_settings.view_mode == ViewMode::Grid && target_settings.group_items;
         let options = ListOptions {
             show_hidden: target_settings.show_hidden,
             sort_column: target_settings.sort_column,
@@ -1290,10 +1296,20 @@ impl AppState {
             Location::Local(_) => {
                 let location = target.clone();
                 Box::new(move || {
-                    LocalBackend::with_list_timeout(timeout)
+                    let mut entries = LocalBackend::with_list_timeout(timeout)
                         .list_with_options(&location, &options)
                         .map(|l| l.into_entries())
-                        .map_err(into_io)
+                        .map_err(into_io)?;
+                    if use_grouped_sort {
+                        sort_entries_grouped(
+                            &mut entries,
+                            options.sort_column,
+                            options.sort_direction,
+                            options.folders_first,
+                            options.hidden_last,
+                        );
+                    }
+                    Ok(entries)
                 })
             }
             Location::Remote { profile_id, .. } => {
@@ -1308,10 +1324,20 @@ impl AppState {
                 };
                 let location = target.clone();
                 Box::new(move || {
-                    backend
+                    let mut entries = backend
                         .list_with_options(&location, &options)
                         .map(|listing| listing.into_entries())
-                        .map_err(into_io)
+                        .map_err(into_io)?;
+                    if use_grouped_sort {
+                        sort_entries_grouped(
+                            &mut entries,
+                            options.sort_column,
+                            options.sort_direction,
+                            options.folders_first,
+                            options.hidden_last,
+                        );
+                    }
+                    Ok(entries)
                 })
             }
         };
@@ -1434,6 +1460,7 @@ impl AppState {
         self.show_hidden = resolved.show_hidden;
         self.folders_first = resolved.folders_first;
         self.hidden_last = resolved.hidden_last;
+        self.group_items = resolved.group_items;
         self.current_location = target;
         self.selection.clear();
         self.preview_state = None;
@@ -1511,15 +1538,30 @@ impl AppState {
         }));
     }
 
+    /// Returns `true` when the active view displays entries in grouped grid sections.
+    pub fn is_grouped_grid(&self) -> bool {
+        self.view_mode == ViewMode::Grid && self.group_items
+    }
+
     fn re_sort_entries(&mut self) {
         let mut entries = (*self.entries).clone();
-        sort_entries_with(
-            &mut entries,
-            self.sort_column,
-            self.sort_direction,
-            self.folders_first,
-            self.hidden_last,
-        );
+        if self.is_grouped_grid() {
+            sort_entries_grouped(
+                &mut entries,
+                self.sort_column,
+                self.sort_direction,
+                self.folders_first,
+                self.hidden_last,
+            );
+        } else {
+            sort_entries_with(
+                &mut entries,
+                self.sort_column,
+                self.sort_direction,
+                self.folders_first,
+                self.hidden_last,
+            );
+        }
         self.set_entries(entries);
     }
 
@@ -1645,6 +1687,7 @@ impl AppState {
 
     /// Sets the global listing view mode and persists it when configured.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
+        let was_grouped_grid = self.is_grouped_grid();
         let clear_overrides =
             self.settings.folder_settings_scope == FolderSettingsScope::AllFolders;
         if self.settings.view_mode != mode || clear_overrides {
@@ -1662,6 +1705,9 @@ impl AppState {
             .settings
             .resolve_folder_settings(&self.current_location)
             .view_mode;
+        if was_grouped_grid != self.is_grouped_grid() {
+            self.re_sort_entries();
+        }
     }
 
     /// Sets whether explorer view/sort/hidden changes apply per folder or to all folders.
@@ -1677,6 +1723,7 @@ impl AppState {
     pub fn set_current_view_mode(&mut self, mode: ViewMode) {
         match self.settings.folder_settings_scope {
             FolderSettingsScope::PerFolder => {
+                let was_grouped_grid = self.is_grouped_grid();
                 let location = self.current_location.clone();
                 if let Err(err) = self.update_settings(|s| {
                     s.set_folder_view_mode(&location, mode);
@@ -1685,6 +1732,9 @@ impl AppState {
                     self.set_status(err);
                 }
                 self.view_mode = mode;
+                if was_grouped_grid != self.is_grouped_grid() {
+                    self.re_sort_entries();
+                }
             }
             FolderSettingsScope::AllFolders => {
                 self.set_view_mode(mode);
@@ -1789,6 +1839,61 @@ impl AppState {
         }
     }
 
+    /// Sets global `group_items` (Dolphin-style grouping in Grid view), persists, and re-sorts
+    /// when effective for the current folder.
+    pub fn set_group_items(&mut self, group_items: bool) {
+        let was_grouped_grid = self.is_grouped_grid();
+        let clear_overrides =
+            self.settings.folder_settings_scope == FolderSettingsScope::AllFolders;
+        if self.settings.group_items != group_items || clear_overrides {
+            if let Err(err) = self.update_settings(|s| {
+                s.group_items = group_items;
+                if clear_overrides {
+                    s.clear_all_folder_group_items_overrides();
+                }
+                Ok(())
+            }) {
+                self.set_status(err);
+            }
+        }
+        let effective = self
+            .settings
+            .resolve_folder_settings(&self.current_location)
+            .group_items;
+        self.group_items = effective;
+        if was_grouped_grid != self.is_grouped_grid() {
+            self.re_sort_entries();
+        }
+    }
+
+    /// Sets `group_items` from the explorer UI according to `folder_settings_scope`.
+    pub fn set_current_group_items(&mut self, group_items: bool) {
+        match self.settings.folder_settings_scope {
+            FolderSettingsScope::PerFolder => {
+                let was_grouped_grid = self.is_grouped_grid();
+                let location = self.current_location.clone();
+                if let Err(err) = self.update_settings(|s| {
+                    s.set_folder_group_items(&location, group_items);
+                    Ok(())
+                }) {
+                    self.set_status(err);
+                }
+                self.group_items = group_items;
+                if was_grouped_grid != self.is_grouped_grid() {
+                    self.re_sort_entries();
+                }
+            }
+            FolderSettingsScope::AllFolders => {
+                self.set_group_items(group_items);
+            }
+        }
+    }
+
+    /// Toggles `group_items` for the active scope and re-sorts when in Grid view.
+    pub fn toggle_group_items(&mut self) {
+        self.set_current_group_items(!self.group_items);
+    }
+
     /// Toggles `folders_first` for the active scope and re-sorts the listing.
     pub fn toggle_folders_first(&mut self) {
         self.set_current_folders_first(!self.folders_first);
@@ -1809,6 +1914,7 @@ impl AppState {
             show_hidden: self.show_hidden,
             folders_first: self.folders_first,
             hidden_last: self.hidden_last,
+            group_items: self.group_items,
         };
         if let Err(err) = self.update_settings(|s| {
             s.apply_folder_settings_to_all(resolved);

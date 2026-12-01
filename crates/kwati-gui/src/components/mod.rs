@@ -20,8 +20,9 @@ pub use interactive::{
     popup_entrance_metrics, press_scaled_slot, wrap_modal_card_entrance,
 };
 pub use scrollbar::{
-    uniform_list_scroll_metrics, uniform_list_scrollbar, Scrollbar, ScrollbarDrag, ScrollbarState,
-    UniformListScrollMetrics,
+    scroll_list_to_px, uniform_list_scroll_metrics, uniform_list_scrollbar,
+    variable_list_scroll_metrics, variable_list_scrollbar, Scrollbar, ScrollbarDrag,
+    ScrollbarState, UniformListScrollMetrics,
 };
 pub use text_input::{register_text_input_keybindings, TextInput};
 pub use tooltip::Tooltip;
