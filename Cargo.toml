@@ -89,3 +89,12 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.num-bigint-dig]
 opt-level = 2
+
+# Binary shipped by the release workflow (`cargo build --profile dist`). Full LTO takes several
+# times longer than `release`, so day-to-day builds and the PR ci keep using `release`/`dev`.
+# panic stays "unwind": thumbnail.rs relies on catch_unwind to survive corrupt image/PDF files.
+[profile.dist]
+inherits = "release"
+strip = true
+lto = "fat"
+codegen-units = 1

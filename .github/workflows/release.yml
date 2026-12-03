@@ -1,0 +1,128 @@
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions: {}
+
+# Never cancel a release half-way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    # Full LTO with codegen-units = 1 (profile `dist`) is slow on 4-vCPU hosted runners.
+    timeout-minutes: 60
+    cache-mode: none # release: never restore or save a cache
+    permissions:
+      contents: read # checkout
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, bin: kwati }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, bin: kwati.exe }
+          - { target: aarch64-apple-darwin, runner: macos-15, bin: kwati }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag must match the crate version
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "kwati-gui") | .version')
+          test "v$version" = "$TAG"
+
+      - name: Install GPUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libvulkan-dev
+
+      - name: Build
+        run: cargo build -p kwati-gui --bin kwati --profile dist --locked
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          out="$PWD/dist/kwati-$VERSION-$TARGET"
+          cd target/dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a "$out.zip" "$BIN" > /dev/null
+          else
+            tar -czf "$out.tar.gz" "$BIN"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          retention-days: 7
+          compression-level: 0 # already compressed
+          if-no-files-found: error
+
+  # Signing has its own job: build scripts and proc-macros of dependencies run in `build`,
+  # and they must not be able to mint the OIDC token that signs the provenance.
+  attest:
+    name: attest
+    needs: build
+    # A dispatch from a branch builds, but is neither attested nor published.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    cache-mode: none # holds signing rights: no cache at all
+    permissions:
+      id-token: write # sign the provenance attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist/
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+  github-release:
+    name: github-release
+    needs: attest
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    cache-mode: none # holds publishing rights: no cache at all
+    permissions:
+      contents: write # create the release and upload assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes
