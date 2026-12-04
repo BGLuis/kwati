@@ -105,6 +105,73 @@ pub mod detail {
         }
     }
 
+    // Win32 and Configuration Manager codes, kept here so the Windows error mapping is testable
+    // on every platform; the Windows backend asserts at compile time that they match `windows-sys`.
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_PATH_NOT_FOUND: u32 = 3;
+    pub const ERROR_ACCESS_DENIED: u32 = 5;
+    pub const ERROR_SHARING_VIOLATION: u32 = 32;
+    pub const ERROR_LOCK_VIOLATION: u32 = 33;
+    pub const ERROR_DRIVE_LOCKED: u32 = 108;
+    pub const ERROR_BUSY_DRIVE: u32 = 142;
+    pub const ERROR_LOCK_FAILED: u32 = 167;
+    pub const ERROR_BUSY: u32 = 170;
+    pub const ERROR_LOCKED: u32 = 212;
+    pub const CR_SUCCESS: u32 = 0;
+    pub const CR_REMOVE_VETOED: u32 = 23;
+    pub const CR_ACCESS_DENIED: u32 = 51;
+
+    /// Maps a Win32 error code into [`DriveError`].
+    pub fn map_win32_error(code: u32, context: &str) -> DriveError {
+        match code {
+            ERROR_LOCK_VIOLATION
+            | ERROR_SHARING_VIOLATION
+            | ERROR_DRIVE_LOCKED
+            | ERROR_BUSY
+            | ERROR_BUSY_DRIVE
+            | ERROR_LOCKED
+            | ERROR_LOCK_FAILED => DriveError::Busy(format!("{context} (win32 error {code})")),
+            ERROR_ACCESS_DENIED => {
+                DriveError::PermissionDenied(format!("{context} (win32 error {code})"))
+            }
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
+                DriveError::NotFound(format!("{context} (win32 error {code})"))
+            }
+            _ => DriveError::Backend(format!("{context} (win32 error {code})")),
+        }
+    }
+
+    /// Maps a `FSCTL_LOCK_VOLUME` failure into [`DriveError`].
+    pub fn map_lock_error(code: u32, context: &str) -> DriveError {
+        match code {
+            ERROR_LOCK_VIOLATION
+            | ERROR_SHARING_VIOLATION
+            | ERROR_ACCESS_DENIED
+            | ERROR_DRIVE_LOCKED
+            | ERROR_BUSY
+            | ERROR_BUSY_DRIVE
+            | ERROR_LOCKED
+            | ERROR_LOCK_FAILED => DriveError::Busy(format!("{context} (win32 error {code})")),
+            _ => map_win32_error(code, context),
+        }
+    }
+
+    /// Maps the `CONFIGRET` of `CM_Request_Device_EjectW` and its veto details into a result.
+    pub fn map_cm_eject_result(cr: u32, veto_type: i32, veto_name: &str) -> Result<(), DriveError> {
+        match cr {
+            CR_SUCCESS => Ok(()),
+            CR_REMOVE_VETOED => Err(DriveError::Busy(format!(
+                "device eject vetoed (type={veto_type}): {veto_name}"
+            ))),
+            CR_ACCESS_DENIED => Err(DriveError::PermissionDenied(format!(
+                "CM_Request_Device_EjectW (CONFIGRET {cr})"
+            ))),
+            _ => Err(DriveError::Backend(format!(
+                "CM_Request_Device_EjectW failed with CONFIGRET {cr}"
+            ))),
+        }
+    }
+
     /// Options passed to UDisks2 `Filesystem.Unmount` — always `force = false`.
     pub fn udisks2_unmount_options() -> Vec<(&'static str, bool)> {
         vec![("force", false)]
@@ -725,6 +792,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use super::detail::{self, map_cm_eject_result, map_lock_error, map_win32_error};
     use super::{DriveError, UnmountedDrive};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -733,8 +801,8 @@ mod platform {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_Parent, CM_Request_Device_EjectW, SetupDiDestroyDeviceInfoList,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-        CR_REMOVE_VETOED, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO,
-        PNP_VETO_TYPE, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+        CR_ACCESS_DENIED, CR_REMOVE_VETOED, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        HDEVINFO, PNP_VETO_TYPE, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
         SP_DEVINFO_DATA,
     };
     use windows_sys::Win32::Foundation::{
@@ -742,7 +810,7 @@ mod platform {
         ERROR_DRIVE_LOCKED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_LOCKED,
         ERROR_LOCK_FAILED, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED,
         ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ,
-        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BusTypeUsb, CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
@@ -797,38 +865,21 @@ mod platform {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    fn map_win32_error(code: WIN32_ERROR, context: &str) -> DriveError {
-        match code {
-            ERROR_LOCK_VIOLATION
-            | ERROR_SHARING_VIOLATION
-            | ERROR_DRIVE_LOCKED
-            | ERROR_BUSY
-            | ERROR_BUSY_DRIVE
-            | ERROR_LOCKED
-            | ERROR_LOCK_FAILED => DriveError::Busy(format!("{context} (win32 error {code})")),
-            ERROR_ACCESS_DENIED => {
-                DriveError::PermissionDenied(format!("{context} (win32 error {code})"))
-            }
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
-                DriveError::NotFound(format!("{context} (win32 error {code})"))
-            }
-            _ => DriveError::Backend(format!("{context} (win32 error {code})")),
-        }
-    }
-
-    fn map_lock_error(code: WIN32_ERROR, context: &str) -> DriveError {
-        match code {
-            ERROR_LOCK_VIOLATION
-            | ERROR_SHARING_VIOLATION
-            | ERROR_ACCESS_DENIED
-            | ERROR_DRIVE_LOCKED
-            | ERROR_BUSY
-            | ERROR_BUSY_DRIVE
-            | ERROR_LOCKED
-            | ERROR_LOCK_FAILED => DriveError::Busy(format!("{context} (win32 error {code})")),
-            _ => map_win32_error(code, context),
-        }
-    }
+    const _: () = {
+        assert!(detail::ERROR_FILE_NOT_FOUND == ERROR_FILE_NOT_FOUND);
+        assert!(detail::ERROR_PATH_NOT_FOUND == ERROR_PATH_NOT_FOUND);
+        assert!(detail::ERROR_ACCESS_DENIED == ERROR_ACCESS_DENIED);
+        assert!(detail::ERROR_SHARING_VIOLATION == ERROR_SHARING_VIOLATION);
+        assert!(detail::ERROR_LOCK_VIOLATION == ERROR_LOCK_VIOLATION);
+        assert!(detail::ERROR_DRIVE_LOCKED == ERROR_DRIVE_LOCKED);
+        assert!(detail::ERROR_BUSY_DRIVE == ERROR_BUSY_DRIVE);
+        assert!(detail::ERROR_LOCK_FAILED == ERROR_LOCK_FAILED);
+        assert!(detail::ERROR_BUSY == ERROR_BUSY);
+        assert!(detail::ERROR_LOCKED == ERROR_LOCKED);
+        assert!(detail::CR_SUCCESS == CR_SUCCESS);
+        assert!(detail::CR_REMOVE_VETOED == CR_REMOVE_VETOED);
+        assert!(detail::CR_ACCESS_DENIED == CR_ACCESS_DENIED);
+    };
 
     fn volume_has_mount_points(volume_w: &[u16]) -> Result<bool, DriveError> {
         let mut buf = vec![0u16; 512];
@@ -1249,10 +1300,11 @@ mod platform {
         };
         if handle == INVALID_HANDLE_VALUE {
             // SAFETY: reads thread-local last error.
-            return Err(map_lock_error(
-                unsafe { GetLastError() },
-                "CreateFileW for volume eject",
-            ));
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                return eject_without_volume_lock(&dev_w);
+            }
+            return Err(map_win32_error(err, "CreateFileW for volume eject"));
         }
 
         let dev_number = query_device_number(handle);
@@ -1322,30 +1374,7 @@ mod platform {
         drop(HandleGuard(handle));
 
         if let Some(parent_inst) = dev_number.and_then(find_disk_parent_devinst) {
-            let mut veto_type: PNP_VETO_TYPE = 0;
-            let mut veto_name = [0u16; 260];
-            // SAFETY: `parent_inst` is a valid device instance and `veto_name` has `len()` units.
-            let cr = unsafe {
-                CM_Request_Device_EjectW(
-                    parent_inst,
-                    &mut veto_type,
-                    veto_name.as_mut_ptr(),
-                    veto_name.len() as u32,
-                    0,
-                )
-            };
-            if cr == CR_REMOVE_VETOED {
-                let veto = from_wide_nul(&veto_name);
-                return Err(DriveError::Busy(format!(
-                    "device eject vetoed (type={veto_type}): {veto}"
-                )));
-            }
-            if cr != CR_SUCCESS {
-                return Err(DriveError::Backend(format!(
-                    "CM_Request_Device_EjectW failed with CONFIGRET {cr}"
-                )));
-            }
-            return Ok(());
+            return request_device_eject(parent_inst);
         }
 
         if let Some(code) = eject_err {
@@ -1355,6 +1384,58 @@ mod platform {
         }
 
         Ok(())
+    }
+
+    /// Opening a volume for read/write requires Administrator rights, so a standard user cannot
+    /// lock and dismount it; the PnP eject needs no elevation for an interactive console user and
+    /// is vetoed while a handle on the drive is still open.
+    fn eject_without_volume_lock(dev_w: &[u16]) -> Result<(), DriveError> {
+        let not_resolved = || {
+            map_win32_error(
+                ERROR_ACCESS_DENIED,
+                "CreateFileW for volume eject, and the device for a PnP eject was not found",
+            )
+        };
+        // SAFETY: `dev_w` is NUL-terminated; desired access `0` only queries device attributes.
+        let handle = unsafe {
+            CreateFileW(
+                dev_w.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(not_resolved());
+        }
+        let guard = HandleGuard(handle);
+        let dev_number = query_device_number(guard.0);
+        // Close the volume handle before PnP removal so our own handle cannot veto ejection.
+        drop(guard);
+
+        match dev_number.and_then(find_disk_parent_devinst) {
+            Some(parent_inst) => request_device_eject(parent_inst),
+            None => Err(not_resolved()),
+        }
+    }
+
+    fn request_device_eject(dev_inst: u32) -> Result<(), DriveError> {
+        let mut veto_type: PNP_VETO_TYPE = 0;
+        let mut veto_name = [0u16; 260];
+        // SAFETY: `dev_inst` is a valid device instance and `veto_name` has `len()` units.
+        let cr = unsafe {
+            CM_Request_Device_EjectW(
+                dev_inst,
+                &mut veto_type,
+                veto_name.as_mut_ptr(),
+                veto_name.len() as u32,
+                0,
+            )
+        };
+        map_cm_eject_result(cr, veto_type, &from_wide_nul(&veto_name))
     }
 }
 

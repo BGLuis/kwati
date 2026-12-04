@@ -1,7 +1,9 @@
 use kwati_core::drives::detail::{
     classify_diskutil_error, decode_cstr_bytes, diskutil_eject_args, diskutil_mount_args,
-    diskutil_unmount_args, map_udisks_error_name, parse_diskutil_info_json,
-    parse_diskutil_list_json, udisks2_unmount_options, DiskutilInfo,
+    diskutil_unmount_args, map_cm_eject_result, map_lock_error, map_udisks_error_name,
+    map_win32_error, parse_diskutil_info_json, parse_diskutil_list_json, udisks2_unmount_options,
+    DiskutilInfo, CR_ACCESS_DENIED, CR_REMOVE_VETOED, CR_SUCCESS, ERROR_ACCESS_DENIED,
+    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
 };
 use kwati_core::{DriveError, UnmountedDrive};
 
@@ -59,6 +61,57 @@ fn udisks2_error_mapping() {
                 .into()
         )
     );
+}
+
+#[test]
+fn windows_access_denied_is_permission_denied() {
+    // Reported when a standard user's volume open is denied and no device is found for the PnP
+    // eject fallback: a permission problem, not a busy drive.
+    assert_eq!(
+        map_win32_error(ERROR_ACCESS_DENIED, "CreateFileW for volume eject"),
+        DriveError::PermissionDenied("CreateFileW for volume eject (win32 error 5)".into())
+    );
+    assert!(matches!(
+        map_win32_error(ERROR_SHARING_VIOLATION, "CreateFileW for volume eject"),
+        DriveError::Busy(_)
+    ));
+}
+
+#[test]
+fn windows_volume_lock_failures_are_busy() {
+    // File systems fail FSCTL_LOCK_VOLUME with access denied while the volume has open handles.
+    for code in [
+        ERROR_ACCESS_DENIED,
+        ERROR_LOCK_VIOLATION,
+        ERROR_SHARING_VIOLATION,
+    ] {
+        assert!(
+            matches!(
+                map_lock_error(code, "FSCTL_LOCK_VOLUME"),
+                DriveError::Busy(_)
+            ),
+            "win32 error {code} from FSCTL_LOCK_VOLUME should be Busy"
+        );
+    }
+}
+
+#[test]
+fn windows_pnp_eject_result_mapping() {
+    assert_eq!(map_cm_eject_result(CR_SUCCESS, 0, ""), Ok(()));
+    assert_eq!(
+        map_cm_eject_result(CR_REMOVE_VETOED, 6, r"STORAGE\Volume\{1234}"),
+        Err(DriveError::Busy(
+            r"device eject vetoed (type=6): STORAGE\Volume\{1234}".into()
+        ))
+    );
+    assert!(matches!(
+        map_cm_eject_result(CR_ACCESS_DENIED, 0, ""),
+        Err(DriveError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        map_cm_eject_result(13, 0, ""),
+        Err(DriveError::Backend(_))
+    ));
 }
 
 #[test]
