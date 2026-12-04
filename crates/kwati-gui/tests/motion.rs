@@ -261,6 +261,16 @@ fn pump_next_animation_frame(
     cx.run_until_parked();
 }
 
+/// Whether `value_at` lies strictly between `low` and `high` at some instant in the two
+/// `INSTANT` spans after `from`: the value tweens instead of jumping. Sampling the curve keeps
+/// this independent of how long a slow runner takes to draw the frames in between.
+fn tweens_between(from: Instant, low: f32, high: f32, value_at: impl Fn(Instant) -> f32) -> bool {
+    (0..=64u32).any(|i| {
+        let value = value_at(from + INSTANT * 2 * i / 64);
+        value > low && value < high
+    })
+}
+
 fn pump_next_dialogs_frame(view: &gpui::Entity<RemoteDialogsView>, cx: &mut VisualTestContext) {
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
@@ -312,6 +322,7 @@ fn list_view_row_hover_and_selection_schedule_frames_and_settle_to_idle(cx: &mut
     // Hovering a settled row inside uniform_list must immediately request the next frame
     // targeting ListView itself, and advance Hover across frames without more input events.
     let row0_pos = list_row_center(&main, cx, 0);
+    let hovered_at = Instant::now();
     cx.simulate_mouse_move(row0_pos, None, Modifiers::none());
     cx.run_until_parked();
 
@@ -327,14 +338,15 @@ fn list_view_row_hover_and_selection_schedule_frames_and_settle_to_idle(cx: &mut
         "uniform_list prepaint request_animation_frame must target ListView"
     );
 
-    std::thread::sleep(Duration::from_millis(45));
     pump_next_animation_frame(&list, cx);
-    let mid_hover = list.read_with(cx, |l, _| {
-        l.row_hover_value(&loc_alpha, Instant::now(), false)
+    let hover_tweens = list.read_with(cx, |l, _| {
+        tweens_between(hovered_at, 0.05, 0.99, |now| {
+            l.row_hover_value(&loc_alpha, now, false)
+        })
     });
     assert!(
-        mid_hover > 0.05 && mid_hover < 0.99,
-        "expected mid-flight hover progress in (0.05, 0.99), got {mid_hover}"
+        hover_tweens,
+        "hover must pass through (0.05, 0.99) instead of jumping"
     );
     assert!(
         list.read_with(cx, |l, _| l.animation_frame_requests()) > after_hover_reqs,
@@ -367,6 +379,7 @@ fn list_view_row_hover_and_selection_schedule_frames_and_settle_to_idle(cx: &mut
     pump_next_animation_frame(&list, cx);
 
     let before_select_change = list.read_with(cx, |l, _| l.animation_frame_requests());
+    let selected_at = Instant::now();
     list.update(cx, |l, cx| l.select_next(cx));
     cx.run_until_parked();
 
@@ -376,22 +389,19 @@ fn list_view_row_hover_and_selection_schedule_frames_and_settle_to_idle(cx: &mut
         "changing selection in ListView must call request_animation_frame"
     );
 
-    std::thread::sleep(Duration::from_millis(45));
     pump_next_animation_frame(&list, cx);
-    let mid_select_bravo = list.read_with(cx, |l, _| {
-        l.row_select_value(&loc_bravo, Instant::now(), false)
+    let (bravo_tweens, alpha_tweens) = list.read_with(cx, |l, _| {
+        (
+            tweens_between(selected_at, 0.05, 0.99, |now| {
+                l.row_select_value(&loc_bravo, now, false)
+            }),
+            tweens_between(selected_at, 0.01, 0.95, |now| {
+                l.row_select_value(&loc_alpha, now, false)
+            }),
+        )
     });
-    let mid_select_alpha = list.read_with(cx, |l, _| {
-        l.row_select_value(&loc_alpha, Instant::now(), false)
-    });
-    assert!(
-        mid_select_bravo > 0.05 && mid_select_bravo < 0.99,
-        "bravo SelectBg should animate across frames, got {mid_select_bravo}"
-    );
-    assert!(
-        mid_select_alpha > 0.01 && mid_select_alpha < 0.95,
-        "alpha SelectBg should fade out across frames, got {mid_select_alpha}"
-    );
+    assert!(bravo_tweens, "bravo SelectBg should animate across frames");
+    assert!(alpha_tweens, "alpha SelectBg should fade out across frames");
 
     std::thread::sleep(INSTANT + Duration::from_millis(20));
     pump_next_animation_frame(&list, cx);
