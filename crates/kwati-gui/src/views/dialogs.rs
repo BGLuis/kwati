@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use gpui::{
     div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, Window,
+    MouseButton, Task, Window,
 };
 use kwati_core::{
     volume_kind, Backend, Confirmed, ConflictPolicy, Location, TrashItem, VolumeKind,
@@ -86,6 +86,7 @@ pub struct DialogsView {
     focus_handle: FocusHandle,
     pending_op: bool,
     op_generation: u64,
+    open_with_load: Option<Task<()>>,
     was_open: bool,
     confirm_hovered: bool,
     motion: MotionTracker<DialogMotionKey>,
@@ -141,6 +142,7 @@ impl DialogsView {
             focus_handle: cx.focus_handle(),
             pending_op: false,
             op_generation: 0,
+            open_with_load: None,
             was_open: false,
             confirm_hovered: false,
             motion: MotionTracker::new(),
@@ -186,6 +188,7 @@ impl DialogsView {
     pub fn show(&mut self, dialog: DialogKind, cx: &mut Context<Self>) {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
+        self.open_with_load = None;
         self.current_dialog = dialog;
         cx.notify();
     }
@@ -193,6 +196,7 @@ impl DialogsView {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
+        self.open_with_load = None;
         self.current_dialog = DialogKind::None;
         cx.notify();
     }
@@ -389,22 +393,50 @@ impl DialogsView {
         self.close(cx);
     }
 
-    /// Opens the "Open With..." application picker dialog.
+    /// Opens the "Open With..." application picker dialog at once and lists the applications
+    /// for `target` in the background.
     pub fn open_open_with(&mut self, target: PathBuf, cx: &mut Context<Self>) {
-        let apps = menu_applications_for(&target);
-        let selected_index = (!apps.is_empty()).then_some(0);
         self.input.update(cx, |input, cx| {
             input.set_text("", cx);
         });
         self.show(
             DialogKind::OpenWith {
-                target_path: target,
-                available_apps: apps,
-                selected_index,
+                target_path: target.clone(),
+                available_apps: Vec::new(),
+                selected_index: None,
                 error: None,
             },
             cx,
         );
+
+        let gen = self.op_generation;
+        self.open_with_load = Some(cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move { menu_applications_for(&target) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.op_generation != gen {
+                    return;
+                }
+                this.open_with_load = None;
+                if let DialogKind::OpenWith {
+                    available_apps,
+                    selected_index,
+                    ..
+                } = &mut this.current_dialog
+                {
+                    *selected_index = (!apps.is_empty()).then_some(0);
+                    *available_apps = apps;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether the Open With dialog is still listing the applications for its file.
+    pub fn is_loading_open_with_apps(&self) -> bool {
+        self.open_with_load.is_some()
     }
 
     /// Selects an application in the Open With dialog.
@@ -739,41 +771,59 @@ impl DialogsView {
                 ..
             } => {
                 let custom_cmd = self.input.read(cx).text().trim().to_string();
-                let target = target_path.clone();
-                let res = if !custom_cmd.is_empty() {
-                    launch_custom_command(&custom_cmd, &target)
-                } else if let Some(idx) = *selected_index {
-                    if let Some(app) = available_apps.get(idx) {
-                        launch_application(app, &target)
-                    } else {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "no application selected",
-                        ))
-                    }
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "no application selected",
-                    ))
-                };
-
-                match res {
-                    Ok(_) => self.close(cx),
-                    Err(err) => {
-                        let err_msg = err.to_string();
-                        self.app_state.update(cx, |state, _cx| {
-                            state.set_status(err_msg.clone());
-                        });
-                        self.current_dialog = DialogKind::OpenWith {
-                            target_path: target,
-                            available_apps: available_apps.clone(),
-                            selected_index: *selected_index,
-                            error: Some(err_msg),
-                        };
-                        cx.notify();
-                    }
+                // Nothing to launch until the list arrives and selects the default application.
+                if custom_cmd.is_empty() && self.is_loading_open_with_apps() {
+                    return;
                 }
+                let target = target_path.clone();
+                let app = selected_index.and_then(|idx| available_apps.get(idx).cloned());
+                // Unlike the other dialogs, the generation is not bumped here: the application
+                // list may still be loading for this same dialog and must not be discarded.
+                let gen = self.op_generation;
+                self.pending_op = true;
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if !custom_cmd.is_empty() {
+                                launch_custom_command(&custom_cmd, &target)
+                            } else if let Some(app) = app {
+                                launch_application(&app, &target)
+                            } else {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    "no application selected",
+                                ))
+                            }
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |this, cx| {
+                        let err_msg = result.err().map(|err| err.to_string());
+                        // The status bar still reports a failed launch after the dialog closed.
+                        if let Some(msg) = &err_msg {
+                            this.app_state
+                                .update(cx, |state, _| state.set_status(msg.clone()));
+                        }
+                        if this.op_generation != gen {
+                            return;
+                        }
+                        this.pending_op = false;
+                        match err_msg {
+                            None => this.close(cx),
+                            Some(msg) => {
+                                if let DialogKind::OpenWith { error, .. } = &mut this.current_dialog
+                                {
+                                    *error = Some(msg);
+                                }
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
             }
             DialogKind::None => {}
         }
@@ -1000,6 +1050,14 @@ impl Render for DialogsView {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .when(self.is_loading_open_with_apps(), |list| {
+                                list.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.text_muted)
+                                        .child("Loading applications..."),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
