@@ -747,3 +747,236 @@ fn image_preview_decodes_off_thread_bounded_and_clears_on_close(cx: &mut TestApp
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[cfg(target_os = "linux")]
+fn isolated_open_with_env(name: &str) -> (PathBuf, XdgEnvGuard) {
+    let temp_dir = std::env::temp_dir().join(format!("kwati_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let data_home = temp_dir.join("data");
+    let config_home = temp_dir.join("config");
+    let sys_data = temp_dir.join("sys_data");
+    let sys_config = temp_dir.join("sys_config");
+    fs::create_dir_all(data_home.join("applications")).unwrap();
+    fs::create_dir_all(&config_home).unwrap();
+    fs::create_dir_all(&sys_data).unwrap();
+    fs::create_dir_all(&sys_config).unwrap();
+    fs::create_dir_all(temp_dir.join("files")).unwrap();
+    fs::write(
+        data_home.join("applications/png-viewer.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Png Viewer\nExec=/bin/true %f\nMimeType=image/png;\n",
+    )
+    .unwrap();
+    fs::write(
+        data_home.join("applications/jpeg-viewer.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Jpeg Viewer\nExec=/bin/true %f\nMimeType=image/jpeg;\n",
+    )
+    .unwrap();
+    let env = XdgEnvGuard::isolate(&data_home, &config_home, &sys_data, &sys_config);
+    (temp_dir, env)
+}
+
+#[cfg(target_os = "linux")]
+fn open_with_main_view(
+    cx: &mut TestAppContext,
+    dir: PathBuf,
+) -> (gpui::Entity<MainView>, &mut gpui::VisualTestContext) {
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir));
+            state.attach(cx);
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+    (main, cx)
+}
+
+#[cfg(target_os = "linux")]
+fn open_with_dialog_state(
+    main: &gpui::Entity<MainView>,
+    cx: &mut gpui::VisualTestContext,
+) -> (DialogKind, bool) {
+    main.read_with(cx, |main, cx| {
+        let dialogs = main.dialogs.read(cx);
+        (
+            dialogs.current_dialog.clone(),
+            dialogs.is_loading_open_with_apps(),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn app_names(dialog: &DialogKind) -> Vec<String> {
+    match dialog {
+        DialogKind::OpenWith { available_apps, .. } => {
+            available_apps.iter().map(|a| a.name.clone()).collect()
+        }
+        other => panic!("expected DialogKind::OpenWith, got {other:?}"),
+    }
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_loads_apps_off_ui_thread_and_discards_stale_results(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_async_load");
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    let jpg = files.join("photo.jpg");
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    // The dialog opens at once, empty and loading: discovery has not run on the UI thread.
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(
+        matches!(
+            &dialog,
+            DialogKind::OpenWith { target_path, available_apps, selected_index: None, error: None }
+                if *target_path == png && available_apps.is_empty()
+        ),
+        "discovery must not run on the UI thread inside open_open_with, got {dialog:?}"
+    );
+    assert!(
+        loading,
+        "discovery must still be pending right after opening"
+    );
+
+    cx.run_until_parked();
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(!loading);
+    assert_eq!(app_names(&dialog), ["Png Viewer"]);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: Some(0),
+            ..
+        }
+    ));
+
+    // Closing before discovery finishes drops its result.
+    dialogs.update(cx, |d, cx| {
+        d.open_open_with(png.clone(), cx);
+        d.close(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx), (DialogKind::None, false));
+
+    // Reopening for another file before discovery finishes keeps only the new file's apps.
+    dialogs.update(cx, |d, cx| {
+        d.open_open_with(png.clone(), cx);
+        d.open_open_with(jpg.clone(), cx);
+    });
+    cx.run_until_parked();
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(!loading);
+    assert!(matches!(&dialog, DialogKind::OpenWith { target_path, .. } if *target_path == jpg));
+    assert_eq!(app_names(&dialog), ["Jpeg Viewer"]);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_launches_off_ui_thread_and_shows_spawn_errors(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_async_launch");
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    // Confirming before the list arrives, with no custom command, waits for the list instead
+    // of failing with "no application selected".
+    dialogs.update(cx, |d, cx| {
+        d.open_open_with(png.clone(), cx);
+        d.submit(cx);
+    });
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(
+        matches!(
+            dialog,
+            DialogKind::OpenWith {
+                selected_index: Some(0),
+                error: None,
+                ..
+            }
+        ),
+        "an early confirm must not leave an error once the list arrives, got {dialog:?}"
+    );
+
+    // A custom command that cannot spawn reports the error inside the still-open dialog.
+    dialogs.update(cx, |d, cx| {
+        d.input.update(cx, |input, cx| {
+            input.set_text("nonexistent_executable_12345 %f", cx)
+        });
+        d.submit(cx);
+    });
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(
+        matches!(dialog, DialogKind::OpenWith { error: None, .. }),
+        "the launch must not run on the UI thread inside submit"
+    );
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(
+        matches!(dialog, DialogKind::OpenWith { error: Some(_), .. }),
+        "a failed spawn must be shown in the dialog, got {dialog:?}"
+    );
+    assert_eq!(app_names(&dialog), ["Png Viewer"]);
+
+    // The selected application launches in the background and closes the dialog on success.
+    dialogs.update(cx, |d, cx| {
+        d.input.update(cx, |input, cx| input.set_text("", cx));
+        d.submit(cx);
+    });
+    assert!(matches!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::OpenWith { .. }
+    ));
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    // Closing the dialog before a launch fails still reports the failure in the status bar.
+    let status_before = main.read_with(cx, |main, cx| main.app_state.read(cx).status_revision);
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    dialogs.update(cx, |d, cx| {
+        d.input.update(cx, |input, cx| {
+            input.set_text("nonexistent_executable_12345 %f", cx)
+        });
+        d.submit(cx);
+        d.close(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+    let status_after = main.read_with(cx, |main, cx| main.app_state.read(cx).status_revision);
+    assert_ne!(
+        status_before, status_after,
+        "a launch that fails after the dialog closed must still reach the status bar"
+    );
+
+    // So does a custom command that spawns.
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    dialogs.update(cx, |d, cx| {
+        d.input.update(cx, |input, cx| input.set_text("true", cx));
+        d.submit(cx);
+    });
+    assert!(matches!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::OpenWith { .. }
+    ));
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
