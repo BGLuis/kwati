@@ -26,10 +26,10 @@ fmt-check:
     cargo fmt --all --check
 
 clippy:
-    cargo clippy --workspace --all-targets --locked
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Same steps as the ci workflow
-ci: build test
+ci: fmt-check clippy build test
 
 # Build the GPUI spike (separate Cargo project, not a workspace member)
 spike *args:

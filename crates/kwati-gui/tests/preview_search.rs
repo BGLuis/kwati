@@ -504,8 +504,9 @@ fn open_with_custom_command_launches_executable() {
     let file_path = temp_dir.join("input.txt");
     fs::write(&file_path, b"data").unwrap();
 
-    // "echo" or "true" or "cat" is always installed on Linux/Unix systems
-    #[cfg(unix)]
+    // macOS launches custom commands through `open -a`, which only accepts applications, so a
+    // bare executable like `true` is a Linux-only case (as in kwati-core's open_with tests).
+    #[cfg(target_os = "linux")]
     {
         let result = launch_custom_command("true", &file_path);
         assert!(result.is_ok());

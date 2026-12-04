@@ -298,7 +298,7 @@ impl ThumbnailCache {
 
 /// Wraps an RGBA picture for gpui, which draws raster images from BGRA pixels.
 pub fn render_image_from_rgba(mut rgba: RgbaImage) -> Arc<RenderImage> {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new([Frame::new(rgba)]))

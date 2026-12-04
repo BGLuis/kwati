@@ -18,6 +18,7 @@ use kwati_core::{
     ViewMode, VolumeKind,
 };
 
+use crate::actions::navigation::{open_with_system, LocalOpener};
 use crate::actions::remote_files::{
     default_remote_opener, sync_remote_edit, RemoteExternalOpener, StreamLauncherResolver,
 };
@@ -254,6 +255,7 @@ pub struct AppState {
     uploading_remote_edits: HashSet<Location>,
     pending_remote_edit_resync: HashSet<Location>,
     remote_opener: Option<RemoteExternalOpener>,
+    local_opener: Option<LocalOpener>,
     stream_launcher_override: Option<StreamLauncherResolver>,
     settings_path: Option<PathBuf>,
     icons_path: Option<PathBuf>,
@@ -340,6 +342,7 @@ impl AppState {
             uploading_remote_edits: HashSet::new(),
             pending_remote_edit_resync: HashSet::new(),
             remote_opener: None,
+            local_opener: None,
             stream_launcher_override: None,
             settings_path: None,
             icons_path: None,
@@ -866,6 +869,12 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(default_remote_opener))
     }
 
+    pub(crate) fn local_opener(&self) -> LocalOpener {
+        self.local_opener
+            .clone()
+            .unwrap_or_else(|| Arc::new(open_with_system))
+    }
+
     pub(crate) fn stream_launcher_override(&self) -> Option<StreamLauncherResolver> {
         self.stream_launcher_override.clone()
     }
@@ -907,6 +916,11 @@ impl AppState {
     #[doc(hidden)]
     pub fn set_remote_opener_for_test(&mut self, opener: RemoteExternalOpener) {
         self.remote_opener = Some(opener);
+    }
+
+    #[doc(hidden)]
+    pub fn set_local_opener_for_test(&mut self, opener: LocalOpener) {
+        self.local_opener = Some(opener);
     }
 
     #[doc(hidden)]

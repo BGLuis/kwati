@@ -172,6 +172,9 @@ fn watcher_ignores_read_only_access() {
     std::fs::write(&sample, b"hello").unwrap();
 
     let (_watcher, rx) = watch(&dir);
+    // FSEvents (macOS) can report the creation of sample.txt even though it happened before
+    // the stream started, so wait until that history is delivered before reading.
+    while rx.recv_timeout(WINDOW * 3).is_ok() {}
 
     for _ in 0..5 {
         let _: Vec<_> = std::fs::read_dir(&dir.path)

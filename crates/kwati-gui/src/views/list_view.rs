@@ -1562,7 +1562,8 @@ impl ListView {
         let location = self.app_state.read(cx).location_of(&entry);
         match location {
             Location::Local(path) => {
-                if let Err(err) = crate::actions::open_with_system(&path) {
+                let open = self.app_state.read(cx).local_opener();
+                if let Err(err) = open(&path) {
                     self.app_state.update(cx, |state, _cx| {
                         state.set_status(format!("Cannot open {}: {err}", path.display()));
                     });
