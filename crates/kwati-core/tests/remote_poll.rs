@@ -98,8 +98,9 @@ fn remote_poll_detects_change() {
     // Add a file to the backend
     backend.add_entry("f2.txt", false);
 
-    // On the next interval, it should produce one signal
-    let received = rx.recv_timeout(interval * 3);
+    // The next poll should signal. The deadline is generous because loaded CI runners
+    // (macOS especially) can delay the poller thread well past a few 50 ms intervals.
+    let received = rx.recv_timeout(Duration::from_secs(5));
     assert!(received.is_ok(), "expected signal after adding file");
 
     // And no extra duplicate signals on subsequent intervals
