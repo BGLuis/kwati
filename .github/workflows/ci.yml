@@ -7,24 +7,30 @@ on:
 
 permissions: {}
 
+# A new push to a PR cancels its previous run; every push to main gets its own group, so no
+# commit on main is skipped or cancelled by the next one.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # Full debuginfo made a clean test build 264 s / 39 GB of target/ locally; line tables
+  # (still file:line in panics) made it 100 s / 4.3 GB, keeping the caches under the 10 GB cap.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   build-and-test:
     name: build-and-test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # A cold Windows build (no cache) took just over 20 minutes.
+    timeout-minutes: 40
     permissions:
       contents: read # checkout
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-2025, macos-15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,15 +50,25 @@ jobs:
             libfontconfig1-dev \
             libvulkan-dev
 
+      # Lints are platform-independent here, so one cell is enough; Linux is the shortest one.
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: runner.os == 'Linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Build workspace
         run: cargo build --workspace --locked
 
+      # --no-fail-fast: a failing kwati-core test must not hide the kwati-gui results.
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   smb-remote-tests:
-    name: smb remote tests (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: smb remote tests
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read # checkout
@@ -63,6 +79,8 @@ jobs:
       KWATI_SMB_TEST_USER: kwati
       KWATI_SMB_TEST_PASSWORD: kwati-ci-password
       KWATI_SMB_TEST_SHARE: share
+      # alpine:3.20
+      SAMBA_IMAGE: alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,7 +94,7 @@ jobs:
       - name: Start Samba servers
         run: |
           start() {
-            docker run -d --name "$1" -p "$2:445" alpine:3.20 sh -c "
+            docker run -d --name "$1" -p "$2:445" "$SAMBA_IMAGE" sh -c "
               apk add --no-cache samba >/dev/null &&
               adduser -D -H $KWATI_SMB_TEST_USER &&
               printf '%s\n%s\n' '$KWATI_SMB_TEST_PASSWORD' '$KWATI_SMB_TEST_PASSWORD' | smbpasswd -a -s $KWATI_SMB_TEST_USER &&
