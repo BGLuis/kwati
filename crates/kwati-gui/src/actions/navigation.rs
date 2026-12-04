@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::actions;
@@ -33,6 +34,9 @@ actions!(
         ToggleGroupItems,
     ]
 );
+
+/// Hook that opens a local file in an external application (overridable in tests).
+pub type LocalOpener = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
 /// Opens a file with the system default application.
 ///
