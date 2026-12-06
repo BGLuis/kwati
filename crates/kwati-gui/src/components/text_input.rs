@@ -12,11 +12,11 @@ use std::ops::Range;
 use std::time::Instant;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context,
-    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem,
+    ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::*;
 
@@ -33,10 +33,16 @@ actions!(
     [
         Backspace,
         Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
         Left,
         Right,
+        WordLeft,
+        WordRight,
         SelectLeft,
         SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
         SelectAll,
         Home,
         End,
@@ -52,10 +58,21 @@ pub fn register_text_input_keybindings(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("TextInput")),
         KeyBinding::new("delete", Delete, Some("TextInput")),
+        KeyBinding::new("ctrl-backspace", DeleteWordLeft, Some("TextInput")),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, Some("TextInput")),
+        KeyBinding::new("ctrl-delete", DeleteWordRight, Some("TextInput")),
         KeyBinding::new("left", Left, Some("TextInput")),
         KeyBinding::new("right", Right, Some("TextInput")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("TextInput")),
+        KeyBinding::new("alt-left", WordLeft, Some("TextInput")),
+        KeyBinding::new("ctrl-right", WordRight, Some("TextInput")),
+        KeyBinding::new("alt-right", WordRight, Some("TextInput")),
         KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("TextInput")),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("TextInput")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("TextInput")),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some("TextInput")),
         KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
         KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
         KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
@@ -80,6 +97,7 @@ pub struct TextInput {
     pub marked_range: Option<Range<usize>>,
     pub last_layout: Option<ShapedLine>,
     pub last_bounds: Option<Bounds<Pixels>>,
+    pub scroll_x: Pixels,
     pub is_selecting: bool,
     /// Shows a bullet per character and refuses copy and cut, for passwords.
     pub masked: bool,
@@ -101,6 +119,7 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
             masked: false,
             focus_anim: ScalarTransition::settled(0.0, MotionKind::OpacityOrColor),
@@ -213,9 +232,14 @@ impl TextInput {
         self.select_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    /// Selects the entire input text and keeps the cursor at the end.
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.move_to(0, cx);
         self.select_to(self.content.len(), cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_all_text(cx);
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -240,17 +264,82 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.previous_word_boundary(self.cursor_offset()), cx);
+        } else {
+            self.move_to(self.selected_range.start, cx);
+        }
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.next_word_boundary(self.cursor_offset()), cx);
+        } else {
+            self.move_to(self.selected_range.end, cx);
+        }
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_word_boundary(self.cursor_offset()), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_word_boundary(self.cursor_offset()), cx);
+    }
+
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            self.select_to(self.previous_word_boundary(self.cursor_offset()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete_word_right(
+        &mut self,
+        _: &DeleteWordRight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            self.select_to(self.next_word_boundary(self.cursor_offset()), cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let idx = self.index_for_mouse_position(event.position);
+        if event.click_count >= 3 {
+            self.is_selecting = false;
+            self.selection_reversed = false;
+            self.selected_range = 0..self.content.len();
+            cx.notify();
+            return;
+        }
+        if event.click_count == 2 && !self.masked {
+            self.is_selecting = false;
+            let start = self.previous_word_boundary(idx);
+            let end = self.next_word_boundary(idx);
+            self.selection_reversed = false;
+            self.selected_range = start..end;
+            cx.notify();
+            return;
+        }
         self.is_selecting = true;
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
+            self.select_to(idx, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), cx);
+            self.move_to(idx, cx);
         }
     }
 
@@ -324,7 +413,51 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.content_offset(line.closest_index_for_x(position.x - bounds.left()))
+        self.content_offset(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x))
+    }
+
+    fn previous_word_boundary(&self, offset: usize) -> usize {
+        if self.masked || offset == 0 {
+            return 0;
+        }
+        let mut idx = offset;
+        let prefix = &self.content[..idx];
+        // Skip trailing separators/whitespace, then skip the word before them.
+        for (i, ch) in prefix.char_indices().rev() {
+            if !ch.is_whitespace() && (ch.is_alphanumeric() || ch == '_') {
+                idx = i + ch.len_utf8();
+                break;
+            }
+            idx = i;
+        }
+        let mut word_start = idx;
+        for (i, ch) in self.content[..idx].char_indices().rev() {
+            if ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_') {
+                break;
+            }
+            word_start = i;
+        }
+        word_start
+    }
+
+    fn next_word_boundary(&self, offset: usize) -> usize {
+        if self.masked || offset >= self.content.len() {
+            return self.content.len();
+        }
+        let mut idx = offset;
+        for (rel, ch) in self.content[offset..].char_indices() {
+            if !ch.is_whitespace() && (ch.is_alphanumeric() || ch == '_') {
+                idx = offset + rel;
+                break;
+            }
+            idx = offset + rel + ch.len_utf8();
+        }
+        for (rel, ch) in self.content[idx..].char_indices() {
+            if ch.is_whitespace() || (!ch.is_alphanumeric() && ch != '_') {
+                return idx + rel;
+            }
+        }
+        self.content.len()
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -523,7 +656,7 @@ impl EntityInputHandler for TextInput {
         if !self.masked && last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(point.x - line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(self.content_offset(utf8_index)))
     }
 }
@@ -536,6 +669,7 @@ pub struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for TextElement {
@@ -643,13 +777,22 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
+        let view_w = (bounds.right() - bounds.left()).max(px(0.));
         let cursor_pos = line.x_for_index(cursor);
+        let max_scroll = (line.width - view_w + px(4.)).max(px(0.));
+        let mut scroll_x = input.scroll_x.clamp(px(0.), max_scroll);
+        if cursor_pos < scroll_x {
+            scroll_x = cursor_pos;
+        } else if view_w > px(2.) && cursor_pos > scroll_x + view_w - px(2.) {
+            scroll_x = (cursor_pos - (view_w - px(2.))).clamp(px(0.), max_scroll);
+        }
+
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + cursor_pos - scroll_x, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     theme.accent,
@@ -660,11 +803,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(selected_range.start) - scroll_x,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(selected_range.end) - scroll_x,
                             bounds.bottom(),
                         ),
                     ),
@@ -677,6 +820,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            scroll_x,
         }
     }
 
@@ -696,21 +840,29 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection);
-        }
-        if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(bounds.origin, window.line_height(), window, cx);
-        }
+        let scroll_x = prepaint.scroll_x;
+        let line_for_state = prepaint.line.take();
 
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection);
             }
-        }
+            if let Some(ref line) = line_for_state {
+                let origin = point(bounds.origin.x - scroll_x, bounds.origin.y);
+                let _ = line.paint(origin, window.line_height(), window, cx);
+            }
+
+            if focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
 
         self.input.update(cx, |input, _cx| {
+            input.last_layout = line_for_state;
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -763,10 +915,16 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -782,6 +940,7 @@ impl Render for TextInput {
             .h(size::CONTROL)
             .px(space::S8)
             .items_center()
+            .overflow_hidden()
             .rounded(radius::CONTROL)
             .bg(theme.surface)
             .border_1()

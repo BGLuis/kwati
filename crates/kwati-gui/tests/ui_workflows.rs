@@ -179,7 +179,10 @@ fn a_file_that_cannot_be_opened_is_reported_in_the_status_bar(cx: &mut TestAppCo
     cx.simulate_keystrokes("enter");
 
     let message = status(&main, cx);
-    assert!(message.starts_with("Cannot open"), "status was {message:?}");
+    assert!(
+        message.starts_with("Não foi possível abrir"),
+        "status was {message:?}"
+    );
     assert!(message.contains("notes.txt"), "status was {message:?}");
 }
 

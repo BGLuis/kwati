@@ -11,7 +11,7 @@ use kwati_gui::views::header_view::{
     is_network_mount_badge_visible, remote_header_info, HeaderView, RemoteBadgeState,
 };
 use kwati_gui::views::network_view::NetworkView;
-use kwati_gui::views::settings_view::{SettingKey, SettingsView};
+use kwati_gui::views::settings_view::{SettingKey, SettingsSectionId, SettingsView};
 use kwati_gui::views::sidebar_view::{server_items, ServerConnectionStatus, SidebarView};
 use kwati_gui::views::{ContextMenuAction, ContextMenuEntry, DialogKind, MainView};
 
@@ -544,7 +544,7 @@ fn network_view_reads_timeout_from_state_and_triggers_retry_and_cancel(cx: &mut 
         assert!(state.connecting.is_none());
         assert_eq!(
             state.status_message.as_deref(),
-            Some("Network operation cancelled")
+            Some("Operação de rede cancelada")
         );
     });
 
@@ -935,6 +935,42 @@ fn drag_from_list_to_places_pins_folders_moves_files_and_trashes(cx: &mut TestAp
         dialog,
         DialogKind::ConfirmTrash { locations } if locations == vec![Location::Local(workspace.join("trashme.txt"))]
     ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_view_section_navigation_and_keyboard_toggle(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_sections_kbd");
+    let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
+    let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state.clone(), cx));
+
+    view.update_in(cx, |view, window, cx| {
+        view.open(cx);
+        view.focus(window, cx);
+        assert_eq!(view.active_section(), SettingsSectionId::General);
+    });
+    cx.run_until_parked();
+
+    // Tab 1 -> HeaderClose, Tab 2 -> Section(General); Down moves to Icons, Up returns to General.
+    cx.simulate_keystrokes("tab tab down");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.active_section(), SettingsSectionId::Icons);
+    });
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.active_section(), SettingsSectionId::General);
+    });
+
+    // Tab through the remaining 4 sidebar items lands on the first General toggle (ShowHidden).
+    cx.simulate_keystrokes("tab tab tab tab tab space");
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.settings.show_hidden);
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }

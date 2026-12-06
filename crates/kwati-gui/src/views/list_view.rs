@@ -34,8 +34,8 @@ use crate::components::thumbnails::{
     global_thumbnail_pool, render_image_from_rgba, ThumbnailCache, ThumbnailJob, ThumbnailKey,
 };
 use crate::components::{
-    fast_icon_for_entry, probe_entry_icon, render_resolved_icon, resolve_icon_color,
-    scroll_list_to_px, uniform_list_scroll_metrics, uniform_list_scrollbar,
+    animated_icon_sized, fast_icon_for_entry, probe_entry_icon, render_resolved_icon,
+    resolve_icon_color, scroll_list_to_px, uniform_list_scroll_metrics, uniform_list_scrollbar,
     variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize, IconMotion, IconName,
     ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
@@ -1565,7 +1565,10 @@ impl ListView {
                 let open = self.app_state.read(cx).local_opener();
                 if let Err(err) = open(&path) {
                     self.app_state.update(cx, |state, _cx| {
-                        state.set_status(format!("Cannot open {}: {err}", path.display()));
+                        state.set_status(format!(
+                            "Não foi possível abrir {}: {err}",
+                            path.display()
+                        ));
                     });
                 }
             }
@@ -1962,7 +1965,7 @@ impl Render for DragEntriesPreview {
                         .bg(theme.accent)
                         .text_label()
                         .text_color(theme.on_accent)
-                        .child("Copy"),
+                        .child("Copiar"),
                 )
             })
     }
@@ -3367,6 +3370,7 @@ impl Render for ListView {
                 .collect()
         };
 
+        let show_empty_state = entries_clone.is_empty() && exiting_elements.is_empty();
         let theme_for_rows = theme;
         let list_entity_drag = cx.entity();
         let list_entity_ext_drag = cx.entity();
@@ -3506,7 +3510,7 @@ impl Render for ListView {
                                                 this.on_sort_column_click(SortColumn::Name, cx)
                                             }),
                                         )
-                                        .child(format!("Name{}", sort_indicator(SortColumn::Name))),
+                                        .child(format!("Nome{}", sort_indicator(SortColumn::Name))),
                                 )
                                 .child(
                                     div()
@@ -3546,9 +3550,9 @@ impl Render for ListView {
                                             }),
                                         )
                                         .child(if show_hidden {
-                                            "Hidden: On"
+                                            "Ocultos: Sim"
                                         } else {
-                                            "Hidden: Off"
+                                            "Ocultos: Não"
                                         }),
                                 ),
                         )
@@ -3576,7 +3580,7 @@ impl Render for ListView {
                                         this.on_sort_column_click(SortColumn::Size, cx)
                                     }),
                                 )
-                                .child(format!("Size{}", sort_indicator(SortColumn::Size))),
+                                .child(format!("Tamanho{}", sort_indicator(SortColumn::Size))),
                         )
                         // Modified column header
                         .child(
@@ -3601,7 +3605,7 @@ impl Render for ListView {
                                         this.on_sort_column_click(SortColumn::Date, cx)
                                     }),
                                 )
-                                .child(format!("Modified{}", sort_indicator(SortColumn::Date))),
+                                .child(format!("Modificado{}", sort_indicator(SortColumn::Date))),
                         ),
                 )
             })
@@ -4164,6 +4168,39 @@ impl Render for ListView {
                                 .into_any_element()
                             })
                             .children(exiting_elements)
+                            .when(show_empty_state, |container| {
+                                container.child(
+                                    div()
+                                        .id("list-empty-state")
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(space::S8)
+                                        .child(animated_icon_sized(
+                                            IconName::Folder,
+                                            IconMotion::Rest,
+                                            size::ICON * 2.0,
+                                            theme.text_muted,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_body()
+                                                .text_color(theme.text_muted)
+                                                .child("Esta pasta está vazia."),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_label()
+                                                .text_color(theme.text_muted)
+                                                .child("Arraste arquivos para cá ou clique com o botão direito para mais opções."),
+                                        ),
+                                )
+                            })
                             .when_some(
                                 self.rubber_band.as_ref().filter(|rb| rb.is_drag()),
                                 |container, rb| {

@@ -25,7 +25,7 @@ use crate::actions::navigation::{
 use crate::actions::operations::{
     apply_restore_trash_outcome, restore_trash_items_op, RestoreTrashOutcome,
 };
-use crate::components::interactive::focus_ring_color;
+use crate::components::interactive::{cycle_focus_handles, focus_ring_color};
 use crate::components::{
     animated_icon_sized, icon_for_entry, resolve_icon_color, resolved_icon,
     uniform_list_scroll_metrics, uniform_list_scrollbar, Ellipsize, IconMotion, IconName,
@@ -68,12 +68,15 @@ const SCROLLBAR_WIDTH: Pixels = px(10.);
 pub struct TrashView {
     pub app_state: Entity<AppState>,
     pub focus_handle: FocusHandle,
+    restore_focus_handle: FocusHandle,
+    empty_focus_handle: FocusHandle,
     pub scroll_handle: UniformListScrollHandle,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     hovered_id: Option<OsString>,
     pressed_id: Option<OsString>,
     hovered_header: Option<u8>,
+    hovered_button: Option<u8>,
     pending_restore: bool,
     op_generation: u64,
     motion: MotionTracker<TrashMotionKey>,
@@ -94,12 +97,15 @@ impl TrashView {
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
+            restore_focus_handle: cx.focus_handle(),
+            empty_focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             hovered_id: None,
             pressed_id: None,
             hovered_header: None,
+            hovered_button: None,
             pending_restore: false,
             op_generation: 0,
             motion: MotionTracker::new(),
@@ -437,9 +443,9 @@ impl Render for TrashView {
                     theme.text_muted,
                 ))
                 .child(if trash_loading {
-                    "Loading trash..."
+                    "Carregando lixeira..."
                 } else {
-                    "Trash is empty"
+                    "A lixeira está vazia."
                 })
                 .into_any_element()
         } else {
@@ -736,14 +742,44 @@ impl Render for TrashView {
                 });
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let restore_focused = this.restore_focus_handle.is_focused(window);
+                let empty_focused = this.empty_focus_handle.is_focused(window);
+                let (can_restore, can_empty) = {
+                    let s = this.app_state.read(cx);
+                    (
+                        !s.trash_selection.is_empty() && !s.trash_loading && !this.pending_restore,
+                        !s.trash_items.is_empty() && !s.trash_loading && !this.pending_restore,
+                    )
+                };
                 match event.keystroke.key.as_str() {
+                    "tab" => {
+                        let mut handles = vec![this.focus_handle.clone()];
+                        if can_restore {
+                            handles.push(this.restore_focus_handle.clone());
+                        }
+                        if can_empty {
+                            handles.push(this.empty_focus_handle.clone());
+                        }
+                        if handles.len() > 1 {
+                            cx.stop_propagation();
+                            cycle_focus_handles(&handles, event.keystroke.modifiers.shift, window);
+                        }
+                    }
                     "down" => this.select_next(cx),
                     "up" => this.select_previous(cx),
                     "home" => this.select_first(cx),
                     "end" => this.select_last(cx),
                     "pageup" => this.select_page_up(cx),
                     "pagedown" => this.select_page_down(cx),
+                    "enter" | "space" if restore_focused && can_restore => {
+                        cx.stop_propagation();
+                        this.restore_selected(cx);
+                    }
+                    "enter" | "space" if empty_focused && can_empty => {
+                        cx.stop_propagation();
+                        this.request_empty_trash(cx);
+                    }
                     "enter" => this.restore_selected(cx),
                     "backspace" => {
                         this.app_state.update(cx, |state, _| state.exit_trash());
@@ -779,10 +815,28 @@ impl Render for TrashView {
                                 div()
                                     .text_body()
                                     .text_color(theme.text)
-                                    .child(format!("Trash ({item_count})")),
+                                    .child(format!("Lixeira ({item_count})")),
                             ),
                     )
-                    .child(
+                    .child({
+                        let restore_focused = self.restore_focus_handle.is_focused(window);
+                        let empty_focused = self.empty_focus_handle.is_focused(window);
+                        let restore_hovered = can_restore && self.hovered_button == Some(0);
+                        let empty_hovered = can_empty && self.hovered_button == Some(1);
+                        let restore_bg = if !can_restore {
+                            theme.surface_raised
+                        } else if restore_hovered {
+                            color_lerp(theme.accent, theme.surface_raised, 0.16).into()
+                        } else {
+                            theme.accent
+                        };
+                        let empty_bg = if !can_empty {
+                            theme.surface_raised
+                        } else if empty_hovered {
+                            color_lerp(theme.danger, theme.surface_raised, 0.16).into()
+                        } else {
+                            theme.danger
+                        };
                         div()
                             .flex()
                             .items_center()
@@ -793,11 +847,15 @@ impl Render for TrashView {
                                     .px(space::S8)
                                     .py(space::S4)
                                     .rounded(radius::CONTROL)
-                                    .bg(if can_restore {
-                                        theme.accent
+                                    .border_1()
+                                    .border_color(if can_restore && restore_focused {
+                                        focus_ring_color(theme.accent, 1.0, &theme)
+                                    } else if can_restore {
+                                        theme.accent.into()
                                     } else {
-                                        theme.surface_raised
+                                        theme.border.into()
                                     })
+                                    .bg(restore_bg)
                                     .text_label()
                                     .text_color(if can_restore {
                                         theme.on_accent
@@ -809,15 +867,21 @@ impl Render for TrashView {
                                     } else {
                                         CursorStyle::Arrow
                                     })
-                                    .child("Restore")
+                                    .child("Restaurar")
                                     .when(can_restore, |btn| {
-                                        btn.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.restore_selected(cx);
-                                            }),
-                                        )
+                                        btn.track_focus(&self.restore_focus_handle)
+                                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                                this.hovered_button =
+                                                    if *hovered { Some(0) } else { None };
+                                                cx.notify();
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.restore_selected(cx);
+                                                }),
+                                            )
                                     }),
                             )
                             .child(
@@ -829,11 +893,15 @@ impl Render for TrashView {
                                     .px(space::S8)
                                     .py(space::S4)
                                     .rounded(radius::CONTROL)
-                                    .bg(if can_empty {
-                                        theme.danger
+                                    .border_1()
+                                    .border_color(if can_empty && empty_focused {
+                                        focus_ring_color(theme.danger, 1.0, &theme)
+                                    } else if can_empty {
+                                        theme.danger.into()
                                     } else {
-                                        theme.surface_raised
+                                        theme.border.into()
                                     })
+                                    .bg(empty_bg)
                                     .text_label()
                                     .text_color(if can_empty {
                                         theme.on_accent
@@ -855,18 +923,24 @@ impl Render for TrashView {
                                             theme.text_muted
                                         },
                                     ))
-                                    .child("Empty Trash")
+                                    .child("Esvaziar lixeira")
                                     .when(can_empty, |btn| {
-                                        btn.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.request_empty_trash(cx);
-                                            }),
-                                        )
+                                        btn.track_focus(&self.empty_focus_handle)
+                                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                                this.hovered_button =
+                                                    if *hovered { Some(1) } else { None };
+                                                cx.notify();
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.request_empty_trash(cx);
+                                                }),
+                                            )
                                     }),
-                            ),
-                    ),
+                            )
+                    }),
             )
             // Column headers
             .child(
@@ -901,7 +975,7 @@ impl Render for TrashView {
                                     this.on_sort_column_click(TrashSortColumn::Name, cx);
                                 }),
                             )
-                            .child(format!("Name{}", sort_indicator(TrashSortColumn::Name))),
+                            .child(format!("Nome{}", sort_indicator(TrashSortColumn::Name))),
                     )
                     .child(
                         div()
@@ -925,7 +999,7 @@ impl Render for TrashView {
                                 }),
                             )
                             .child(format!(
-                                "Original Location{}",
+                                "Local original{}",
                                 sort_indicator(TrashSortColumn::OriginalLocation)
                             )),
                     )
@@ -948,7 +1022,7 @@ impl Render for TrashView {
                                 }),
                             )
                             .child(format!(
-                                "Date Deleted{}",
+                                "Excluído em{}",
                                 sort_indicator(TrashSortColumn::DeletedAt)
                             )),
                     ),

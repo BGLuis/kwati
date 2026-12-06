@@ -15,7 +15,9 @@
 //!   [`SearchView::stop_for_location_change`]; `MainView` may also call it explicitly
 //!   on location transitions if desired.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use futures::channel::mpsc;
@@ -23,15 +25,15 @@ use futures::StreamExt;
 
 use gpui::{
     actions, div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, KeyDownEvent, MouseButton, Subscription, Task, Window,
+    FontWeight, KeyBinding, KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::{Location, RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 
 use crate::components::interactive::hover_bg;
-use crate::components::TextInput;
 use crate::components::{
-    animated_icon_sized, icon, icon_for_entry, resolve_icon_color, resolved_icon, Ellipsize,
-    IconMotion, IconName, SpecialFolders,
+    animated_icon_sized, icon_for_entry, resolve_icon_color, resolved_icon,
+    scroll_handle_scrollbar, ui_icon_button, Ellipsize, IconMotion, IconName, ScrollbarDrag,
+    SpecialFolders, TextInput,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
@@ -39,7 +41,7 @@ use crate::motion::{
 };
 use crate::state::AppState;
 use crate::theme::Theme;
-use crate::tokens::{radius, size, space};
+use crate::tokens::{radius, size, space, TextRole};
 
 actions!(
     search,
@@ -62,6 +64,7 @@ pub fn register_search_keybindings(cx: &mut App) {
         KeyBinding::new("down", NextSearchResult, Some("SearchView")),
         KeyBinding::new("up", PreviousSearchResult, Some("SearchView")),
         KeyBinding::new("enter", OpenSearchResult, Some("SearchView")),
+        KeyBinding::new("ctrl-i", ToggleRespectIgnore, Some("SearchView")),
     ]);
 }
 
@@ -92,6 +95,11 @@ pub struct SearchView {
     pending_reveal: Option<(Location, Location)>,
     hovered_row: Option<usize>,
     lens_hovered: bool,
+    results_scroll: ScrollHandle,
+    results_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
+    ignore_focus_handle: FocusHandle,
+    cancel_focus_handle: FocusHandle,
+    close_focus_handle: FocusHandle,
     motion: MotionTracker<SearchMotionKey>,
     _input_sub: Subscription,
     _state_sub: Subscription,
@@ -105,7 +113,7 @@ impl Focusable for SearchView {
 
 impl SearchView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInput::with_placeholder("Search directory...", cx));
+        let search_input = cx.new(|cx| TextInput::with_placeholder("Buscar nesta pasta...", cx));
         let focus_handle = cx.focus_handle();
 
         let input_sub = cx.observe(&search_input, |this, input, cx| {
@@ -154,6 +162,11 @@ impl SearchView {
             pending_reveal: None,
             hovered_row: None,
             lens_hovered: false,
+            results_scroll: ScrollHandle::new(),
+            results_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
+            ignore_focus_handle: cx.focus_handle(),
+            cancel_focus_handle: cx.focus_handle(),
+            close_focus_handle: cx.focus_handle(),
             motion: MotionTracker::new(),
             _input_sub: input_sub,
             _state_sub: state_sub,
@@ -405,11 +418,13 @@ impl SearchView {
         if self.results.is_empty() {
             return;
         }
+        let max_len = self.results.len().min(100);
         let next = match self.selected_index {
-            Some(i) if i + 1 < self.results.len() => i + 1,
+            Some(i) if i + 1 < max_len => i + 1,
             _ => 0,
         };
         self.selected_index = Some(next);
+        self.results_scroll.scroll_to_item(next);
         cx.notify();
     }
 
@@ -418,11 +433,13 @@ impl SearchView {
         if self.results.is_empty() {
             return;
         }
+        let max_len = self.results.len().min(100);
         let prev = match self.selected_index {
             Some(i) if i > 0 => i - 1,
-            _ => self.results.len() - 1,
+            _ => max_len - 1,
         };
         self.selected_index = Some(prev);
+        self.results_scroll.scroll_to_item(prev);
         cx.notify();
     }
 
@@ -555,25 +572,27 @@ impl Render for SearchView {
         } else if self.is_searching {
             if is_remote {
                 if hit_count == 0 {
-                    format!("Searching remote (max depth: {max_depth})...")
+                    format!("Buscando remoto (profundidade máx.: {max_depth})...")
                 } else {
-                    format!("Searching remote (max depth: {max_depth})... ({hit_count} results)")
+                    format!(
+                        "Buscando remoto (profundidade máx.: {max_depth})... ({hit_count} resultados)"
+                    )
                 }
             } else if hit_count == 0 {
-                "Searching...".to_string()
+                "Buscando...".to_string()
             } else {
-                format!("Searching... ({hit_count} results)")
+                format!("Buscando... ({hit_count} resultados)")
             }
         } else if !query.is_empty() {
             if is_remote {
-                format!("{hit_count} results for \"{query}\" (max depth: {max_depth})")
+                format!("{hit_count} resultados para \"{query}\" (profundidade máx.: {max_depth})")
             } else {
-                format!("{hit_count} results for \"{query}\"")
+                format!("{hit_count} resultados para \"{query}\"")
             }
         } else if is_remote {
-            format!("Type to search remote folder (max depth: {max_depth})...")
+            format!("Digite para buscar na pasta remota (profundidade máx.: {max_depth})...")
         } else {
-            "Type to search directory...".to_string()
+            "Digite para buscar nesta pasta...".to_string()
         };
 
         let selected_idx = self.selected_index;
@@ -627,7 +646,7 @@ impl Render for SearchView {
                     .px(space::S8)
                     .cursor_pointer()
                     .bg(row_bg)
-                    .text_size(px(12.))
+                    .text_body()
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
                             this.hovered_row = Some(ix);
@@ -644,7 +663,7 @@ impl Render for SearchView {
                             .flex_1()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap(space::S8)
                             .child(resolved_icon(
                                 hit_icon,
                                 IconMotion::Rest,
@@ -669,7 +688,7 @@ impl Render for SearchView {
                                 div()
                                     .flex_1()
                                     .ellipsize()
-                                    .text_size(px(11.))
+                                    .text_label()
                                     .text_color(theme.text_muted)
                                     .child(format!("({})", rel_path)),
                             ),
@@ -677,9 +696,9 @@ impl Render for SearchView {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(10.))
+                            .text_label()
                             .text_color(theme.text_muted)
-                            .child(format!("score {}", hit.score)),
+                            .child(format!("{} pts", hit.score)),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -694,41 +713,55 @@ impl Render for SearchView {
         self.motion.prune_settled(now, reduced);
         request_frame_if_active(animating, window);
 
+        let ignore_focused = self.ignore_focus_handle.is_focused(window);
+        let cancel_focused = self.cancel_focus_handle.is_focused(window);
+        let close_focused = self.close_focus_handle.is_focused(window);
+
         let scope_control = if is_remote {
             div()
                 .id("remote-search-depth-badge")
-                .px_2()
-                .py_1()
+                .px(space::S8)
+                .py(space::S4)
                 .rounded(radius::CONTROL)
                 .bg(theme.surface)
                 .border_1()
                 .border_color(theme.border)
                 .text_color(theme.text_muted)
-                .text_size(px(11.))
-                .child(format!("Max depth: {max_depth}"))
+                .text_label()
+                .child(format!("Profundidade máx.: {max_depth}"))
                 .into_any_element()
         } else {
             div()
                 .id("toggle-respect-ignore-btn")
-                .px_2()
-                .py_1()
+                .track_focus(&self.ignore_focus_handle)
+                .px(space::S8)
+                .py(space::S4)
                 .rounded(radius::CONTROL)
+                .border_1()
+                .border_color(if ignore_focused {
+                    theme.accent
+                } else if self.respect_ignore {
+                    theme.border
+                } else {
+                    theme.accent
+                })
                 .bg(if self.respect_ignore {
                     theme.surface
                 } else {
-                    theme.accent
+                    theme.selection
                 })
                 .text_color(if self.respect_ignore {
                     theme.text_muted
                 } else {
-                    theme.on_accent
+                    theme.text
                 })
-                .text_size(px(11.))
+                .text_label()
                 .cursor_pointer()
+                .hover(|s| s.bg(theme.surface_raised))
                 .child(if self.respect_ignore {
-                    "Ignore files: ON"
+                    "Respeitar ignore: Ativo"
                 } else {
-                    "Ignore files: OFF"
+                    "Respeitar ignore: Desativado"
                 })
                 .on_mouse_down(
                     MouseButton::Left,
@@ -736,8 +769,16 @@ impl Render for SearchView {
                         this.toggle_respect_ignore(cx);
                     }),
                 )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.toggle_respect_ignore(cx);
+                    }
+                }))
                 .into_any_element()
         };
+
+        let search_entity = cx.entity();
 
         div()
             .w_full()
@@ -777,8 +818,8 @@ impl Render for SearchView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .p_2()
+                    .gap(space::S8)
+                    .p(space::S8)
                     .child(
                         div()
                             .id("search-lens-icon")
@@ -793,55 +834,63 @@ impl Render for SearchView {
                                 theme.text_muted,
                             )),
                     )
-                    .child(div().flex_1().child(self.search_input.clone()))
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
                     .child(scope_control)
                     .when(self.is_searching, |row| {
                         row.child(
                             div()
                                 .id("search-cancel-btn")
-                                .px_2()
-                                .py_1()
+                                .track_focus(&self.cancel_focus_handle)
+                                .px(space::S8)
+                                .py(space::S4)
                                 .rounded(radius::CONTROL)
                                 .bg(theme.surface_raised)
                                 .border_1()
-                                .border_color(theme.border)
+                                .border_color(if cancel_focused {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                })
                                 .text_color(theme.text)
-                                .text_size(px(11.))
+                                .text_label()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.selection))
-                                .child("Cancel")
+                                .child("Cancelar")
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.cancel_search(cx);
                                     }),
-                                ),
+                                )
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        cx.stop_propagation();
+                                        this.cancel_search(cx);
+                                    }
+                                })),
                         )
                     })
-                    .child(
-                        // Close button
-                        div()
-                            .id("search-close-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded(radius::CONTROL)
-                            .hover(|s| s.bg(theme.surface_raised))
-                            .cursor_pointer()
-                            .child(icon(IconName::Close).text_color(theme.text_muted))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.close(cx);
-                                }),
-                            ),
-                    ),
+                    .child(ui_icon_button(
+                        "search-close-btn",
+                        IconName::Close,
+                        theme.text_muted,
+                        &self.close_focus_handle,
+                        close_focused,
+                        &theme,
+                        move |_, cx| {
+                            search_entity.update(cx, |this, cx| this.close(cx));
+                        },
+                    )),
             )
             .child(
                 // Status Bar
                 div()
-                    .px_3()
-                    .py_1()
-                    .text_size(px(11.))
+                    .px(space::S12)
+                    .py(space::S4)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_label()
                     .text_color(if self.search_error.is_some() {
                         theme.danger
                     } else {
@@ -849,19 +898,49 @@ impl Render for SearchView {
                     })
                     .border_t_1()
                     .border_color(theme.border)
-                    .child(status_text),
+                    .child(status_text)
+                    .when(!results_elements.is_empty(), |row| {
+                        row.child("↑↓ navegar · Enter abrir · Esc fechar")
+                    }),
             )
             .child(if !results_elements.is_empty() {
                 div()
-                    .flex()
-                    .flex_col()
                     .max_h(px(220.))
-                    .overflow_hidden()
                     .border_t_1()
                     .border_color(theme.border)
-                    .children(results_elements)
-            } else {
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("search-results-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.results_scroll)
+                            .flex()
+                            .flex_col()
+                            .children(results_elements),
+                    )
+                    .child(scroll_handle_scrollbar(
+                        self.results_scroll.clone(),
+                        Rc::clone(&self.results_scroll_drag),
+                        px(10.),
+                        &theme,
+                    ))
+                    .into_any_element()
+            } else if !query.is_empty() && !self.is_searching && self.search_error.is_none() {
                 div()
+                    .px(space::S12)
+                    .py(space::S8)
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_body()
+                    .text_color(theme.text_muted)
+                    .child(format!("Nenhum arquivo corresponde a \"{query}\"."))
+                    .into_any_element()
+            } else {
+                div().into_any_element()
             })
     }
 }

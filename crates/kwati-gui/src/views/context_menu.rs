@@ -151,11 +151,23 @@ fn submenu(label: impl Into<Cow<'static, str>>, items: Vec<ContextMenuEntry>) ->
 
 fn direction_labels_for_column(column: SortColumn) -> (&'static str, &'static str) {
     match column {
-        SortColumn::Name | SortColumn::Type => ("A to Z", "Z to A"),
-        SortColumn::Size => ("Smallest first", "Largest first"),
+        SortColumn::Name | SortColumn::Type => ("A a Z", "Z a A"),
+        SortColumn::Size => ("Menor primeiro", "Maior primeiro"),
         SortColumn::Date | SortColumn::Created | SortColumn::Accessed => {
-            ("Oldest first", "Newest first")
+            ("Mais antigo primeiro", "Mais recente primeiro")
         }
+    }
+}
+
+fn localize_undo_label(label: Option<&'static str>) -> &'static str {
+    match label {
+        Some("Undo rename") => "Desfazer renomeação",
+        Some("Undo new folder") => "Desfazer nova pasta",
+        Some("Undo copy") => "Desfazer cópia",
+        Some("Undo move") => "Desfazer movimentação",
+        Some("Undo trash") => "Desfazer envio à lixeira",
+        Some(other) => other,
+        None => "Desfazer",
     }
 }
 
@@ -167,13 +179,25 @@ const UNDO_SHORTCUT: &str = if cfg!(target_os = "macos") {
 
 fn build_multi_selection_menu_entries(trash_available: bool) -> Vec<ContextMenuEntry> {
     let remove_label = if trash_available {
-        "Move to Trash"
+        "Mover para a Lixeira"
     } else {
-        "Delete Permanently"
+        "Excluir permanentemente"
     };
     vec![
-        menu_item(ContextMenuAction::Copy, "Copy", Some("Ctrl+C"), true, false),
-        menu_item(ContextMenuAction::Cut, "Cut", Some("Ctrl+X"), true, false),
+        menu_item(
+            ContextMenuAction::Copy,
+            "Copiar",
+            Some("Ctrl+C"),
+            true,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::Cut,
+            "Recortar",
+            Some("Ctrl+X"),
+            true,
+            false,
+        ),
         ContextMenuEntry::Separator,
         menu_item(
             ContextMenuAction::Remove,
@@ -202,64 +226,64 @@ pub fn build_context_menu_entries(
         return vec![
             menu_item(
                 ContextMenuAction::Paste,
-                "Paste",
+                "Colar",
                 Some("Ctrl+V"),
                 has_clipboard,
                 false,
             ),
             menu_item(
                 ContextMenuAction::NewFolder,
-                "New Folder",
+                "Nova pasta",
                 Some("Ctrl+Shift+N"),
                 true,
                 false,
             ),
             menu_item(
                 ContextMenuAction::Undo,
-                undo_label.unwrap_or("Undo"),
+                localize_undo_label(undo_label),
                 Some(UNDO_SHORTCUT),
                 undo_label.is_some(),
                 false,
             ),
             ContextMenuEntry::Separator,
             submenu(
-                "View",
+                "Exibir",
                 vec![
                     checked_menu_item(
                         ContextMenuAction::SetViewMode(ViewMode::Details),
-                        "Details",
+                        "Detalhes",
                         Some("Ctrl+1"),
                         folder_state.view_mode == ViewMode::Details,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetViewMode(ViewMode::Grid),
-                        "Grid",
+                        "Grade",
                         Some("Ctrl+2"),
                         folder_state.view_mode == ViewMode::Grid,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetViewMode(ViewMode::CompactList),
-                        "Compact List",
+                        "Lista compacta",
                         Some("Ctrl+3"),
                         folder_state.view_mode == ViewMode::CompactList,
                     ),
                     ContextMenuEntry::Separator,
                     checked_menu_item(
                         ContextMenuAction::ToggleSidebar,
-                        "Show Sidebar",
+                        "Mostrar barra lateral",
                         Some("F9"),
                         folder_state.show_sidebar,
                     ),
                     checked_menu_item(
                         ContextMenuAction::TogglePreview,
-                        "Show Preview",
+                        "Mostrar pré-visualização",
                         Some("Alt+P"),
                         folder_state.show_preview,
                     ),
                     ContextMenuEntry::Separator,
                     ContextMenuEntry::Item {
                         action: ContextMenuAction::ToggleGroupItems,
-                        label: Cow::Borrowed("Show in Groups"),
+                        label: Cow::Borrowed("Mostrar em grupos"),
                         shortcut: Some("Ctrl+G"),
                         enabled: folder_state.view_mode == ViewMode::Grid,
                         destructive: false,
@@ -269,41 +293,41 @@ pub fn build_context_menu_entries(
                 ],
             ),
             submenu(
-                "Sort by",
+                "Ordenar por",
                 vec![
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Name),
-                        "Name",
+                        "Nome",
                         None,
                         folder_state.sort_column == SortColumn::Name,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Size),
-                        "Size",
+                        "Tamanho",
                         None,
                         folder_state.sort_column == SortColumn::Size,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Date),
-                        "Modified",
+                        "Modificado",
                         None,
                         folder_state.sort_column == SortColumn::Date,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Created),
-                        "Created",
+                        "Criado",
                         None,
                         folder_state.sort_column == SortColumn::Created,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Accessed),
-                        "Accessed",
+                        "Acessado",
                         None,
                         folder_state.sort_column == SortColumn::Accessed,
                     ),
                     checked_menu_item(
                         ContextMenuAction::SetSortColumn(SortColumn::Type),
-                        "Type",
+                        "Tipo",
                         None,
                         folder_state.sort_column == SortColumn::Type,
                     ),
@@ -323,13 +347,13 @@ pub fn build_context_menu_entries(
                     ContextMenuEntry::Separator,
                     checked_menu_item(
                         ContextMenuAction::ToggleFoldersFirst,
-                        "Folders First",
+                        "Pastas primeiro",
                         None,
                         folder_state.folders_first,
                     ),
                     checked_menu_item(
                         ContextMenuAction::ToggleHiddenLast,
-                        "Hidden Files Last",
+                        "Arquivos ocultos por último",
                         None,
                         folder_state.hidden_last,
                     ),
@@ -337,13 +361,13 @@ pub fn build_context_menu_entries(
             ),
             checked_menu_item(
                 ContextMenuAction::ToggleShowHidden,
-                "Show Hidden Files",
+                "Mostrar arquivos ocultos",
                 Some("Ctrl+H"),
                 folder_state.show_hidden,
             ),
             menu_item(
                 ContextMenuAction::ApplyFolderSettingsToAll,
-                "Apply to All Folders",
+                "Aplicar a todas as pastas",
                 None,
                 true,
                 false,
@@ -351,7 +375,7 @@ pub fn build_context_menu_entries(
             ContextMenuEntry::Separator,
             menu_item(
                 ContextMenuAction::Refresh,
-                "Refresh",
+                "Atualizar",
                 Some("F5"),
                 true,
                 false,
@@ -368,35 +392,53 @@ pub fn build_context_menu_entries(
         .collect();
     let trash_available = local_paths.len() == selected.len() && all_local_volumes(&local_paths);
     let remove_label = if trash_available {
-        "Move to Trash"
+        "Mover para a Lixeira"
     } else {
-        "Delete Permanently"
+        "Excluir permanentemente"
     };
 
     if selected.len() == 1 {
         let mut entries = vec![
-            menu_item(ContextMenuAction::Open, "Open", Some("Enter"), true, false),
-            menu_item(ContextMenuAction::Rename, "Rename", Some("F2"), true, false),
+            menu_item(ContextMenuAction::Open, "Abrir", Some("Enter"), true, false),
+            menu_item(
+                ContextMenuAction::Rename,
+                "Renomear",
+                Some("F2"),
+                true,
+                false,
+            ),
         ];
         if let Some(bookmarked) = folder_bookmarked {
             entries.push(menu_item(
                 ContextMenuAction::Bookmark,
-                "Add to Places",
+                "Adicionar aos Locais",
                 None,
                 !bookmarked,
                 false,
             ));
         }
         if let Some(apps) = open_with_apps {
-            entries.push(submenu("Open With", build_open_with_submenu_items(apps)));
+            entries.push(submenu("Abrir com", build_open_with_submenu_items(apps)));
         }
         entries.extend([
             ContextMenuEntry::Separator,
-            menu_item(ContextMenuAction::Copy, "Copy", Some("Ctrl+C"), true, false),
-            menu_item(ContextMenuAction::Cut, "Cut", Some("Ctrl+X"), true, false),
+            menu_item(
+                ContextMenuAction::Copy,
+                "Copiar",
+                Some("Ctrl+C"),
+                true,
+                false,
+            ),
+            menu_item(
+                ContextMenuAction::Cut,
+                "Recortar",
+                Some("Ctrl+X"),
+                true,
+                false,
+            ),
             menu_item(
                 ContextMenuAction::Paste,
-                "Paste",
+                "Colar",
                 Some("Ctrl+V"),
                 has_clipboard,
                 false,
@@ -421,7 +463,7 @@ fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
     if !apps.is_empty() {
         for (ix, app) in apps.iter().enumerate() {
             let label: Cow<'static, str> = if app.is_default {
-                Cow::Owned(format!("{} (Default)", app.name))
+                Cow::Owned(format!("{} (Padrão)", app.name))
             } else {
                 Cow::Owned(app.name.clone())
             };
@@ -437,7 +479,7 @@ fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
     }
     items.push(menu_item(
         ContextMenuAction::OpenWithOther,
-        "Other application...",
+        "Outro aplicativo...",
         None,
         true,
         false,
@@ -451,7 +493,7 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
     if is_trash {
         return vec![menu_item(
             ContextMenuAction::SidebarOpen(index),
-            "Open",
+            "Abrir",
             None,
             true,
             false,
@@ -460,14 +502,14 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
     vec![
         menu_item(
             ContextMenuAction::SidebarOpen(index),
-            "Open",
+            "Abrir",
             None,
             true,
             false,
         ),
         menu_item(
             ContextMenuAction::SidebarRename(index),
-            "Rename",
+            "Renomear",
             None,
             true,
             false,
@@ -475,7 +517,7 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
         ContextMenuEntry::Separator,
         menu_item(
             ContextMenuAction::SidebarRemove(index),
-            "Remove from Places",
+            "Remover dos Locais",
             None,
             true,
             false,
@@ -483,8 +525,8 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
     ]
 }
 
-const CARD_W: f32 = 224.0;
-const SUBMENU_W: f32 = 196.0;
+const CARD_W: f32 = 256.0;
+const SUBMENU_W: f32 = 232.0;
 
 fn is_entry_navigable(entry: &ContextMenuEntry) -> bool {
     match entry {
@@ -1222,9 +1264,17 @@ impl Render for ContextMenuView {
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(space::S8)
-                                .child(SharedString::from(label.clone())),
+                                .child(div().w(size::ICON).h(size::ICON).flex_none())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .ellipsize()
+                                        .child(SharedString::from(label.clone())),
+                                ),
                         )
                         .child(animated_icon(
                             IconName::ChevronRight,
@@ -1296,7 +1346,7 @@ impl Render for ContextMenuView {
                     };
                     let row_bg = color_lerp(theme.surface_raised, theme.selection, active_t);
                     let icon_el =
-                        render_leading_icon(action, checked, false, icon_t, label_color.into());
+                        render_leading_icon(action, checked, true, icon_t, label_color.into());
 
                     let row = div()
                         .id(("context-menu-item", ix))
@@ -1376,26 +1426,34 @@ impl Render for ContextMenuView {
                     items,
                     window.viewport_size(),
                 );
-                let mut sub_card = div()
+                let sub_max_h = (window.viewport_size().height - px(16.)).max(size::ROW * 4.0);
+                let sub_card = div()
                     .id("context-submenu-card")
                     .w(px(SUBMENU_W))
-                    .py(space::S4)
-                    .px(space::S4)
+                    .max_h(sub_max_h)
                     .rounded(radius::CONTROL)
                     .bg(theme.surface_raised)
                     .border_1()
                     .border_color(theme.border_strong)
-                    .flex()
-                    .flex_col()
-                    .gap(space::S2)
+                    .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+                let mut sub_scroll = div()
+                    .id("context-submenu-scroll")
+                    .max_h(sub_max_h - px(2.))
+                    .overflow_y_scroll()
+                    .py(space::S4)
+                    .px(space::S4)
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2);
 
                 for (sub_ix, sub_entry) in items.iter().enumerate() {
                     match sub_entry {
                         ContextMenuEntry::Separator => {
-                            sub_card =
-                                sub_card.child(div().h(px(1.)).my(space::S2).bg(theme.border));
+                            sub_scroll =
+                                sub_scroll.child(div().h(px(1.)).my(space::S2).bg(theme.border));
                         }
                         ContextMenuEntry::Item {
                             action,
@@ -1502,11 +1560,13 @@ impl Render for ContextMenuView {
                                     )
                                 });
 
-                            sub_card = sub_card.child(row);
+                            sub_scroll = sub_scroll.child(row);
                         }
                         ContextMenuEntry::Submenu { .. } => {}
                     }
                 }
+
+                let sub_card = sub_card.child(sub_scroll);
 
                 Some(
                     anchored()
@@ -1529,6 +1589,8 @@ impl Render for ContextMenuView {
 
         let animated_card = div()
             .w(visible_w)
+            .rounded(radius::CONTROL)
+            .shadow_lg()
             .overflow_hidden()
             .opacity(card_opacity)
             .child(card);

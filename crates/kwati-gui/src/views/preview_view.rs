@@ -26,7 +26,7 @@ use crate::components::{
 };
 use crate::state::{AppState, PreviewData, PreviewKind};
 use crate::theme::Theme;
-use crate::tokens::{size, Fonts, DATA_SIZE};
+use crate::tokens::{radius, size, space, Fonts, TextRole, DATA_SIZE};
 
 const MAX_IMAGE_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PREVIEW_IMAGE_PX: u32 = 1024;
@@ -63,7 +63,7 @@ pub fn is_image_path(path: &Path) -> bool {
 /// Returns a human-friendly description of the file kind based on path and classification.
 pub fn file_kind_label(path: &Path, is_dir: bool, is_binary: bool) -> &'static str {
     if is_dir {
-        return "Folder";
+        return "Pasta";
     }
     let ext = path
         .extension()
@@ -73,29 +73,29 @@ pub fn file_kind_label(path: &Path, is_dir: bool, is_binary: bool) -> &'static s
 
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "avif" => {
-            "Image"
+            "Imagem"
         }
-        "svg" => "SVG Vector Image",
-        "rs" => "Rust Source File",
-        "toml" => "TOML Document",
-        "json" => "JSON Document",
-        "md" => "Markdown Document",
-        "txt" => "Plain Text Document",
-        "html" | "htm" => "HTML Document",
-        "css" => "CSS Stylesheet",
-        "js" | "mjs" | "cjs" => "JavaScript File",
-        "ts" => "TypeScript File",
-        "py" => "Python Script",
-        "sh" | "bash" | "zsh" => "Shell Script",
-        "c" | "h" => "C Source File",
-        "cpp" | "hpp" | "cc" => "C++ Source File",
-        "pdf" => "PDF Document",
-        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" => "Archive",
+        "svg" => "Imagem vetorial SVG",
+        "rs" => "Código-fonte Rust",
+        "toml" => "Documento TOML",
+        "json" => "Documento JSON",
+        "md" => "Documento Markdown",
+        "txt" => "Documento de texto",
+        "html" | "htm" => "Documento HTML",
+        "css" => "Folha de estilo CSS",
+        "js" | "mjs" | "cjs" => "Arquivo JavaScript",
+        "ts" => "Arquivo TypeScript",
+        "py" => "Script Python",
+        "sh" | "bash" | "zsh" => "Script Shell",
+        "c" | "h" => "Código-fonte C",
+        "cpp" | "hpp" | "cc" => "Código-fonte C++",
+        "pdf" => "Documento PDF",
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" => "Arquivo compactado",
         _ => {
             if is_binary {
-                "Binary File"
+                "Arquivo binário"
             } else {
-                "Text File"
+                "Arquivo de texto"
             }
         }
     }
@@ -223,7 +223,9 @@ pub fn generate_preview_for(path: &Path) -> (PreviewData, MetadataSummary) {
             return (
                 PreviewData {
                     path: path.to_path_buf(),
-                    kind: PreviewKind::Unavailable("Special file — preview not available".into()),
+                    kind: PreviewKind::Unavailable(
+                        "Arquivo especial — pré-visualização indisponível".into(),
+                    ),
                 },
                 summary,
             );
@@ -233,7 +235,7 @@ pub fn generate_preview_for(path: &Path) -> (PreviewData, MetadataSummary) {
     if is_regular && is_image_path(path) {
         let summary = MetadataSummary::from_metadata(path, meta.as_ref(), false);
         let kind = if size > MAX_IMAGE_PREVIEW_BYTES {
-            PreviewKind::Unavailable("Image too large to preview".into())
+            PreviewKind::Unavailable("Imagem grande demais para pré-visualizar".into())
         } else {
             PreviewKind::Image(path.to_path_buf())
         };
@@ -302,7 +304,9 @@ pub fn generate_remote_preview_for(
                     return (
                         PreviewData {
                             path: path.to_path_buf(),
-                            kind: PreviewKind::Unavailable("Cannot read remote file".into()),
+                            kind: PreviewKind::Unavailable(
+                                "Não foi possível ler o arquivo remoto".into(),
+                            ),
                         },
                         summary,
                     );
@@ -346,7 +350,7 @@ pub fn generate_remote_preview_for(
     if is_image_path(path) {
         let summary = build_summary(false);
         let kind = if size > MAX_IMAGE_PREVIEW_BYTES {
-            PreviewKind::Unavailable("Image too large to preview".into())
+            PreviewKind::Unavailable("Imagem grande demais para pré-visualizar".into())
         } else {
             match fetch_remote_preview_copy(backend, location, cache, size) {
                 Ok(preview_path) => PreviewKind::Image(preview_path),
@@ -700,7 +704,7 @@ impl PreviewView {
                     app_state.update(cx, |state, _cx| {
                         state.set_preview(Some(PreviewData {
                             path,
-                            kind: PreviewKind::Unavailable("Server is not connected".into()),
+                            kind: PreviewKind::Unavailable("Servidor desconectado".into()),
                         }));
                     });
                     cx.notify();
@@ -776,7 +780,7 @@ impl Render for PreviewView {
                             }
                         } else if self.decoded_image_failed_path.as_ref() == Some(img_path) {
                             Ok(RenderPreviewBody::Unavailable(
-                                "Cannot preview image".into(),
+                                "Não foi possível pré-visualizar a imagem".into(),
                             ))
                         } else {
                             Ok(RenderPreviewBody::Loading)
@@ -815,9 +819,9 @@ impl Render for PreviewView {
                 .child(icon(IconName::File).text_color(theme.border_strong))
                 .child(
                     div()
+                        .text_body()
                         .text_color(theme.text_muted)
-                        .text_size(px(13.))
-                        .child("No file selected"),
+                        .child("Nenhum arquivo selecionado"),
                 );
         };
 
@@ -845,7 +849,7 @@ impl Render for PreviewView {
             .metadata
             .as_ref()
             .map(|m| m.kind_label.clone())
-            .unwrap_or_else(|| "File".to_string());
+            .unwrap_or_else(|| "Arquivo".to_string());
         let is_dir = self.metadata.as_ref().is_some_and(|m| m.is_dir);
         let is_remote = matches!(self.current_location, Some(Location::Remote { .. }));
         let header_icon =
@@ -854,28 +858,28 @@ impl Render for PreviewView {
 
         div()
             .size_full()
-            .p_3()
+            .p(space::S12)
             .bg(theme.surface)
             .border_l_1()
             .border_color(theme.border)
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(space::S12)
             .overflow_hidden()
             // Header: Name and Metadata Summary
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .pb_2()
+                    .gap(space::S4)
+                    .pb(space::S8)
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(space::S8)
                             .min_w_0()
                             .child(resolved_icon(
                                 header_icon,
@@ -889,8 +893,7 @@ impl Render for PreviewView {
                                 div()
                                     .flex_1()
                                     .ellipsize()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_title()
                                     .text_color(theme.text)
                                     .child(file_name),
                             ),
@@ -901,7 +904,7 @@ impl Render for PreviewView {
                             .flex_row()
                             .justify_between()
                             .items_center()
-                            .text_size(px(11.))
+                            .text_label()
                             .text_color(theme.text_muted)
                             .child(div().child(kind_str))
                             .child(div().child(size_str)),
@@ -916,13 +919,12 @@ impl Render for PreviewView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .p_2()
-                            .rounded_md()
+                            .p(space::S8)
+                            .rounded(radius::CONTROL)
                             .bg(theme.surface)
-                            .font_family(fonts.mono.clone())
-                            .text_size(DATA_SIZE)
+                            .text_data(&fonts)
                             .text_color(theme.text_muted)
-                            .child("Empty file")
+                            .child("Arquivo vazio")
                     } else {
                         let line_count = lines.len();
                         let line_color = theme.text;
@@ -973,9 +975,9 @@ impl Render for PreviewView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p_2()
+                    .p(space::S8)
                     .bg(theme.surface)
-                    .rounded_md()
+                    .rounded(radius::CONTROL)
                     .child(
                         img(image)
                             .max_w_full()
@@ -988,9 +990,9 @@ impl Render for PreviewView {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2()
-                    .p_4()
-                    .rounded_md()
+                    .gap(space::S8)
+                    .p(space::S16)
+                    .rounded(radius::CONTROL)
                     .bg(theme.surface)
                     .child(resolved_icon(
                         header_icon,
@@ -1005,32 +1007,32 @@ impl Render for PreviewView {
                             .w_full()
                             .ellipsize()
                             .text_center()
-                            .text_size(px(13.))
+                            .text_body()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(name),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_data(&fonts)
                             .text_color(theme.text_muted)
-                            .child(format!("Size: {}", format_file_size(size))),
+                            .child(format!("Tamanho: {}", format_file_size(size))),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_label()
                             .text_color(theme.text_muted)
-                            .child("Binary file — preview not available"),
+                            .child("Arquivo binário — pré-visualização indisponível"),
                     ),
                 RenderPreviewBody::Unavailable(reason) => div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p_4()
+                    .p(space::S16)
                     .text_align(gpui::TextAlign::Center)
                     .text_color(theme.text_muted)
-                    .text_size(px(12.))
+                    .text_body()
                     .child(reason),
                 RenderPreviewBody::Loading => div()
                     .flex_1()
@@ -1038,8 +1040,8 @@ impl Render for PreviewView {
                     .items_center()
                     .justify_center()
                     .text_color(theme.text_muted)
-                    .text_size(px(12.))
-                    .child("Loading preview..."),
+                    .text_body()
+                    .child("Carregando pré-visualização..."),
             })
     }
 }

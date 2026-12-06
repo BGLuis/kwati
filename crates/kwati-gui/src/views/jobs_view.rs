@@ -13,6 +13,7 @@ use crate::motion::{
 };
 use crate::state::AppState;
 use crate::theme::Theme;
+use crate::tokens::{radius, space, Fonts, TextRole};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum JobMotionKey {
@@ -45,7 +46,7 @@ impl JobsView {
                 job.is_cancelled = true;
             }
             state.remove_job(job_id);
-            state.set_status(format!("Cancelled job #{}", job_id));
+            state.set_status(format!("Tarefa #{} cancelada", job_id));
         });
         cx.notify();
     }
@@ -55,6 +56,7 @@ impl Render for JobsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
         let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
         let (jobs, completed_jobs, reduced) = self.app_state.update(cx, |state, _| {
             state.prune_completed_jobs(now);
             (
@@ -91,34 +93,46 @@ impl Render for JobsView {
                 div()
                     .flex()
                     .flex_col()
-                    .p_2()
-                    .rounded_md()
+                    .p(space::S8)
+                    .rounded(radius::CONTROL)
                     .bg(theme.surface_raised)
-                    .gap_1()
+                    .border_1()
+                    .border_color(theme.border)
+                    .gap(space::S4)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .justify_between()
                             .items_center()
-                            .text_size(px(12.))
+                            .text_body()
                             .text_color(theme.text)
                             .child(job.title)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .child(format!("{}%", job.progress_pct))
+                                    .gap(space::S8)
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py(px(2.))
-                                            .rounded_sm()
-                                            .hover(|s| s.bg(theme.surface_raised))
+                                            .text_data(&fonts)
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{}%", job.progress_pct)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("job-cancel", job_id))
+                                            .px(space::S8)
+                                            .py(space::S2)
+                                            .rounded(radius::CONTROL)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.surface)
+                                            .hover(|s| s.bg(theme.selection))
+                                            .text_label()
                                             .text_color(theme.danger)
                                             .cursor_pointer()
-                                            .child("Cancel")
+                                            .child("Cancelar")
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, ev, window, cx| {
@@ -164,10 +178,12 @@ impl Render for JobsView {
                 div()
                     .flex()
                     .flex_col()
-                    .p_2()
-                    .rounded_md()
+                    .p(space::S8)
+                    .rounded(radius::CONTROL)
                     .bg(theme.surface_raised)
-                    .gap_1()
+                    .border_1()
+                    .border_color(theme.border)
+                    .gap(space::S4)
                     .opacity(opacity)
                     .child(
                         div()
@@ -175,18 +191,18 @@ impl Render for JobsView {
                             .flex_row()
                             .justify_between()
                             .items_center()
-                            .text_size(px(12.))
+                            .text_body()
                             .text_color(theme.secondary)
                             .child(job.title)
-                            .child("100%"),
+                            .child(div().text_data(&fonts).child("100%")),
                     )
                     .child(
                         div()
                             .w_full()
                             .h(px(4.))
-                            .rounded_sm()
+                            .rounded(radius::CONTROL)
                             .bg(theme.border)
-                            .child(div().h_full().w_full().rounded_sm().bg(bar_col)),
+                            .child(div().h_full().w_full().rounded(radius::CONTROL).bg(bar_col)),
                     )
             })
             .collect();
@@ -199,8 +215,8 @@ impl Render for JobsView {
             .flex()
             .flex_col()
             .w_full()
-            .p_2()
-            .gap_2()
+            .p(space::S8)
+            .gap(space::S8)
             .bg(theme.surface)
             .border_t_1()
             .border_color(theme.border)

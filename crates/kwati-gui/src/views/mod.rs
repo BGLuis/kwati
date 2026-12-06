@@ -36,7 +36,9 @@ use gpui::{
 };
 use kwati_core::{Location, SortColumn, SortDirection, ViewMode};
 
-use crate::actions::navigation::{SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems};
+use crate::actions::navigation::{
+    FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
+};
 use crate::actions::open_with::{launch_application, OpenWithPicker};
 use crate::actions::operations::{
     self, apply_undo_result, copy_locations_to_clipboard, cut_locations_to_clipboard,
@@ -427,10 +429,20 @@ impl MainView {
         let count = locations.len();
         if is_cut {
             cut_locations_to_clipboard(locations);
-            self.set_status(format!("Cut {count} item(s)"), cx);
+            let msg = if count == 1 {
+                "1 item recortado".to_string()
+            } else {
+                format!("{count} itens recortados")
+            };
+            self.set_status(msg, cx);
         } else {
             copy_locations_to_clipboard(locations);
-            self.set_status(format!("Copied {count} item(s) to the clipboard"), cx);
+            let msg = if count == 1 {
+                "1 item copiado para a área de transferência".to_string()
+            } else {
+                format!("{count} itens copiados para a área de transferência")
+            };
+            self.set_status(msg, cx);
         }
     }
 
@@ -443,7 +455,7 @@ impl MainView {
 
     fn paste_into_current(&mut self, cx: &mut Context<Self>) {
         let Some(clipboard) = get_location_clipboard() else {
-            self.set_status("Nothing to paste", cx);
+            self.set_status("Nada para colar", cx);
             return;
         };
         let dest_dir = self.current_location(cx);
@@ -470,7 +482,7 @@ impl MainView {
             .iter()
             .all(|src| src.parent().as_ref() == Some(&dest_dir));
         if is_cut && in_place {
-            self.set_status("The items are already in this folder", cx);
+            self.set_status("Os itens já estão nesta pasta", cx);
             return;
         }
 
@@ -594,7 +606,7 @@ impl MainView {
                         if let Err(err) = result {
                             let _ = this.update(cx, |this, cx| {
                                 this.set_status(
-                                    format!("Failed to open with {app_name}: {err}"),
+                                    format!("Falha ao abrir com {app_name}: {err}"),
                                     cx,
                                 );
                             });
@@ -602,21 +614,21 @@ impl MainView {
                     })
                     .detach();
                 } else {
-                    self.set_status("No application selected", cx);
+                    self.set_status("Nenhum aplicativo selecionado", cx);
                 }
             }
             ContextMenuAction::OpenWithOther => {
                 let target = self.context_menu.read(cx).open_with_target().cloned();
                 self.list.read(cx).focus_handle.focus(window);
                 let Some(target) = target else {
-                    self.set_status("No local file selected", cx);
+                    self.set_status("Nenhum arquivo local selecionado", cx);
                     return;
                 };
                 let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: true,
                     directories: false,
                     multiple: false,
-                    prompt: Some("Choose application".into()),
+                    prompt: Some("Escolher aplicativo".into()),
                 });
                 cx.spawn(async move |this, cx| {
                     let chosen = match rx.await {
@@ -627,7 +639,7 @@ impl MainView {
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
                             let _ = this.update(cx, |this, cx| {
-                                this.set_status(format!("Failed to choose application: {err}"), cx);
+                                this.set_status(format!("Falha ao escolher aplicativo: {err}"), cx);
                             });
                             return;
                         }
@@ -642,7 +654,7 @@ impl MainView {
                         .await;
                     if let Err(err) = result {
                         let _ = this.update(cx, |this, cx| {
-                            this.set_status(format!("Failed to open application: {err}"), cx);
+                            this.set_status(format!("Falha ao abrir aplicativo: {err}"), cx);
                         });
                     }
                 })
@@ -789,7 +801,7 @@ impl MainView {
         }
         let stack = self.app_state.read(cx).undo_stack.clone();
         if stack.is_empty() {
-            self.set_status("Nothing to undo", cx);
+            self.set_status("Nada para desfazer", cx);
             return;
         }
 
@@ -1075,6 +1087,12 @@ impl Render for MainView {
                     }
                 });
             }))
+            .on_action(cx.listener(|this, _: &FocusAddress, window, cx| {
+                if !this.any_blocking_modal_open(cx) {
+                    this.header
+                        .update(cx, |header, cx| header.focus_address(window, cx));
+                }
+            }))
             // Top Header (Address Bar + Nav)
             .child(self.header.clone())
             // Network banner (if active)
@@ -1169,13 +1187,19 @@ impl Render for MainView {
                             .flex()
                             .items_center()
                             .min_w_0()
-                            .gap_4()
-                            .child(format!("{} items", entry_count))
+                            .gap(space::S16)
+                            .child(if entry_count == 1 {
+                                "1 item".to_string()
+                            } else {
+                                format!("{entry_count} itens")
+                            })
                             .child(if trash_active {
                                 if selected_count == 0 {
                                     String::new()
+                                } else if selected_count == 1 {
+                                    "1 selecionado".to_string()
                                 } else {
-                                    format!("{selected_count} selected")
+                                    format!("{selected_count} selecionados")
                                 }
                             } else {
                                 format_selection_summary(selected_count, selected_bytes)
@@ -1209,10 +1233,12 @@ pub fn format_selection_summary(count: usize, total_bytes: u64) -> String {
     if count == 0 {
         String::new()
     } else {
-        format!(
-            "{count} selected ({})",
-            format_size(Some(total_bytes), false)
-        )
+        let word = if count == 1 {
+            "selecionado"
+        } else {
+            "selecionados"
+        };
+        format!("{count} {word} ({})", format_size(Some(total_bytes), false))
     }
 }
 
@@ -1226,7 +1252,7 @@ pub fn format_status_selection_metadata(state: &AppState) -> String {
         if let Some(entry) = state.selected_entry() {
             let name = entry.display_name();
             let size_or_kind = if entry.is_dir() {
-                "Folder".to_string()
+                "Pasta".to_string()
             } else {
                 format_size(entry.size, false)
             };
@@ -1240,23 +1266,23 @@ pub fn format_status_selection_metadata(state: &AppState) -> String {
         }
     }
     let col = match state.sort_column {
-        SortColumn::Name => "Name",
-        SortColumn::Size => "Size",
-        SortColumn::Date => "Modified",
-        SortColumn::Created => "Created",
-        SortColumn::Accessed => "Accessed",
-        SortColumn::Type => "Type",
+        SortColumn::Name => "Nome",
+        SortColumn::Size => "Tamanho",
+        SortColumn::Date => "Modificado",
+        SortColumn::Created => "Criado",
+        SortColumn::Accessed => "Acessado",
+        SortColumn::Type => "Tipo",
     };
     let dir = match state.sort_direction {
         SortDirection::Ascending => "▲",
         SortDirection::Descending => "▼",
     };
-    let mut meta = format!("Sort: {col} {dir}");
+    let mut meta = format!("Ordenação: {col} {dir}");
     if state.is_grouped_grid() {
-        meta.push_str(" · Grouped");
+        meta.push_str(" · Agrupado");
     }
     if state.show_hidden {
-        meta.push_str(" · Hidden");
+        meta.push_str(" · Ocultos");
     }
     meta
 }

@@ -47,3 +47,31 @@ fn a_password_field_hides_its_text_from_the_clipboard(cx: &mut gpui::TestAppCont
     );
     input.read_with(cx, |input, _| assert_eq!(input.text(), "s3cret"));
 }
+
+#[gpui::test]
+fn text_input_word_navigation_and_deletion(cx: &mut gpui::TestAppContext) {
+    use kwati_gui::components::{register_text_input_keybindings, TextInput};
+
+    cx.update(register_text_input_keybindings);
+    let (input, cx) = cx.add_window_view(|_, cx| {
+        let mut input = TextInput::new(cx);
+        input.set_text("alpha beta gamma", cx);
+        input
+    });
+    input.update_in(cx, |input, window, cx| {
+        input.focus_handle.focus(window);
+        let _ = cx;
+    });
+    // Cursor starts at end ("alpha beta gamma|").
+    // Ctrl+Backspace removes "gamma" -> "alpha beta ".
+    cx.simulate_keystrokes("ctrl-backspace");
+    input.read_with(cx, |input, _| assert_eq!(input.text(), "alpha beta "));
+
+    // Ctrl+Left moves to start of "beta", then Ctrl+Delete removes "beta" -> "alpha  ".
+    cx.simulate_keystrokes("ctrl-left ctrl-delete");
+    input.read_with(cx, |input, _| assert_eq!(input.text(), "alpha  "));
+
+    // Ctrl+Left moves to start of "alpha", Ctrl+Shift+Right selects "alpha", Backspace leaves "  ".
+    cx.simulate_keystrokes("ctrl-left ctrl-shift-right backspace");
+    input.read_with(cx, |input, _| assert_eq!(input.text(), "  "));
+}

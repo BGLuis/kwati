@@ -17,6 +17,7 @@ use crate::motion::{
 };
 use crate::state::{AppState, NetworkMountStatus};
 use crate::theme::Theme;
+use crate::tokens::{radius, space, Fonts, TextRole};
 
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u32 = 10;
 
@@ -92,7 +93,7 @@ impl NetworkView {
         self.app_state.update(cx, |state, _cx| {
             state.cancel_connect();
             state.cancel_load();
-            state.set_status("Network operation cancelled");
+            state.set_status("Operação de rede cancelada");
         });
         cx.notify();
     }
@@ -133,6 +134,7 @@ impl NetworkView {
 impl Render for NetworkView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
         let now = Instant::now();
         let (status, current_loc, timeout_secs, connecting_since, reduced) = {
             let state = self.app_state.read(cx);
@@ -175,18 +177,21 @@ impl Render for NetworkView {
                 if is_network {
                     div()
                         .w_full()
-                        .px_3()
-                        .py_1()
+                        .px(space::S12)
+                        .py(space::S4)
                         .bg(theme.surface_raised)
+                        .border_b_1()
+                        .border_color(theme.border)
                         .text_color(theme.text)
-                        .text_size(px(12.))
+                        .text_body()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(animated_icon(IconName::Network, icon_motion, theme.text))
-                        .child("Network share")
+                        .child("Compartilhamento de rede")
                         .child(
                             div()
+                                .text_data(&fonts)
                                 .text_color(theme.text_muted)
                                 .child(current_loc.path().to_string_lossy().to_string()),
                         )
@@ -211,6 +216,8 @@ impl Render for NetworkView {
                     .flex_col()
                     .w_full()
                     .bg(theme.surface_raised)
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
                         div()
                             .flex()
@@ -218,31 +225,36 @@ impl Render for NetworkView {
                             .justify_between()
                             .items_center()
                             .w_full()
-                            .px_3()
-                            .py_1()
+                            .px(space::S12)
+                            .py(space::S4)
                             .text_color(theme.text)
-                            .text_size(px(12.))
+                            .text_body()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(space::S8)
                                     .child(animated_icon(
                                         IconName::Network,
                                         icon_motion,
                                         theme.text,
                                     ))
-                                    .child("Connecting to network share…"),
+                                    .child("Conectando ao compartilhamento de rede…"),
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_sm()
-                                    .bg(theme.surface_raised)
-                                    .text_color(theme.text_muted)
+                                    .id("network-connecting-cancel")
+                                    .px(space::S8)
+                                    .py(space::S2)
+                                    .rounded(radius::CONTROL)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.surface)
+                                    .hover(|s| s.bg(theme.border))
+                                    .text_label()
+                                    .text_color(theme.text)
                                     .cursor_pointer()
-                                    .child("Cancel")
+                                    .child("Cancelar")
                                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
                             ),
                     )
@@ -270,18 +282,21 @@ impl Render for NetworkView {
                 if is_network {
                     div()
                         .w_full()
-                        .px_3()
-                        .py_1()
+                        .px(space::S12)
+                        .py(space::S4)
                         .bg(theme.surface_raised)
+                        .border_b_1()
+                        .border_color(theme.border)
                         .text_color(theme.secondary)
-                        .text_size(px(12.))
+                        .text_body()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(animated_icon(IconName::Check, icon_motion, theme.secondary))
-                        .child("Connected:")
+                        .child("Conectado:")
                         .child(
                             div()
+                                .text_data(&fonts)
                                 .text_color(theme.text)
                                 .child(current_loc.path().to_string_lossy().to_string()),
                         )
@@ -295,19 +310,21 @@ impl Render for NetworkView {
                 .justify_between()
                 .items_center()
                 .w_full()
-                .px_3()
-                .py_1()
+                .px(space::S12)
+                .py(space::S4)
                 .bg(theme.surface_raised)
+                .border_b_1()
+                .border_color(theme.border)
                 .text_color(theme.danger)
-                .text_size(px(12.))
+                .text_body()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(icon(IconName::Alert).text_color(theme.danger))
                         .child(format!(
-                            "Network connection timed out ({}s). Slow or unresponsive mount.",
+                            "Tempo limite de conexão de rede esgotado ({} s). Montagem lenta ou sem resposta.",
                             self.timeout_secs
                         )),
                 )
@@ -315,27 +332,34 @@ impl Render for NetworkView {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
+                                .id("network-timeout-retry")
+                                .px(space::S8)
+                                .py(space::S2)
+                                .rounded(radius::CONTROL)
                                 .bg(theme.accent)
+                                .text_label()
                                 .text_color(theme.on_accent)
                                 .cursor_pointer()
-                                .child("Retry")
+                                .child("Tentar novamente")
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_retry)),
                         )
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
-                                .bg(theme.surface_raised)
-                                .text_color(theme.text_muted)
+                                .id("network-timeout-cancel")
+                                .px(space::S8)
+                                .py(space::S2)
+                                .rounded(radius::CONTROL)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface)
+                                .hover(|s| s.bg(theme.border))
+                                .text_label()
+                                .text_color(theme.text)
                                 .cursor_pointer()
-                                .child("Cancel")
+                                .child("Cancelar")
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
                         ),
                 ),
@@ -345,44 +369,53 @@ impl Render for NetworkView {
                 .justify_between()
                 .items_center()
                 .w_full()
-                .px_3()
-                .py_1()
+                .px(space::S12)
+                .py(space::S4)
                 .bg(theme.surface_raised)
+                .border_b_1()
+                .border_color(theme.border)
                 .text_color(theme.warning)
-                .text_size(px(12.))
+                .text_body()
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(icon(IconName::Alert).text_color(theme.warning))
-                        .child("Network mount is busy. Waiting for server response..."),
+                        .child("Montagem de rede ocupada. Aguardando resposta do servidor…"),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap(space::S8)
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
+                                .id("network-busy-retry")
+                                .px(space::S8)
+                                .py(space::S2)
+                                .rounded(radius::CONTROL)
                                 .bg(theme.accent)
+                                .text_label()
                                 .text_color(theme.on_accent)
                                 .cursor_pointer()
-                                .child("Retry")
+                                .child("Tentar novamente")
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_retry)),
                         )
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_sm()
-                                .bg(theme.surface_raised)
-                                .text_color(theme.text_muted)
+                                .id("network-busy-cancel")
+                                .px(space::S8)
+                                .py(space::S2)
+                                .rounded(radius::CONTROL)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.surface)
+                                .hover(|s| s.bg(theme.border))
+                                .text_label()
+                                .text_color(theme.text)
                                 .cursor_pointer()
-                                .child("Cancel")
+                                .child("Cancelar")
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
                         ),
                 ),

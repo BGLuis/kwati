@@ -128,7 +128,7 @@ fn sidebar_opens_system_trash_when_browsing_unsupported(cx: &mut TestAppContext)
             .clone()
             .unwrap_or_default()
     });
-    assert!(status.contains("Cannot open system trash"));
+    assert!(status.contains("Não foi possível abrir a lixeira do sistema"));
 }
 
 #[cfg(any(
@@ -173,7 +173,7 @@ fn trash_view_restores_selected_item_to_original_folder(cx: &mut TestAppContext)
         (state.trash_active, addr, item)
     });
     assert!(trash_active);
-    assert_eq!(addr_text, "Trash");
+    assert_eq!(addr_text, "Lixeira");
     let item = item.expect("trashed item should appear in TrashView");
     assert_eq!(item.original_parent, fixture.root);
     assert!(item.deleted_at().is_some());
@@ -337,7 +337,7 @@ fn empty_trash_requires_confirmation_and_cancel_keeps_items(cx: &mut TestAppCont
         &dialog,
         DialogKind::ConfirmEmptyTrash { items } if items.len() == 2
     ));
-    assert!(confirm_empty_trash_message(2).contains("cannot be undone"));
+    assert!(confirm_empty_trash_message(2).contains("não pode ser desfeita"));
 
     // Pressing Enter must never confirm Empty Trash.
     cx.simulate_keystrokes("enter");

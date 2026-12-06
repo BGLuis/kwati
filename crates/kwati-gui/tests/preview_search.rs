@@ -41,25 +41,22 @@ fn is_image_path_extensions() {
 
 #[test]
 fn file_kind_label_detection() {
-    assert_eq!(
-        file_kind_label(&PathBuf::from("dir"), true, false),
-        "Folder"
-    );
+    assert_eq!(file_kind_label(&PathBuf::from("dir"), true, false), "Pasta");
     assert_eq!(
         file_kind_label(&PathBuf::from("test.png"), false, false),
-        "Image"
+        "Imagem"
     );
     assert_eq!(
         file_kind_label(&PathBuf::from("code.rs"), false, false),
-        "Rust Source File"
+        "Código-fonte Rust"
     );
     assert_eq!(
         file_kind_label(&PathBuf::from("README.md"), false, false),
-        "Markdown Document"
+        "Documento Markdown"
     );
     assert_eq!(
         file_kind_label(&PathBuf::from("data.bin"), false, true),
-        "Binary File"
+        "Arquivo binário"
     );
 }
 
@@ -978,6 +975,63 @@ fn open_with_dialog_launches_off_ui_thread_and_shows_spawn_errors(cx: &mut TestA
     ));
     cx.run_until_parked();
     assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_up_down_selects_between_apps(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_keyboard_nav");
+    fs::write(
+        temp_dir.join("data/applications/png-editor.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Png Editor\nExec=/bin/true %f\nMimeType=image/png;\n",
+    )
+    .unwrap();
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update_in(cx, |d, window, cx| {
+        d.open_open_with(png.clone(), cx);
+        d.focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert_eq!(app_names(&dialog), ["Png Editor", "Png Viewer"]);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: Some(0),
+            ..
+        }
+    ));
+
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: Some(1),
+            ..
+        }
+    ));
+
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: Some(0),
+            ..
+        }
+    ));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

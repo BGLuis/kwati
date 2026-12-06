@@ -3,13 +3,16 @@
 //! Provides modals and inline prompts for rename, new folder, trash confirmation,
 //! permanent delete warnings, conflict resolution, and open-with selection.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
     div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, Task, Window,
+    MouseButton, ScrollHandle, Task, Window,
 };
 use kwati_core::{
     volume_kind, Backend, Confirmed, ConflictPolicy, Location, TrashItem, VolumeKind,
@@ -26,13 +29,16 @@ use crate::actions::operations::{
     trash_locations_on_backends, validate_entry_name, Transfer, TrashOutcome,
 };
 use crate::components::{
-    animated_icon, modal_scrim_color, wrap_modal_card_entrance, IconMotion, IconName, TextInput,
+    animated_icon, cycle_focus_handles, modal_card_shell, modal_scrim_color,
+    scroll_handle_scrollbar, ui_button, ui_icon_button, wrap_modal_card_entrance, IconMotion,
+    IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
+use crate::tokens::{radius, size, space, TextRole};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
@@ -79,11 +85,26 @@ enum DialogMotionKey {
     ConfirmHover,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DialogFocusKey {
+    HeaderClose,
+    AppItem(usize),
+    Cancel,
+    Skip,
+    KeepBoth,
+    Replace,
+    Confirm,
+}
+
 pub struct DialogsView {
     pub app_state: Entity<AppState>,
     pub input: Entity<TextInput>,
     pub current_dialog: DialogKind,
     focus_handle: FocusHandle,
+    focus_handles: HashMap<DialogFocusKey, FocusHandle>,
+    focus_order: Vec<FocusHandle>,
+    open_with_scroll: ScrollHandle,
+    open_with_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     pending_op: bool,
     op_generation: u64,
     open_with_load: Option<Task<()>>,
@@ -94,15 +115,15 @@ pub struct DialogsView {
 
 fn format_item_names(locations: &[Location]) -> String {
     match locations {
-        [] => "0 items".to_string(),
-        [single] => format!("'{}'", location_display_name(single)),
+        [] => "0 itens".to_string(),
+        [single] => format!("\"{}\"", location_display_name(single)),
         many => {
             let shown: Vec<String> = many.iter().take(5).map(location_display_name).collect();
             if many.len() <= 5 {
-                format!("{} selected items ({})", many.len(), shown.join(", "))
+                format!("{} itens selecionados ({})", many.len(), shown.join(", "))
             } else {
                 format!(
-                    "{} selected items ({}, and {} more)",
+                    "{} itens selecionados ({}, e mais {})",
                     many.len(),
                     shown.join(", "),
                     many.len() - 5
@@ -115,7 +136,7 @@ fn format_item_names(locations: &[Location]) -> String {
 /// Formats the permanent-deletion prompt naming the target items and warning it cannot be undone.
 pub fn confirm_delete_message(locations: &[Location]) -> String {
     format!(
-        "Permanently delete {}? This action is irreversible and cannot be undone.",
+        "Excluir {} permanentemente? Esta ação é irreversível e não pode ser desfeita.",
         format_item_names(locations)
     )
 }
@@ -123,10 +144,10 @@ pub fn confirm_delete_message(locations: &[Location]) -> String {
 /// Formats the empty-trash confirmation prompt warning that it cannot be undone.
 pub fn confirm_empty_trash_message(count: usize) -> String {
     if count == 1 {
-        "Permanently delete 1 item in the trash? This action cannot be undone.".to_string()
+        "Excluir permanentemente 1 item da lixeira? Esta ação não pode ser desfeita.".to_string()
     } else {
         format!(
-            "Permanently delete all {} items in the trash? This action cannot be undone.",
+            "Excluir permanentemente todos os {} itens da lixeira? Esta ação não pode ser desfeita.",
             count
         )
     }
@@ -140,6 +161,10 @@ impl DialogsView {
             input,
             current_dialog: DialogKind::None,
             focus_handle: cx.focus_handle(),
+            focus_handles: HashMap::new(),
+            focus_order: Vec::new(),
+            open_with_scroll: ScrollHandle::new(),
+            open_with_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             pending_op: false,
             op_generation: 0,
             open_with_load: None,
@@ -149,8 +174,19 @@ impl DialogsView {
         }
     }
 
+    fn ensure_focus_handle(&mut self, key: DialogFocusKey, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_handles
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn register_focus(&mut self, handle: &FocusHandle) {
+        self.focus_order.push(handle.clone());
+    }
+
     /// Gives the open dialog the keyboard: its text field when it has one, so the name can
-    /// be typed at once, otherwise the dialog itself, so Enter and Escape reach it.
+    /// be typed at once, otherwise the dialog itself, so Tab, Enter, and Escape reach it.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_dialog {
             DialogKind::None => {}
@@ -161,16 +197,51 @@ impl DialogsView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        if key == "enter" || key == "escape" {
-            // Otherwise Enter goes on to the text field as a line break.
-            cx.stop_propagation();
+    fn step_open_with_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let DialogKind::OpenWith {
+            ref available_apps,
+            ref mut selected_index,
+            ..
+        } = self.current_dialog
+        {
+            if available_apps.is_empty() {
+                return;
+            }
+            let len = available_apps.len() as isize;
+            let next = match *selected_index {
+                Some(cur) => (cur as isize + delta).rem_euclid(len) as usize,
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        available_apps.len() - 1
+                    }
+                }
+            };
+            *selected_index = Some(next);
+            self.open_with_scroll.scroll_to_item(next);
+            cx.notify();
         }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
         match key {
-            "escape" => self.close(cx),
+            "tab" => {
+                cx.stop_propagation();
+                cycle_focus_handles(&self.focus_order, event.keystroke.modifiers.shift, window);
+                cx.notify();
+            }
+            "escape" => {
+                cx.stop_propagation();
+                self.close(cx);
+            }
+            "up" | "down" if matches!(self.current_dialog, DialogKind::OpenWith { .. }) => {
+                cx.stop_propagation();
+                self.step_open_with_selection(if key == "up" { -1 } else { 1 }, cx);
+            }
             // Enter never confirms a permanent deletion or emptying trash, and a name conflict
-            // has no default policy: all need a deliberate click.
+            // has no default policy: all need Tab+Enter/Space on the specific button or a click.
             "enter"
                 if !matches!(
                     self.current_dialog,
@@ -179,7 +250,8 @@ impl DialogsView {
                         | DialogKind::ConflictResolution { .. }
                 ) =>
             {
-                self.submit(cx)
+                cx.stop_propagation();
+                self.submit(cx);
             }
             _ => {}
         }
@@ -189,6 +261,7 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.focus_order.clear();
         self.current_dialog = dialog;
         cx.notify();
     }
@@ -197,6 +270,7 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.focus_order.clear();
         self.current_dialog = DialogKind::None;
         cx.notify();
     }
@@ -204,7 +278,7 @@ impl DialogsView {
     /// Opens the New Folder dialog under `parent` (local or remote).
     pub fn open_new_folder(&mut self, parent: impl Into<Location>, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_text("New Folder", cx);
+            input.set_text("Nova pasta", cx);
         });
         self.show(
             DialogKind::NewFolder {
@@ -335,7 +409,7 @@ impl DialogsView {
 
         let Some(dest_backend) = self.app_state.read(cx).backend_for(&dest_dir) else {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Destination server is not connected");
+                state.set_status("Servidor de destino não está conectado");
             });
             return;
         };
@@ -365,7 +439,7 @@ impl DialogsView {
                 }
                 Err(err) => {
                     this.app_state.update(cx, |state, _| {
-                        state.set_status(format!("Paste failed: {err}"));
+                        state.set_status(format!("Falha ao colar: {err}"));
                     });
                 }
             });
@@ -481,7 +555,7 @@ impl DialogsView {
         let confirmed = Confirmed::user_confirmed();
         let Some(items) = self.resolve_backend_items(&targets, cx) else {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Failed to delete permanently: server is not connected");
+                state.set_status("Falha ao excluir permanentemente: servidor não está conectado");
             });
             self.close(cx);
             return;
@@ -580,7 +654,7 @@ impl DialogsView {
                 }
 
                 let Some(backend) = self.app_state.read(cx).backend_for(&parent) else {
-                    let err = "Server is not connected".to_string();
+                    let err = "Servidor não está conectado".to_string();
                     self.app_state
                         .update(cx, |state, _| state.set_status(err.clone()));
                     self.current_dialog = DialogKind::NewFolder {
@@ -654,7 +728,7 @@ impl DialogsView {
                 }
 
                 let Some(backend) = self.app_state.read(cx).backend_for(&source) else {
-                    let err = "Server is not connected".to_string();
+                    let err = "Servidor não está conectado".to_string();
                     self.app_state
                         .update(cx, |state, _| state.set_status(err.clone()));
                     self.current_dialog = DialogKind::Rename {
@@ -718,7 +792,9 @@ impl DialogsView {
 
                 let Some(items) = self.resolve_backend_items(&targets, cx) else {
                     self.app_state.update(cx, |state, _| {
-                        state.set_status("Failed to move to trash: server is not connected");
+                        state.set_status(
+                            "Falha ao mover para a lixeira: servidor não está conectado",
+                        );
                     });
                     self.close(cx);
                     return;
@@ -794,7 +870,7 @@ impl DialogsView {
                             } else {
                                 Err(std::io::Error::new(
                                     std::io::ErrorKind::NotFound,
-                                    "no application selected",
+                                    "nenhum aplicativo selecionado",
                                 ))
                             }
                         })
@@ -880,22 +956,23 @@ impl Render for DialogsView {
         let is_destructive_dialog = is_delete_dialog || is_empty_trash_dialog;
 
         let (title, error_msg, is_input_dialog, prompt_text) = match &self.current_dialog {
-            DialogKind::NewFolder { error, .. } => {
-                ("Create New Folder", error.as_deref(), true, None)
-            }
-            DialogKind::Rename { error, .. } => ("Rename Entry", error.as_deref(), true, None),
+            DialogKind::NewFolder { error, .. } => ("Nova pasta", error.clone(), true, None),
+            DialogKind::Rename { error, .. } => ("Renomear item", error.clone(), true, None),
             DialogKind::ConfirmTrash { locations } => {
-                let msg = format!("Move {} to the system trash?", format_item_names(locations));
-                ("Move to Trash?", None, false, Some(msg))
+                let msg = format!(
+                    "Mover {} para a lixeira do sistema?",
+                    format_item_names(locations)
+                );
+                ("Mover para a lixeira?", None, false, Some(msg))
             }
             DialogKind::ConfirmDelete { locations } => (
-                "Permanently Delete?",
+                "Excluir permanentemente?",
                 None,
                 false,
                 Some(confirm_delete_message(locations)),
             ),
             DialogKind::ConfirmEmptyTrash { items } => (
-                "Empty Trash?",
+                "Esvaziar lixeira?",
                 None,
                 false,
                 Some(confirm_empty_trash_message(items.len())),
@@ -905,25 +982,25 @@ impl Render for DialogsView {
                 destination,
             } => {
                 let msg = format!(
-                    "{}. Remove or rename the existing item and try again.",
+                    "{}. Remova ou renomeie o item existente e tente novamente.",
                     format_restore_conflict_message(item_name, destination)
                 );
-                ("Cannot Restore Item", None, false, Some(msg))
+                ("Não foi possível restaurar", None, false, Some(msg))
             }
             DialogKind::ConflictResolution { conflict_name, .. } => {
                 let msg = format!(
-                    "Target '{}' already exists in the destination folder. Choose conflict policy:",
+                    "O destino já possui \"{}\". Escolha uma ação:",
                     conflict_name
                 );
-                ("Name Conflict", None, false, Some(msg))
+                ("Conflito de nome", None, false, Some(msg))
             }
             DialogKind::OpenWith { target_path, .. } => {
                 let file_name = target_path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| target_path.to_string_lossy().to_string());
-                let msg = format!("Choose an application to open '{}':", file_name);
-                ("Open with...", None, false, Some(msg))
+                let msg = format!("Escolha um aplicativo para abrir \"{}\":", file_name);
+                ("Abrir com…", None, false, Some(msg))
             }
             DialogKind::None => ("", None, false, None),
         };
@@ -938,295 +1015,388 @@ impl Render for DialogsView {
             None
         };
 
+        self.focus_order.clear();
+        let header_close_handle = self.ensure_focus_handle(DialogFocusKey::HeaderClose, cx);
+        let header_close_focused = header_close_handle.is_focused(window);
+
+        if is_input_dialog {
+            self.register_focus(&self.input.read(cx).focus_handle);
+        }
+
+        let open_with_section = if let DialogKind::OpenWith {
+            available_apps,
+            selected_index,
+            error,
+            ..
+        } = self.current_dialog.clone()
+        {
+            let mut app_nodes = Vec::with_capacity(available_apps.len());
+            for (ix, app) in available_apps.iter().enumerate() {
+                let is_sel = selected_index == Some(ix);
+                let item_handle = self.ensure_focus_handle(DialogFocusKey::AppItem(ix), cx);
+                self.register_focus(&item_handle);
+                let item_focused = item_handle.is_focused(window);
+                let app_name = app.name.clone();
+                let is_default = app.is_default;
+                let entity = cx.entity();
+                let entity_key = entity.clone();
+
+                let radio_dot = div()
+                    .size(px(14.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if is_sel {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    })
+                    .bg(if is_sel { theme.accent } else { theme.surface })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_sel, |el| {
+                        el.child(div().size(px(6.)).rounded_full().bg(theme.on_accent))
+                    });
+
+                app_nodes.push(
+                    div()
+                        .id(("open-with-app", ix))
+                        .track_focus(&item_handle)
+                        .h(size::ROW)
+                        .px(space::S8)
+                        .rounded(radius::CONTROL)
+                        .border_1()
+                        .border_color(if item_focused {
+                            theme.accent
+                        } else {
+                            transparent_black().into()
+                        })
+                        .bg(if is_sel {
+                            theme.selection
+                        } else {
+                            transparent_black().into()
+                        })
+                        .hover(|s| {
+                            s.bg(if is_sel {
+                                theme.selection
+                            } else {
+                                theme.surface_raised
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_body()
+                        .text_color(theme.text)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .min_w_0()
+                                .child(radio_dot)
+                                .child(div().truncate().child(app_name)),
+                        )
+                        .when(is_default, |row| {
+                            row.child(
+                                div()
+                                    .px(space::S4)
+                                    .py(space::S2)
+                                    .rounded(radius::CONTROL)
+                                    .bg(theme.surface)
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child("Padrão"),
+                            )
+                        })
+                        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                            cx.stop_propagation();
+                            entity.update(cx, |this, cx| {
+                                this.select_app(ix, cx);
+                                if ev.click_count >= 2 {
+                                    this.submit(cx);
+                                }
+                            });
+                        })
+                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                entity_key.update(cx, |this, cx| {
+                                    this.select_app(ix, cx);
+                                    if ev.keystroke.key == "enter" {
+                                        this.submit(cx);
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+
+            self.register_focus(&self.input.read(cx).focus_handle);
+
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S8)
+                    .when(self.is_loading_open_with_apps(), |list| {
+                        list.child(
+                            div()
+                                .text_body()
+                                .text_color(theme.text_muted)
+                                .child("Carregando aplicativos..."),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_h(px(168.))
+                            .rounded(radius::CONTROL)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.bg)
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("open-with-apps-scroll")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.open_with_scroll)
+                                    .p(space::S4)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(space::S2)
+                                    .children(app_nodes),
+                            )
+                            .child(scroll_handle_scrollbar(
+                                self.open_with_scroll.clone(),
+                                Rc::clone(&self.open_with_scroll_drag),
+                                px(10.),
+                                &theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child("Ou informe um comando / executável personalizado:"),
+                    )
+                    .child(self.input.clone())
+                    .when_some(error, |col, err| {
+                        col.child(div().text_label().text_color(theme.danger).child(err))
+                    }),
+            )
+        } else {
+            None
+        };
+
+        let actions_row = if is_conflict_dialog {
+            let cancel_h = self.ensure_focus_handle(DialogFocusKey::Cancel, cx);
+            self.register_focus(&cancel_h);
+            let skip_h = self.ensure_focus_handle(DialogFocusKey::Skip, cx);
+            self.register_focus(&skip_h);
+            let keep_h = self.ensure_focus_handle(DialogFocusKey::KeepBoth, cx);
+            self.register_focus(&keep_h);
+            let replace_h = self.ensure_focus_handle(DialogFocusKey::Replace, cx);
+            self.register_focus(&replace_h);
+
+            let e_cancel = cx.entity();
+            let e_skip = cx.entity();
+            let e_keep = cx.entity();
+            let e_replace = cx.entity();
+
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(space::S8)
+                .child(ui_button(
+                    "dialog-conflict-cancel",
+                    "Cancelar",
+                    UiButtonTone::Ghost,
+                    &cancel_h,
+                    cancel_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_cancel.update(cx, |this, cx| this.close(cx));
+                    },
+                ))
+                .child(ui_button(
+                    "dialog-conflict-skip",
+                    "Ignorar",
+                    UiButtonTone::Secondary,
+                    &skip_h,
+                    skip_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_skip.update(cx, |this, cx| {
+                            this.resolve_conflict(ConflictPolicy::Skip, cx);
+                        });
+                    },
+                ))
+                .child(ui_button(
+                    "dialog-conflict-keep",
+                    "Manter ambos",
+                    UiButtonTone::Secondary,
+                    &keep_h,
+                    keep_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_keep.update(cx, |this, cx| {
+                            this.resolve_conflict(ConflictPolicy::KeepBoth, cx);
+                        });
+                    },
+                ))
+                .child(ui_button(
+                    "dialog-conflict-replace",
+                    "Substituir",
+                    UiButtonTone::Primary,
+                    &replace_h,
+                    replace_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_replace.update(cx, |this, cx| {
+                            this.resolve_conflict(ConflictPolicy::Replace, cx);
+                        });
+                    },
+                ))
+        } else {
+            let cancel_h = if !is_restore_conflict_dialog {
+                let h = self.ensure_focus_handle(DialogFocusKey::Cancel, cx);
+                self.register_focus(&h);
+                Some(h)
+            } else {
+                None
+            };
+            let confirm_h = self.ensure_focus_handle(DialogFocusKey::Confirm, cx);
+            self.register_focus(&confirm_h);
+            let confirm_focused = confirm_h.is_focused(window);
+
+            let confirm_label = if is_delete_dialog {
+                "Excluir permanentemente"
+            } else if is_empty_trash_dialog {
+                "Esvaziar lixeira"
+            } else if is_restore_conflict_dialog {
+                "OK"
+            } else if is_open_with {
+                "Abrir"
+            } else {
+                "Confirmar"
+            };
+            let confirm_tone = if is_destructive_dialog {
+                UiButtonTone::Danger
+            } else {
+                UiButtonTone::Primary
+            };
+
+            let e_cancel = cx.entity();
+            let e_confirm = cx.entity();
+
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(space::S8)
+                .when_some(cancel_h, |row, h| {
+                    let focused = h.is_focused(window);
+                    row.child(ui_button(
+                        "dialog-cancel-btn",
+                        "Cancelar",
+                        UiButtonTone::Ghost,
+                        &h,
+                        focused,
+                        &theme,
+                        move |_, cx| {
+                            e_cancel.update(cx, |this, cx| this.close(cx));
+                        },
+                    ))
+                })
+                .child(
+                    ui_button(
+                        "dialog-confirm-btn",
+                        confirm_label,
+                        confirm_tone,
+                        &confirm_h,
+                        confirm_focused,
+                        &theme,
+                        move |_, cx| {
+                            e_confirm.update(cx, |this, cx| {
+                                this.confirm_hovered = false;
+                                if is_delete_dialog {
+                                    this.confirm_permanent_delete(cx);
+                                } else if is_empty_trash_dialog {
+                                    this.confirm_empty_trash(cx);
+                                } else {
+                                    this.submit(cx);
+                                }
+                            });
+                        },
+                    )
+                    .children(trash_icon)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.confirm_hovered = *hovered;
+                        cx.notify();
+                    })),
+                )
+        };
+
+        let card_width = if is_conflict_dialog || is_open_with {
+            px(460.)
+        } else {
+            px(420.)
+        };
+        let e_header_close = cx.entity();
+        self.register_focus(&header_close_handle);
+
         request_frame_if_active(self.motion.has_active(now, reduced), window);
 
-        let card = div()
-            .w(px(420.))
-            .p_4()
-            .rounded_lg()
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_size(px(14.)).text_color(theme.text).child(title))
-            .children(prompt_text.map(|prompt| {
+        let card = modal_card_shell("dialogs-modal-card", card_width, theme.border, &theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(theme.text_muted)
-                    .child(prompt)
-            }))
-            // Input element if rename or new folder
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S8)
+                    .child(div().text_title().text_color(theme.text).child(title))
+                    .child(ui_icon_button(
+                        "dialog-header-close",
+                        IconName::Close,
+                        theme.text_muted,
+                        &header_close_handle,
+                        header_close_focused,
+                        &theme,
+                        move |_, cx| {
+                            e_header_close.update(cx, |this, cx| this.close(cx));
+                        },
+                    )),
+            )
+            .children(
+                prompt_text
+                    .map(|prompt| div().text_body().text_color(theme.text_muted).child(prompt)),
+            )
             .children(if is_input_dialog {
                 Some(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(space::S4)
                         .child(self.input.clone())
-                        .children(error_msg.map(|err| {
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.danger)
-                                .child(err.to_string())
-                        })),
+                        .children(
+                            error_msg
+                                .map(|err| div().text_label().text_color(theme.danger).child(err)),
+                        ),
                 )
             } else {
                 None
             })
-            .children(
-                if let DialogKind::OpenWith {
-                    ref available_apps,
-                    selected_index,
-                    ref error,
-                    ..
-                } = self.current_dialog
-                {
-                    let mut app_nodes = Vec::new();
-                    for (ix, app) in available_apps.iter().enumerate() {
-                        let is_sel = selected_index == Some(ix);
-                        let app_name = app.name.clone();
-                        let is_default = app.is_default;
-                        app_nodes.push(
-                            div()
-                                .id(ix)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(if is_sel {
-                                    theme.selection
-                                } else {
-                                    transparent_black().into()
-                                })
-                                .hover(|s| s.bg(theme.surface_raised))
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(if is_sel { "🔘" } else { "⚪" })
-                                        .child(
-                                            div()
-                                                .text_color(if is_sel {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text
-                                                })
-                                                .child(app_name),
-                                        ),
-                                )
-                                .children(if is_default {
-                                    Some(
-                                        div()
-                                            .text_size(px(10.))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(theme.surface)
-                                            .text_color(theme.text_muted)
-                                            .child("Default"),
-                                    )
-                                } else {
-                                    None
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.select_app(ix, cx);
-                                    }),
-                                ),
-                        );
-                    }
-
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .when(self.is_loading_open_with_apps(), |list| {
-                                list.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme.text_muted)
-                                        .child("Loading applications..."),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .max_h(px(160.))
-                                    .overflow_hidden()
-                                    .children(app_nodes),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.text_muted)
-                                    .child("Or specify custom command / executable:"),
-                            )
-                            .child(self.input.clone())
-                            .children(error.as_ref().map(|err| {
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.danger)
-                                    .child(err.clone())
-                            })),
-                    )
-                } else {
-                    None
-                },
-            )
-            .children(if is_conflict_dialog {
-                Some(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.surface_raised)
-                                .text_color(theme.text_muted)
-                                .cursor_pointer()
-                                .child("Cancel")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.close(cx)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.surface_raised)
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .child("Skip")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.resolve_conflict(ConflictPolicy::Skip, cx)
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.surface_raised)
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .child("Keep Both")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.resolve_conflict(ConflictPolicy::KeepBoth, cx)
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.accent)
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .child("Replace")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.resolve_conflict(ConflictPolicy::Replace, cx)
-                                    }),
-                                ),
-                        ),
-                )
-            } else {
-                Some(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .when(!is_restore_conflict_dialog, |row| {
-                            row.child(
-                                div()
-                                    .id("dialog-cancel-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme.surface_raised)
-                                    .text_color(theme.text_muted)
-                                    .cursor_pointer()
-                                    .child("Cancel")
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| this.close(cx)),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("dialog-confirm-btn")
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .px_3()
-                                .py_1()
-                                .rounded_md()
-                                .bg(if is_destructive_dialog {
-                                    theme.danger
-                                } else {
-                                    theme.accent
-                                })
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .children(trash_icon)
-                                .child(if is_delete_dialog {
-                                    "Permanently Delete"
-                                } else if is_empty_trash_dialog {
-                                    "Empty Trash"
-                                } else if is_restore_conflict_dialog {
-                                    "OK"
-                                } else if is_open_with {
-                                    "Open"
-                                } else {
-                                    "Confirm"
-                                })
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.confirm_hovered = *hovered;
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.confirm_hovered = false;
-                                        if is_delete_dialog {
-                                            this.confirm_permanent_delete(cx);
-                                        } else if is_empty_trash_dialog {
-                                            this.confirm_empty_trash(cx);
-                                        } else {
-                                            this.submit(cx);
-                                        }
-                                    }),
-                                ),
-                        ),
-                )
-            })
+            .children(open_with_section)
+            .child(actions_row)
             .into_any_element();
 
         div()
@@ -1239,6 +1409,6 @@ impl Render for DialogsView {
             .occlude()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(wrap_modal_card_entrance(card, px(420.), open_t, reduced))
+            .child(wrap_modal_card_entrance(card, card_width, open_t, reduced))
     }
 }

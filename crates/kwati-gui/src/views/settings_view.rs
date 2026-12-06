@@ -1,12 +1,14 @@
 //! Grouped, data-driven Settings modal view (#29, #34, #50, #52).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    PathPromptOptions, Subscription, Task, Window,
+    div, point, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent,
+    MouseButton, PathPromptOptions, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
@@ -15,8 +17,10 @@ use kwati_core::{
 };
 
 use crate::components::{
-    animated_icon, animated_toggle_switch, icon, modal_scrim_color, resolve_icon_color,
-    resolved_icon, wrap_modal_card_entrance, IconMotion, IconName, TextInput,
+    animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
+    resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
+    ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, IconMotion, IconName,
+    ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, INSTANT, QUICK,
@@ -27,7 +31,7 @@ use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 
 /// Logical groups in the Settings modal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSectionId {
     General,
     Icons,
@@ -307,8 +311,11 @@ enum SettingsMotionKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum IconFocusKey {
+enum SettingsFocusKey {
     HeaderClose,
+    Section(SettingsSectionId),
+    Toggle(SettingKey),
+    Choice(SettingKey, usize),
     BaseBuiltIn,
     BaseTheme(usize),
     BaseThemeDir,
@@ -328,6 +335,42 @@ enum IconFocusKey {
     PresetDelete(usize),
     ResetDefaults,
     FooterClose,
+}
+
+fn section_metadata(section: SettingsSectionId) -> (IconName, &'static str) {
+    match section {
+        SettingsSectionId::General => (
+            IconName::Settings,
+            "Listagem, visualização padrão e comportamento geral das pastas.",
+        ),
+        SettingsSectionId::Icons => (
+            IconName::Folder,
+            "Tema base, ícones por grupo/tipo e presets personalizados.",
+        ),
+        SettingsSectionId::Thumbnails => (
+            IconName::Image,
+            "Geração de prévias de imagens, SVGs e PDFs no modo grade.",
+        ),
+        SettingsSectionId::NetworkMounts => (
+            IconName::Drive,
+            "Tempo limite e frequência de atualização para montagens locais e de rede.",
+        ),
+        SettingsSectionId::Remote => (
+            IconName::Network,
+            "Atualização automática e limites de busca em servidores SFTP/FTP/SMB.",
+        ),
+    }
+}
+
+fn is_general_listing_key(key: SettingKey) -> bool {
+    matches!(
+        key,
+        SettingKey::ShowHidden
+            | SettingKey::DefaultSortColumn
+            | SettingKey::DefaultSortDirection
+            | SettingKey::FoldersFirst
+            | SettingKey::HiddenLast
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +394,9 @@ const SAMPLE_PREVIEW_ICONS: &[(IconName, &str)] = &[
 pub struct SettingsView {
     pub app_state: Entity<AppState>,
     pub focus_handle: FocusHandle,
+    active_section: SettingsSectionId,
+    scroll_handle: ScrollHandle,
+    scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     inputs: HashMap<SettingKey, Entity<TextInput>>,
     last_input_texts: HashMap<SettingKey, String>,
     errors: HashMap<SettingKey, String>,
@@ -359,7 +405,7 @@ pub struct SettingsView {
     preset_name_input: Entity<TextInput>,
     preset_rename_input: Entity<TextInput>,
     renaming_preset: Option<String>,
-    focus_handles: HashMap<IconFocusKey, FocusHandle>,
+    focus_handles: HashMap<SettingsFocusKey, FocusHandle>,
     focus_order: Vec<FocusHandle>,
     picker_task: Option<Task<()>>,
     motion: MotionTracker<SettingsMotionKey>,
@@ -431,6 +477,9 @@ impl SettingsView {
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
+            active_section: SettingsSectionId::General,
+            scroll_handle: ScrollHandle::new(),
+            scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             inputs,
             last_input_texts,
             errors: HashMap::new(),
@@ -446,6 +495,18 @@ impl SettingsView {
             last_open,
             is_syncing: false,
             _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn active_section(&self) -> SettingsSectionId {
+        self.active_section
+    }
+
+    pub fn select_section(&mut self, section: SettingsSectionId, cx: &mut Context<Self>) {
+        if self.active_section != section {
+            self.active_section = section;
+            self.scroll_handle.set_offset(point(px(0.), px(0.)));
+            cx.notify();
         }
     }
 
@@ -1072,7 +1133,11 @@ impl SettingsView {
         }));
     }
 
-    fn ensure_focus_handle(&mut self, key: IconFocusKey, cx: &mut Context<Self>) -> FocusHandle {
+    fn ensure_focus_handle(
+        &mut self,
+        key: SettingsFocusKey,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
         self.focus_handles
             .entry(key)
             .or_insert_with(|| cx.focus_handle())
@@ -1084,17 +1149,20 @@ impl SettingsView {
     }
 
     fn cycle_focus(&self, reverse: bool, window: &mut Window) {
-        if self.focus_order.is_empty() {
-            return;
-        }
-        let current = self.focus_order.iter().position(|h| h.is_focused(window));
-        let next = match (current, reverse) {
-            (Some(idx), false) => (idx + 1) % self.focus_order.len(),
-            (Some(idx), true) => (idx + self.focus_order.len() - 1) % self.focus_order.len(),
-            (None, false) => 0,
-            (None, true) => self.focus_order.len() - 1,
-        };
-        self.focus_order[next].focus(window);
+        cycle_focus_handles(&self.focus_order, reverse, window);
+    }
+
+    fn step_section(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let len = SETTINGS_SECTIONS.len() as isize;
+        let cur = SETTINGS_SECTIONS
+            .iter()
+            .position(|(id, _)| *id == self.active_section)
+            .unwrap_or(0) as isize;
+        let next_ix = (cur + delta).rem_euclid(len) as usize;
+        let next_id = SETTINGS_SECTIONS[next_ix].0;
+        self.select_section(next_id, cx);
+        let handle = self.ensure_focus_handle(SettingsFocusKey::Section(next_id), cx);
+        handle.focus(window);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1112,7 +1180,68 @@ impl SettingsView {
                     self.close(cx);
                 }
             }
+            key @ ("up" | "down") => {
+                let on_sidebar = SETTINGS_SECTIONS.iter().any(|(id, _)| {
+                    self.focus_handles
+                        .get(&SettingsFocusKey::Section(*id))
+                        .is_some_and(|h| h.is_focused(window))
+                });
+                if on_sidebar {
+                    cx.stop_propagation();
+                    self.step_section(if key == "up" { -1 } else { 1 }, window, cx);
+                }
+            }
             _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_choice_group<T: Copy + PartialEq + 'static>(
+        &mut self,
+        key: SettingKey,
+        current: T,
+        choices: Vec<(T, &'static str)>,
+        wrap: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let entity = cx.entity();
+        let on_select = Rc::new(on_select);
+        let mut pills = Vec::with_capacity(choices.len());
+
+        for (ix, (value, label)) in choices.into_iter().enumerate() {
+            let handle = self.ensure_focus_handle(SettingsFocusKey::Choice(key, ix), cx);
+            self.register_focus(&handle);
+            let focused = handle.is_focused(window);
+            let selected = current == value;
+            let entity = entity.clone();
+            let on_select = Rc::clone(&on_select);
+
+            pills.push(ui_option_pill(
+                ("setting-choice", (key as usize) * 16 + ix),
+                label,
+                selected,
+                focused,
+                &handle,
+                &theme,
+                move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        on_select(this, value, cx);
+                    });
+                },
+            ));
+        }
+
+        let row = div().flex().items_center().gap(space::S4);
+        if wrap {
+            row.flex_wrap()
+                .justify_end()
+                .children(pills)
+                .into_any_element()
+        } else {
+            row.children(pills).into_any_element()
         }
     }
 
@@ -1121,6 +1250,7 @@ impl SettingsView {
         spec: &SettingRowSpec,
         now: Instant,
         reduced: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1156,255 +1286,116 @@ impl SettingsView {
                     .motion
                     .pulse_progress(&SettingsMotionKey::Button(key as usize), now, reduced)
                     .map_or(0.0, |p| (p * std::f32::consts::PI).sin());
+                let handle = self.ensure_focus_handle(SettingsFocusKey::Toggle(key), cx);
+                self.register_focus(&handle);
+                let focused = handle.is_focused(window);
+                let entity = cx.entity();
 
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(
-                        div()
-                            .text_label()
-                            .text_color(if active { theme.text } else { theme.text_muted })
-                            .child(if active { "Ativado" } else { "Desativado" }),
-                    )
-                    .child(
-                        animated_toggle_switch(
-                            ("setting-toggle", key as usize),
-                            slide_t,
-                            press_t,
-                            &theme,
-                            reduced,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.motion.trigger_pulse(
-                                    SettingsMotionKey::Button(key as usize),
-                                    INSTANT,
-                                    MotionKind::MovementOrScale,
-                                    Instant::now(),
-                                );
-                                let _ = this.toggle_bool_setting(key, cx);
-                            }),
-                        ),
-                    )
-                    .into_any_element()
+                ui_toggle_control(
+                    ("setting-toggle-row", key as usize),
+                    ("setting-toggle", key as usize),
+                    active,
+                    slide_t,
+                    press_t,
+                    &handle,
+                    focused,
+                    &theme,
+                    reduced,
+                    move |_, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.motion.trigger_pulse(
+                                SettingsMotionKey::Button(key as usize),
+                                INSTANT,
+                                MotionKind::MovementOrScale,
+                                Instant::now(),
+                            );
+                            let _ = this.toggle_bool_setting(key, cx);
+                        });
+                    },
+                )
+                .into_any_element()
             }
-            SettingControlKind::SortColumn => {
-                let current = settings.default_sort.column;
-                let choices = [
+            SettingControlKind::SortColumn => self.render_choice_group(
+                spec.key,
+                settings.default_sort.column,
+                vec![
                     (SortColumn::Name, "Nome"),
                     (SortColumn::Size, "Tamanho"),
                     (SortColumn::Date, "Modificado"),
                     (SortColumn::Created, "Criado em"),
                     (SortColumn::Accessed, "Acessado"),
                     (SortColumn::Type, "Tipo"),
-                ];
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .items_center()
-                    .gap(space::S4)
-                    .children(choices.into_iter().enumerate().map(|(ix, (col, label))| {
-                        let selected = current == col;
-                        div()
-                            .id(("sort-col-opt", ix))
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .bg(if selected {
-                                theme.selection
-                            } else {
-                                theme.surface_raised
-                            })
-                            .text_label()
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.set_sort_column(col, cx);
-                                }),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            SettingControlKind::SortDirection => {
-                let current = settings.default_sort.direction;
-                let choices = [
+                ],
+                true,
+                window,
+                cx,
+                |this, col, cx| {
+                    let _ = this.set_sort_column(col, cx);
+                },
+            ),
+            SettingControlKind::SortDirection => self.render_choice_group(
+                spec.key,
+                settings.default_sort.direction,
+                vec![
                     (SortDirection::Ascending, "Crescente"),
                     (SortDirection::Descending, "Decrescente"),
-                ];
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .children(choices.into_iter().enumerate().map(|(ix, (dir, label))| {
-                        let selected = current == dir;
-                        div()
-                            .id(("sort-dir-opt", ix))
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .bg(if selected {
-                                theme.selection
-                            } else {
-                                theme.surface_raised
-                            })
-                            .text_label()
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.set_sort_direction(dir, cx);
-                                }),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            SettingControlKind::ViewMode => {
-                let current = settings.view_mode;
-                let choices = [
+                ],
+                false,
+                window,
+                cx,
+                |this, dir, cx| {
+                    let _ = this.set_sort_direction(dir, cx);
+                },
+            ),
+            SettingControlKind::ViewMode => self.render_choice_group(
+                spec.key,
+                settings.view_mode,
+                vec![
                     (ViewMode::Details, "Detalhes"),
                     (ViewMode::Grid, "Grade"),
                     (ViewMode::CompactList, "Compacto"),
-                ];
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .children(choices.into_iter().enumerate().map(|(ix, (mode, label))| {
-                        let selected = current == mode;
-                        div()
-                            .id(("view-mode-opt", ix))
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .bg(if selected {
-                                theme.selection
-                            } else {
-                                theme.surface_raised
-                            })
-                            .text_label()
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.set_view_mode(mode, cx);
-                                }),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            SettingControlKind::FolderSettingsScope => {
-                let current = settings.folder_settings_scope;
-                let choices = [
+                ],
+                false,
+                window,
+                cx,
+                |this, mode, cx| {
+                    let _ = this.set_view_mode(mode, cx);
+                },
+            ),
+            SettingControlKind::FolderSettingsScope => self.render_choice_group(
+                spec.key,
+                settings.folder_settings_scope,
+                vec![
                     (FolderSettingsScope::PerFolder, "Pasta atual"),
                     (FolderSettingsScope::AllFolders, "Todas as pastas"),
-                ];
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .children(choices.into_iter().enumerate().map(|(ix, (scope, label))| {
-                        let selected = current == scope;
-                        div()
-                            .id(("folder-scope-opt", ix))
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .bg(if selected {
-                                theme.selection
-                            } else {
-                                theme.surface_raised
-                            })
-                            .text_label()
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.set_folder_settings_scope(scope, cx);
-                                }),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            SettingControlKind::MotionPreference => {
-                let current = settings.motion_preference;
-                let choices = [
+                ],
+                false,
+                window,
+                cx,
+                |this, scope, cx| {
+                    let _ = this.set_folder_settings_scope(scope, cx);
+                },
+            ),
+            SettingControlKind::MotionPreference => self.render_choice_group(
+                spec.key,
+                settings.motion_preference,
+                vec![
                     (MotionPreference::System, "Automático"),
                     (MotionPreference::Full, "Completo"),
                     (MotionPreference::Reduced, "Reduzido"),
-                ];
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .children(choices.into_iter().enumerate().map(|(ix, (pref, label))| {
-                        let selected = current == pref;
-                        div()
-                            .id(("motion-pref-opt", ix))
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if selected { theme.accent } else { theme.border })
-                            .bg(if selected {
-                                theme.selection
-                            } else {
-                                theme.surface_raised
-                            })
-                            .text_label()
-                            .text_color(if selected {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .child(label)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    let _ = this.set_motion_preference(pref, cx);
-                                }),
-                            )
-                    }))
-                    .into_any_element()
-            }
+                ],
+                false,
+                window,
+                cx,
+                |this, pref, cx| {
+                    let _ = this.set_motion_preference(pref, cx);
+                },
+            ),
             SettingControlKind::Number { unit, .. } => {
                 let input = self.inputs.get(&spec.key).cloned();
+                if let Some(field) = &input {
+                    self.register_focus(&field.read(cx).focus_handle);
+                }
                 div()
                     .flex()
                     .items_center()
@@ -1415,6 +1406,9 @@ impl SettingsView {
             }
             SettingControlKind::Text => {
                 let input = self.inputs.get(&spec.key).cloned();
+                if let Some(field) = &input {
+                    self.register_focus(&field.read(cx).focus_handle);
+                }
                 div()
                     .children(input.map(|field| div().w(px(220.)).text_data(&fonts).child(field)))
                     .into_any_element()
@@ -1460,7 +1454,7 @@ impl SettingsView {
     fn render_action_pill(
         &mut self,
         id: impl Into<gpui::ElementId>,
-        focus_key: IconFocusKey,
+        focus_key: SettingsFocusKey,
         label: impl Into<gpui::SharedString>,
         active: bool,
         primary: bool,
@@ -1472,58 +1466,35 @@ impl SettingsView {
         let handle = self.ensure_focus_handle(focus_key, cx);
         self.register_focus(&handle);
         let focused = handle.is_focused(window);
+        let entity = cx.entity();
 
-        let bg = if primary {
-            theme.accent
-        } else if active {
-            theme.selection
-        } else {
-            theme.surface_raised
-        };
-        let fg = if primary {
-            theme.on_accent
-        } else if active {
-            theme.text
-        } else {
-            theme.text_muted
-        };
-        let border = if focused || active {
-            theme.accent
-        } else {
-            theme.border
-        };
-
-        let handler = std::rc::Rc::new(on_activate);
-        let handler_key = handler.clone();
-
-        div()
-            .id(id)
-            .track_focus(&handle)
-            .px(space::S8)
-            .py(space::S2)
-            .rounded(radius::CONTROL)
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_label()
-            .text_color(fg)
-            .cursor_pointer()
-            .hover(|s| s.border_color(theme.accent))
-            .child(label.into())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    handler(this, window, cx);
-                }),
+        if primary {
+            ui_button(
+                id,
+                label,
+                UiButtonTone::Primary,
+                &handle,
+                focused,
+                &theme,
+                move |window, cx| {
+                    entity.update(cx, |this, cx| on_activate(this, window, cx));
+                },
             )
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    handler_key(this, window, cx);
-                }
-            }))
             .into_any_element()
+        } else {
+            ui_option_pill(
+                id,
+                label,
+                active,
+                focused,
+                &handle,
+                &theme,
+                move |window, cx| {
+                    entity.update(cx, |this, cx| on_activate(this, window, cx));
+                },
+            )
+            .into_any_element()
+        }
     }
 
     fn render_icons_section(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1542,7 +1513,7 @@ impl SettingsView {
         // 1. Base source row
         let mut base_buttons = vec![self.render_action_pill(
             "icon-base-builtin",
-            IconFocusKey::BaseBuiltIn,
+            SettingsFocusKey::BaseBuiltIn,
             "Integrado",
             prefs.base == IconSource::BuiltIn,
             false,
@@ -1557,7 +1528,7 @@ impl SettingsView {
             let selected = matches!(&prefs.base, IconSource::Theme(cur) if cur == theme_name);
             base_buttons.push(self.render_action_pill(
                 ("icon-base-theme", ix),
-                IconFocusKey::BaseTheme(ix),
+                SettingsFocusKey::BaseTheme(ix),
                 theme_name.clone(),
                 selected,
                 false,
@@ -1574,7 +1545,7 @@ impl SettingsView {
         );
         base_buttons.push(self.render_action_pill(
             "icon-base-theme-dir",
-            IconFocusKey::BaseThemeDir,
+            SettingsFocusKey::BaseThemeDir,
             "Pasta de tema…",
             custom_theme_active,
             false,
@@ -1681,7 +1652,7 @@ impl SettingsView {
             let mut controls = vec![
                 self.render_action_pill(
                     ("icon-grp-inherit", ix),
-                    IconFocusKey::GroupInherit(ix),
+                    SettingsFocusKey::GroupInherit(ix),
                     "Herdar",
                     override_src.is_none(),
                     false,
@@ -1693,7 +1664,7 @@ impl SettingsView {
                 ),
                 self.render_action_pill(
                     ("icon-grp-builtin", ix),
-                    IconFocusKey::GroupBuiltIn(ix),
+                    SettingsFocusKey::GroupBuiltIn(ix),
                     "Integrado",
                     matches!(override_src, Some(IconSource::BuiltIn)),
                     false,
@@ -1708,7 +1679,7 @@ impl SettingsView {
                 let next_theme = self.next_theme_choice(override_src, &prefs.base);
                 controls.push(self.render_action_pill(
                     ("icon-grp-theme", ix),
-                    IconFocusKey::GroupTheme(ix),
+                    SettingsFocusKey::GroupTheme(ix),
                     "Tema",
                     matches!(override_src, Some(IconSource::Theme(_))),
                     false,
@@ -1727,7 +1698,7 @@ impl SettingsView {
             }
             controls.push(self.render_action_pill(
                 ("icon-grp-image", ix),
-                IconFocusKey::GroupImage(ix),
+                SettingsFocusKey::GroupImage(ix),
                 "Imagem…",
                 matches!(override_src, Some(IconSource::Image(_))),
                 false,
@@ -1809,7 +1780,7 @@ impl SettingsView {
             let mut controls = vec![
                 self.render_action_pill(
                     ("icon-type-inherit", ix),
-                    IconFocusKey::TypeInherit(ix),
+                    SettingsFocusKey::TypeInherit(ix),
                     "Herdar",
                     override_src.is_none(),
                     false,
@@ -1821,7 +1792,7 @@ impl SettingsView {
                 ),
                 self.render_action_pill(
                     ("icon-type-builtin", ix),
-                    IconFocusKey::TypeBuiltIn(ix),
+                    SettingsFocusKey::TypeBuiltIn(ix),
                     "Integrado",
                     matches!(override_src, Some(IconSource::BuiltIn)),
                     false,
@@ -1837,7 +1808,7 @@ impl SettingsView {
                 let next_theme = self.next_theme_choice(override_src, &prefs.base);
                 controls.push(self.render_action_pill(
                     ("icon-type-theme", ix),
-                    IconFocusKey::TypeTheme(ix),
+                    SettingsFocusKey::TypeTheme(ix),
                     "Tema",
                     matches!(override_src, Some(IconSource::Theme(_))),
                     false,
@@ -1856,7 +1827,7 @@ impl SettingsView {
             }
             controls.push(self.render_action_pill(
                 ("icon-type-image", ix),
-                IconFocusKey::TypeImage(ix),
+                SettingsFocusKey::TypeImage(ix),
                 "Imagem…",
                 matches!(override_src, Some(IconSource::Image(_))),
                 false,
@@ -1937,7 +1908,7 @@ impl SettingsView {
         self.register_focus(&preset_input_handle);
         let save_btn = self.render_action_pill(
             "icon-preset-save",
-            IconFocusKey::PresetSave,
+            SettingsFocusKey::PresetSave,
             "Salvar preset",
             false,
             true,
@@ -1958,7 +1929,7 @@ impl SettingsView {
                 self.register_focus(&rename_handle);
                 let confirm_btn = self.render_action_pill(
                     ("icon-preset-rename-confirm", ix),
-                    IconFocusKey::PresetRenameConfirm(ix),
+                    SettingsFocusKey::PresetRenameConfirm(ix),
                     "Confirmar",
                     false,
                     true,
@@ -1970,7 +1941,7 @@ impl SettingsView {
                 );
                 let cancel_btn = self.render_action_pill(
                     ("icon-preset-rename-cancel", ix),
-                    IconFocusKey::PresetRenameCancel(ix),
+                    SettingsFocusKey::PresetRenameCancel(ix),
                     "Cancelar",
                     false,
                     false,
@@ -2017,7 +1988,7 @@ impl SettingsView {
                 let delete_name = preset_name.clone();
                 let apply_btn = self.render_action_pill(
                     ("icon-preset-apply", ix),
-                    IconFocusKey::PresetApply(ix),
+                    SettingsFocusKey::PresetApply(ix),
                     "Aplicar",
                     false,
                     false,
@@ -2029,7 +2000,7 @@ impl SettingsView {
                 );
                 let rename_btn = self.render_action_pill(
                     ("icon-preset-rename", ix),
-                    IconFocusKey::PresetRename(ix),
+                    SettingsFocusKey::PresetRename(ix),
                     "Renomear",
                     false,
                     false,
@@ -2041,7 +2012,7 @@ impl SettingsView {
                 );
                 let delete_btn = self.render_action_pill(
                     ("icon-preset-delete", ix),
-                    IconFocusKey::PresetDelete(ix),
+                    SettingsFocusKey::PresetDelete(ix),
                     "Excluir",
                     false,
                     false,
@@ -2129,6 +2100,208 @@ impl SettingsView {
             })
             .into_any_element()
     }
+
+    fn render_section_sidebar(
+        &mut self,
+        sidebar_width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let entity = cx.entity();
+        let mut items = Vec::with_capacity(SETTINGS_SECTIONS.len());
+
+        for (ix, &(section_id, title)) in SETTINGS_SECTIONS.iter().enumerate() {
+            let handle = self.ensure_focus_handle(SettingsFocusKey::Section(section_id), cx);
+            self.register_focus(&handle);
+            let focused = handle.is_focused(window);
+            let active = self.active_section == section_id;
+            let (icon_name, _) = section_metadata(section_id);
+            let entity = entity.clone();
+            let entity_key = entity.clone();
+
+            items.push(
+                div()
+                    .id(("settings-nav-item", ix))
+                    .track_focus(&handle)
+                    .h(size::SIDEBAR_ROW)
+                    .px(space::S8)
+                    .rounded(radius::CONTROL)
+                    .border_1()
+                    .border_color(if focused {
+                        theme.accent
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .bg(if active {
+                        theme.selection
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(space::S8)
+                    .text_body()
+                    .text_color(if active { theme.text } else { theme.text_muted })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(if active {
+                            theme.selection
+                        } else {
+                            theme.border
+                        })
+                        .text_color(theme.text)
+                    })
+                    .child(icon(icon_name).text_color(if active {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    }))
+                    .child(title)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        entity.update(cx, |this, cx| this.select_section(section_id, cx));
+                    })
+                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            entity_key.update(cx, |this, cx| this.select_section(section_id, cx));
+                        }
+                    }),
+            );
+        }
+
+        div()
+            .w(sidebar_width)
+            .h_full()
+            .flex_none()
+            .bg(theme.surface_raised)
+            .border_r_1()
+            .border_color(theme.border)
+            .p(space::S8)
+            .flex()
+            .flex_col()
+            .gap(space::S2)
+            .child(
+                div()
+                    .px(space::S8)
+                    .py(space::S4)
+                    .text_label()
+                    .text_color(theme.text_muted)
+                    .child("Seções"),
+            )
+            .children(items)
+            .into_any_element()
+    }
+
+    fn render_active_section_body(
+        &mut self,
+        now: Instant,
+        reduced: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let section_id = self.active_section;
+        let title = SETTINGS_SECTIONS
+            .iter()
+            .find(|(id, _)| *id == section_id)
+            .map(|(_, t)| *t)
+            .unwrap_or("");
+        let (_, description) = section_metadata(section_id);
+
+        let header = div()
+            .pb(space::S12)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(space::S2)
+            .child(div().text_title().text_color(theme.text).child(title))
+            .child(
+                div()
+                    .text_label()
+                    .text_color(theme.text_muted)
+                    .child(description),
+            );
+
+        let body = if section_id == SettingsSectionId::Icons {
+            self.render_icons_section(window, cx)
+        } else if section_id == SettingsSectionId::General {
+            let listing_specs: Vec<&SettingRowSpec> = SETTINGS_ROWS
+                .iter()
+                .filter(|r| r.section == section_id && is_general_listing_key(r.key))
+                .collect();
+            let view_specs: Vec<&SettingRowSpec> = SETTINGS_ROWS
+                .iter()
+                .filter(|r| r.section == section_id && !is_general_listing_key(r.key))
+                .collect();
+
+            let listing_rows: Vec<_> = listing_specs
+                .into_iter()
+                .map(|spec| self.render_row(spec, now, reduced, window, cx))
+                .collect();
+            let view_rows: Vec<_> = view_specs
+                .into_iter()
+                .map(|spec| self.render_row(spec, now, reduced, window, cx))
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S12)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S2)
+                        .child(
+                            div()
+                                .text_label()
+                                .text_color(theme.accent)
+                                .child("Listagem e ordenação"),
+                        )
+                        .children(listing_rows),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S2)
+                        .child(
+                            div()
+                                .text_label()
+                                .text_color(theme.accent)
+                                .child("Visualização e comportamento"),
+                        )
+                        .children(view_rows),
+                )
+                .into_any_element()
+        } else {
+            let rows: Vec<_> = SETTINGS_ROWS
+                .iter()
+                .filter(|r| r.section == section_id)
+                .collect();
+            let rendered_rows: Vec<_> = rows
+                .into_iter()
+                .map(|spec| self.render_row(spec, now, reduced, window, cx))
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+                .children(rendered_rows)
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S12)
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
 }
 
 fn representative_icon_for_group(group: IconGroup) -> IconName {
@@ -2185,63 +2358,36 @@ impl Render for SettingsView {
             .map_or(IconMotion::Rest, IconMotion::Pulse);
 
         self.focus_order.clear();
-        let header_close_handle = self.ensure_focus_handle(IconFocusKey::HeaderClose, cx);
+        let header_close_handle = self.ensure_focus_handle(SettingsFocusKey::HeaderClose, cx);
         self.register_focus(&header_close_handle);
         let header_close_focused = header_close_handle.is_focused(window);
 
-        let sections = SETTINGS_SECTIONS
-            .iter()
-            .map(|&(section_id, title)| {
-                if section_id == SettingsSectionId::Icons {
-                    let icons_body = self.render_icons_section(window, cx);
-                    return div()
-                        .flex()
-                        .flex_col()
-                        .gap(space::S4)
-                        .child(div().text_label().text_color(theme.accent).child(title))
-                        .child(icons_body);
-                }
-                let rows: Vec<&SettingRowSpec> = SETTINGS_ROWS
-                    .iter()
-                    .filter(|r| r.section == section_id)
-                    .collect();
-                for spec in &rows {
-                    if let Some(input) = self.inputs.get(&spec.key) {
-                        self.register_focus(&input.read(cx).focus_handle);
-                    }
-                }
-                let rendered_rows: Vec<_> = rows
-                    .into_iter()
-                    .map(|spec| self.render_row(spec, now, reduced, cx))
-                    .collect();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(space::S4)
-                    .child(div().text_label().text_color(theme.accent).child(title))
-                    .children(rendered_rows)
-            })
-            .collect::<Vec<_>>();
+        let viewport = window.viewport_size();
+        let card_w = (viewport.width - px(32.)).min(px(760.)).max(px(460.));
+        let card_h = (viewport.height - px(32.)).min(px(560.)).max(px(300.));
+        let sidebar_w = if viewport.width < px(640.) {
+            px(172.)
+        } else {
+            px(200.)
+        };
 
-        let reset_handle = self.ensure_focus_handle(IconFocusKey::ResetDefaults, cx);
+        let sidebar = self.render_section_sidebar(sidebar_w, window, cx);
+        let active_content = self.render_active_section_body(now, reduced, window, cx);
+
+        let reset_handle = self.ensure_focus_handle(SettingsFocusKey::ResetDefaults, cx);
         self.register_focus(&reset_handle);
         let reset_focused = reset_handle.is_focused(window);
 
-        let footer_close_handle = self.ensure_focus_handle(IconFocusKey::FooterClose, cx);
+        let footer_close_handle = self.ensure_focus_handle(SettingsFocusKey::FooterClose, cx);
         self.register_focus(&footer_close_handle);
         let footer_close_focused = footer_close_handle.is_focused(window);
 
-        let card = div()
-            .id("settings-modal-card")
-            .w(px(660.))
-            .max_h(px(660.))
-            .rounded(radius::DIALOG)
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let entity = cx.entity();
+        let entity_reset = entity.clone();
+        let entity_close = entity.clone();
+
+        let card = modal_card_shell("settings-modal-card", card_w, theme.border, &theme)
+            .h(card_h)
             // Header
             .child(
                 div()
@@ -2265,45 +2411,52 @@ impl Render for SettingsView {
                                     .child("Configurações"),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("settings-header-close")
-                            .track_focus(&header_close_handle)
-                            .p(space::S4)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if header_close_focused {
-                                theme.accent
-                            } else {
-                                gpui::transparent_black().into()
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.surface_raised))
-                            .child(icon(IconName::Close).text_color(theme.text_muted))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.close(cx)),
-                            )
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                    cx.stop_propagation();
-                                    this.close(cx);
-                                }
-                            })),
-                    ),
+                    .child(ui_icon_button(
+                        "settings-header-close",
+                        IconName::Close,
+                        theme.text_muted,
+                        &header_close_handle,
+                        header_close_focused,
+                        &theme,
+                        move |_, cx| {
+                            entity.update(cx, |this, cx| this.close(cx));
+                        },
+                    )),
             )
-            // Grouped sections
+            // Sidebar + active section content + scrollbar
             .child(
                 div()
-                    .id("settings-scroll-body")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .px(space::S16)
-                    .py(space::S12)
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .gap(space::S16)
-                    .children(sections),
+                    .flex_row()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .id("settings-scroll-body")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll_handle)
+                                    .px(space::S16)
+                                    .py(space::S16)
+                                    .child(active_content),
+                            )
+                            .child(scroll_handle_scrollbar(
+                                self.scroll_handle.clone(),
+                                Rc::clone(&self.scroll_drag),
+                                px(10.),
+                                &theme,
+                            )),
+                    ),
             )
             // Footer
             .child(
@@ -2315,71 +2468,30 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .id("settings-reset")
-                            .track_focus(&reset_handle)
-                            .h(size::CONTROL)
-                            .px(space::S12)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if reset_focused {
-                                theme.accent
-                            } else {
-                                theme.border
-                            })
-                            .bg(theme.surface_raised)
-                            .flex()
-                            .items_center()
-                            .text_body()
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.border))
-                            .child("Restaurar padrões")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    let _ = this.reset_to_defaults(cx);
-                                }),
-                            )
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                    cx.stop_propagation();
-                                    let _ = this.reset_to_defaults(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("settings-close")
-                            .track_focus(&footer_close_handle)
-                            .h(size::CONTROL)
-                            .px(space::S12)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(if footer_close_focused {
-                                theme.text
-                            } else {
-                                theme.accent
-                            })
-                            .bg(theme.accent)
-                            .flex()
-                            .items_center()
-                            .text_body()
-                            .text_color(theme.on_accent)
-                            .cursor_pointer()
-                            .child("Fechar")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.close(cx)),
-                            )
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                    cx.stop_propagation();
-                                    this.close(cx);
-                                }
-                            })),
-                    ),
+                    .child(ui_button(
+                        "settings-reset",
+                        "Restaurar padrões",
+                        UiButtonTone::Ghost,
+                        &reset_handle,
+                        reset_focused,
+                        &theme,
+                        move |_, cx| {
+                            entity_reset.update(cx, |this, cx| {
+                                let _ = this.reset_to_defaults(cx);
+                            });
+                        },
+                    ))
+                    .child(ui_button(
+                        "settings-close",
+                        "Fechar",
+                        UiButtonTone::Primary,
+                        &footer_close_handle,
+                        footer_close_focused,
+                        &theme,
+                        move |_, cx| {
+                            entity_close.update(cx, |this, cx| this.close(cx));
+                        },
+                    )),
             )
             .into_any_element();
 
@@ -2396,7 +2508,7 @@ impl Render for SettingsView {
             .occlude()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(wrap_modal_card_entrance(card, px(660.), open_t, reduced))
+            .child(wrap_modal_card_entrance(card, card_w, open_t, reduced))
             .into_any_element()
     }
 }

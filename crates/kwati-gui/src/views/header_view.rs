@@ -141,14 +141,15 @@ impl HeaderView {
         let (initial_path, shown_location, shown_trash_active) = {
             let state = app_state.read(cx);
             let text = if state.trash_active {
-                "Trash".to_string()
+                "Lixeira".to_string()
             } else {
                 state.current_location.path().to_string_lossy().to_string()
             };
             (text, state.current_location.clone(), state.trash_active)
         };
         let address_input = cx.new(|cx| {
-            let mut input = TextInput::with_placeholder("Type path and press Enter...", cx);
+            let mut input =
+                TextInput::with_placeholder("Digite o caminho e pressione Enter...", cx);
             input.set_text(initial_path, cx);
             input
         });
@@ -184,12 +185,20 @@ impl HeaderView {
         });
     }
 
+    /// Focuses the address input and selects its current text.
+    pub fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address_input.update(cx, |input, cx| {
+            input.focus_handle.focus(window);
+            input.select_all_text(cx);
+        });
+    }
+
     /// Synchronizes the address input text with the state's current location path.
     pub fn sync_address_input(&mut self, cx: &mut Context<Self>) {
         let path_str = {
             let state = self.app_state.read(cx);
             if state.trash_active {
-                "Trash".to_string()
+                "Lixeira".to_string()
             } else {
                 state.current_location.path().to_string_lossy().to_string()
             }
@@ -243,7 +252,7 @@ impl HeaderView {
                 });
                 self.sync_address_input(cx);
             } else {
-                let err_msg = format!("Directory not found: {}", typed);
+                let err_msg = format!("Pasta não encontrada: {}", typed);
                 self.address_input.update(cx, |input, cx| {
                     input.trigger_shake(cx);
                 });
@@ -399,13 +408,13 @@ impl HeaderView {
         div()
             .id(id)
             .debug_selector(move || format!("#{id}"))
-            .w(gpui::px(26.))
-            .h(gpui::px(20.))
+            .w(size::CONTROL)
+            .h(size::CONTROL)
             .flex()
             .items_center()
             .justify_center()
             .flex_none()
-            .rounded(gpui::px(2.))
+            .rounded(radius::CONTROL)
             .bg(bg)
             .cursor(CursorStyle::PointingHand)
             .tooltip(Tooltip::text(tooltip_label))
@@ -483,8 +492,8 @@ impl HeaderView {
 
         div()
             .id(id)
-            .w(size::ICON + space::S4 * 2.0)
-            .h(size::ICON + space::S2 * 2.0)
+            .w(size::CONTROL)
+            .h(size::CONTROL)
             .flex()
             .items_center()
             .justify_center()
@@ -603,7 +612,7 @@ impl Render for HeaderView {
         let (up_hover, up_press) = self.control_factors(HeaderControl::Up, can_go_up, now, reduced);
         let (refresh_hover, refresh_press) =
             self.control_factors(HeaderControl::Refresh, remote_info.is_some(), now, reduced);
-        let (_, reconnect_press) = self.control_factors(
+        let (reconnect_hover, reconnect_press) = self.control_factors(
             HeaderControl::Reconnect,
             remote_info.as_ref().is_some_and(|i| i.show_reconnect),
             now,
@@ -670,6 +679,7 @@ impl Render for HeaderView {
                 &theme,
                 cx,
             )
+            .tooltip(Tooltip::text("Voltar (Alt+Left)"))
             .when(can_go_back, |s| {
                 s.on_mouse_down(
                     MouseButton::Left,
@@ -693,6 +703,7 @@ impl Render for HeaderView {
                 &theme,
                 cx,
             )
+            .tooltip(Tooltip::text("Avançar (Alt+Right)"))
             .when(can_go_forward, |s| {
                 s.on_mouse_down(
                     MouseButton::Left,
@@ -716,6 +727,7 @@ impl Render for HeaderView {
                 &theme,
                 cx,
             )
+            .tooltip(Tooltip::text("Pasta superior (Backspace)"))
             .when(can_go_up, |s| {
                 s.on_mouse_down(
                     MouseButton::Left,
@@ -744,7 +756,7 @@ impl Render for HeaderView {
                     HeaderControl::ViewDetails,
                     ViewMode::Details,
                     IconName::ViewList,
-                    "Details view (Ctrl+1)",
+                    "Modo detalhes (Ctrl+1)",
                 ),
                 view_mode == ViewMode::Details,
                 (view_details_hover, view_details_press),
@@ -758,7 +770,7 @@ impl Render for HeaderView {
                     HeaderControl::ViewGrid,
                     ViewMode::Grid,
                     IconName::ViewGrid,
-                    "Grid view (Ctrl+2)",
+                    "Modo grade (Ctrl+2)",
                 ),
                 view_mode == ViewMode::Grid,
                 (view_grid_hover, view_grid_press),
@@ -772,7 +784,7 @@ impl Render for HeaderView {
                     HeaderControl::ViewCompact,
                     ViewMode::CompactList,
                     IconName::ViewCompact,
-                    "Compact list view (Ctrl+3)",
+                    "Modo lista compacta (Ctrl+3)",
                 ),
                 view_mode == ViewMode::CompactList,
                 (view_compact_hover, view_compact_press),
@@ -795,9 +807,9 @@ impl Render for HeaderView {
                 cx,
             )
             .tooltip(Tooltip::text(if group_items {
-                "Ungroup items (Ctrl+G)"
+                "Desagrupar itens (Ctrl+G)"
             } else {
-                "Group items (Ctrl+G)"
+                "Agrupar itens (Ctrl+G)"
             }))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleGroupItems), cx))
         });
@@ -832,9 +844,9 @@ impl Render for HeaderView {
                 cx,
             )
             .tooltip(Tooltip::text(if sidebar_open {
-                "Hide sidebar (F9)"
+                "Ocultar barra lateral (F9)"
             } else {
-                "Show sidebar (F9)"
+                "Mostrar barra lateral (F9)"
             }))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx));
 
@@ -852,9 +864,9 @@ impl Render for HeaderView {
                 cx,
             )
             .tooltip(Tooltip::text(if preview_open {
-                "Hide preview (Alt+P)"
+                "Ocultar pré-visualização (Alt+P)"
             } else {
-                "Show preview (Alt+P)"
+                "Mostrar pré-visualização (Alt+P)"
             }))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(TogglePreview), cx));
 
@@ -904,8 +916,12 @@ impl Render for HeaderView {
                 };
                 let disconnect_bg =
                     color_lerp(theme.surface_raised, theme.border, disconnect_hover);
-                let reconnect_bg =
-                    color_lerp(theme.accent, theme.surface_raised, reconnect_press * 0.15);
+                let reconnect_hover_bg = color_lerp(theme.accent, theme.surface_raised, 0.16);
+                let reconnect_bg = color_lerp(
+                    theme.accent,
+                    reconnect_hover_bg,
+                    reconnect_hover.max(reconnect_press),
+                );
                 el.child(
                     div()
                         .id("header-remote-badge")
@@ -1005,6 +1021,10 @@ impl Render for HeaderView {
                             .cursor(CursorStyle::PointingHand)
                             .text_label()
                             .text_color(theme.on_accent)
+                            .tooltip(Tooltip::text("Reconectar ao servidor remoto"))
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                this.set_hover(HeaderControl::Reconnect, *hovered, cx);
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -1041,6 +1061,7 @@ impl Render for HeaderView {
                             .border_color(theme.border)
                             .cursor(CursorStyle::PointingHand)
                             .text_label()
+                            .tooltip(Tooltip::text("Desconectar do servidor remoto"))
                             .text_color(if disconnect_press > 0.5 && !reduced {
                                 theme.text
                             } else {

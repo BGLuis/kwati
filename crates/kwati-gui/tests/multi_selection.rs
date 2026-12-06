@@ -242,7 +242,7 @@ fn three_selected_entries_report_count_and_total_size(cx: &mut TestAppContext) {
     assert_eq!(total_size, 4 + 6 + 10);
     assert_eq!(
         format_selection_summary(count, total_size),
-        "3 selected (20 B)"
+        "3 selecionados (20 B)"
     );
 
     let _ = fs::remove_dir_all(&root);

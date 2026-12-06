@@ -4,17 +4,22 @@
 //! (password/passphrase, unknown host key trust, changed host key refusal, FTP TLS fallback,
 //! and invalid TLS certificate) as well as the saved server profile manager.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
     div, prelude::*, px, transparent_black, AnyElement, App, Context, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, Window,
+    KeyDownEvent, MouseButton, ScrollHandle, Window,
 };
 use kwati_core::{AuthMethod, ConnectionProfile, Protocol};
 
 use crate::components::{
-    animated_checkbox_row, icon, modal_scrim_color, wrap_modal_card_entrance, IconName, TextInput,
+    animated_checkbox_row, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
+    scroll_handle_scrollbar, ui_button, ui_icon_button, ui_option_pill, wrap_modal_card_entrance,
+    IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
@@ -158,14 +163,14 @@ impl ProfileFormState {
             .unwrap_or_default();
 
         let name_input = cx.new(|cx| {
-            let mut input = TextInput::with_placeholder("My Server", cx);
+            let mut input = TextInput::with_placeholder("Meu servidor", cx);
             if let Some(p) = existing {
                 input.set_text(p.name.clone(), cx);
             }
             input
         });
         let host_input = cx.new(|cx| {
-            let mut input = TextInput::with_placeholder("example.com", cx);
+            let mut input = TextInput::with_placeholder("exemplo.com", cx);
             if let Some(p) = existing {
                 input.set_text(p.host.clone(), cx);
             }
@@ -177,7 +182,7 @@ impl ProfileFormState {
             input
         });
         let user_input = cx.new(|cx| {
-            let mut input = TextInput::with_placeholder("username", cx);
+            let mut input = TextInput::with_placeholder("usuário", cx);
             if let Some(p) = existing {
                 input.set_text(p.user.clone(), cx);
             }
@@ -189,7 +194,7 @@ impl ProfileFormState {
             input
         });
         let private_key_path_input = cx.new(|cx| {
-            let mut input = TextInput::with_placeholder("/path/to/id_ed25519", cx);
+            let mut input = TextInput::with_placeholder("/caminho/para/id_ed25519", cx);
             if !key_path.is_empty() {
                 input.set_text(key_path, cx);
             }
@@ -213,29 +218,14 @@ impl ProfileFormState {
             error: None,
         }
     }
-
-    fn focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut handles = vec![
-            self.name_input.read(cx).focus_handle.clone(),
-            self.host_input.read(cx).focus_handle.clone(),
-            self.port_input.read(cx).focus_handle.clone(),
-            self.user_input.read(cx).focus_handle.clone(),
-            self.start_path_input.read(cx).focus_handle.clone(),
-        ];
-        if self.auth == AuthMethod::PrivateKey {
-            handles.push(self.private_key_path_input.read(cx).focus_handle.clone());
-        }
-        handles.push(self.secret_input.read(cx).focus_handle.clone());
-        handles
-    }
 }
 
 fn secret_placeholder_for(auth: AuthMethod, is_editing: bool) -> &'static str {
     match (auth, is_editing) {
-        (AuthMethod::Password, true) => "Password (leave blank to keep existing)",
-        (AuthMethod::Password, false) => "Password (optional; prompts on connect if blank)",
-        (AuthMethod::PrivateKey, true) => "Key passphrase (leave blank to keep existing)",
-        (AuthMethod::PrivateKey, false) => "Key passphrase (optional)",
+        (AuthMethod::Password, true) => "Senha (deixe em branco para manter a atual)",
+        (AuthMethod::Password, false) => "Senha (opcional; pede ao conectar se vazia)",
+        (AuthMethod::PrivateKey, true) => "Frase secreta (deixe em branco para manter)",
+        (AuthMethod::PrivateKey, false) => "Frase secreta da chave (opcional)",
     }
 }
 
@@ -244,6 +234,25 @@ enum RemoteMotionKey {
     ModalOpen,
     RememberCheckbox,
     InsecureFtpCheckbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RemoteFocusKey {
+    HeaderClose,
+    RememberCheckbox,
+    PromptCancel,
+    PromptConfirm,
+    ProfileAdd,
+    ProfileRow(usize),
+    ProfileEdit,
+    ProfileRemove,
+    ProfileClose,
+    ProfileConnect,
+    FormProtocol(usize),
+    FormInsecureCheckbox,
+    FormAuth(usize),
+    FormCancel,
+    FormSave,
 }
 
 pub struct RemoteDialogsView {
@@ -256,6 +265,12 @@ pub struct RemoteDialogsView {
     pub profile_form: Option<ProfileFormState>,
     pub manager_error: Option<String>,
     pub focus_handle: FocusHandle,
+    focus_handles: HashMap<RemoteFocusKey, FocusHandle>,
+    focus_order: Vec<FocusHandle>,
+    list_scroll: ScrollHandle,
+    list_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
+    form_scroll: ScrollHandle,
+    form_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     active_prompt_key: PromptKey,
     needs_focus: bool,
     was_open: bool,
@@ -264,7 +279,7 @@ pub struct RemoteDialogsView {
 
 impl RemoteDialogsView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let password_input = cx.new(|cx| TextInput::password("Password", cx));
+        let password_input = cx.new(|cx| TextInput::password("Senha", cx));
         cx.observe(&app_state, |this, app_state, cx| {
             this.sync_from_state(&app_state, cx);
         })
@@ -280,6 +295,12 @@ impl RemoteDialogsView {
             profile_form: None,
             manager_error: None,
             focus_handle: cx.focus_handle(),
+            focus_handles: HashMap::new(),
+            focus_order: Vec::new(),
+            list_scroll: ScrollHandle::new(),
+            list_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
+            form_scroll: ScrollHandle::new(),
+            form_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             active_prompt_key: PromptKey::None,
             needs_focus: false,
             was_open: false,
@@ -287,6 +308,17 @@ impl RemoteDialogsView {
         };
         view.sync_from_state(&app_state, cx);
         view
+    }
+
+    fn ensure_focus_handle(&mut self, key: RemoteFocusKey, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus_handles
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    fn register_focus(&mut self, handle: &FocusHandle) {
+        self.focus_order.push(handle.clone());
     }
 
     /// Synchronizes view state with `AppState.remote_prompt` and profile list.
@@ -702,26 +734,29 @@ impl RemoteDialogsView {
         let secret_text = form.secret_input.read(cx).text().to_owned();
 
         let (validation_err, bad_input) = if name.is_empty() {
-            ("Profile name is required.", Some(form.name_input.clone()))
+            (
+                "Informe um nome para o perfil.",
+                Some(form.name_input.clone()),
+            )
         } else if host.is_empty() {
-            ("Host is required.", Some(form.host_input.clone()))
+            ("Informe o servidor (host).", Some(form.host_input.clone()))
         } else if port_text.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
             (
-                "Port must be a number between 1 and 65535.",
+                "A porta deve ser um número entre 1 e 65535.",
                 Some(form.port_input.clone()),
             )
         } else if user.is_empty() {
-            ("Username is required.", Some(form.user_input.clone()))
+            ("Informe o usuário.", Some(form.user_input.clone()))
         } else if form.auth == AuthMethod::PrivateKey && key_path_text.is_empty() {
             (
-                "Private key path is required for key authentication.",
+                "Informe o caminho da chave privada.",
                 Some(form.private_key_path_input.clone()),
             )
         } else if form.protocol == Protocol::Smb
             && (raw_start_path.is_empty() || raw_start_path == "/")
         {
             (
-                "SMB start path must begin with a share name (e.g. /share).",
+                "O caminho inicial SMB deve começar com o compartilhamento (ex.: /share).",
                 Some(form.start_path_input.clone()),
             )
         } else {
@@ -849,30 +884,25 @@ impl RemoteDialogsView {
         }
     }
 
-    fn cycle_focus(&self, reverse: bool, window: &mut Window, cx: &App) {
-        let prompt = self.app_state.read(cx).remote_prompt.clone();
-        let handles: Vec<FocusHandle> = if matches!(prompt, Some(RemotePrompt::Password { .. })) {
-            vec![
-                self.password_input.read(cx).focus_handle.clone(),
-                self.focus_handle.clone(),
-            ]
-        } else if let Some(form) = &self.profile_form {
-            form.focus_handles(cx)
-        } else {
-            return;
-        };
+    fn cycle_focus(&self, reverse: bool, window: &mut Window, _cx: &App) {
+        cycle_focus_handles(&self.focus_order, reverse, window);
+    }
 
-        if handles.is_empty() {
+    fn step_selected_profile(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let profiles = self.app_state.read(cx).remote.profiles().to_vec();
+        if profiles.is_empty() {
             return;
         }
-        let current = handles.iter().position(|h| h.is_focused(window));
-        let next = match (current, reverse) {
-            (Some(idx), false) => (idx + 1) % handles.len(),
-            (Some(idx), true) => (idx + handles.len() - 1) % handles.len(),
-            (None, false) => 0,
-            (None, true) => handles.len() - 1,
-        };
-        handles[next].focus(window);
+        let len = profiles.len() as isize;
+        let cur = self
+            .selected_profile_id
+            .as_deref()
+            .and_then(|id| profiles.iter().position(|p| p.id == id))
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let next_id = profiles[next].id.clone();
+        self.select_profile(&next_id, cx);
+        self.list_scroll.scroll_to_item(next);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -881,6 +911,7 @@ impl RemoteDialogsView {
             "tab" => {
                 cx.stop_propagation();
                 self.cycle_focus(event.keystroke.modifiers.shift, window, cx);
+                cx.notify();
             }
             "escape" => {
                 cx.stop_propagation();
@@ -891,6 +922,14 @@ impl RemoteDialogsView {
                 } else {
                     self.close(cx);
                 }
+            }
+            "up" | "down"
+                if self.app_state.read(cx).remote_prompt.is_none()
+                    && self.profile_manager_open
+                    && self.profile_form.is_none() =>
+            {
+                cx.stop_propagation();
+                self.step_selected_profile(if key == "up" { -1 } else { 1 }, cx);
             }
             "enter" => {
                 cx.stop_propagation();
@@ -996,13 +1035,14 @@ impl Render for RemoteDialogsView {
 
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
+        self.focus_order.clear();
 
         let content: AnyElement = if let Some(prompt) = prompt {
-            self.render_prompt(prompt, &theme, &fonts, cx)
+            self.render_prompt(prompt, &theme, &fonts, window, cx)
         } else if self.profile_manager_open {
-            self.render_profile_manager(&theme, &fonts, cx)
+            self.render_profile_manager(&theme, &fonts, window, cx)
         } else {
-            self.render_legacy_dialog(&theme, &fonts, cx)
+            self.render_legacy_dialog(&theme, &fonts, window, cx)
         };
 
         request_frame_if_active(self.motion.has_active(now, reduced), window);
@@ -1023,15 +1063,16 @@ impl Render for RemoteDialogsView {
 
 impl RemoteDialogsView {
     fn render_prompt(
-        &self,
+        &mut self,
         prompt: RemotePrompt,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match prompt {
             RemotePrompt::Password { profile_id, error } => {
-                self.render_password_prompt(&profile_id, error, theme, cx)
+                self.render_password_prompt(&profile_id, error, theme, window, cx)
             }
             RemotePrompt::TrustHostKey { unknown, .. } => self.render_trust_host_key(
                 &unknown.host,
@@ -1039,6 +1080,7 @@ impl RemoteDialogsView {
                 &unknown.fingerprint,
                 theme,
                 fonts,
+                window,
                 cx,
             ),
             RemotePrompt::HostKeyChanged {
@@ -1046,29 +1088,30 @@ impl RemoteDialogsView {
                 port,
                 presented,
                 stored,
-            } => self.render_host_key_changed(&host, port, &presented, &stored, cx),
+            } => self.render_host_key_changed(&host, port, &presented, &stored, window, cx),
             RemotePrompt::TlsUnavailable {
                 host, port, reply, ..
-            } => self.render_tls_unavailable(&host, port, &reply, theme, fonts, cx),
+            } => self.render_tls_unavailable(&host, port, &reply, theme, fonts, window, cx),
             RemotePrompt::CertificateInvalid { host, port, reason } => {
-                self.render_certificate_invalid(&host, port, &reason, theme, cx)
+                self.render_certificate_invalid(&host, port, &reason, theme, window, cx)
             }
         }
     }
 
     fn render_legacy_dialog(
-        &self,
+        &mut self,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        match &self.current_dialog {
+        match self.current_dialog.clone() {
             RemoteDialogKind::TrustFingerprint {
                 host,
                 port,
                 fingerprint,
                 ..
-            } => self.render_trust_host_key(host, *port, fingerprint, theme, fonts, cx),
+            } => self.render_trust_host_key(&host, port, &fingerprint, theme, fonts, window, cx),
             RemoteDialogKind::HostKeyChanged {
                 host,
                 port,
@@ -1081,31 +1124,71 @@ impl RemoteDialogsView {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect();
-                self.render_host_key_changed(host, *port, presented_fingerprint, &stored, cx)
+                self.render_host_key_changed(
+                    &host,
+                    port,
+                    &presented_fingerprint,
+                    &stored,
+                    window,
+                    cx,
+                )
             }
             RemoteDialogKind::PasswordPrompt {
                 host,
                 error_message,
                 ..
-            } => self.render_password_prompt(host, error_message.clone(), theme, cx),
+            } => self.render_password_prompt(&host, error_message, theme, window, cx),
             RemoteDialogKind::ProfileManager { .. } => {
-                self.render_profile_manager(theme, fonts, cx)
+                self.render_profile_manager(theme, fonts, window, cx)
             }
             RemoteDialogKind::None => div().into_any_element(),
         }
     }
 
+    fn render_modal_header(
+        &mut self,
+        title_el: AnyElement,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+        on_close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Div {
+        let close_h = self.ensure_focus_handle(RemoteFocusKey::HeaderClose, cx);
+        self.register_focus(&close_h);
+        let close_focused = close_h.is_focused(window);
+        let entity = cx.entity();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(space::S8)
+            .child(div().flex_1().min_w_0().child(title_el))
+            .child(ui_icon_button(
+                "remote-header-close",
+                IconName::Close,
+                theme.text_muted,
+                &close_h,
+                close_focused,
+                theme,
+                move |_, cx| {
+                    entity.update(cx, |this, cx| on_close(this, cx));
+                },
+            ))
+    }
+
     fn render_password_prompt(
-        &self,
+        &mut self,
         profile_id: &str,
         error: Option<String>,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let profile = self.app_state.read(cx).remote.profile(profile_id).cloned();
         let title = match &profile {
-            Some(p) => format!("Authenticate to {}", p.name),
-            None => format!("Authenticate to {}", profile_id),
+            Some(p) => format!("Autenticar em {}", p.name),
+            None => format!("Autenticar em {}", profile_id),
         };
         let subtitle = match &profile {
             Some(p) => format!(
@@ -1115,11 +1198,51 @@ impl RemoteDialogsView {
                 p.host,
                 p.port
             ),
-            None => "Enter credentials to continue connecting.".to_owned(),
+            None => "Informe as credenciais para continuar a conexão.".to_owned(),
         };
 
-        dialog_card(px(420.), theme.border, theme)
-            .child(div().text_title().text_color(theme.text).child(title))
+        let header = self.render_modal_header(
+            div()
+                .text_title()
+                .text_color(theme.text)
+                .child(title)
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.dismiss_prompt(cx),
+        );
+
+        self.register_focus(&self.password_input.read(cx).focus_handle);
+
+        let remember_h = self.ensure_focus_handle(RemoteFocusKey::RememberCheckbox, cx);
+        self.register_focus(&remember_h);
+        let remember_focused = remember_h.is_focused(window);
+
+        let cancel_h = self.ensure_focus_handle(RemoteFocusKey::PromptCancel, cx);
+        self.register_focus(&cancel_h);
+        let cancel_focused = cancel_h.is_focused(window);
+
+        let confirm_h = self.ensure_focus_handle(RemoteFocusKey::PromptConfirm, cx);
+        self.register_focus(&confirm_h);
+        let confirm_focused = confirm_h.is_focused(window);
+
+        let reduced = is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
+        let check_t = self.motion.scalar_or(
+            &RemoteMotionKey::RememberCheckbox,
+            if self.remember_password { 1.0 } else { 0.0 },
+            Instant::now(),
+            reduced,
+        );
+        let e_rem = cx.entity();
+        let e_rem_key = e_rem.clone();
+        let e_cancel = cx.entity();
+        let e_connect = cx.entity();
+
+        modal_card_shell("remote-password-card", px(420.), theme.border, theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(
                 div()
                     .text_body()
@@ -1130,83 +1253,128 @@ impl RemoteDialogsView {
             .when_some(error, |parent, err| {
                 parent.child(div().text_label().text_color(theme.danger).child(err))
             })
-            .child({
-                let reduced = is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
-                let check_t = self.motion.scalar_or(
-                    &RemoteMotionKey::RememberCheckbox,
-                    if self.remember_password { 1.0 } else { 0.0 },
-                    Instant::now(),
-                    reduced,
-                );
-                animated_checkbox_row(
-                    "remember-password-checkbox",
-                    check_t,
-                    "Save password",
-                    theme,
-                    reduced,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_remember_password();
-                        cx.notify();
+            .child(
+                div()
+                    .track_focus(&remember_h)
+                    .p(space::S4)
+                    .rounded(radius::CONTROL)
+                    .border_1()
+                    .border_color(if remember_focused {
+                        theme.accent
+                    } else {
+                        transparent_black().into()
+                    })
+                    .child(
+                        animated_checkbox_row(
+                            "remember-password-checkbox",
+                            check_t,
+                            "Salvar senha",
+                            theme,
+                            reduced,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |_, _, cx| {
+                                cx.stop_propagation();
+                                e_rem.update(cx, |this, cx| {
+                                    this.toggle_remember_password();
+                                    cx.notify();
+                                });
+                            },
+                        ),
+                    )
+                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            e_rem_key.update(cx, |this, cx| {
+                                this.toggle_remember_password();
+                                cx.notify();
+                            });
+                        }
                     }),
-                )
-            })
+            )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_end()
                     .gap(space::S8)
-                    .child(
-                        action_button("Cancel", ButtonTone::Secondary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.dismiss_prompt(cx)),
-                        ),
-                    )
-                    .child(
-                        action_button("Connect", ButtonTone::Primary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                    .child(ui_button(
+                        "remote-pw-cancel",
+                        "Cancelar",
+                        UiButtonTone::Ghost,
+                        &cancel_h,
+                        cancel_focused,
+                        theme,
+                        move |_, cx| {
+                            e_cancel.update(cx, |this, cx| this.dismiss_prompt(cx));
+                        },
+                    ))
+                    .child(ui_button(
+                        "remote-pw-connect",
+                        "Conectar",
+                        UiButtonTone::Primary,
+                        &confirm_h,
+                        confirm_focused,
+                        theme,
+                        move |_, cx| {
+                            e_connect.update(cx, |this, cx| {
                                 this.submit_active_password(cx);
-                            }),
-                        ),
-                    ),
+                            });
+                        },
+                    )),
             )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_trust_host_key(
-        &self,
+        &mut self,
         host: &str,
         port: u16,
         fingerprint: &str,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host_label = format!("{host}:{port}");
-        dialog_card(px(480.), theme.border, theme)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(icon(IconName::Alert).text_color(theme.warning))
-                    .child(
-                        div()
-                            .text_title()
-                            .text_color(theme.text)
-                            .child("Unknown Host Key"),
-                    ),
-            )
+        let header = self.render_modal_header(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S8)
+                .child(icon(IconName::Alert).text_color(theme.warning))
+                .child(
+                    div()
+                        .text_title()
+                        .text_color(theme.text)
+                        .child("Chave do servidor desconhecida"),
+                )
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.dismiss_prompt(cx),
+        );
+
+        let cancel_h = self.ensure_focus_handle(RemoteFocusKey::PromptCancel, cx);
+        self.register_focus(&cancel_h);
+        let confirm_h = self.ensure_focus_handle(RemoteFocusKey::PromptConfirm, cx);
+        self.register_focus(&confirm_h);
+        let e_cancel = cx.entity();
+        let e_trust = cx.entity();
+
+        modal_card_shell("remote-trust-card", px(480.), theme.border, theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(
                 div()
                     .text_body()
                     .text_color(theme.text_muted)
                     .child(format!(
-                        "The authenticity of host '{host_label}' cannot be established."
+                        "Não foi possível confirmar a autenticidade do servidor \"{host_label}\"."
                     )),
             )
             .child(
@@ -1223,7 +1391,7 @@ impl RemoteDialogsView {
                         div()
                             .text_label()
                             .text_color(theme.text_muted)
-                            .child("SHA256 Fingerprint"),
+                            .child("Impressão digital SHA256"),
                     )
                     .child(
                         div()
@@ -1236,7 +1404,7 @@ impl RemoteDialogsView {
                 div()
                     .text_body()
                     .text_color(theme.text_muted)
-                    .child("Do you want to trust this host key and continue connecting?"),
+                    .child("Deseja confiar nesta chave e continuar a conexão?"),
             )
             .child(
                 div()
@@ -1244,47 +1412,58 @@ impl RemoteDialogsView {
                     .flex_row()
                     .justify_end()
                     .gap(space::S8)
-                    .child(
-                        action_button("Cancel", ButtonTone::Secondary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.dismiss_prompt(cx)),
-                        ),
-                    )
-                    .child(
-                        action_button("Trust & Connect", ButtonTone::Primary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                    .child(ui_button(
+                        "remote-trust-cancel",
+                        "Cancelar",
+                        UiButtonTone::Ghost,
+                        &cancel_h,
+                        cancel_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_cancel.update(cx, |this, cx| this.dismiss_prompt(cx));
+                        },
+                    ))
+                    .child(ui_button(
+                        "remote-trust-confirm",
+                        "Confiar e conectar",
+                        UiButtonTone::Primary,
+                        &confirm_h,
+                        confirm_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_trust.update(cx, |this, cx| {
                                 this.trust_active_host_key(cx);
-                            }),
-                        ),
-                    ),
+                            });
+                        },
+                    )),
             )
             .into_any_element()
     }
 
     fn render_host_key_changed(
-        &self,
+        &mut self,
         host: &str,
         port: u16,
         presented: &str,
         stored: &[String],
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = &Theme::get(cx);
-        let fonts = &Fonts::get(cx);
+        let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
         let host_label = format!("{host}:{port}");
         let stored_rows: Vec<AnyElement> = if stored.is_empty() {
             vec![div()
-                .text_data(fonts)
+                .text_data(&fonts)
                 .text_color(theme.text_muted)
-                .child("(none recorded)")
+                .child("(nenhuma registrada)")
                 .into_any_element()]
         } else {
             stored
                 .iter()
                 .map(|fp| {
                     div()
-                        .text_data(fonts)
+                        .text_data(&fonts)
                         .text_color(theme.text)
                         .child(fp.clone())
                         .into_any_element()
@@ -1292,23 +1471,36 @@ impl RemoteDialogsView {
                 .collect()
         };
 
-        dialog_card(px(520.), theme.danger, theme)
+        let header = self.render_modal_header(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S8)
+                .child(icon(IconName::Alert).text_color(theme.danger))
+                .child(
+                    div()
+                        .text_title()
+                        .text_color(theme.danger)
+                        .child("Chave do servidor alterada — Conexão recusada"),
+                )
+                .into_any_element(),
+            &theme,
+            window,
+            cx,
+            |this, cx| this.dismiss_prompt(cx),
+        );
+
+        let close_h = self.ensure_focus_handle(RemoteFocusKey::PromptCancel, cx);
+        self.register_focus(&close_h);
+        let e_close = cx.entity();
+
+        modal_card_shell("remote-key-changed-card", px(520.), theme.danger, &theme)
             .border_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(icon(IconName::Alert).text_color(theme.danger))
-                    .child(
-                        div()
-                            .text_title()
-                            .text_color(theme.danger)
-                            .child("Host Key Has Changed — Connection Refused"),
-                    ),
-            )
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(div().text_body().text_color(theme.text).child(format!(
-                "The host key presented by '{host_label}' does not match the stored key(s)."
+                "A chave apresentada por \"{host_label}\" não confere com a(s) chave(s) armazenada(s)."
             )))
             .child(
                 div()
@@ -1329,11 +1521,11 @@ impl RemoteDialogsView {
                                 div()
                                     .text_label()
                                     .text_color(theme.danger)
-                                    .child("Server presented fingerprint"),
+                                    .child("Impressão digital apresentada pelo servidor"),
                             )
                             .child(
                                 div()
-                                    .text_data(fonts)
+                                    .text_data(&fonts)
                                     .text_color(theme.danger)
                                     .child(presented.to_owned()),
                             ),
@@ -1347,53 +1539,76 @@ impl RemoteDialogsView {
                                 div()
                                     .text_label()
                                     .text_color(theme.text_muted)
-                                    .child("Stored fingerprint(s)"),
+                                    .child("Impressão(ões) digital(is) armazenada(s)"),
                             )
                             .children(stored_rows),
                     ),
             )
             .child(
                 div().text_body().text_color(theme.text_muted).child(
-                    "WARNING: Someone could be eavesdropping or spoofing this server. \
-                     For your security, connection is strictly refused and cannot be bypassed here.",
+                    "AVISO: Alguém pode estar interceptando ou falsificando este servidor. \
+                     Por segurança, a conexão foi recusada e não pode ser ignorada aqui.",
                 ),
             )
             .child(
-                div().flex().flex_row().justify_end().child(
-                    action_button("Close", ButtonTone::Secondary, theme).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.dismiss_prompt(cx)),
-                    ),
-                ),
+                div().flex().flex_row().justify_end().child(ui_button(
+                    "remote-key-changed-close",
+                    "Fechar",
+                    UiButtonTone::Secondary,
+                    &close_h,
+                    close_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_close.update(cx, |this, cx| this.dismiss_prompt(cx));
+                    },
+                )),
             )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tls_unavailable(
-        &self,
+        &mut self,
         host: &str,
         port: u16,
         reply: &str,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        dialog_card(px(480.), theme.warning, theme)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(icon(IconName::Alert).text_color(theme.warning))
-                    .child(
-                        div()
-                            .text_title()
-                            .text_color(theme.warning)
-                            .child("TLS Unavailable on FTP Server"),
-                    ),
-            )
+        let header = self.render_modal_header(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S8)
+                .child(icon(IconName::Alert).text_color(theme.warning))
+                .child(
+                    div()
+                        .text_title()
+                        .text_color(theme.warning)
+                        .child("TLS indisponível no servidor FTP"),
+                )
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.dismiss_prompt(cx),
+        );
+
+        let cancel_h = self.ensure_focus_handle(RemoteFocusKey::PromptCancel, cx);
+        self.register_focus(&cancel_h);
+        let confirm_h = self.ensure_focus_handle(RemoteFocusKey::PromptConfirm, cx);
+        self.register_focus(&confirm_h);
+        let e_cancel = cx.entity();
+        let e_allow = cx.entity();
+
+        modal_card_shell("remote-tls-card", px(480.), theme.warning, theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(div().text_body().text_color(theme.text).child(format!(
-                "Server {host}:{port} does not offer TLS ({reply})."
+                "O servidor {host}:{port} não oferece TLS ({reply})."
             )))
             .child(
                 div()
@@ -1405,8 +1620,8 @@ impl RemoteDialogsView {
                     .text_data(fonts)
                     .text_color(theme.warning)
                     .child(
-                        "Warning: Continuing with plain FTP sends your username, password, and \
-                         file contents unencrypted over the network.",
+                        "Aviso: Continuar com FTP simples envia usuário, senha e arquivos sem \
+                         criptografia pela rede.",
                     ),
             )
             .child(
@@ -1415,49 +1630,72 @@ impl RemoteDialogsView {
                     .flex_row()
                     .justify_end()
                     .gap(space::S8)
-                    .child(
-                        action_button("Cancel", ButtonTone::Secondary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.dismiss_prompt(cx)),
-                        ),
-                    )
-                    .child(
-                        action_button("Allow Plain FTP & Connect", ButtonTone::Danger, theme)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.allow_insecure_active(cx);
-                                }),
-                            ),
-                    ),
+                    .child(ui_button(
+                        "remote-tls-cancel",
+                        "Cancelar",
+                        UiButtonTone::Ghost,
+                        &cancel_h,
+                        cancel_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_cancel.update(cx, |this, cx| this.dismiss_prompt(cx));
+                        },
+                    ))
+                    .child(ui_button(
+                        "remote-tls-allow",
+                        "Permitir FTP simples e conectar",
+                        UiButtonTone::Danger,
+                        &confirm_h,
+                        confirm_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_allow.update(cx, |this, cx| {
+                                this.allow_insecure_active(cx);
+                            });
+                        },
+                    )),
             )
             .into_any_element()
     }
 
     fn render_certificate_invalid(
-        &self,
+        &mut self,
         host: &str,
         port: u16,
         reason: &str,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        dialog_card(px(480.), theme.danger, theme)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(icon(IconName::Alert).text_color(theme.danger))
-                    .child(
-                        div()
-                            .text_title()
-                            .text_color(theme.danger)
-                            .child("Invalid TLS Certificate — Connection Refused"),
-                    ),
-            )
+        let header = self.render_modal_header(
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S8)
+                .child(icon(IconName::Alert).text_color(theme.danger))
+                .child(
+                    div()
+                        .text_title()
+                        .text_color(theme.danger)
+                        .child("Certificado TLS inválido — Conexão recusada"),
+                )
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.dismiss_prompt(cx),
+        );
+
+        let close_h = self.ensure_focus_handle(RemoteFocusKey::PromptCancel, cx);
+        self.register_focus(&close_h);
+        let e_close = cx.entity();
+
+        modal_card_shell("remote-cert-invalid-card", px(480.), theme.danger, theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(div().text_body().text_color(theme.text).child(format!(
-                "The TLS certificate presented by {host}:{port} was rejected:"
+                "O certificado TLS apresentado por {host}:{port} foi rejeitado:"
             )))
             .child(
                 div()
@@ -1474,34 +1712,41 @@ impl RemoteDialogsView {
                 div()
                     .text_body()
                     .text_color(theme.text_muted)
-                    .child("For your security, invalid certificates cannot be bypassed."),
+                    .child("Por segurança, certificados inválidos não podem ser ignorados."),
             )
-            .child(div().flex().flex_row().justify_end().child(
-                action_button("Close", ButtonTone::Secondary, theme).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.dismiss_prompt(cx)),
-                ),
-            ))
+            .child(div().flex().flex_row().justify_end().child(ui_button(
+                "remote-cert-close",
+                "Fechar",
+                UiButtonTone::Secondary,
+                &close_h,
+                close_h.is_focused(window),
+                theme,
+                move |_, cx| {
+                    e_close.update(cx, |this, cx| this.dismiss_prompt(cx));
+                },
+            )))
             .into_any_element()
     }
 
     fn render_profile_manager(
-        &self,
+        &mut self,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(form) = &self.profile_form {
-            self.render_profile_form(form, theme, fonts, cx)
+        if self.profile_form.is_some() {
+            self.render_profile_form(theme, fonts, window, cx)
         } else {
-            self.render_profile_list(theme, fonts, cx)
+            self.render_profile_list(theme, fonts, window, cx)
         }
     }
 
     fn render_profile_list(
-        &self,
+        &mut self,
         theme: &Theme,
         fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (profiles, connected_ids): (Vec<ConnectionProfile>, Vec<String>) = {
@@ -1519,6 +1764,22 @@ impl RemoteDialogsView {
             .as_ref()
             .is_some_and(|id| profiles.iter().any(|p| &p.id == id));
 
+        let header = self.render_modal_header(
+            div()
+                .text_title()
+                .text_color(theme.text)
+                .child("Perfis de conexão")
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.close(cx),
+        );
+
+        let add_h = self.ensure_focus_handle(RemoteFocusKey::ProfileAdd, cx);
+        self.register_focus(&add_h);
+        let e_add = cx.entity();
+
         let rows: Vec<AnyElement> = if profiles.is_empty() {
             vec![div()
                 .p(space::S16)
@@ -1528,7 +1789,7 @@ impl RemoteDialogsView {
                 .border_color(theme.border)
                 .text_body()
                 .text_color(theme.text_muted)
-                .child("No saved connection profiles yet. Click Add to create one.")
+                .child("Nenhum perfil de conexão salvo. Clique em Adicionar para criar um.")
                 .into_any_element()]
         } else {
             profiles
@@ -1537,9 +1798,17 @@ impl RemoteDialogsView {
                 .map(|(ix, p)| {
                     let is_selected = selected_id.as_deref() == Some(p.id.as_str());
                     let is_connected = connected_ids.iter().any(|id| id == &p.id);
+                    let row_h = self.ensure_focus_handle(RemoteFocusKey::ProfileRow(ix), cx);
+                    self.register_focus(&row_h);
+                    let row_focused = row_h.is_focused(window);
                     let id_select = p.id.clone();
+                    let id_key = p.id.clone();
+                    let entity = cx.entity();
+                    let entity_key = entity.clone();
+
                     div()
                         .id(("profile-row", ix))
+                        .track_focus(&row_h)
                         .px(space::S12)
                         .py(space::S8)
                         .rounded(radius::CONTROL)
@@ -1549,8 +1818,15 @@ impl RemoteDialogsView {
                         } else {
                             transparent_black().into()
                         })
+                        .hover(|s| {
+                            s.bg(if is_selected {
+                                theme.selection
+                            } else {
+                                theme.surface_raised
+                            })
+                        })
                         .border_1()
-                        .border_color(if is_selected {
+                        .border_color(if row_focused || is_selected {
                             theme.accent
                         } else {
                             theme.border
@@ -1558,12 +1834,28 @@ impl RemoteDialogsView {
                         .flex()
                         .justify_between()
                         .items_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_profile(&id_select, cx);
-                            }),
-                        )
+                        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                            cx.stop_propagation();
+                            let id_click = id_select.clone();
+                            entity.update(cx, |this, cx| {
+                                this.select_profile(&id_click, cx);
+                                if ev.click_count >= 2 {
+                                    this.connect_profile(&id_click, cx);
+                                }
+                            });
+                        })
+                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                let id_k = id_key.clone();
+                                entity_key.update(cx, |this, cx| {
+                                    this.select_profile(&id_k, cx);
+                                    if ev.keystroke.key == "enter" {
+                                        this.connect_profile(&id_k, cx);
+                                    }
+                                });
+                            }
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1599,13 +1891,23 @@ impl RemoteDialogsView {
                                                     .bg(theme.surface_raised)
                                                     .text_label()
                                                     .text_color(theme.secondary)
-                                                    .child("Connected"),
+                                                    .child("Conectado"),
                                             )
                                         }),
                                 )
-                                .child(div().text_data(fonts).text_color(theme.text_muted).child(
-                                    format!("{}@{}:{}{}", p.user, p.host, p.port, p.start_path),
-                                )),
+                                .child(
+                                    div()
+                                        .text_data(fonts)
+                                        .text_color(if is_selected {
+                                            theme.text
+                                        } else {
+                                            theme.text_muted
+                                        })
+                                        .child(format!(
+                                            "{}@{}:{}{}",
+                                            p.user, p.host, p.port, p.start_path
+                                        )),
+                                ),
                         )
                         .into_any_element()
                 })
@@ -1616,7 +1918,39 @@ impl RemoteDialogsView {
         let sel_for_remove = selected_id.clone();
         let sel_for_connect = selected_id;
 
-        dialog_card(px(560.), theme.border, theme)
+        let edit_h = if has_selection {
+            let h = self.ensure_focus_handle(RemoteFocusKey::ProfileEdit, cx);
+            self.register_focus(&h);
+            Some(h)
+        } else {
+            None
+        };
+        let remove_h = if has_selection {
+            let h = self.ensure_focus_handle(RemoteFocusKey::ProfileRemove, cx);
+            self.register_focus(&h);
+            Some(h)
+        } else {
+            None
+        };
+        let close_h = self.ensure_focus_handle(RemoteFocusKey::ProfileClose, cx);
+        self.register_focus(&close_h);
+        let connect_h = if has_selection {
+            let h = self.ensure_focus_handle(RemoteFocusKey::ProfileConnect, cx);
+            self.register_focus(&h);
+            Some(h)
+        } else {
+            None
+        };
+
+        let e_edit = cx.entity();
+        let e_remove = cx.entity();
+        let e_close = cx.entity();
+        let e_connect = cx.entity();
+
+        modal_card_shell("remote-profiles-card", px(560.), theme.border, theme)
+            .p(space::S16)
+            .gap(space::S12)
+            .child(header)
             .child(
                 div()
                     .flex()
@@ -1624,26 +1958,51 @@ impl RemoteDialogsView {
                     .items_center()
                     .child(
                         div()
-                            .text_title()
-                            .text_color(theme.text)
-                            .child("Connection Profiles"),
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child("Servidores salvos (↑↓ para selecionar, Enter para conectar)"),
                     )
-                    .child(
-                        action_button("+ Add", ButtonTone::Secondary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.open_add_profile(cx)),
-                        ),
-                    ),
+                    .child(ui_button(
+                        "remote-profile-add",
+                        "+ Adicionar",
+                        UiButtonTone::Secondary,
+                        &add_h,
+                        add_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_add.update(cx, |this, cx| this.open_add_profile(cx));
+                        },
+                    )),
             )
             .child(
                 div()
-                    .id("profile-list-scroll")
-                    .max_h(px(300.))
-                    .overflow_y_scroll()
+                    .max_h(px(280.))
                     .flex()
-                    .flex_col()
-                    .gap(space::S4)
-                    .children(rows),
+                    .flex_row()
+                    .rounded(radius::CONTROL)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.bg)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("profile-list-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.list_scroll)
+                            .p(space::S4)
+                            .flex()
+                            .flex_col()
+                            .gap(space::S4)
+                            .children(rows),
+                    )
+                    .child(scroll_handle_scrollbar(
+                        self.list_scroll.clone(),
+                        Rc::clone(&self.list_scroll_drag),
+                        px(10.),
+                        theme,
+                    )),
             )
             .when_some(self.manager_error.clone(), |parent, err| {
                 parent.child(div().text_label().text_color(theme.danger).child(err))
@@ -1653,47 +2012,76 @@ impl RemoteDialogsView {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(div().flex().gap(space::S8).when(has_selection, |row| {
-                        let edit_id = sel_for_edit.clone().unwrap_or_default();
-                        let remove_id = sel_for_remove.clone().unwrap_or_default();
-                        row.child(
-                            action_button("Edit", ButtonTone::Secondary, theme).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_edit_profile(&edit_id, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            action_button("Remove", ButtonTone::Danger, theme).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.remove_profile(&remove_id, cx);
-                                }),
-                            ),
-                        )
-                    }))
                     .child(
                         div()
                             .flex()
                             .gap(space::S8)
-                            .child(
-                                action_button("Close", ButtonTone::Secondary, theme).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.close(cx)),
-                                ),
-                            )
-                            .when(has_selection, |row| {
-                                let conn_id = sel_for_connect.clone().unwrap_or_default();
-                                row.child(
-                                    action_button("Connect", ButtonTone::Primary, theme)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.connect_profile(&conn_id, cx);
-                                            }),
-                                        ),
-                                )
+                            .when_some(edit_h.zip(sel_for_edit), |row, (h, edit_id)| {
+                                let focused = h.is_focused(window);
+                                row.child(ui_button(
+                                    "remote-profile-edit",
+                                    "Editar",
+                                    UiButtonTone::Secondary,
+                                    &h,
+                                    focused,
+                                    theme,
+                                    move |_, cx| {
+                                        let id = edit_id.clone();
+                                        e_edit.update(cx, |this, cx| {
+                                            this.open_edit_profile(&id, cx);
+                                        });
+                                    },
+                                ))
+                            })
+                            .when_some(remove_h.zip(sel_for_remove), |row, (h, remove_id)| {
+                                let focused = h.is_focused(window);
+                                row.child(ui_button(
+                                    "remote-profile-remove",
+                                    "Remover",
+                                    UiButtonTone::Danger,
+                                    &h,
+                                    focused,
+                                    theme,
+                                    move |_, cx| {
+                                        let id = remove_id.clone();
+                                        e_remove.update(cx, |this, cx| {
+                                            this.remove_profile(&id, cx);
+                                        });
+                                    },
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(space::S8)
+                            .child(ui_button(
+                                "remote-profile-close",
+                                "Fechar",
+                                UiButtonTone::Ghost,
+                                &close_h,
+                                close_h.is_focused(window),
+                                theme,
+                                move |_, cx| {
+                                    e_close.update(cx, |this, cx| this.close(cx));
+                                },
+                            ))
+                            .when_some(connect_h.zip(sel_for_connect), |row, (h, conn_id)| {
+                                let focused = h.is_focused(window);
+                                row.child(ui_button(
+                                    "remote-profile-connect",
+                                    "Conectar",
+                                    UiButtonTone::Primary,
+                                    &h,
+                                    focused,
+                                    theme,
+                                    move |_, cx| {
+                                        let id = conn_id.clone();
+                                        e_connect.update(cx, |this, cx| {
+                                            this.connect_profile(&id, cx);
+                                        });
+                                    },
+                                ))
                             }),
                     ),
             )
@@ -1701,211 +2089,322 @@ impl RemoteDialogsView {
     }
 
     fn render_profile_form(
-        &self,
-        form: &ProfileFormState,
+        &mut self,
         theme: &Theme,
         _fonts: &Fonts,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = if form.editing_id.is_some() {
-            "Edit Connection Profile"
-        } else {
-            "New Connection Profile"
+        let Some(form) = self.profile_form.as_ref() else {
+            return div().into_any_element();
         };
-        let is_plain_ftp = form.protocol == Protocol::Ftp;
-        let is_sftp = form.protocol == Protocol::Sftp;
-        let is_key_auth = form.auth == AuthMethod::PrivateKey;
+        let is_editing = form.editing_id.is_some();
+        let form_protocol = form.protocol;
+        let form_auth = form.auth;
+        let form_allow_insecure = form.allow_insecure;
+        let form_error = form.error.clone();
+        let name_input = form.name_input.clone();
+        let host_input = form.host_input.clone();
+        let port_input = form.port_input.clone();
+        let user_input = form.user_input.clone();
+        let start_path_input = form.start_path_input.clone();
+        let private_key_path_input = form.private_key_path_input.clone();
+        let secret_input = form.secret_input.clone();
+
+        let title = if is_editing {
+            "Editar perfil de conexão"
+        } else {
+            "Novo perfil de conexão"
+        };
+        let is_plain_ftp = form_protocol == Protocol::Ftp;
+        let is_sftp = form_protocol == Protocol::Sftp;
+        let is_key_auth = form_auth == AuthMethod::PrivateKey;
         let secret_label = if is_key_auth {
-            "Passphrase"
+            "Frase secreta"
         } else {
-            "Password"
+            "Senha"
         };
+
+        let header = self.render_modal_header(
+            div()
+                .text_title()
+                .text_color(theme.text)
+                .child(title)
+                .into_any_element(),
+            theme,
+            window,
+            cx,
+            |this, cx| this.cancel_profile_form(cx),
+        );
+
+        self.register_focus(&name_input.read(cx).focus_handle);
 
         let protocols = [Protocol::Sftp, Protocol::Ftp, Protocol::Ftps, Protocol::Smb];
+        let mut proto_pills = Vec::with_capacity(protocols.len());
+        for (ix, proto) in protocols.into_iter().enumerate() {
+            let p_handle = self.ensure_focus_handle(RemoteFocusKey::FormProtocol(ix), cx);
+            self.register_focus(&p_handle);
+            let p_focused = p_handle.is_focused(window);
+            let entity = cx.entity();
+            proto_pills.push(ui_option_pill(
+                ("remote-proto-pill", ix),
+                protocol_label(proto),
+                form_protocol == proto,
+                p_focused,
+                &p_handle,
+                theme,
+                move |_, cx| {
+                    entity.update(cx, |this, cx| this.set_form_protocol(proto, cx));
+                },
+            ));
+        }
 
-        dialog_card(px(560.), theme.border, theme)
-            .child(div().text_title().text_color(theme.text).child(title))
-            .child(field_group("Profile Name", theme).child(form.name_input.clone()))
-            .child(
-                field_group("Protocol", theme).child(
-                    div().flex().gap(space::S8).children(
-                        protocols.into_iter().map(|proto| {
-                            selector_pill(
-                                protocol_label(proto),
-                                form.protocol == proto,
-                                theme,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.set_form_protocol(proto, cx);
+        let insecure_block = if is_plain_ftp {
+            let cb_h = self.ensure_focus_handle(RemoteFocusKey::FormInsecureCheckbox, cx);
+            self.register_focus(&cb_h);
+            let cb_focused = cb_h.is_focused(window);
+            let reduced = is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
+            let check_t = self.motion.scalar_or(
+                &RemoteMotionKey::InsecureFtpCheckbox,
+                if form_allow_insecure { 1.0 } else { 0.0 },
+                Instant::now(),
+                reduced,
+            );
+            let e_toggle = cx.entity();
+            let e_toggle_key = e_toggle.clone();
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .p(space::S8)
+                            .rounded(radius::CONTROL)
+                            .bg(theme.surface_raised)
+                            .border_1()
+                            .border_color(theme.warning)
+                            .flex()
+                            .items_center()
+                            .gap(space::S8)
+                            .child(icon(IconName::Alert).text_color(theme.warning))
+                            .child(
+                                div()
+                                    .text_label()
+                                    .text_color(theme.warning)
+                                    .child(
+                                        "Aviso de credenciais sem criptografia: FTP simples envia usuário, \
+                                         senha e arquivos em texto claro caso TLS não seja negociado.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .track_focus(&cb_h)
+                            .p(space::S4)
+                            .rounded(radius::CONTROL)
+                            .border_1()
+                            .border_color(if cb_focused {
+                                theme.accent
+                            } else {
+                                transparent_black().into()
+                            })
+                            .child(
+                                animated_checkbox_row(
+                                    "allow-insecure-ftp-checkbox",
+                                    check_t,
+                                    "Permitir fallback para FTP simples sem criptografia quando TLS estiver indisponível",
+                                    theme,
+                                    reduced,
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    e_toggle
+                                        .update(cx, |this, cx| this.toggle_form_allow_insecure(cx));
                                 }),
                             )
-                        }),
+                            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                    e_toggle_key
+                                        .update(cx, |this, cx| this.toggle_form_allow_insecure(cx));
+                                }
+                            }),
                     ),
-                ),
             )
-            .when(is_plain_ftp, |card| {
-                card.child(
-                    div()
-                        .p(space::S8)
-                        .rounded(radius::CONTROL)
-                        .bg(theme.surface_raised)
-                        .border_1()
-                        .border_color(theme.warning)
-                        .flex()
-                        .items_center()
-                        .gap(space::S8)
-                        .child(icon(IconName::Alert).text_color(theme.warning))
-                        .child(
-                            div()
-                                .text_label()
-                                .text_color(theme.warning)
-                                .child(
-                                    "Unencrypted credentials warning: plain FTP sends username, \
-                                     password, and files without encryption unless TLS is negotiated.",
-                                ),
-                        ),
-                )
-                .child({
-                    let reduced =
-                        is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
-                    let check_t = self.motion.scalar_or(
-                        &RemoteMotionKey::InsecureFtpCheckbox,
-                        if form.allow_insecure { 1.0 } else { 0.0 },
-                        Instant::now(),
-                        reduced,
-                    );
-                    animated_checkbox_row(
-                        "allow-insecure-ftp-checkbox",
-                        check_t,
-                        "Allow unencrypted plain FTP fallback when TLS is unavailable",
-                        theme,
-                        reduced,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.toggle_form_allow_insecure(cx)),
-                    )
-                })
-            })
+        } else {
+            None
+        };
+
+        self.register_focus(&host_input.read(cx).focus_handle);
+        self.register_focus(&port_input.read(cx).focus_handle);
+        self.register_focus(&user_input.read(cx).focus_handle);
+        self.register_focus(&start_path_input.read(cx).focus_handle);
+
+        let auth_block = if is_sftp {
+            let methods = [
+                (AuthMethod::Password, "Senha"),
+                (AuthMethod::PrivateKey, "Chave privada"),
+            ];
+            let mut pills = Vec::with_capacity(methods.len());
+            for (ix, (method, label)) in methods.into_iter().enumerate() {
+                let a_h = self.ensure_focus_handle(RemoteFocusKey::FormAuth(ix), cx);
+                self.register_focus(&a_h);
+                let a_focused = a_h.is_focused(window);
+                let entity = cx.entity();
+                pills.push(ui_option_pill(
+                    ("remote-auth-pill", ix),
+                    label,
+                    form_auth == method,
+                    a_focused,
+                    &a_h,
+                    theme,
+                    move |_, cx| {
+                        entity.update(cx, |this, cx| this.set_form_auth(method, cx));
+                    },
+                ));
+            }
+            Some(
+                field_group("Método de autenticação", theme)
+                    .child(div().flex().gap(space::S8).children(pills)),
+            )
+        } else {
+            None
+        };
+
+        if is_key_auth {
+            self.register_focus(&private_key_path_input.read(cx).focus_handle);
+        }
+        self.register_focus(&secret_input.read(cx).focus_handle);
+
+        let cancel_h = self.ensure_focus_handle(RemoteFocusKey::FormCancel, cx);
+        self.register_focus(&cancel_h);
+        let save_h = self.ensure_focus_handle(RemoteFocusKey::FormSave, cx);
+        self.register_focus(&save_h);
+        let e_cancel = cx.entity();
+        let e_save = cx.entity();
+
+        let max_card_h = (window.viewport_size().height - px(32.)).max(px(300.));
+
+        modal_card_shell("remote-form-card", px(560.), theme.border, theme)
+            .max_h(max_card_h)
             .child(
                 div()
-                    .flex()
-                    .gap(space::S8)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(field_group("Host", theme).child(form.host_input.clone())),
-                    )
-                    .child(
-                        div()
-                            .w(px(96.))
-                            .child(field_group("Port", theme).child(form.port_input.clone())),
-                    ),
+                    .px(space::S16)
+                    .py(space::S12)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(header),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .gap(space::S8)
+                    .flex_row()
                     .child(
                         div()
+                            .id("remote-form-scroll")
                             .flex_1()
-                            .child(field_group("User", theme).child(form.user_input.clone())),
-                    )
-                    .child(
-                        div().flex_1().child(
-                            field_group("Start Path", theme).child(form.start_path_input.clone()),
-                        ),
-                    ),
-            )
-            .when(is_sftp, |card| {
-                card.child(
-                    field_group("Authentication Method", theme).child(
-                        div()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.form_scroll)
+                            .p(space::S16)
                             .flex()
-                            .gap(space::S8)
+                            .flex_col()
+                            .gap(space::S12)
+                            .child(field_group("Nome do perfil", theme).child(name_input))
                             .child(
-                                selector_pill(
-                                    "Password",
-                                    form.auth == AuthMethod::Password,
-                                    theme,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_form_auth(AuthMethod::Password, cx);
-                                    }),
-                                ),
+                                field_group("Protocolo", theme)
+                                    .child(div().flex().gap(space::S8).children(proto_pills)),
+                            )
+                            .children(insecure_block)
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(space::S8)
+                                    .child(
+                                        div().flex_1().child(
+                                            field_group("Servidor", theme).child(host_input),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(96.))
+                                            .child(field_group("Porta", theme).child(port_input)),
+                                    ),
                             )
                             .child(
-                                selector_pill(
-                                    "Private Key",
-                                    form.auth == AuthMethod::PrivateKey,
-                                    theme,
+                                div()
+                                    .flex()
+                                    .gap(space::S8)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(field_group("Usuário", theme).child(user_input)),
+                                    )
+                                    .child(
+                                        div().flex_1().child(
+                                            field_group("Caminho inicial", theme)
+                                                .child(start_path_input),
+                                        ),
+                                    ),
+                            )
+                            .children(auth_block)
+                            .when(is_key_auth, |card| {
+                                card.child(
+                                    field_group("Caminho da chave privada", theme)
+                                        .child(private_key_path_input),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_form_auth(AuthMethod::PrivateKey, cx);
-                                    }),
-                                ),
-                            ),
-                    ),
-                )
-            })
-            .when(is_key_auth, |card| {
-                card.child(
-                    field_group("Private Key Path", theme)
-                        .child(form.private_key_path_input.clone()),
-                )
-            })
-            .child(field_group(secret_label, theme).child(form.secret_input.clone()))
-            .when_some(form.error.clone(), |card, err| {
-                card.child(div().text_label().text_color(theme.danger).child(err))
-            })
+                            })
+                            .child(field_group(secret_label, theme).child(secret_input))
+                            .when_some(form_error, |card, err| {
+                                card.child(div().text_label().text_color(theme.danger).child(err))
+                            }),
+                    )
+                    .child(scroll_handle_scrollbar(
+                        self.form_scroll.clone(),
+                        Rc::clone(&self.form_scroll_drag),
+                        px(10.),
+                        theme,
+                    )),
+            )
             .child(
                 div()
+                    .px(space::S16)
+                    .py(space::S12)
+                    .border_t_1()
+                    .border_color(theme.border)
                     .flex()
                     .justify_end()
                     .gap(space::S8)
-                    .child(
-                        action_button("Cancel", ButtonTone::Secondary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.cancel_profile_form(cx)),
-                        ),
-                    )
-                    .child(
-                        action_button("Save", ButtonTone::Primary, theme).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                    .child(ui_button(
+                        "remote-form-cancel",
+                        "Cancelar",
+                        UiButtonTone::Ghost,
+                        &cancel_h,
+                        cancel_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_cancel.update(cx, |this, cx| this.cancel_profile_form(cx));
+                        },
+                    ))
+                    .child(ui_button(
+                        "remote-form-save",
+                        "Salvar",
+                        UiButtonTone::Primary,
+                        &save_h,
+                        save_h.is_focused(window),
+                        theme,
+                        move |_, cx| {
+                            e_save.update(cx, |this, cx| {
                                 this.save_profile_form(cx);
-                            }),
-                        ),
-                    ),
+                            });
+                        },
+                    )),
             )
             .into_any_element()
     }
-}
-
-#[derive(Clone, Copy)]
-enum ButtonTone {
-    Primary,
-    Secondary,
-    Danger,
-}
-
-fn dialog_card(width: gpui::Pixels, border: gpui::Rgba, theme: &Theme) -> gpui::Div {
-    div()
-        .w(width)
-        .p(space::S16)
-        .rounded(radius::DIALOG)
-        .bg(theme.surface)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .flex_col()
-        .gap(space::S12)
 }
 
 fn field_group(label: &str, theme: &Theme) -> gpui::Div {
@@ -1915,41 +2414,6 @@ fn field_group(label: &str, theme: &Theme) -> gpui::Div {
             .text_color(theme.text_muted)
             .child(label.to_owned()),
     )
-}
-
-fn selector_pill(label: &str, active: bool, theme: &Theme) -> gpui::Div {
-    div()
-        .px(space::S12)
-        .py(space::S4)
-        .rounded(radius::CONTROL)
-        .cursor_pointer()
-        .border_1()
-        .border_color(if active { theme.accent } else { theme.border })
-        .bg(if active {
-            theme.selection
-        } else {
-            theme.surface_raised
-        })
-        .text_label()
-        .text_color(if active { theme.text } else { theme.text_muted })
-        .child(label.to_owned())
-}
-
-fn action_button(label: &str, tone: ButtonTone, theme: &Theme) -> gpui::Div {
-    let (bg, fg) = match tone {
-        ButtonTone::Primary => (theme.accent, theme.on_accent),
-        ButtonTone::Secondary => (theme.surface_raised, theme.text),
-        ButtonTone::Danger => (theme.danger, theme.on_accent),
-    };
-    div()
-        .px(space::S12)
-        .py(space::S4)
-        .rounded(radius::CONTROL)
-        .bg(bg)
-        .text_body()
-        .text_color(fg)
-        .cursor_pointer()
-        .child(label.to_owned())
 }
 
 #[cfg(test)]
@@ -2280,14 +2744,14 @@ mod tests {
             assert!(s.remote_prompt.is_none());
         });
 
-        // Verify Tab cycles focus across ProfileManager form inputs.
+        // Verify Tab cycles focus through ProfileManager form controls (name -> 4 protocol pills -> host).
         view.update(cx, |view, cx| view.open_add_profile(cx));
         cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
             let form = view.profile_form.as_ref().unwrap();
             assert!(form.name_input.read(cx).focus_handle.is_focused(window));
         });
-        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("tab tab tab tab tab");
         cx.run_until_parked();
         view.update_in(cx, |view, window, cx| {
             let form = view.profile_form.as_ref().unwrap();

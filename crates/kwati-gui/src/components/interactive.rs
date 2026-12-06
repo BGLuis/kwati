@@ -1,8 +1,13 @@
 //! Shared motion chrome primitives: press-scale/hover buttons, toggle switches, checkboxes, and modal cards.
 
-use gpui::{div, prelude::*, px, AnyElement, Div, Hsla, Pixels, Stateful, Styled};
+use std::rc::Rc;
 
-use crate::components::icon::{animated_icon_sized, IconMotion, IconName};
+use gpui::{
+    div, prelude::*, px, transparent_black, AnyElement, Div, ElementId, FocusHandle, Hsla,
+    KeyDownEvent, MouseButton, Pixels, SharedString, Stateful, Styled, Window,
+};
+
+use crate::components::icon::{animated_icon_sized, icon, IconMotion, IconName};
 use crate::motion::{
     color_lerp, lerp_f32, Curve, DIALOG_RISE_PX, DIALOG_START_SCALE, MENU_START_SCALE, PRESS_SCALE,
 };
@@ -207,4 +212,282 @@ pub fn popup_entrance_metrics(t: f32, reduced: bool) -> (f32, f32) {
         lerp_f32(MENU_START_SCALE, 1.0, Curve::Spring.sample(t)).max(0.5)
     };
     (scale, opacity)
+}
+
+/// Visual tone for [`ui_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiButtonTone {
+    /// Primary dialog/action button (`accent` fill, `on_accent` text).
+    Primary,
+    /// Secondary bordered button (`surface_raised` fill, `border` outline, `text` label).
+    Secondary,
+    /// Borderless action button (`transparent` fill, `surface_raised` on hover, `text` label).
+    Ghost,
+    /// Destructive confirmation button (`danger` fill, `on_accent` text).
+    Danger,
+}
+
+/// Cycles keyboard focus forward or backward through `handles`.
+pub fn cycle_focus_handles(handles: &[FocusHandle], reverse: bool, window: &mut Window) {
+    if handles.is_empty() {
+        return;
+    }
+    let current = handles.iter().position(|h| h.is_focused(window));
+    let next = match (current, reverse) {
+        (Some(idx), false) => (idx + 1) % handles.len(),
+        (Some(idx), true) => (idx + handles.len() - 1) % handles.len(),
+        (None, false) => 0,
+        (None, true) => handles.len() - 1,
+    };
+    handles[next].focus(window);
+}
+
+/// Renders a keyboard-accessible button aligned to `DESIGN.md` tokens and focus rules.
+pub fn ui_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: UiButtonTone,
+    focus_handle: &FocusHandle,
+    focused: bool,
+    theme: &Theme,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let (bg, hover, fg, rest_border) = match tone {
+        UiButtonTone::Primary => (theme.accent, theme.accent, theme.on_accent, theme.accent),
+        UiButtonTone::Secondary => (theme.surface_raised, theme.border, theme.text, theme.border),
+        UiButtonTone::Ghost => (
+            transparent_black().into(),
+            theme.surface_raised,
+            theme.text,
+            transparent_black().into(),
+        ),
+        UiButtonTone::Danger => (theme.danger, theme.danger, theme.on_accent, theme.danger),
+    };
+    let border_col = if focused {
+        match tone {
+            UiButtonTone::Primary | UiButtonTone::Danger => theme.text,
+            UiButtonTone::Secondary | UiButtonTone::Ghost => theme.accent,
+        }
+    } else {
+        rest_border
+    };
+
+    let activate = Rc::new(on_activate);
+    let activate_key = activate.clone();
+
+    div()
+        .id(id)
+        .track_focus(focus_handle)
+        .h(px(26.))
+        .px(space::S12)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(border_col)
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(space::S4)
+        .text_body()
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(label.into())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            activate(window, cx);
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                activate_key(window, cx);
+            }
+        })
+}
+
+/// Renders a keyboard-accessible `24 x 24 px` icon button with `1 px` accent focus ring.
+pub fn ui_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    icon_color: impl Into<Hsla>,
+    focus_handle: &FocusHandle,
+    focused: bool,
+    theme: &Theme,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let activate = Rc::new(on_activate);
+    let activate_key = activate.clone();
+    let hover_surface = theme.surface_raised;
+    let border_col: Hsla = if focused {
+        theme.accent.into()
+    } else {
+        transparent_black()
+    };
+
+    div()
+        .id(id)
+        .track_focus(focus_handle)
+        .size(size::CONTROL)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_surface))
+        .child(icon(icon_name).text_color(icon_color))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            activate(window, cx);
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                activate_key(window, cx);
+            }
+        })
+}
+
+/// Renders a keyboard-accessible option pill for segmented/filter choices.
+/// Uses `theme.text` on `theme.selection` to keep >= 4.5:1 contrast (`DESIGN.md`).
+pub fn ui_option_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    focused: bool,
+    focus_handle: &FocusHandle,
+    theme: &Theme,
+    on_activate: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let activate = Rc::new(on_activate);
+    let activate_key = activate.clone();
+
+    let bg = if selected {
+        theme.selection
+    } else {
+        theme.surface_raised
+    };
+    let hover_bg = if selected {
+        theme.selection
+    } else {
+        theme.border
+    };
+    let fg = if selected {
+        theme.text
+    } else {
+        theme.text_muted
+    };
+    let border_col = if focused {
+        if selected {
+            theme.text
+        } else {
+            theme.accent
+        }
+    } else if selected {
+        theme.accent
+    } else {
+        theme.border
+    };
+
+    div()
+        .id(id)
+        .track_focus(focus_handle)
+        .px(space::S8)
+        .py(space::S4)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(border_col)
+        .bg(bg)
+        .text_label()
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .child(label.into())
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            activate(window, cx);
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                activate_key(window, cx);
+            }
+        })
+}
+
+/// Wraps an [`animated_toggle_switch`] with a focus ring and `Enter`/`Space` keyboard activation.
+#[allow(clippy::too_many_arguments)]
+pub fn ui_toggle_control(
+    id: impl Into<ElementId>,
+    switch_id: impl Into<ElementId>,
+    active: bool,
+    slide_t: f32,
+    press_t: f32,
+    focus_handle: &FocusHandle,
+    focused: bool,
+    theme: &Theme,
+    reduced: bool,
+    on_toggle: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let toggle = Rc::new(on_toggle);
+    let toggle_key = toggle.clone();
+    let border_col: Hsla = if focused {
+        theme.accent.into()
+    } else {
+        transparent_black()
+    };
+
+    div()
+        .id(id)
+        .track_focus(focus_handle)
+        .px(space::S4)
+        .py(space::S2)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .gap(space::S8)
+        .cursor_pointer()
+        .child(
+            div()
+                .text_label()
+                .text_color(if active { theme.text } else { theme.text_muted })
+                .child(if active { "Ativado" } else { "Desativado" }),
+        )
+        .child(animated_toggle_switch(
+            switch_id, slide_t, press_t, theme, reduced,
+        ))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            toggle(window, cx);
+        })
+        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                toggle_key(window, cx);
+            }
+        })
+}
+
+/// Standard floating modal card container (`surface`, `1 px border`, `radius::DIALOG`, shadow).
+pub fn modal_card_shell(
+    id: impl Into<ElementId>,
+    width: Pixels,
+    border_color: impl Into<Hsla>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(width)
+        .rounded(radius::DIALOG)
+        .bg(theme.surface)
+        .border_1()
+        .border_color(border_color)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }

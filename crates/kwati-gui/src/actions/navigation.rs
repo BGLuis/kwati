@@ -32,6 +32,7 @@ actions!(
         SetViewGrid,
         SetViewCompact,
         ToggleGroupItems,
+        FocusAddress,
     ]
 );
 

@@ -566,7 +566,7 @@ fn test_sidebar_volume_capacity_indicators() {
 
     assert_eq!(vol.used_bytes(), 16 * 1024 * 1024 * 1024); // 16 GB used
     assert_eq!(vol.used_percentage(), 25); // 25% used
-    assert_eq!(vol.capacity_summary(), "48.0 GB free of 64.0 GB");
+    assert_eq!(vol.capacity_summary(), "48.0 GB livres de 64.0 GB");
 }
 
 #[test]
@@ -701,7 +701,7 @@ fn test_sidebar_mount_unmounted_drive() {
     assert!(unmounted_volume.is_mounted);
     assert_eq!(
         unmounted_volume.capacity_summary(),
-        "200.0 GB free of 256.0 GB"
+        "200.0 GB livres de 256.0 GB"
     );
 }
 

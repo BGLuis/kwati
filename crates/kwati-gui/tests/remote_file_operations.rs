@@ -483,7 +483,7 @@ fn trash_unavailable_falls_back_to_confirm_delete_and_only_button_confirms(
     assert_eq!(locations, vec![alpha.clone(), beta.clone()]);
     let msg = confirm_delete_message(&locations);
     assert!(msg.contains("alpha.txt") && msg.contains("beta.txt"));
-    assert!(msg.contains("cannot be undone"));
+    assert!(msg.contains("não pode ser desfeita"));
     assert_eq!(remote.delete_calls(), 0);
 
     // Step 2: Pressing Enter must NEVER confirm permanent deletion.
@@ -777,4 +777,43 @@ fn cancelling_remote_to_local_copy_leaves_no_partial_file(cx: &mut TestAppContex
     });
 
     let _ = fs::remove_dir_all(&local_dest);
+}
+
+#[gpui::test]
+fn confirm_delete_blocks_plain_enter_but_allows_tab_to_button_and_enter(cx: &mut TestAppContext) {
+    let remote = MemBackend::new(TrashMode::Unavailable);
+    remote.insert_dir("/share");
+    remote.insert_file("/share/alpha.txt", b"a".to_vec());
+
+    let root = Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from("/share"),
+    };
+    let alpha = root.join(std::ffi::OsStr::new("alpha.txt"));
+    let (_state, dialogs, vcx) = open_dialogs_harness(cx, root, vec![("srv", remote.clone())]);
+
+    dialogs.update_in(vcx, |dialogs, window, cx| {
+        dialogs.open_confirm_delete(vec![alpha], cx);
+        dialogs.focus(window, cx);
+    });
+    vcx.run_until_parked();
+
+    // Plain Enter on dialog root must NOT confirm destructive deletion.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(matches!(
+        dialogs.read_with(vcx, |d, _| d.current_dialog.clone()),
+        DialogKind::ConfirmDelete { .. }
+    ));
+    assert_eq!(remote.delete_calls(), 0);
+
+    // Tab cycles: Cancel button -> Delete confirm button; Enter on the focused confirm button deletes.
+    vcx.simulate_keystrokes("tab tab enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        dialogs.read_with(vcx, |d, _| d.current_dialog.clone()),
+        DialogKind::None
+    );
+    assert_eq!(remote.delete_calls(), 1);
+    assert!(!remote.has_file("/share/alpha.txt"));
 }

@@ -3,15 +3,18 @@
 //! Renders the unified quick-access Places list (standard folders, pinned folders, and Trash),
 //! the device's mounted drives with capacity indicators, and mounted network shares.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, transparent_black, AnyElement, Context, Div, Entity, EventEmitter,
-    ExternalPaths, FontWeight, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, Pixels, Point,
-    Stateful, StyleRefinement, Subscription, Task, Window,
+    div, prelude::*, px, transparent_black, AnyElement, App, Context, Div, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollHandle, Stateful, StyleRefinement, Subscription, Task,
+    Window,
 };
 use kwati_core::{
     device_volumes, eject, is_trash_browsing_supported, mount, network_mounts, unmounted_drives,
@@ -21,8 +24,9 @@ use kwati_core::{
 
 use crate::actions::{open_system_trash, ManageServers};
 use crate::components::{
-    animated_icon_sized, icon, icon_for_with, render_resolved_icon, resolve_icon_color, Ellipsize,
-    IconMotion, IconName, SpecialFolders, TextInput, Tooltip,
+    animated_icon_sized, icon, icon_for_with, render_resolved_icon, resolve_icon_color,
+    scroll_handle_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag, SpecialFolders,
+    TextInput, Tooltip,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
@@ -85,7 +89,7 @@ impl SidebarPlace {
 
     pub fn trash() -> Self {
         Self {
-            name: "Trash".into(),
+            name: "Lixeira".into(),
             kind: SidebarPlaceKind::Trash,
             icon: IconName::Trash,
         }
@@ -167,7 +171,7 @@ pub fn standard_places() -> Vec<SidebarPlace> {
 
     if places.is_empty() {
         places.push(SidebarPlace::new(
-            "Root",
+            "Raiz",
             PathBuf::from("/"),
             IconName::Drive,
         ));
@@ -242,7 +246,7 @@ impl SidebarVolume {
     pub fn capacity_summary(&self) -> String {
         let free_str = format_bytes(self.available_bytes);
         let total_str = format_bytes(self.total_bytes);
-        format!("{} free of {}", free_str, total_str)
+        format!("{} livres de {}", free_str, total_str)
     }
 }
 
@@ -589,6 +593,10 @@ enum SidebarMotionKey {
 
 pub struct SidebarView {
     pub app_state: Entity<AppState>,
+    focus_handle: FocusHandle,
+    focused_nav: Option<SidebarKey>,
+    scroll_handle: ScrollHandle,
+    scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub places: Vec<SidebarPlace>,
     pub volumes: Vec<SidebarVolume>,
     pub unmounted_drives: Vec<UnmountedDrive>,
@@ -656,6 +664,10 @@ impl SidebarView {
         });
         Self {
             app_state,
+            focus_handle: cx.focus_handle(),
+            focused_nav: None,
+            scroll_handle: ScrollHandle::new(),
+            scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             places: initial_places,
             volumes: Vec::new(),
             unmounted_drives: Vec::new(),
@@ -1019,7 +1031,7 @@ impl SidebarView {
             }
         } else if !dragged.is_empty() {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Apenas pastas locais podem ser fixadas em Places.");
+                state.set_status("Apenas pastas locais podem ser fixadas nos locais.");
             });
         }
     }
@@ -1097,7 +1109,7 @@ impl SidebarView {
                         this.app_state.update(cx, |state, _| {
                             state.set_volume_mounts(mounts);
                             state.set_completion_status(format!(
-                                "Ejected {volume_name}. Safe to remove."
+                                "{volume_name} ejetado. Já é possível remover com segurança."
                             ));
                         });
                         this.set_devices_snapshot(volumes, unmounted, network, cx);
@@ -1106,21 +1118,27 @@ impl SidebarView {
                     Err(DriveError::Busy(reason)) => {
                         this.mark_volume_busy(&mount_point, reason.clone());
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!("Cannot eject {volume_name}: {reason}"));
+                            state.set_status(format!(
+                                "Não foi possível ejetar {volume_name}: {reason}"
+                            ));
                         });
                         cx.notify();
                     }
                     Err(DriveError::NotFound(reason)) => {
                         this.busy_volumes.remove(&mount_point);
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!("Cannot eject {volume_name}: {reason}"));
+                            state.set_status(format!(
+                                "Não foi possível ejetar {volume_name}: {reason}"
+                            ));
                         });
                         this.refresh_devices(cx);
                         cx.notify();
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!("Cannot eject {volume_name}: {err}"));
+                            state.set_status(format!(
+                                "Não foi possível ejetar {volume_name}: {err}"
+                            ));
                         });
                         cx.notify();
                     }
@@ -1156,7 +1174,7 @@ impl SidebarView {
                     Ok((mount_point, (volumes, unmounted, network, mounts))) => {
                         this.app_state.update(cx, |state, _| {
                             state.set_volume_mounts(mounts);
-                            state.set_completion_status(format!("Mounted {}", drive.name));
+                            state.set_completion_status(format!("{} montado", drive.name));
                             state.navigate_to(Location::Local(mount_point));
                         });
                         this.set_devices_snapshot(volumes, unmounted, network, cx);
@@ -1164,7 +1182,10 @@ impl SidebarView {
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!("Cannot mount {}: {err}", drive.name));
+                            state.set_status(format!(
+                                "Não foi possível montar {}: {err}",
+                                drive.name
+                            ));
                         });
                         cx.notify();
                     }
@@ -1198,7 +1219,9 @@ impl SidebarView {
             });
         } else if let Err(err) = open_system() {
             self.app_state.update(cx, |state, _| {
-                state.set_status(format!("Cannot open system trash: {err}"));
+                state.set_status(format!(
+                    "Não foi possível abrir a lixeira do sistema: {err}"
+                ));
             });
         }
         cx.notify();
@@ -1299,6 +1322,7 @@ impl SidebarView {
         vol: SidebarVolume,
         current_loc: &Location,
         trash_active: bool,
+        sidebar_focused: bool,
         now: Instant,
         reduced: bool,
         cx: &mut Context<Self>,
@@ -1306,6 +1330,7 @@ impl SidebarView {
         let theme = Theme::get(cx);
         let is_active =
             !trash_active && matches!(current_loc, Location::Local(p) if p == &vol.mount_point);
+        let is_kb_focused = sidebar_focused && self.focused_nav == Some(SidebarKey::Drive(ix));
         let tooltip = if vol.is_mounted {
             match &vol.busy_reason {
                 Some(reason) if vol.is_busy => format!(
@@ -1316,7 +1341,7 @@ impl SidebarView {
                 _ => format!("{} — {}", vol.mount_point.display(), vol.capacity_summary()),
             }
         } else {
-            format!("{} (not mounted)", vol.name)
+            format!("{} (não montado)", vol.name)
         };
         let path = vol.mount_point.clone();
         let row_key = SidebarKey::Drive(ix);
@@ -1372,6 +1397,12 @@ impl SidebarView {
             .rounded(radius::CONTROL)
             .cursor_pointer()
             .bg(row_bg)
+            .border_1()
+            .border_color(if is_kb_focused {
+                theme.accent
+            } else {
+                transparent_black().into()
+            })
             .text_body()
             .text_color(if vol.is_mounted {
                 theme.text
@@ -1434,9 +1465,9 @@ impl SidebarView {
                             eject_hover,
                         ))
                         .tooltip(Tooltip::text(if is_ejecting {
-                            "Ejecting…"
+                            "Ejetando…"
                         } else {
-                            "Eject"
+                            "Ejetar"
                         }))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
                             if *hovered && !this.hovered.contains(&eject_key) {
@@ -1555,7 +1586,7 @@ impl SidebarView {
             .bg(color_lerp(theme.surface, theme.border, mount_hover))
             .text_label()
             .text_color(theme.text)
-            .tooltip(Tooltip::text("Mount"))
+            .tooltip(Tooltip::text("Montar"))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.set_hover(mount_key, *hovered, cx);
             }))
@@ -1579,7 +1610,7 @@ impl SidebarView {
                     this.set_press(mount_key, false, cx);
                 }),
             )
-            .child(if is_mounting { "Mounting…" } else { "Mount" })
+            .child(if is_mounting { "Montando…" } else { "Montar" })
     }
 
     fn unmounted_drive_subtitle(drive: &UnmountedDrive) -> String {
@@ -1590,8 +1621,8 @@ impl SidebarView {
                 drive.file_system
             ),
             (true, true) => format_bytes(drive.total_space),
-            (false, false) => format!("Not mounted · {}", drive.file_system),
-            (false, true) => "Not mounted".to_string(),
+            (false, false) => format!("Não montado · {}", drive.file_system),
+            (false, true) => "Não montado".to_string(),
         }
     }
 
@@ -1600,15 +1631,17 @@ impl SidebarView {
         &mut self,
         ux: usize,
         drive: UnmountedDrive,
+        sidebar_focused: bool,
         now: Instant,
         reduced: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = Theme::get(cx);
         let row_key = SidebarKey::UnmountedDrive(ux);
+        let is_kb_focused = sidebar_focused && self.focused_nav == Some(row_key);
         let (hover_t, _) = self.step_row_factors(row_key, now, reduced);
         let subtitle = Self::unmounted_drive_subtitle(&drive);
-        let tooltip = format!("{} ({}) — not mounted", drive.name, drive.device);
+        let tooltip = format!("{} ({}) — não montado", drive.name, drive.device);
         let drive_name = drive.name.clone();
         let mount_button = self.mount_drive_button(ux, drive, now, reduced, cx);
 
@@ -1620,6 +1653,12 @@ impl SidebarView {
             .px(space::S8)
             .rounded(radius::CONTROL)
             .bg(color_lerp(transparent_black(), theme.border, hover_t))
+            .border_1()
+            .border_color(if is_kb_focused {
+                theme.accent
+            } else {
+                transparent_black().into()
+            })
             .text_body()
             .text_color(theme.text_muted)
             .flex()
@@ -1725,7 +1764,7 @@ impl SidebarView {
                     (
                         IconName::Alert,
                         theme.danger.into(),
-                        format!("{} (missing)", place.name),
+                        format!("{} (ausente)", place.name),
                     )
                 } else if place.icon.is_folder() {
                     (
@@ -1934,7 +1973,7 @@ impl SidebarView {
                 let label = if is_mounted {
                     format!("{} — {}", vol.name, vol.capacity_summary())
                 } else {
-                    format!("{} (not mounted)", vol.name)
+                    format!("{} (não montado)", vol.name)
                 };
                 let color = if vol.is_busy {
                     theme.warning
@@ -2012,11 +2051,22 @@ impl SidebarView {
 
         let unmounted_drive_rows: Vec<_> = unmounted_drives
             .iter()
+            .cloned()
             .enumerate()
             .map(|(ux, drive)| {
                 let key = SidebarKey::UnmountedDrive(ux);
-                let (hover_t, _) = self.step_row_factors(key, now, reduced);
-                let label = format!("{} ({}) — not mounted", drive.name, drive.device);
+                let (hover_t, press_t) = self.step_row_factors(key, now, reduced);
+                let is_mounting = self.mounting_drives.contains(&drive.id);
+                let label = if is_mounting {
+                    format!("Montando {} ({})…", drive.name, drive.device)
+                } else {
+                    format!("Montar {} ({})", drive.name, drive.device)
+                };
+                let scale = if reduced {
+                    1.0
+                } else {
+                    lerp_f32(1.0, PRESS_SCALE, press_t)
+                };
                 div()
                     .id(("unmounted-drive", ux))
                     .h(size::SIDEBAR_ROW)
@@ -2025,15 +2075,31 @@ impl SidebarView {
                     .items_center()
                     .justify_center()
                     .rounded(radius::CONTROL)
+                    .cursor_pointer()
                     .bg(color_lerp(transparent_black(), theme.border, hover_t))
                     .tooltip(Tooltip::text(label))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover(key, *hovered, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_press(key, true, cx);
+                            this.mount_drive(drive.clone(), cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_press(key, false, cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.set_press(key, false, cx)),
+                    )
                     .child(animated_icon_sized(
                         IconName::Drive,
                         IconMotion::Rest,
-                        size::ICON,
+                        size::ICON * scale,
                         theme.text_muted,
                     ))
             })
@@ -2237,8 +2303,8 @@ impl SidebarView {
             .border_color(theme.border)
             .flex()
             .flex_col()
-            .gap_1()
-            .overflow_hidden()
+            .gap(space::S4)
+            .overflow_y_scroll()
             .children(place_rows)
             .child(
                 div()
@@ -2321,6 +2387,7 @@ impl Render for SidebarView {
         }
 
         let theme = Theme::get(cx);
+        let sidebar_focused = self.focus_handle.is_focused(window);
         let now = Instant::now();
         let places = self.places.clone();
         let volumes = self.volumes.clone();
@@ -2373,11 +2440,7 @@ impl Render for SidebarView {
                     return div()
                         .id(("place-edit", ix))
                         .h(size::SIDEBAR_ROW)
-                        .px(space::S4)
-                        .rounded(radius::CONTROL)
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.accent)
+                        .w_full()
                         .flex()
                         .items_center()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2450,6 +2513,8 @@ impl Render for SidebarView {
                     None
                 };
 
+                let is_kb_focused = sidebar_focused && self.focused_nav == Some(key);
+
                 div()
                     .id(("place-row", ix))
                     .debug_selector(move || format!("place-row-{ix}"))
@@ -2458,6 +2523,12 @@ impl Render for SidebarView {
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
                     .bg(row_bg)
+                    .border_1()
+                    .border_color(if is_kb_focused {
+                        theme.accent
+                    } else {
+                        transparent_black().into()
+                    })
                     .text_body()
                     .flex()
                     .items_center()
@@ -2699,6 +2770,8 @@ impl Render for SidebarView {
                     server.status.label()
                 );
 
+                let is_kb_focused = sidebar_focused && self.focused_nav == Some(key);
+
                 div()
                     .id(("server-row", ix))
                     .h(size::SIDEBAR_ROW)
@@ -2706,6 +2779,12 @@ impl Render for SidebarView {
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
                     .bg(row_bg)
+                    .border_1()
+                    .border_color(if is_kb_focused {
+                        theme.accent
+                    } else {
+                        transparent_black().into()
+                    })
                     .text_body()
                     .text_color(theme.text)
                     .flex()
@@ -2773,7 +2852,16 @@ impl Render for SidebarView {
             .map(|(ix, vol)| {
                 if !drive_details {
                     return self
-                        .drive_row(ix, vol, &current_loc, trash_active, now, reduced, cx)
+                        .drive_row(
+                            ix,
+                            vol,
+                            &current_loc,
+                            trash_active,
+                            sidebar_focused,
+                            now,
+                            reduced,
+                            cx,
+                        )
                         .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
                         .into_any_element();
                 }
@@ -2793,9 +2881,23 @@ impl Render for SidebarView {
                 let app_state_card_drag = self.app_state.clone();
                 let is_active = !trash_active && current_loc.path() == vol.mount_point;
 
+                let row_key = SidebarKey::Drive(ix);
+                let (hover_t, _) = self.step_row_factors(row_key, now, reduced);
+                let eject_key = SidebarKey::DriveEject(ix);
+                let (eject_hover, _) = if is_removable && is_mounted {
+                    self.step_row_factors(eject_key, now, reduced)
+                } else {
+                    (0.0, 0.0)
+                };
+                let is_kb_focused =
+                    self.focus_handle.is_focused(window) && self.focused_nav == Some(row_key);
+
                 div()
                     .id(("drive-card", ix))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        this.set_hover(row_key, *hovered, cx);
+                    }))
                     .when(is_mounted, |card| {
                         card.drag_over::<DragEntries>(move |style, dragged, window, cx| {
                             let theme = Theme::get(cx);
@@ -2827,22 +2929,22 @@ impl Render for SidebarView {
                             },
                         ))
                     })
-                    .p_2()
-                    .rounded_md()
+                    .p(space::S8)
+                    .rounded(radius::CONTROL)
                     .bg(if is_active {
-                        theme.selection
+                        theme.selection.into()
                     } else {
-                        transparent_black().into()
+                        color_lerp(transparent_black(), theme.border, hover_t)
                     })
                     .border_1()
-                    .border_color(if is_active {
+                    .border_color(if is_active || is_kb_focused {
                         theme.accent
                     } else {
                         theme.border
                     })
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(space::S4)
                     .child(
                         div()
                             .flex()
@@ -2852,7 +2954,7 @@ impl Render for SidebarView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(space::S8)
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2863,7 +2965,7 @@ impl Render for SidebarView {
                                     .child(icon(IconName::Drive).text_color(theme.text))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_body()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child(vol.name),
@@ -2875,8 +2977,16 @@ impl Render for SidebarView {
                                         .id(("drive-card-eject", ix))
                                         .p(space::S2)
                                         .rounded(radius::CONTROL)
+                                        .bg(color_lerp(
+                                            transparent_black(),
+                                            theme.surface_raised,
+                                            eject_hover,
+                                        ))
                                         .cursor_pointer()
-                                        .tooltip(Tooltip::text("Eject"))
+                                        .tooltip(Tooltip::text("Ejetar"))
+                                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                            this.set_hover(eject_key, *hovered, cx);
+                                        }))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
@@ -2903,7 +3013,7 @@ impl Render for SidebarView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_label()
                             .text_color(theme.text_muted)
                             .child(capacity_text),
                     )
@@ -2933,12 +3043,13 @@ impl Render for SidebarView {
                                 .flex()
                                 .items_center()
                                 .gap(space::S4)
-                                .text_size(px(11.))
+                                .text_label()
                                 .text_color(theme.warning)
                                 .child(icon(IconName::Alert).text_color(theme.warning))
                                 .child(
-                                    busy_reason
-                                        .unwrap_or_else(|| "In use by open files".to_string()),
+                                    busy_reason.unwrap_or_else(|| {
+                                        "Em uso por arquivos abertos".to_string()
+                                    }),
                                 ),
                         )
                     })
@@ -2953,23 +3064,35 @@ impl Render for SidebarView {
             .map(|(ux, drive)| {
                 if !drive_details {
                     return self
-                        .unmounted_drive_row(ux, drive, now, reduced, cx)
+                        .unmounted_drive_row(ux, drive, sidebar_focused, now, reduced, cx)
                         .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
                         .into_any_element();
                 }
+                let card_key = SidebarKey::UnmountedDrive(ux);
+                let (card_hover, _) = self.step_row_factors(card_key, now, reduced);
+                let is_kb_focused =
+                    self.focus_handle.is_focused(window) && self.focused_nav == Some(card_key);
                 let subtitle = Self::unmounted_drive_subtitle(&drive);
                 let drive_name = drive.name.clone();
                 let mount_button = self.mount_drive_button(ux, drive, now, reduced, cx);
                 div()
                     .id(("unmounted-drive-card", ux))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
-                    .p_2()
-                    .rounded_md()
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        this.set_hover(card_key, *hovered, cx);
+                    }))
+                    .p(space::S8)
+                    .rounded(radius::CONTROL)
+                    .bg(color_lerp(transparent_black(), theme.border, card_hover))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(if is_kb_focused {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(space::S4)
                     .child(
                         div()
                             .flex()
@@ -2979,11 +3102,11 @@ impl Render for SidebarView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(space::S8)
                                     .child(icon(IconName::Drive).text_color(theme.text_muted))
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_body()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.text_muted)
                                             .child(drive_name),
@@ -2993,7 +3116,7 @@ impl Render for SidebarView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_label()
                             .text_color(theme.text_muted)
                             .child(subtitle),
                     )
@@ -3044,6 +3167,7 @@ impl Render for SidebarView {
                     &icon_prefs,
                     &icon_resolver,
                 );
+                let is_kb_focused = sidebar_focused && self.focused_nav == Some(key);
                 div()
                     .id(("network-share", ix))
                     .h(size::SIDEBAR_ROW)
@@ -3051,6 +3175,12 @@ impl Render for SidebarView {
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
                     .bg(row_bg)
+                    .border_1()
+                    .border_color(if is_kb_focused {
+                        theme.accent
+                    } else {
+                        transparent_black().into()
+                    })
                     .text_body()
                     .text_color(theme.text)
                     .flex()
@@ -3122,241 +3252,155 @@ impl Render for SidebarView {
         let footer_pin_paths = pinned_paths;
 
         div()
+            .relative()
             .size_full()
-            .p(space::S8)
             .bg(theme.surface_raised)
             .border_r_1()
             .border_color(theme.border)
-            .flex()
-            .flex_col()
-            .gap_4()
-            .overflow_hidden()
-            // --- PLACES SECTION ---
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
-                    .id("sidebar-places-section")
+                    .id("sidebar-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .p(space::S8)
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
-                        this.handle_pin_drop(dragged, cx);
-                    }))
+                    .gap(space::S16)
+                    // --- PLACES SECTION ---
                     .child(
                         div()
-                            .id("sidebar-places-header")
-                            .debug_selector(|| "sidebar-places-header".into())
-                            .px(space::S8)
-                            .py(space::S4)
-                            .rounded(radius::CONTROL)
+                            .id("sidebar-places-section")
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .drag_over::<DragEntries>(move |style, dragged, _, cx| {
-                                let theme = Theme::get(cx);
-                                style_drag_over_pin(
-                                    style,
-                                    dragged,
-                                    &header_pin_paths,
-                                    &theme,
-                                    false,
-                                )
-                            })
+                            .flex_col()
+                            .gap(space::S4)
                             .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
                                 this.handle_pin_drop(dragged, cx);
                             }))
                             .child(
                                 div()
-                                    .text_label()
-                                    .text_color(theme.text_muted)
-                                    .child("Places"),
-                            )
-                            .when(can_pin_current, |hdr| {
-                                hdr.child(
-                                    div()
-                                        .id("sidebar-add-place")
-                                        .debug_selector(|| "sidebar-add-place".into())
-                                        .p(space::S2)
-                                        .rounded(radius::CONTROL)
-                                        .cursor_pointer()
-                                        .bg(color_lerp(
-                                            transparent_black(),
-                                            theme.border,
-                                            add_place_hover,
-                                        ))
-                                        .tooltip(Tooltip::text("Adicionar pasta atual aos locais"))
-                                        .on_hover(cx.listener(|this, hovered, _, cx| {
-                                            this.set_hover(SidebarKey::AddPlace, *hovered, cx);
-                                        }))
-                                        .child(animated_icon_sized(
-                                            IconName::Plus,
-                                            IconMotion::Rest,
-                                            size::ICON * add_place_scale,
-                                            theme.text_muted,
-                                        ))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_press(SidebarKey::AddPlace, true, cx);
-                                                let _ = this.pin_current_location(cx);
-                                            }),
-                                        )
-                                        .on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.set_press(SidebarKey::AddPlace, false, cx);
-                                            }),
-                                        )
-                                        .on_mouse_up_out(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.set_press(SidebarKey::AddPlace, false, cx);
-                                            }),
-                                        ),
-                                )
-                            }),
-                    )
-                    .children(place_rows)
-                    .child(
-                        div()
-                            .id("sidebar-places-pin-drop")
-                            .debug_selector(|| "sidebar-places-pin-drop".into())
-                            .w_full()
-                            .h(px(6.))
-                            .rounded(radius::CONTROL)
-                            .drag_over::<DragEntries>(move |style, dragged, _, cx| {
-                                let theme = Theme::get(cx);
-                                style_drag_over_pin(style, dragged, &footer_pin_paths, &theme, true)
-                            })
-                            .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
-                                this.handle_pin_drop(dragged, cx);
-                            })),
-                    ),
-            )
-            // --- SERVERS SECTION ---
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px(space::S8)
-                            .py(space::S4)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_label()
-                                    .text_color(theme.text_muted)
-                                    .child("Servidores"),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-manage-servers")
-                                    .px(space::S4)
-                                    .py(space::S2)
+                                    .id("sidebar-places-header")
+                                    .debug_selector(|| "sidebar-places-header".into())
+                                    .px(space::S8)
+                                    .py(space::S4)
                                     .rounded(radius::CONTROL)
-                                    .cursor_pointer()
-                                    .bg(color_lerp(transparent_black(), theme.border, manage_hover))
                                     .flex()
                                     .items_center()
-                                    .gap(space::S4)
-                                    .text_label()
-                                    .text_color(theme.text_muted)
-                                    .tooltip(Tooltip::text("Gerenciar servidores"))
-                                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                                        this.set_hover(SidebarKey::ManageServers, *hovered, cx);
+                                    .justify_between()
+                                    .drag_over::<DragEntries>(move |style, dragged, _, cx| {
+                                        let theme = Theme::get(cx);
+                                        style_drag_over_pin(
+                                            style,
+                                            dragged,
+                                            &header_pin_paths,
+                                            &theme,
+                                            false,
+                                        )
+                                    })
+                                    .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
+                                        this.handle_pin_drop(dragged, cx);
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.set_press(SidebarKey::ManageServers, true, cx);
-                                        }),
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .child("Locais"),
                                     )
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.set_press(SidebarKey::ManageServers, false, cx);
-                                        }),
-                                    )
-                                    .on_mouse_up_out(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.set_press(SidebarKey::ManageServers, false, cx);
-                                        }),
-                                    )
-                                    .child(animated_icon_sized(
-                                        IconName::Settings,
-                                        manage_motion,
-                                        size::ICON * manage_scale,
-                                        theme.text_muted,
-                                    ))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(ManageServers), cx);
+                                    .when(can_pin_current, |hdr| {
+                                        hdr.child(
+                                            div()
+                                                .id("sidebar-add-place")
+                                                .debug_selector(|| "sidebar-add-place".into())
+                                                .p(space::S2)
+                                                .rounded(radius::CONTROL)
+                                                .cursor_pointer()
+                                                .bg(color_lerp(
+                                                    transparent_black(),
+                                                    theme.border,
+                                                    add_place_hover,
+                                                ))
+                                                .tooltip(Tooltip::text(
+                                                    "Adicionar pasta atual aos locais",
+                                                ))
+                                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                                    this.set_hover(
+                                                        SidebarKey::AddPlace,
+                                                        *hovered,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(animated_icon_sized(
+                                                    IconName::Plus,
+                                                    IconMotion::Rest,
+                                                    size::ICON * add_place_scale,
+                                                    theme.text_muted,
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_press(
+                                                            SidebarKey::AddPlace,
+                                                            true,
+                                                            cx,
+                                                        );
+                                                        let _ = this.pin_current_location(cx);
+                                                    }),
+                                                )
+                                                .on_mouse_up(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.set_press(
+                                                            SidebarKey::AddPlace,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .on_mouse_up_out(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.set_press(
+                                                            SidebarKey::AddPlace,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
+                                        )
                                     }),
+                            )
+                            .children(place_rows)
+                            .child(
+                                div()
+                                    .id("sidebar-places-pin-drop")
+                                    .debug_selector(|| "sidebar-places-pin-drop".into())
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded(radius::CONTROL)
+                                    .drag_over::<DragEntries>(move |style, dragged, _, cx| {
+                                        let theme = Theme::get(cx);
+                                        style_drag_over_pin(
+                                            style,
+                                            dragged,
+                                            &footer_pin_paths,
+                                            &theme,
+                                            true,
+                                        )
+                                    })
+                                    .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
+                                        this.handle_pin_drop(dragged, cx);
+                                    })),
                             ),
                     )
-                    .when(servers.is_empty(), |sec| {
-                        sec.child(
-                            div()
-                                .id("sidebar-add-server")
-                                .h(size::SIDEBAR_ROW)
-                                .px(space::S8)
-                                .rounded(radius::CONTROL)
-                                .cursor_pointer()
-                                .bg(color_lerp(transparent_black(), theme.border, add_srv_hover))
-                                .flex()
-                                .items_center()
-                                .gap(space::S8)
-                                .text_body()
-                                .text_color(theme.text_muted)
-                                .on_hover(cx.listener(|this, hovered, _, cx| {
-                                    this.set_hover(SidebarKey::AddServer, *hovered, cx);
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_press(SidebarKey::AddServer, true, cx);
-                                    }),
-                                )
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_press(SidebarKey::AddServer, false, cx);
-                                    }),
-                                )
-                                .on_mouse_up_out(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.set_press(SidebarKey::AddServer, false, cx);
-                                    }),
-                                )
-                                .child(animated_icon_sized(
-                                    IconName::Plus,
-                                    IconMotion::Rest,
-                                    size::ICON * add_srv_scale,
-                                    theme.text_muted,
-                                ))
-                                .child("Adicionar servidor…")
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(ManageServers), cx);
-                                }),
-                        )
-                    })
-                    .children(server_rows),
-            )
-            // --- VOLUMES & DRIVES SECTION ---
-            .when(
-                !volumes.is_empty() || !unmounted_drives.is_empty(),
-                |parent| {
-                    parent.child(
+                    // --- SERVERS SECTION ---
+                    .child(
                         div()
                             .flex()
                             .flex_col()
-                            .when(drive_details, |s| s.gap_2())
-                            .when(!drive_details, |s| s.gap_1())
+                            .gap_1()
                             .child(
                                 div()
                                     .px(space::S8)
@@ -3364,64 +3408,50 @@ impl Render for SidebarView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(Self::toggle_drive_details),
-                                    )
                                     .child(
                                         div()
                                             .text_label()
                                             .text_color(theme.text_muted)
-                                            .child("Drives"),
+                                            .child("Servidores"),
                                     )
                                     .child(
                                         div()
-                                            .id("sidebar-refresh-drives")
+                                            .id("sidebar-manage-servers")
                                             .p(space::S2)
                                             .rounded(radius::CONTROL)
                                             .cursor_pointer()
                                             .bg(color_lerp(
                                                 transparent_black(),
                                                 theme.border,
-                                                refresh_drives_hover,
+                                                manage_hover,
                                             ))
-                                            .tooltip(Tooltip::text("Refresh drives"))
+                                            .flex()
+                                            .items_center()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .tooltip(Tooltip::text("Gerenciar servidores"))
                                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                                 this.set_hover(
-                                                    SidebarKey::RefreshDrives,
+                                                    SidebarKey::ManageServers,
                                                     *hovered,
                                                     cx,
                                                 );
                                             }))
-                                            .child(animated_icon_sized(
-                                                IconName::Refresh,
-                                                refresh_drives_motion,
-                                                size::ICON * refresh_drives_scale,
-                                                theme.text_muted,
-                                            ))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
                                                     this.set_press(
-                                                        SidebarKey::RefreshDrives,
+                                                        SidebarKey::ManageServers,
                                                         true,
                                                         cx,
                                                     );
-                                                    this.motion.trigger_pulse(
-                                                        SidebarMotionKey::RefreshSpin,
-                                                        QUICK,
-                                                        MotionKind::MovementOrScale,
-                                                        Instant::now(),
-                                                    );
-                                                    this.refresh_devices(cx);
                                                 }),
                                             )
                                             .on_mouse_up(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.set_press(
-                                                        SidebarKey::RefreshDrives,
+                                                        SidebarKey::ManageServers,
                                                         false,
                                                         cx,
                                                     );
@@ -3431,37 +3461,313 @@ impl Render for SidebarView {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.set_press(
-                                                        SidebarKey::RefreshDrives,
+                                                        SidebarKey::ManageServers,
                                                         false,
                                                         cx,
                                                     );
                                                 }),
-                                            ),
+                                            )
+                                            .child(animated_icon_sized(
+                                                IconName::Settings,
+                                                manage_motion,
+                                                size::ICON * manage_scale,
+                                                theme.text_muted,
+                                            ))
+                                            .on_click(|_, window, cx| {
+                                                window.dispatch_action(Box::new(ManageServers), cx);
+                                            }),
                                     ),
                             )
-                            .children(drive_elements)
-                            .children(unmounted_drive_elements),
+                            .when(servers.is_empty(), |sec| {
+                                sec.child(
+                                    div()
+                                        .id("sidebar-add-server")
+                                        .h(size::SIDEBAR_ROW)
+                                        .px(space::S8)
+                                        .rounded(radius::CONTROL)
+                                        .cursor_pointer()
+                                        .bg(color_lerp(
+                                            transparent_black(),
+                                            theme.border,
+                                            add_srv_hover,
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .gap(space::S8)
+                                        .text_body()
+                                        .text_color(theme.text_muted)
+                                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                                            this.set_hover(SidebarKey::AddServer, *hovered, cx);
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_press(SidebarKey::AddServer, true, cx);
+                                            }),
+                                        )
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_press(SidebarKey::AddServer, false, cx);
+                                            }),
+                                        )
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_press(SidebarKey::AddServer, false, cx);
+                                            }),
+                                        )
+                                        .child(animated_icon_sized(
+                                            IconName::Plus,
+                                            IconMotion::Rest,
+                                            size::ICON * add_srv_scale,
+                                            theme.text_muted,
+                                        ))
+                                        .child("Adicionar servidor…")
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(ManageServers), cx);
+                                        }),
+                                )
+                            })
+                            .children(server_rows),
                     )
-                },
-            )
-            // --- NETWORK SECTION ---
-            .when(!network.is_empty(), |parent| {
-                parent.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
+                    // --- VOLUMES & DRIVES SECTION ---
+                    .when(
+                        !volumes.is_empty() || !unmounted_drives.is_empty(),
+                        |parent| {
+                            parent.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .when(drive_details, |s| s.gap_2())
+                                    .when(!drive_details, |s| s.gap_1())
+                                    .child(
+                                        div()
+                                            .px(space::S8)
+                                            .py(space::S4)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(Self::toggle_drive_details),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_label()
+                                                    .text_color(theme.text_muted)
+                                                    .child("Unidades"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sidebar-refresh-drives")
+                                                    .p(space::S2)
+                                                    .rounded(radius::CONTROL)
+                                                    .cursor_pointer()
+                                                    .bg(color_lerp(
+                                                        transparent_black(),
+                                                        theme.border,
+                                                        refresh_drives_hover,
+                                                    ))
+                                                    .tooltip(Tooltip::text("Atualizar unidades"))
+                                                    .on_hover(cx.listener(
+                                                        |this, hovered, _, cx| {
+                                                            this.set_hover(
+                                                                SidebarKey::RefreshDrives,
+                                                                *hovered,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(animated_icon_sized(
+                                                        IconName::Refresh,
+                                                        refresh_drives_motion,
+                                                        size::ICON * refresh_drives_scale,
+                                                        theme.text_muted,
+                                                    ))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.set_press(
+                                                                SidebarKey::RefreshDrives,
+                                                                true,
+                                                                cx,
+                                                            );
+                                                            this.motion.trigger_pulse(
+                                                                SidebarMotionKey::RefreshSpin,
+                                                                QUICK,
+                                                                MotionKind::MovementOrScale,
+                                                                Instant::now(),
+                                                            );
+                                                            this.refresh_devices(cx);
+                                                        }),
+                                                    )
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.set_press(
+                                                                SidebarKey::RefreshDrives,
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .on_mouse_up_out(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.set_press(
+                                                                SidebarKey::RefreshDrives,
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .children(drive_elements)
+                                    .children(unmounted_drive_elements),
+                            )
+                        },
+                    )
+                    // --- NETWORK SECTION ---
+                    .when(!network.is_empty(), |parent| {
+                        parent.child(
                             div()
-                                .px(space::S8)
-                                .py(space::S4)
-                                .text_label()
-                                .text_color(theme.text_muted)
-                                .child("Network"),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px(space::S8)
+                                        .py(space::S4)
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child("Rede"),
+                                )
+                                .children(network_rows),
                         )
-                        .children(network_rows),
-                )
-            })
+                    }),
+            )
+            .child(scroll_handle_scrollbar(
+                self.scroll_handle.clone(),
+                self.scrollbar_drag.clone(),
+                px(10.),
+                &theme,
+            ))
             .into_any_element()
+    }
+}
+
+impl Focusable for SidebarView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SidebarView {
+    fn navigable_keys(&self, cx: &App) -> Vec<SidebarKey> {
+        let mut keys = Vec::new();
+        for ix in 0..self.places.len() {
+            keys.push(SidebarKey::Place(ix));
+        }
+        let server_count = server_items(self.app_state.read(cx)).len();
+        for ix in 0..server_count {
+            keys.push(SidebarKey::Server(ix));
+        }
+        for ix in 0..self.volumes.len() {
+            keys.push(SidebarKey::Drive(ix));
+        }
+        for ux in 0..self.unmounted_drives.len() {
+            keys.push(SidebarKey::UnmountedDrive(ux));
+        }
+        for ix in 0..self.network.len() {
+            keys.push(SidebarKey::NetworkShare(ix));
+        }
+        keys
+    }
+
+    fn activate_nav_key(&mut self, key: SidebarKey, cx: &mut Context<Self>) {
+        match key {
+            SidebarKey::Place(ix) => {
+                if let Some(place) = self.places.get(ix).cloned() {
+                    if place.is_trash() {
+                        self.open_trash(cx);
+                    } else if let Some(path) = place.path() {
+                        if !place.is_missing() {
+                            self.navigate_to_path(path, cx);
+                        }
+                    }
+                }
+            }
+            SidebarKey::Server(ix) => {
+                let server_id = {
+                    let state = self.app_state.read(cx);
+                    server_items(state).get(ix).map(|s| s.id.clone())
+                };
+                if let Some(id) = server_id {
+                    self.connect_server(&id, cx);
+                }
+            }
+            SidebarKey::Drive(ix) => {
+                if let Some(vol) = self.volumes.get(ix) {
+                    if vol.is_mounted {
+                        let path = vol.mount_point.clone();
+                        self.navigate_to_path(&path, cx);
+                    }
+                }
+            }
+            SidebarKey::UnmountedDrive(ux) => {
+                if let Some(drive) = self.unmounted_drives.get(ux).cloned() {
+                    self.mount_drive(drive, cx);
+                }
+            }
+            SidebarKey::NetworkShare(ix) => {
+                if let Some(share) = self.network.get(ix) {
+                    let path = share.mount_point.clone();
+                    self.navigate_to_path(&path, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_place.is_some() {
+            return;
+        }
+        let keys = self.navigable_keys(cx);
+        if keys.is_empty() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "down" => {
+                cx.stop_propagation();
+                let next_ix = self
+                    .focused_nav
+                    .and_then(|cur| keys.iter().position(|k| *k == cur))
+                    .map(|ix| (ix + 1) % keys.len())
+                    .unwrap_or(0);
+                self.focused_nav = Some(keys[next_ix]);
+                cx.notify();
+            }
+            "up" => {
+                cx.stop_propagation();
+                let prev_ix = self
+                    .focused_nav
+                    .and_then(|cur| keys.iter().position(|k| *k == cur))
+                    .map(|ix| (ix + keys.len() - 1) % keys.len())
+                    .unwrap_or(keys.len() - 1);
+                self.focused_nav = Some(keys[prev_ix]);
+                cx.notify();
+            }
+            "enter" | "space" => {
+                if let Some(key) = self.focused_nav {
+                    cx.stop_propagation();
+                    self.activate_nav_key(key, cx);
+                }
+            }
+            _ => {}
+        }
     }
 }

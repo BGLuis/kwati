@@ -15,7 +15,8 @@ use std::sync::Arc;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, transparent_black, Bounds, Context,
     CursorStyle, DispatchPhase, HitboxBehavior, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollStrategy, UniformListScrollHandle, Window,
+    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollHandle, ScrollStrategy,
+    UniformListScrollHandle, Window,
 };
 
 use crate::theme::Theme;
@@ -690,6 +691,200 @@ impl Scrollbar {
         self.width = width;
         self
     }
+}
+
+fn scroll_handle_metrics(handle: &ScrollHandle) -> UniformListScrollMetrics {
+    let viewport_height = handle.bounds().size.height.max(px(0.));
+    let max_scroll_px = handle.max_offset().height.max(px(0.));
+    let content_height = viewport_height + max_scroll_px;
+    let scroll_px = (-handle.offset().y).clamp(px(0.), max_scroll_px);
+    let can_scroll = viewport_height > px(0.) && max_scroll_px > px(0.);
+    let thumb_ratio = if !can_scroll || content_height <= px(0.) {
+        1.0
+    } else {
+        (viewport_height / content_height).clamp(0.08, 1.0)
+    };
+    let scroll_ratio = if !can_scroll {
+        0.0
+    } else if max_scroll_px - scroll_px <= px(0.05) {
+        1.0
+    } else {
+        (scroll_px / max_scroll_px).clamp(0.0, 1.0)
+    };
+
+    UniformListScrollMetrics {
+        viewport_height,
+        content_height,
+        scroll_px,
+        max_scroll_px,
+        visible_items: 0,
+        current_top: 0,
+        thumb_ratio,
+        scroll_ratio,
+        can_scroll,
+    }
+}
+
+/// Renders a synchronized draggable vertical scrollbar for any `overflow_y_scroll` container
+/// tracked by a GPUI [`ScrollHandle`].
+pub fn scroll_handle_scrollbar(
+    scroll_handle: ScrollHandle,
+    drag: Rc<RefCell<ScrollbarDrag>>,
+    width: Pixels,
+    theme: &Theme,
+) -> impl IntoElement {
+    let thumb_color = theme.border_strong;
+    let thumb_hover_color = theme.text_muted;
+    let border_color = theme.border;
+
+    let drag_for_prepaint = Rc::clone(&drag);
+    let drag_for_paint = drag;
+
+    div()
+        .w(width)
+        .h_full()
+        .border_l_1()
+        .border_color(border_color)
+        .child(
+            canvas(
+                move |track_bounds, window, _cx| {
+                    drag_for_prepaint.borrow_mut().track_bounds = track_bounds;
+                    window.insert_hitbox(track_bounds, HitboxBehavior::Normal)
+                },
+                move |track_bounds, hitbox, window, _cx| {
+                    let metrics = scroll_handle_metrics(&scroll_handle);
+                    if !metrics.can_scroll {
+                        drag_for_paint.borrow_mut().is_dragging = false;
+                        return;
+                    }
+
+                    let (thumb_top, thumb_h, _) =
+                        thumb_geometry(track_bounds, metrics.thumb_ratio, metrics.scroll_ratio);
+                    let thumb_bounds = Bounds::new(
+                        point(track_bounds.left(), thumb_top),
+                        size(track_bounds.size.width, thumb_h),
+                    );
+
+                    let is_dragging = drag_for_paint.borrow().is_dragging;
+                    let is_hovered = hitbox.is_hovered(window)
+                        && thumb_bounds.contains(&window.mouse_position());
+                    drag_for_paint.borrow_mut().is_hovered = is_hovered;
+
+                    if hitbox.is_hovered(window) || is_dragging {
+                        window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+                    }
+
+                    let color = if is_dragging || is_hovered {
+                        thumb_hover_color
+                    } else {
+                        thumb_color
+                    };
+                    window.paint_quad(fill(thumb_bounds, color).corner_radii(px(2.)));
+
+                    let current_view = window.current_view();
+
+                    let scroll_down = scroll_handle.clone();
+                    let drag_down = Rc::clone(&drag_for_paint);
+                    let hitbox_down = hitbox.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && hitbox_down.is_hovered(window)
+                        {
+                            cx.stop_propagation();
+                            let cur = scroll_handle_metrics(&scroll_down);
+                            if !cur.can_scroll {
+                                return;
+                            }
+                            let (cur_thumb_top, cur_thumb_h, cur_usable_h) =
+                                thumb_geometry(track_bounds, cur.thumb_ratio, cur.scroll_ratio);
+                            let on_thumb = event.position.y >= cur_thumb_top
+                                && event.position.y <= cur_thumb_top + cur_thumb_h;
+
+                            let start_scroll_px = if on_thumb {
+                                cur.scroll_px
+                            } else {
+                                let click_y = event.position.y - track_bounds.top();
+                                let target_top =
+                                    (click_y - cur_thumb_h / 2.0).clamp(px(0.), cur_usable_h);
+                                let ratio = if cur_usable_h > px(0.) {
+                                    target_top / cur_usable_h
+                                } else {
+                                    0.0
+                                };
+                                let target_scroll_px = cur.max_scroll_px * ratio;
+                                let x = scroll_down.offset().x;
+                                scroll_down.set_offset(point(x, -target_scroll_px));
+                                target_scroll_px
+                            };
+
+                            let mut d = drag_down.borrow_mut();
+                            d.is_dragging = true;
+                            d.drag_start_y = event.position.y;
+                            d.drag_start_scroll_px = start_scroll_px;
+                            cx.notify(current_view);
+                        }
+                    });
+
+                    let scroll_move = scroll_handle;
+                    let drag_move = Rc::clone(&drag_for_paint);
+                    let hitbox_move = hitbox;
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        let is_dragging = drag_move.borrow().is_dragging;
+                        if is_dragging {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                drag_move.borrow_mut().is_dragging = false;
+                                cx.notify(current_view);
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let cur = scroll_handle_metrics(&scroll_move);
+                            if !cur.can_scroll {
+                                return;
+                            }
+                            let (_, _, cur_usable_h) =
+                                thumb_geometry(track_bounds, cur.thumb_ratio, cur.scroll_ratio);
+                            if cur_usable_h <= px(0.) {
+                                return;
+                            }
+                            let d = drag_move.borrow();
+                            let delta_y = event.position.y - d.drag_start_y;
+                            let delta_ratio = delta_y / cur_usable_h;
+                            let new_scroll_px = (d.drag_start_scroll_px
+                                + cur.max_scroll_px * delta_ratio)
+                                .clamp(px(0.), cur.max_scroll_px);
+                            drop(d);
+                            let x = scroll_move.offset().x;
+                            scroll_move.set_offset(point(x, -new_scroll_px));
+                            cx.notify(current_view);
+                        } else if phase == DispatchPhase::Bubble {
+                            let now_hovered = hitbox_move.is_hovered(window)
+                                && thumb_bounds.contains(&event.position);
+                            let mut d = drag_move.borrow_mut();
+                            if d.is_hovered != now_hovered {
+                                d.is_hovered = now_hovered;
+                                cx.notify(current_view);
+                            }
+                        }
+                    });
+
+                    let drag_up = drag_for_paint;
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && event.button == MouseButton::Left
+                            && drag_up.borrow().is_dragging
+                        {
+                            drag_up.borrow_mut().is_dragging = false;
+                            cx.notify(current_view);
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
 }
 
 impl Render for Scrollbar {

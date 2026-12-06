@@ -265,13 +265,13 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
                 _ => None,
             })
     });
-    assert_eq!(undo_item, Some(("Undo".to_string(), false)));
-    assert_eq!(menu_submenu_labels(&main, cx), ["View", "Sort by"]);
+    assert_eq!(undo_item, Some(("Desfazer".to_string(), false)));
+    assert_eq!(menu_submenu_labels(&main, cx), ["Exibir", "Ordenar por"]);
 
-    let view_items = submenu_entries_for(&main, cx, "View");
+    let view_items = submenu_entries_for(&main, cx, "Exibir");
     assert!(view_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetViewMode(ViewMode::Details),
-        label: Cow::Borrowed("Details"),
+        label: Cow::Borrowed("Detalhes"),
         shortcut: Some("Ctrl+1"),
         enabled: true,
         destructive: false,
@@ -279,7 +279,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(view_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetViewMode(ViewMode::Grid),
-        label: Cow::Borrowed("Grid"),
+        label: Cow::Borrowed("Grade"),
         shortcut: Some("Ctrl+2"),
         enabled: true,
         destructive: false,
@@ -287,7 +287,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(view_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::ToggleSidebar,
-        label: Cow::Borrowed("Show Sidebar"),
+        label: Cow::Borrowed("Mostrar barra lateral"),
         shortcut: Some("F9"),
         enabled: true,
         destructive: false,
@@ -295,17 +295,17 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(view_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::TogglePreview,
-        label: Cow::Borrowed("Show Preview"),
+        label: Cow::Borrowed("Mostrar pré-visualização"),
         shortcut: Some("Alt+P"),
         enabled: true,
         destructive: false,
         checked: true,
     }));
 
-    let sort_items = submenu_entries_for(&main, cx, "Sort by");
+    let sort_items = submenu_entries_for(&main, cx, "Ordenar por");
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortColumn(SortColumn::Name),
-        label: Cow::Borrowed("Name"),
+        label: Cow::Borrowed("Nome"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -313,7 +313,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortColumn(SortColumn::Created),
-        label: Cow::Borrowed("Created"),
+        label: Cow::Borrowed("Criado"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -321,7 +321,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortColumn(SortColumn::Accessed),
-        label: Cow::Borrowed("Accessed"),
+        label: Cow::Borrowed("Acessado"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -329,7 +329,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortColumn(SortColumn::Type),
-        label: Cow::Borrowed("Type"),
+        label: Cow::Borrowed("Tipo"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -337,7 +337,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortDirection(SortDirection::Ascending),
-        label: Cow::Borrowed("A to Z"),
+        label: Cow::Borrowed("A a Z"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -345,7 +345,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::ToggleFoldersFirst,
-        label: Cow::Borrowed("Folders First"),
+        label: Cow::Borrowed("Pastas primeiro"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -353,7 +353,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     }));
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::ToggleHiddenLast,
-        label: Cow::Borrowed("Hidden Files Last"),
+        label: Cow::Borrowed("Arquivos ocultos por último"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -557,12 +557,12 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
         );
     });
 
-    // Verify contextual direction labels update to Smallest/Largest first when SortColumn::Size is active.
+    // Verify contextual direction labels update to Menor/Maior primeiro when SortColumn::Size is active.
     right_click(cx, empty);
-    let sort_items = submenu_entries_for(&main, cx, "Sort by");
+    let sort_items = submenu_entries_for(&main, cx, "Ordenar por");
     assert!(sort_items.contains(&ContextMenuEntry::Item {
         action: ContextMenuAction::SetSortDirection(SortDirection::Descending),
-        label: Cow::Borrowed("Largest first"),
+        label: Cow::Borrowed("Maior primeiro"),
         shortcut: None,
         enabled: true,
         destructive: false,
@@ -757,7 +757,7 @@ fn empty_space_context_menu_undo_names_operation_and_restores_rename(cx: &mut Te
                 _ => None,
             })
     });
-    assert_eq!(undo_item, Some(("Undo rename".to_string(), true)));
+    assert_eq!(undo_item, Some(("Desfazer renomeação".to_string(), true)));
 
     // Navigate down from New Folder to Undo rename and press Enter.
     cx.simulate_keystrokes("down enter");
@@ -918,13 +918,13 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
     let note_ix = row_of(&main, cx, "note.kwatictx");
     let note_pos = row_center(&main, cx, note_ix);
     right_click(cx, note_pos);
-    assert_eq!(menu_submenu_labels(&main, cx), ["Open With"]);
+    assert_eq!(menu_submenu_labels(&main, cx), ["Abrir com"]);
     assert_eq!(
-        submenu_entries_for(&main, cx, "Open With"),
+        submenu_entries_for(&main, cx, "Abrir com"),
         vec![
             ContextMenuEntry::Item {
                 action: ContextMenuAction::OpenWithApp(0),
-                label: Cow::Owned("Zulu Viewer (Default)".to_string()),
+                label: Cow::Owned("Zulu Viewer (Padrão)".to_string()),
                 shortcut: None,
                 enabled: true,
                 destructive: false,
@@ -941,7 +941,7 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
             ContextMenuEntry::Separator,
             ContextMenuEntry::Item {
                 action: ContextMenuAction::OpenWithOther,
-                label: Cow::Borrowed("Other application..."),
+                label: Cow::Borrowed("Outro aplicativo..."),
                 shortcut: None,
                 enabled: true,
                 destructive: false,
@@ -952,16 +952,16 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // 2. Single local file with no registered apps: only "Other application..." (no separator).
+    // 2. Single local file with no registered apps: only "Outro aplicativo..." (no separator).
     let unknown_ix = row_of(&main, cx, "plain.unknown_kwati_999");
     let unknown_pos = row_center(&main, cx, unknown_ix);
     right_click(cx, unknown_pos);
-    assert_eq!(menu_submenu_labels(&main, cx), ["Open With"]);
+    assert_eq!(menu_submenu_labels(&main, cx), ["Abrir com"]);
     assert_eq!(
-        submenu_entries_for(&main, cx, "Open With"),
+        submenu_entries_for(&main, cx, "Abrir com"),
         vec![ContextMenuEntry::Item {
             action: ContextMenuAction::OpenWithOther,
-            label: Cow::Borrowed("Other application..."),
+            label: Cow::Borrowed("Outro aplicativo..."),
             shortcut: None,
             enabled: true,
             destructive: false,

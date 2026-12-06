@@ -682,3 +682,56 @@ fn remote_sync_controller_retain_selection_for_remote_locations() {
     assert!(!selection.is_selected(&loc2));
     assert_eq!(selection.len(), 1);
 }
+
+#[gpui::test]
+fn search_ctrl_i_toggles_respect_ignore(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "kwati_search_ctrl_i_{}_{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".gitignore"), b"secret.txt\n").unwrap();
+    fs::write(dir.join("secret.txt"), b"hidden").unwrap();
+    fs::write(dir.join("visible.txt"), b"public").unwrap();
+
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+    let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
+    let (harness, cx) = cx.add_window_view(|window, cx| SearchHarness::new(state, window, cx));
+
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    harness.read_with(cx, |h, cx| {
+        let s = h.search.read(cx);
+        assert!(s.is_active());
+        assert!(s.respect_ignore);
+    });
+
+    harness.update(cx, |h, cx| {
+        h.search.update(cx, |s, cx| s.set_query(".txt", cx));
+    });
+    assert!(wait_until(cx, Duration::from_secs(2), |cx| {
+        harness.read_with(cx, |h, cx| {
+            let s = h.search.read(cx);
+            !s.is_searching && s.hits().len() == 1
+        })
+    }));
+
+    // Ctrl+I disables respect_ignore and triggers a fresh search including secret.txt.
+    cx.simulate_keystrokes("ctrl-i");
+    assert!(wait_until(cx, Duration::from_secs(2), |cx| {
+        harness.read_with(cx, |h, cx| {
+            let s = h.search.read(cx);
+            !s.respect_ignore && !s.is_searching && s.hits().len() == 2
+        })
+    }));
+
+    let _ = fs::remove_dir_all(&dir);
+}

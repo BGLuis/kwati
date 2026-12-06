@@ -349,7 +349,7 @@ fn ctrl_z_undoes_the_last_rename_and_says_so(cx: &mut TestAppContext) {
     // Nothing is left to undo: the refusal is reported and nothing changes.
     cx.simulate_keystrokes(shortcut);
     cx.run_until_parked();
-    assert!(status(&main, cx).contains("Nothing to undo"));
+    assert!(status(&main, cx).contains("Nada para desfazer"));
     assert!(root.join("notes.txt").exists());
     let _ = fs::remove_dir_all(&root);
 }

@@ -174,7 +174,10 @@ fn status_bar_metadata_when_size_and_date_columns_hidden() {
     for mode in [ViewMode::Grid, ViewMode::CompactList] {
         state.set_view_mode(mode);
         state.clear_selection();
-        assert_eq!(format_status_selection_metadata(&state), "Sort: Name ▲");
+        assert_eq!(
+            format_status_selection_metadata(&state),
+            "Ordenação: Nome ▲"
+        );
 
         state.select_index(1);
         assert_eq!(
@@ -185,11 +188,14 @@ fn status_bar_metadata_when_size_and_date_columns_hidden() {
         state.select_index(0);
         assert_eq!(
             format_status_selection_metadata(&state),
-            "docs · Folder · 1971-01-01 14:00"
+            "docs · Pasta · 1971-01-01 14:00"
         );
 
         state.select_all_entries();
-        assert_eq!(format_status_selection_metadata(&state), "Sort: Name ▲");
+        assert_eq!(
+            format_status_selection_metadata(&state),
+            "Ordenação: Nome ▲"
+        );
     }
 
     state.clear_selection();
@@ -197,7 +203,7 @@ fn status_bar_metadata_when_size_and_date_columns_hidden() {
     state.show_hidden = true;
     assert_eq!(
         format_status_selection_metadata(&state),
-        "Sort: Size ▼ · Hidden"
+        "Ordenação: Tamanho ▼ · Ocultos"
     );
 }
 
@@ -829,7 +835,7 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
     main.read_with(cx, |main, cx| {
         let state = main.app_state.read(cx);
         assert!(state.is_grouped_grid());
-        assert!(format_status_selection_metadata(state).contains("Grouped"));
+        assert!(format_status_selection_metadata(state).contains("Agrupado"));
         // Entries are now grouped by date, with week1_dir inside "Uma semana atrás" before its files.
         let names: Vec<String> = state.entries.iter().map(Entry::display_name).collect();
         assert_eq!(
