@@ -53,6 +53,15 @@ pub enum MotionPreference {
     Reduced,
 }
 
+/// Colour theme: follow the system appearance, or force light or dark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 /// Listing layout mode for directory entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
@@ -139,6 +148,7 @@ pub struct Settings {
     pub remote_search_depth: u32,
     /// Listing requests a remote search may have in flight at once; at least 1.
     pub remote_search_parallel: u32,
+    pub theme: ThemePreference,
     pub motion_preference: MotionPreference,
     /// Grid tiles show a picture of the file instead of its icon (see `thumbnail::wants_thumbnail`).
     pub thumbnails_enabled: bool,
@@ -174,6 +184,7 @@ impl Default for Settings {
             remote_poll_interval_secs: DEFAULT_REMOTE_POLL_INTERVAL_SECS,
             remote_search_depth: DEFAULT_REMOTE_SEARCH_DEPTH,
             remote_search_parallel: DEFAULT_REMOTE_SEARCH_PARALLEL,
+            theme: ThemePreference::default(),
             motion_preference: MotionPreference::default(),
             thumbnails_enabled: DEFAULT_THUMBNAILS_ENABLED,
             thumbnail_extensions: default_thumbnail_extensions(),
@@ -331,6 +342,23 @@ fn sort_direction_str(direction: SortDirection) -> &'static str {
     match direction {
         SortDirection::Ascending => "ascending",
         SortDirection::Descending => "descending",
+    }
+}
+
+fn parse_theme_preference(raw: &str) -> Option<ThemePreference> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "system" => Some(ThemePreference::System),
+        "light" => Some(ThemePreference::Light),
+        "dark" => Some(ThemePreference::Dark),
+        _ => None,
+    }
+}
+
+fn theme_preference_str(pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::System => "system",
+        ThemePreference::Light => "light",
+        ThemePreference::Dark => "dark",
     }
 }
 
@@ -648,6 +676,35 @@ fn take_view_mode_or_default(
             warnings.push(SettingsWarning {
                 key: "view_mode",
                 message: "view_mode must be a string".into(),
+            });
+            default
+        }
+    }
+}
+
+fn take_theme_preference_or_default(
+    table: &mut Table,
+    default: ThemePreference,
+    warnings: &mut Vec<SettingsWarning>,
+) -> ThemePreference {
+    let Some(value) = table.remove("theme") else {
+        return default;
+    };
+    match value {
+        Value::String(raw) => match parse_theme_preference(&raw) {
+            Some(pref) => pref,
+            None => {
+                warnings.push(SettingsWarning {
+                    key: "theme",
+                    message: format!("unknown theme '{raw}'"),
+                });
+                default
+            }
+        },
+        _ => {
+            warnings.push(SettingsWarning {
+                key: "theme",
+                message: "theme must be a string".into(),
             });
             default
         }
@@ -1005,6 +1062,7 @@ impl Settings {
             defaults.remote_search_parallel,
             &mut warnings,
         );
+        let theme = take_theme_preference_or_default(&mut table, defaults.theme, &mut warnings);
         let motion_preference = take_motion_preference_or_default(
             &mut table,
             defaults.motion_preference,
@@ -1162,6 +1220,7 @@ impl Settings {
             remote_poll_interval_secs,
             remote_search_depth,
             remote_search_parallel,
+            theme,
             motion_preference,
             thumbnails_enabled,
             thumbnail_extensions,
@@ -1568,6 +1627,10 @@ impl Settings {
         table.insert(
             "remote_search_parallel".into(),
             Value::Integer(self.remote_search_parallel.into()),
+        );
+        table.insert(
+            "theme".into(),
+            Value::String(theme_preference_str(self.theme).into()),
         );
         table.insert(
             "motion_preference".into(),
@@ -2007,6 +2070,37 @@ mod tests {
         assert_eq!(fallback.motion_preference, MotionPreference::System);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].key, "motion_preference");
+    }
+
+    #[test]
+    fn settings_theme_roundtrip_and_invalid_warning() {
+        let dir = TestDir::new("settings_theme");
+        let path = dir.path.join("settings.toml");
+
+        fs::write(&path, "version = 1\n").unwrap();
+        let (mut s, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(s.theme, ThemePreference::System);
+
+        for theme in [
+            ThemePreference::Light,
+            ThemePreference::Dark,
+            ThemePreference::System,
+        ] {
+            s.theme = theme;
+            s.save_to(&path).unwrap();
+            let (loaded, warnings) = Settings::load_from(&path).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(loaded.theme, theme);
+        }
+
+        for invalid in ["\"sepia\"", "true"] {
+            fs::write(&path, format!("theme = {invalid}\n")).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert_eq!(fallback.theme, ThemePreference::System);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].key, "theme");
+        }
     }
 
     #[test]

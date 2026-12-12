@@ -4,9 +4,10 @@ use gpui::{point, px, size, AppContext as _, Modifiers, MouseButton, TestAppCont
 use kwati_core::{
     group_for_type_key, AuthMethod, ConnectionProfile, FolderSettingsScope, IconConfig, IconGroup,
     IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit, Settings, SortColumn,
-    SortDirection, SortOrder, ICON_TYPE_SPECS,
+    SortDirection, SortOrder, ThemePreference, ICON_TYPE_SPECS,
 };
 use kwati_gui::state::AppState;
+use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
     is_network_mount_badge_visible, remote_header_info, HeaderView, RemoteBadgeState,
 };
@@ -341,6 +342,36 @@ fn list_density_changes_open_rows_and_survives_a_restart(cx: &mut TestAppContext
 
     let (restarted, window) = open_main_with_settings(cx, &dir, &settings_file);
     assert_eq!(painted_row_height(&restarted, window), px(28.));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The test window reports a light system, so only a forced dark theme differs from it.
+#[gpui::test]
+fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_theme");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    let choose = |cx: &mut gpui::VisualTestContext, theme| {
+        settings.update(cx, |view, cx| view.set_theme(theme, cx).unwrap());
+        cx.run_until_parked();
+        cx.update(|_, cx| Theme::get(cx))
+    };
+
+    assert_eq!(choose(cx, ThemePreference::Light), Theme::light());
+    assert_eq!(choose(cx, ThemePreference::Dark), Theme::dark());
+    assert_eq!(choose(cx, ThemePreference::System), Theme::light());
+
+    assert_eq!(choose(cx, ThemePreference::Dark), Theme::dark());
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk.theme, ThemePreference::Dark);
+
+    settings.update(cx, |view, cx| view.reset_to_defaults(cx).unwrap());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| Theme::get(cx)), Theme::light());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

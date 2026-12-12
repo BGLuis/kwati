@@ -71,7 +71,7 @@ pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Se
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
     default_path as settings_path, FolderPreferences, FolderSettingsScope, ListDensity,
-    MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning, ViewMode,
+    MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning, ThemePreference, ViewMode,
     DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH,
     DEFAULT_REMOTE_SEARCH_PARALLEL, MIN_REMOTE_POLL_INTERVAL_SECS,
 };

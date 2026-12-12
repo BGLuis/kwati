@@ -2,7 +2,7 @@
 //! legibility in either theme must fail here, not in a screenshot review.
 
 use gpui::{Rgba, TestAppContext, WindowAppearance};
-use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
+use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
 use kwati_gui::theme::Theme;
 
 fn luminance(c: Rgba) -> f32 {
@@ -97,13 +97,36 @@ fn each_system_appearance_maps_to_its_theme() {
     );
 }
 
+#[test]
+fn a_chosen_theme_ignores_the_system_appearance() {
+    for appearance in [
+        WindowAppearance::Light,
+        WindowAppearance::VibrantLight,
+        WindowAppearance::Dark,
+        WindowAppearance::VibrantDark,
+    ] {
+        assert_eq!(
+            Theme::resolve(ThemePreference::Light, appearance),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::Dark, appearance),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::System, appearance),
+            Theme::for_appearance(appearance)
+        );
+    }
+}
+
 // The test platform reports a light system, while the fallback theme is dark: views must
 // pick up the system theme, not the fallback.
 #[gpui::test]
 fn views_read_the_theme_of_the_system(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(Theme::get(cx), Theme::default());
-        Theme::apply_appearance(cx.window_appearance(), cx);
+        Theme::apply(ThemePreference::System, cx.window_appearance(), cx);
         assert_eq!(Theme::get(cx), Theme::light());
     });
 }
