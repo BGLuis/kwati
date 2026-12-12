@@ -12,8 +12,8 @@ use gpui::{
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
-    list_installed_themes, FolderSettingsScope, IconGroup, IconSource, MotionPreference, Settings,
-    SortColumn, SortDirection, ViewMode, ICON_TYPE_SPECS,
+    list_installed_themes, FolderSettingsScope, IconGroup, IconSource, ListDensity,
+    MotionPreference, Settings, SortColumn, SortDirection, ViewMode, ICON_TYPE_SPECS,
 };
 
 use crate::components::{
@@ -51,6 +51,7 @@ pub enum SettingKey {
     HiddenLast,
     GroupItems,
     ViewMode,
+    ListDensity,
     FolderSettingsScope,
     MotionPreference,
     ListTimeoutSecs,
@@ -72,6 +73,7 @@ pub enum SettingControlKind {
     SortColumn,
     SortDirection,
     ViewMode,
+    ListDensity,
     FolderSettingsScope,
     MotionPreference,
     Number {
@@ -149,6 +151,13 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
         label: "Modo de visualização (padrão)",
         description: "Exibe arquivos como detalhes, grade de ícones ou lista compacta por padrão.",
         kind: SettingControlKind::ViewMode,
+    },
+    SettingRowSpec {
+        key: SettingKey::ListDensity,
+        section: SettingsSectionId::General,
+        label: "Densidade da lista",
+        description: "Altura das linhas: 24 px na padrão, 28 px na confortável.",
+        kind: SettingControlKind::ListDensity,
     },
     SettingRowSpec {
         key: SettingKey::GroupItems,
@@ -869,6 +878,23 @@ impl SettingsView {
         res
     }
 
+    pub fn set_list_density(
+        &mut self,
+        density: ListDensity,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.update_settings(|s| {
+                s.list_density = density;
+                Ok(())
+            })?;
+            cx.notify();
+            Ok(())
+        });
+        cx.notify();
+        res
+    }
+
     pub fn set_motion_preference(
         &mut self,
         pref: MotionPreference,
@@ -1360,6 +1386,20 @@ impl SettingsView {
                 cx,
                 |this, mode, cx| {
                     let _ = this.set_view_mode(mode, cx);
+                },
+            ),
+            SettingControlKind::ListDensity => self.render_choice_group(
+                spec.key,
+                settings.list_density,
+                vec![
+                    (ListDensity::Compact, "Padrão"),
+                    (ListDensity::Comfortable, "Confortável"),
+                ],
+                false,
+                window,
+                cx,
+                |this, density, cx| {
+                    let _ = this.set_list_density(density, cx);
                 },
             ),
             SettingControlKind::FolderSettingsScope => self.render_choice_group(

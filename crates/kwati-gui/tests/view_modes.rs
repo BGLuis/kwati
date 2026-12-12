@@ -11,7 +11,7 @@ use gpui::{
     Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
 use kwati_core::{
-    Entry, Location, MotionPreference, Settings, SortColumn, SortDirection, ViewMode,
+    Entry, ListDensity, Location, MotionPreference, Settings, SortColumn, SortDirection, ViewMode,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
@@ -759,6 +759,121 @@ fn scrollbar_follows_scroll_and_supports_track_click_and_drag(cx: &mut TestAppCo
         jump_ratio > 0.7,
         "clicking lower track must jump near bottom, got {jump_ratio}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn comfortable_density_keeps_the_scrolled_row_and_its_targets(cx: &mut TestAppContext) {
+    let dir = fixture("density_scroll", 120);
+    let (main, cx) = open_window(cx, &dir);
+    let row = token_size::ROW_COMFORTABLE;
+    let set_density = |cx: &mut VisualTestContext, density| {
+        main.update(cx, |main, cx| {
+            main.settings
+                .update(cx, |view, cx| view.set_list_density(density, cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+    };
+    let selected_index = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.app_state.read(cx).selected_index())
+    };
+    let scroll = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let handle = list.scroll_handle.0.borrow();
+            (
+                list.scrollbar_state.current_offset,
+                handle.base_handle.offset().y,
+                handle.base_handle.bounds(),
+            )
+        })
+    };
+
+    let center = scroll(cx).2.center();
+    cx.simulate_mouse_move(center, None, Modifiers::none());
+    cx.simulate_event(ScrollWheelEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-420.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(scroll(cx).0, 17);
+
+    // Row 17 is half scrolled past the top, at either height.
+    set_density(cx, ListDensity::Comfortable);
+    let (top_row, offset, bounds) = scroll(cx);
+    assert_eq!(top_row, 17);
+    assert_eq!(offset, -row * 17.5);
+    click_at(
+        cx,
+        point(bounds.left() + px(80.), bounds.top() + row * 10.4),
+        Modifiers::none(),
+    );
+    assert_eq!(selected_index(cx), Some(27));
+
+    set_density(cx, ListDensity::Compact);
+    let (top_row, offset, _) = scroll(cx);
+    assert_eq!(top_row, 17);
+    assert_eq!(offset, -token_size::ROW * 17.5);
+
+    set_density(cx, ListDensity::Comfortable);
+    cx.simulate_keystrokes("home");
+    for _ in 0..40 {
+        cx.simulate_keystrokes("down");
+    }
+    cx.run_until_parked();
+    let (_, offset, bounds) = scroll(cx);
+    let selected_top = row * 40. + offset;
+    assert_eq!(selected_index(cx), Some(40));
+    assert!(
+        selected_top >= px(0.) && selected_top + row <= bounds.size.height,
+        "the selected row must be fully visible, its top is at {selected_top:?}"
+    );
+
+    let track = main.read_with(cx, |main, cx| {
+        main.list.read(cx).scrollbar_drag.borrow().track_bounds
+    });
+    click_at(
+        cx,
+        point(track.center().x, track.bottom() - px(1.)),
+        Modifiers::none(),
+    );
+    let (_, offset, bounds) = scroll(cx);
+    assert_eq!(offset, bounds.size.height - row * 121.);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn comfortable_density_leaves_compact_list_and_grid_unchanged(cx: &mut TestAppContext) {
+    let dir = fixture("density_modes", 5);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.settings
+            .update(cx, |view, cx| {
+                view.set_list_density(ListDensity::Comfortable, cx)
+            })
+            .unwrap()
+    });
+
+    for (mode, height) in [
+        (ViewMode::CompactList, COMPACT_ROW_HEIGHT),
+        (ViewMode::Grid, GRID_ROW_HEIGHT),
+        (ViewMode::Details, token_size::ROW_COMFORTABLE),
+    ] {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_view_mode(mode);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        main.read_with(cx, |main, cx| {
+            assert_eq!(main.list.read(cx).row_height, height, "{mode:?}");
+        });
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

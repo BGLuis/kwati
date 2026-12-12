@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use gpui::{point, px, size, AppContext as _, Modifiers, MouseButton, TestAppContext};
 use kwati_core::{
     group_for_type_key, AuthMethod, ConnectionProfile, FolderSettingsScope, IconConfig, IconGroup,
-    IconSource, Location, PlaceEntry, Protocol, Settings, SortColumn, SortDirection, SortOrder,
-    ICON_TYPE_SPECS,
+    IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit, Settings, SortColumn,
+    SortDirection, SortOrder, ICON_TYPE_SPECS,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::views::header_view::{
@@ -282,6 +282,104 @@ fn settings_show_sidebar_toggle_hides_it_and_persists(cx: &mut TestAppContext) {
     state.read_with(cx, |state, _| assert!(!state.panels.sidebar_open));
     let (disk, _) = Settings::load_from(&settings_file).unwrap();
     assert!(!disk.show_sidebar);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn open_main_with_settings<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &std::path::Path,
+    settings_file: &std::path::Path,
+) -> (gpui::Entity<MainView>, &'a mut gpui::VisualTestContext) {
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir.to_path_buf()));
+            state.load_settings_from(settings_file).unwrap();
+            state.attach(cx);
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    (main, cx)
+}
+
+fn painted_row_height(
+    main: &gpui::Entity<MainView>,
+    cx: &mut gpui::VisualTestContext,
+) -> gpui::Pixels {
+    main.read_with(cx, |main, cx| {
+        let count = main.app_state.read(cx).entries.len() as f32;
+        let list = main.list.read(cx);
+        let handle = list.scroll_handle.0.borrow();
+        handle.last_item_size.unwrap().contents.height / count
+    })
+}
+
+#[gpui::test]
+fn list_density_changes_open_rows_and_survives_a_restart(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_list_density");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("file_{i}.txt")), "x").unwrap();
+    }
+
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(painted_row_height(&main, window), px(24.));
+    main.update(window, |main, cx| {
+        main.settings
+            .update(cx, |view, cx| {
+                view.set_list_density(ListDensity::Comfortable, cx)
+            })
+            .unwrap()
+    });
+    window.run_until_parked();
+    assert_eq!(painted_row_height(&main, window), px(28.));
+
+    let (restarted, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(painted_row_height(&restarted, window), px(28.));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_density_search");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    main.update(cx, |main, cx| {
+        main.search.update(cx, |search, cx| {
+            search.is_active = true;
+            search.results = (0..40)
+                .map(|i| SearchHit {
+                    path: dir.join(format!("hit_{i:02}.txt")),
+                    score: 1,
+                })
+                .collect();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+
+    for (density, height) in [
+        (ListDensity::Compact, px(24.)),
+        (ListDensity::Comfortable, px(28.)),
+    ] {
+        main.update(cx, |main, cx| {
+            main.settings
+                .update(cx, |view, cx| view.set_list_density(density, cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("search-result-0").unwrap();
+        let second = cx.debug_bounds("search-result-1").unwrap();
+        assert_eq!(first.size.height, height);
+        assert_eq!(second.top() - first.top(), height);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

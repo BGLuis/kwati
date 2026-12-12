@@ -27,7 +27,7 @@ use crate::actions::operations::{
 };
 use crate::components::interactive::{cycle_focus_handles, focus_ring_color};
 use crate::components::{
-    animated_icon_sized, icon_for_entry, resolve_icon_color, resolved_icon,
+    animated_icon_sized, icon_for_entry, rescale_scroll_y, resolve_icon_color, resolved_icon,
     uniform_list_scroll_metrics, uniform_list_scrollbar, Ellipsize, IconMotion, IconName,
     ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
@@ -71,6 +71,7 @@ pub struct TrashView {
     restore_focus_handle: FocusHandle,
     empty_focus_handle: FocusHandle,
     pub scroll_handle: UniformListScrollHandle,
+    row_height: Pixels,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     hovered_id: Option<OsString>,
@@ -94,12 +95,14 @@ impl Focusable for TrashView {
 
 impl TrashView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let row_height = size::list_row(app_state.read(cx).settings.list_density);
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
             restore_focus_handle: cx.focus_handle(),
             empty_focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            row_height,
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             hovered_id: None,
@@ -322,6 +325,7 @@ impl Render for TrashView {
             focused_id,
             icon_prefs,
             icon_resolver,
+            row_height,
         ) = {
             let state = self.app_state.read(cx);
             let focused_id = state.trash_selection_anchor.clone().or_else(|| {
@@ -340,13 +344,22 @@ impl Render for TrashView {
                 focused_id,
                 state.icon_config.active.clone(),
                 state.icon_resolver.clone(),
+                size::list_row(state.settings.list_density),
             )
         };
+        if row_height != self.row_height {
+            rescale_scroll_y(
+                &self.scroll_handle.0.borrow().base_handle,
+                self.row_height,
+                row_height,
+            );
+            self.row_height = row_height;
+        }
 
         let item_count = items.len();
         let selected_count = selection.len();
         let scroll_metrics =
-            uniform_list_scroll_metrics(&self.scroll_handle, size::ROW, item_count, 25);
+            uniform_list_scroll_metrics(&self.scroll_handle, row_height, item_count, 25);
         self.scrollbar_state.set_metrics(
             item_count,
             scroll_metrics.visible_items,
@@ -557,7 +570,7 @@ impl Render for TrashView {
                                                     .flex()
                                                     .flex_row()
                                                     .w_full()
-                                                    .h(size::ROW)
+                                                    .h(row_height)
                                                     .px(space::S8)
                                                     .gap(space::S8)
                                                     .rounded(radius::CONTROL)
@@ -695,7 +708,7 @@ impl Render for TrashView {
                 .child(uniform_list_scrollbar(
                     self.scroll_handle.clone(),
                     Rc::clone(&self.scrollbar_drag),
-                    size::ROW,
+                    row_height,
                     item_count,
                     25,
                     SCROLLBAR_WIDTH,

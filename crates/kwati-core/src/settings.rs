@@ -62,6 +62,14 @@ pub enum ViewMode {
     Grid,
 }
 
+/// Row height of the details list, the trash, and the search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListDensity {
+    #[default]
+    Compact,
+    Comfortable,
+}
+
 /// Whether view, sort, and hidden-file changes from the file list or context menu apply only
 /// to the active folder or globally to all folders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,6 +127,7 @@ pub struct Settings {
     pub hidden_last: bool,
     pub group_items: bool,
     pub view_mode: ViewMode,
+    pub list_density: ListDensity,
     pub folder_settings_scope: FolderSettingsScope,
     pub folder_preferences: BTreeMap<Location, FolderPreferences>,
     pub refresh_interval_secs: u32,
@@ -156,6 +165,7 @@ impl Default for Settings {
             hidden_last: DEFAULT_HIDDEN_LAST,
             group_items: DEFAULT_GROUP_ITEMS,
             view_mode: ViewMode::default(),
+            list_density: ListDensity::default(),
             folder_settings_scope: FolderSettingsScope::default(),
             folder_preferences: BTreeMap::new(),
             refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
@@ -338,6 +348,21 @@ fn motion_preference_str(pref: MotionPreference) -> &'static str {
         MotionPreference::System => "system",
         MotionPreference::Full => "full",
         MotionPreference::Reduced => "reduced",
+    }
+}
+
+fn parse_list_density(raw: &str) -> Option<ListDensity> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => Some(ListDensity::Compact),
+        "comfortable" => Some(ListDensity::Comfortable),
+        _ => None,
+    }
+}
+
+fn list_density_str(density: ListDensity) -> &'static str {
+    match density {
+        ListDensity::Compact => "compact",
+        ListDensity::Comfortable => "comfortable",
     }
 }
 
@@ -658,6 +683,35 @@ fn take_motion_preference_or_default(
     }
 }
 
+fn take_list_density_or_default(
+    table: &mut Table,
+    default: ListDensity,
+    warnings: &mut Vec<SettingsWarning>,
+) -> ListDensity {
+    let Some(value) = table.remove("list_density") else {
+        return default;
+    };
+    match value {
+        Value::String(raw) => match parse_list_density(&raw) {
+            Some(density) => density,
+            None => {
+                warnings.push(SettingsWarning {
+                    key: "list_density",
+                    message: format!("unknown list_density '{raw}'"),
+                });
+                default
+            }
+        },
+        _ => {
+            warnings.push(SettingsWarning {
+                key: "list_density",
+                message: "list_density must be a string".into(),
+            });
+            default
+        }
+    }
+}
+
 fn take_default_sort_or_default(
     table: &mut Table,
     default: SortOrder,
@@ -896,6 +950,8 @@ impl Settings {
             &mut warnings,
         );
         let view_mode = take_view_mode_or_default(&mut table, defaults.view_mode, &mut warnings);
+        let list_density =
+            take_list_density_or_default(&mut table, defaults.list_density, &mut warnings);
         let folder_settings_scope = take_folder_settings_scope_or_default(
             &mut table,
             defaults.folder_settings_scope,
@@ -1097,6 +1153,7 @@ impl Settings {
             hidden_last,
             group_items,
             view_mode,
+            list_density,
             folder_settings_scope,
             folder_preferences,
             refresh_interval_secs,
@@ -1418,6 +1475,10 @@ impl Settings {
         table.insert(
             "view_mode".into(),
             Value::String(view_mode_str(self.view_mode).into()),
+        );
+        table.insert(
+            "list_density".into(),
+            Value::String(list_density_str(self.list_density).into()),
         );
         table.insert(
             "folder_settings_scope".into(),
@@ -1946,6 +2007,31 @@ mod tests {
         assert_eq!(fallback.motion_preference, MotionPreference::System);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].key, "motion_preference");
+    }
+
+    #[test]
+    fn settings_list_density_roundtrip_and_invalid_warning() {
+        let dir = TestDir::new("settings_list_density");
+        let path = dir.path.join("settings.toml");
+
+        fs::write(&path, "version = 1\n").unwrap();
+        let (mut s, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(s.list_density, ListDensity::Compact);
+
+        s.list_density = ListDensity::Comfortable;
+        s.save_to(&path).unwrap();
+        let (loaded, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.list_density, ListDensity::Comfortable);
+
+        for invalid in ["\"roomy\"", "28"] {
+            fs::write(&path, format!("list_density = {invalid}\n")).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert_eq!(fallback.list_density, ListDensity::Compact);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].key, "list_density");
+        }
     }
 
     #[test]

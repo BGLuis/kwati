@@ -25,13 +25,14 @@ use futures::StreamExt;
 
 use gpui::{
     actions, div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
+    FontWeight, KeyBinding, KeyDownEvent, MouseButton, Pixels, ScrollHandle, Subscription, Task,
+    Window,
 };
 use kwati_core::{Location, RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 
 use crate::components::interactive::hover_bg;
 use crate::components::{
-    animated_icon_sized, icon_for_entry, resolve_icon_color, resolved_icon,
+    animated_icon_sized, icon_for_entry, rescale_scroll_y, resolve_icon_color, resolved_icon,
     scroll_handle_scrollbar, ui_icon_button, Ellipsize, IconMotion, IconName, ScrollbarDrag,
     SpecialFolders, TextInput,
 };
@@ -96,6 +97,7 @@ pub struct SearchView {
     hovered_row: Option<usize>,
     lens_hovered: bool,
     results_scroll: ScrollHandle,
+    row_height: Pixels,
     results_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     ignore_focus_handle: FocusHandle,
     cancel_focus_handle: FocusHandle,
@@ -142,6 +144,8 @@ impl SearchView {
             }
         });
 
+        let row_height = size::list_row(app_state.read(cx).settings.list_density);
+
         Self {
             app_state,
             search_input,
@@ -163,6 +167,7 @@ impl SearchView {
             hovered_row: None,
             lens_hovered: false,
             results_scroll: ScrollHandle::new(),
+            row_height,
             results_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             ignore_focus_handle: cx.focus_handle(),
             cancel_focus_handle: cx.focus_handle(),
@@ -507,7 +512,7 @@ impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let now = Instant::now();
-        let (is_remote, max_depth, reduced, icon_prefs, icon_resolver) = {
+        let (is_remote, max_depth, reduced, icon_prefs, icon_resolver, row_height) = {
             let state = self.app_state.read(cx);
             (
                 matches!(state.current_location(), Location::Remote { .. }),
@@ -515,8 +520,13 @@ impl Render for SearchView {
                 is_reduced_motion(state.settings.motion_preference),
                 state.icon_config.active.clone(),
                 state.icon_resolver.clone(),
+                size::list_row(state.settings.list_density),
             )
         };
+        if row_height != self.row_height {
+            rescale_scroll_y(&self.results_scroll, self.row_height, row_height);
+            self.row_height = row_height;
+        }
 
         let open_t = self.motion.step_scalar(
             SearchMotionKey::BarOpen,
@@ -638,11 +648,13 @@ impl Render for SearchView {
             results_elements.push(
                 div()
                     .id(ix)
+                    .debug_selector(move || format!("search-result-{ix}"))
                     .flex()
+                    .flex_none()
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .h(size::ROW)
+                    .h(row_height)
                     .px(space::S8)
                     .cursor_pointer()
                     .bg(row_bg)

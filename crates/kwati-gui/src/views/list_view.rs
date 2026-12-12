@@ -20,8 +20,8 @@ use gpui::{
 };
 use kwati_core::thumbnail::{generate_thumbnail, wants_thumbnail};
 use kwati_core::{
-    build_entry_groups, Backend, Entry, IconPreferences, IconResolver, Location, RemoteFileCache,
-    ResolvedIcon, SortColumn, SortDirection, ViewMode,
+    build_entry_groups, Backend, Entry, IconPreferences, IconResolver, ListDensity, Location,
+    RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
 };
 
 use crate::actions::navigation::{
@@ -35,9 +35,9 @@ use crate::components::thumbnails::{
 };
 use crate::components::{
     animated_icon_sized, fast_icon_for_entry, probe_entry_icon, render_resolved_icon,
-    resolve_icon_color, scroll_list_to_px, uniform_list_scroll_metrics, uniform_list_scrollbar,
-    variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize, IconMotion, IconName,
-    ScrollbarDrag, ScrollbarState, SpecialFolders,
+    rescale_scroll_y, resolve_icon_color, scroll_list_to_px, uniform_list_scroll_metrics,
+    uniform_list_scrollbar, variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize,
+    IconMotion, IconName, ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
@@ -397,6 +397,7 @@ impl ListView {
             initial_mode,
             initial_grouped,
             initial_icon_prefs,
+            initial_row_height,
         ) = {
             let state = app_state.read(cx);
             let cur = state.current_location.clone();
@@ -412,6 +413,7 @@ impl ListView {
                 state.view_mode,
                 state.is_grouped_grid(),
                 state.icon_config.active.clone(),
+                base_row_height(state.view_mode, state.settings.list_density),
             )
         };
         Self {
@@ -422,7 +424,7 @@ impl ListView {
             grouped_layout: GroupedGridLayout::default(),
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
-            row_height: base_row_height(initial_mode),
+            row_height: initial_row_height,
             grid_columns: DEFAULT_GRID_COLUMNS,
             last_view_mode: initial_mode,
             last_grouped_grid: initial_grouped,
@@ -561,8 +563,8 @@ impl ListView {
         }
     }
 
-    fn effective_row_height(&self, view_mode: ViewMode, item_count: usize) -> Pixels {
-        let fallback = base_row_height(view_mode);
+    fn effective_row_height(&self, item_count: usize) -> Pixels {
+        let fallback = self.row_height;
         if item_count == 0 {
             return fallback;
         }
@@ -584,7 +586,7 @@ impl ListView {
             .bounds()
             .size
             .height;
-        let row_h = self.effective_row_height(view_mode, item_count);
+        let row_h = self.effective_row_height(item_count);
         if list_h > px(0.) && row_h > px(0.) {
             ((list_h / row_h).floor() as usize).max(1)
         } else if view_mode == ViewMode::Grid {
@@ -905,7 +907,7 @@ impl ListView {
         } else {
             entry_count
         };
-        let row_h = self.effective_row_height(view_mode, item_count);
+        let row_h = self.effective_row_height(item_count);
         let (list_bounds, scroll_offset) = {
             let scroll = self.scroll_handle.0.borrow();
             (scroll.base_handle.bounds(), scroll.base_handle.offset())
@@ -1025,7 +1027,7 @@ impl ListView {
         if view_mode == ViewMode::Grid {
             let cols = self.active_grid_columns(false);
             let row_count = entry_count.div_ceil(cols);
-            let row_h = self.effective_row_height(view_mode, row_count);
+            let row_h = self.effective_row_height(row_count);
             if row_h <= px(0.) {
                 return None;
             }
@@ -1051,7 +1053,7 @@ impl ListView {
             let ix = row * cols + col;
             return (ix < entry_count).then_some(ix);
         }
-        let row_h = self.effective_row_height(view_mode, entry_count);
+        let row_h = self.effective_row_height(entry_count);
         if row_h <= px(0.) {
             return None;
         }
@@ -1222,7 +1224,7 @@ impl ListView {
             } else if view_mode == ViewMode::Grid {
                 let cols = self.active_grid_columns(false);
                 let row_count = entry_count.div_ceil(cols);
-                let row_h = self.effective_row_height(view_mode, row_count);
+                let row_h = self.effective_row_height(row_count);
                 if row_h > px(0.) && row_count > 0 {
                     let top_rel = (top - list_bounds.top() - scroll_offset.y).max(px(0.));
                     let bottom_rel = (bottom - list_bounds.top() - scroll_offset.y).max(px(0.));
@@ -1276,7 +1278,7 @@ impl ListView {
                     }
                 }
             } else {
-                let row_h = self.effective_row_height(view_mode, entry_count);
+                let row_h = self.effective_row_height(entry_count);
                 if row_h > px(0.) && entry_count > 0 {
                     let top_rel = (top - list_bounds.top() - scroll_offset.y).max(px(0.));
                     let bottom_rel = (bottom - list_bounds.top() - scroll_offset.y).max(px(0.));
@@ -1722,9 +1724,9 @@ fn build_thumbnail(
     generate_thumbnail(&local_path, max_px)
 }
 
-fn base_row_height(mode: ViewMode) -> Pixels {
+fn base_row_height(mode: ViewMode, density: ListDensity) -> Pixels {
     match mode {
-        ViewMode::Details => size::ROW,
+        ViewMode::Details => size::list_row(density),
         ViewMode::CompactList => COMPACT_ROW_HEIGHT,
         ViewMode::Grid => GRID_ROW_HEIGHT,
     }
@@ -2684,7 +2686,7 @@ impl ListView {
             .flex()
             .flex_row()
             .w_full()
-            .h(size::ROW)
+            .h(self.row_height)
             .px(space::S8)
             .gap(space::S8)
             .rounded(radius::CONTROL)
@@ -3075,13 +3077,16 @@ impl Render for ListView {
         let fonts = Fonts::get(cx);
         let now = Instant::now();
 
-        let (view_mode, is_grouped_grid) = {
+        let (view_mode, is_grouped_grid, row_height) = {
             let state = self.app_state.read(cx);
-            (state.view_mode, state.is_grouped_grid())
+            (
+                state.view_mode,
+                state.is_grouped_grid(),
+                base_row_height(state.view_mode, state.settings.list_density),
+            )
         };
         let cols = self.active_grid_columns(is_grouped_grid);
         self.grid_columns = cols;
-        self.row_height = base_row_height(view_mode);
 
         let mode_changed =
             self.last_view_mode != view_mode || self.last_grouped_grid != is_grouped_grid;
@@ -3095,7 +3100,14 @@ impl Render for ListView {
             if view_mode != ViewMode::Grid {
                 self.cancel_pending_thumbnails();
             }
+        } else if row_height != self.row_height {
+            rescale_scroll_y(
+                &self.scroll_handle.0.borrow().base_handle,
+                self.row_height,
+                row_height,
+            );
         }
+        self.row_height = row_height;
 
         let row_h_px = self.row_height / px(1.);
         let fallback_visible = if view_mode == ViewMode::Grid { 6 } else { 25 };
@@ -3322,7 +3334,7 @@ impl Render for ListView {
                         .left(px(x_throw))
                         .top(px(top_px))
                         .w_full()
-                        .h(base_row_height(view_mode))
+                        .h(self.row_height)
                         .px(space::S8)
                         .gap(space::S8)
                         .flex()
