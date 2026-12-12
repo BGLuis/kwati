@@ -16,7 +16,8 @@ use gpui::{
 use kwati_core::preview::{preview_from_reader, read_preview, Preview};
 use kwati_core::thumbnail::generate_preview_image;
 use kwati_core::{
-    is_streamable_media, Backend, Entry, EntryKind, IconConfig, Location, RemoteFileCache,
+    format_size, is_streamable_media, Backend, Entry, EntryKind, IconConfig, Location,
+    RemoteFileCache,
 };
 
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
@@ -33,19 +34,6 @@ const MAX_PREVIEW_IMAGE_PX: u32 = 1024;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
-
-/// Formats a byte size into a human-readable string.
-pub fn format_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
-}
 
 /// Checks if a file path is a supported image extension for `img` rendering.
 pub fn is_image_path(path: &Path) -> bool {
@@ -106,7 +94,8 @@ pub fn file_kind_label(path: &Path, is_dir: bool, is_binary: bool) -> &'static s
 pub struct MetadataSummary {
     pub name: String,
     pub path: PathBuf,
-    pub size: u64,
+    /// `None` for folders and when the size is unknown.
+    pub size: Option<u64>,
     pub is_dir: bool,
     pub is_image: bool,
     pub is_binary: bool,
@@ -124,8 +113,8 @@ impl MetadataSummary {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string_lossy().to_string());
-        let size = meta.map(|m| m.len()).unwrap_or(0);
         let is_dir = meta.map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.map(|m| m.len()).filter(|_| !is_dir);
         let is_image = is_image_path(path);
         let kind_label = file_kind_label(path, is_dir, is_binary).to_string();
 
@@ -140,13 +129,17 @@ impl MetadataSummary {
         }
     }
 
+    pub fn size_text(&self) -> String {
+        format_size(self.size)
+    }
+
     /// What the listing already says about an entry; the file itself is not read.
     pub fn from_listing(entry: &Entry) -> Self {
         let is_dir = entry.is_dir();
         Self {
             name: entry.display_name(),
             path: entry.path.clone(),
-            size: entry.size.unwrap_or(0),
+            size: entry.size.filter(|_| !is_dir),
             is_dir,
             is_image: is_image_path(&entry.path),
             is_binary: false,
@@ -286,16 +279,20 @@ pub fn generate_remote_preview_for(
         .unwrap_or_default();
 
     let (is_dir, size, is_regular) = match listed.and_then(|e| e.size.map(|s| (e.is_dir(), s))) {
-        Some((dir, s)) => (dir, s, !dir),
+        Some((dir, s)) => (dir, Some(s), !dir),
         None => match backend.stat(location).ok() {
-            Some(m) => (m.kind == EntryKind::Dir, m.len, m.kind == EntryKind::File),
+            Some(m) => (
+                m.kind == EntryKind::Dir,
+                Some(m.len),
+                m.kind == EntryKind::File,
+            ),
             None => match listed {
-                Some(entry) => (entry.is_dir(), entry.size.unwrap_or(0), !entry.is_dir()),
+                Some(entry) => (entry.is_dir(), entry.size, !entry.is_dir()),
                 None => {
                     let summary = MetadataSummary {
                         name,
                         path: path.to_path_buf(),
-                        size: 0,
+                        size: None,
                         is_dir: false,
                         is_image: is_image_path(path),
                         is_binary: true,
@@ -315,10 +312,13 @@ pub fn generate_remote_preview_for(
         },
     };
 
+    let shown_size = size.filter(|_| !is_dir);
+    let size = size.unwrap_or(0);
+
     let build_summary = |is_binary: bool| MetadataSummary {
         name: name.clone(),
         path: path.to_path_buf(),
-        size,
+        size: shown_size,
         is_dir,
         is_image: is_image_path(path),
         is_binary,
@@ -749,7 +749,7 @@ impl PreviewView {
 enum RenderPreviewBody {
     Text(Arc<Vec<SharedString>>),
     Image(Arc<RenderImage>),
-    Binary { name: String, size: u64 },
+    Binary { name: String },
     Unavailable(String),
     Loading,
 }
@@ -786,10 +786,9 @@ impl Render for PreviewView {
                             Ok(RenderPreviewBody::Loading)
                         }
                     }
-                    PreviewKind::Binary { name, size } => Ok(RenderPreviewBody::Binary {
-                        name: name.clone(),
-                        size: *size,
-                    }),
+                    PreviewKind::Binary { name, .. } => {
+                        Ok(RenderPreviewBody::Binary { name: name.clone() })
+                    }
                     PreviewKind::Unavailable(reason) => {
                         Ok(RenderPreviewBody::Unavailable(reason.clone()))
                     }
@@ -843,7 +842,7 @@ impl Render for PreviewView {
         let size_str = self
             .metadata
             .as_ref()
-            .map(|m| format_file_size(m.size))
+            .map(MetadataSummary::size_text)
             .unwrap_or_default();
         let kind_str = self
             .metadata
@@ -907,7 +906,7 @@ impl Render for PreviewView {
                             .text_label()
                             .text_color(theme.text_muted)
                             .child(div().child(kind_str))
-                            .child(div().child(size_str)),
+                            .child(div().child(size_str.clone())),
                     ),
             )
             // Preview Body
@@ -984,7 +983,7 @@ impl Render for PreviewView {
                             .max_h_full()
                             .object_fit(ObjectFit::Contain),
                     ),
-                RenderPreviewBody::Binary { name, size } => div()
+                RenderPreviewBody::Binary { name } => div()
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -1016,7 +1015,7 @@ impl Render for PreviewView {
                         div()
                             .text_data(&fonts)
                             .text_color(theme.text_muted)
-                            .child(format!("Tamanho: {}", format_file_size(size))),
+                            .child(format!("Tamanho: {size_str}")),
                     )
                     .child(
                         div()

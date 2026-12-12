@@ -1,9 +1,20 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use kwati_core::{Entry, Location};
+use gpui::{AppContext as _, TestAppContext};
+use kwati_core::{
+    DriveError, Entry, Local, Location, NaiveDate, NetworkMount, UnmountedDrive, ViewMode, Volume,
+};
 use kwati_gui::components::ScrollbarState;
 use kwati_gui::state::AppState;
+use kwati_gui::views::preview_view::MetadataSummary;
+use kwati_gui::views::sidebar_view::{DriveBackend, SidebarVolume};
+use kwati_gui::views::{
+    format_selection_summary, format_status_selection_metadata, ListView, MainView, SidebarView,
+};
 
 fn make_dummy_entries(count: usize) -> Vec<Entry> {
     (0..count)
@@ -184,28 +195,8 @@ fn address_bar_path_entry_and_validation() {
 #[test]
 fn sorting_headers_and_hidden_files_toggle() {
     use kwati_core::{SortColumn, SortDirection};
-    use kwati_gui::views::list_view::{format_modified, format_size};
-    use std::time::{Duration, SystemTime};
 
-    // 1. Formatters
-    assert_eq!(format_size(Some(500), false), "500 B");
-    assert_eq!(format_size(Some(2048), false), "2.0 KB");
-    assert_eq!(format_size(Some(10 * 1024 * 1024), false), "10.0 MB");
-    assert_eq!(format_size(Some(2048), true), "--");
-    assert_eq!(format_size(None, false), "--");
-
-    assert_eq!(
-        format_modified(Some(SystemTime::UNIX_EPOCH)),
-        "1970-01-01 00:00"
-    );
-    assert_eq!(
-        format_modified(Some(
-            SystemTime::UNIX_EPOCH + Duration::from_secs(86400 * 365 + 3600 * 14 + 1800)
-        )),
-        "1971-01-01 14:30"
-    );
-
-    // 2. Sorting by column and toggling direction, directories always first
+    // 1. Sorting by column and toggling direction, directories always first
     let dir_b = Entry::new(OsString::from("dir_b"), PathBuf::from("/tmp/dir_b"), true);
     let dir_a = Entry::new(OsString::from("dir_a"), PathBuf::from("/tmp/dir_a"), true);
     let file_z = Entry::new(
@@ -265,7 +256,7 @@ fn sorting_headers_and_hidden_files_toggle() {
     assert_eq!(state.entries[2].display_name(), "file_x.txt"); // 500 B
     assert_eq!(state.entries[3].display_name(), "file_z.txt"); // 100 B
 
-    // 3. Hidden files toggle
+    // 2. Hidden files toggle
     let temp_dir = std::env::temp_dir().join(format!("kwati_test_hidden_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -454,4 +445,156 @@ fn open_file_with_system_and_directory_watch_refresh() {
     assert_eq!(callback_count.load(Ordering::SeqCst), count_before);
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+fn day(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+}
+
+fn local_noon(date: NaiveDate) -> SystemTime {
+    date.and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .unwrap()
+        .into()
+}
+
+#[gpui::test]
+fn cached_dates_are_renewed_when_the_local_day_changes(cx: &mut TestAppContext) {
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
+        state.set_entries(vec![Entry::new(
+            OsString::from("notes.txt"),
+            PathBuf::from("/tmp/notes.txt"),
+            false,
+        )
+        .with_modified(local_noon(day(12)))]);
+        state
+    });
+    let (list, cx) = cx.add_window_view(|_, cx| {
+        let mut list = ListView::new(state.clone(), cx);
+        list.clock = Box::new(|| day(12));
+        list
+    });
+    cx.run_until_parked();
+    let revision = state.read_with(cx, |state, _| state.listing_revision);
+    let shown_date = |list: &ListView| list.cached_row_details(0).unwrap().1.to_string();
+    assert_eq!(list.read_with(cx, |list, _| shown_date(list)), "Hoje 12:00");
+
+    list.update(cx, |list, cx| {
+        list.clock = Box::new(|| day(13));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        list.read_with(cx, |list, _| shown_date(list)),
+        "Ontem 12:00"
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.listing_revision),
+        revision
+    );
+}
+
+struct NoDrives;
+
+impl DriveBackend for NoDrives {
+    fn list_mounted(&self) -> Vec<Volume> {
+        Vec::new()
+    }
+    fn list_unmounted(&self) -> Result<Vec<UnmountedDrive>, DriveError> {
+        Ok(Vec::new())
+    }
+    fn list_network(&self) -> Vec<NetworkMount> {
+        Vec::new()
+    }
+    fn mount(&self, _: &UnmountedDrive) -> Result<PathBuf, DriveError> {
+        unimplemented!()
+    }
+    fn eject(&self, _: &Path) -> Result<(), DriveError> {
+        unimplemented!()
+    }
+}
+
+#[gpui::test]
+fn an_idle_window_is_refreshed_at_every_local_midnight(cx: &mut TestAppContext) {
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| AppState::new(Location::Local(PathBuf::from("/tmp"))));
+        let mut main = MainView::new(state.clone(), window, cx);
+        main.sidebar = cx.new(|cx| SidebarView::with_drive_backend(state, Arc::new(NoDrives), cx));
+        main
+    });
+    cx.run_until_parked();
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&refreshes);
+    let _subscription = cx.update(|_, cx| {
+        cx.observe(&main, move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+
+    for midnights in 1..=2 {
+        // A day can last 25 hours where daylight saving time ends.
+        cx.executor().advance_clock(Duration::from_secs(25 * 3600));
+        assert!(refreshes.load(Ordering::Relaxed) >= midnights);
+    }
+}
+
+#[gpui::test]
+fn a_size_reads_the_same_in_every_part_of_the_window(cx: &mut TestAppContext) {
+    const BYTES: u64 = 2150;
+    let file = Entry::new(OsString::from("a.bin"), PathBuf::from("/tmp/a.bin"), false);
+    let file = file.with_size(BYTES);
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
+        state.set_entries(vec![file.clone()]);
+        state
+    });
+    let (list, cx) = cx.add_window_view(|_, cx| ListView::new(state.clone(), cx));
+    cx.run_until_parked();
+
+    let listed = list.read_with(cx, |list, _| list.cached_row_details(0).unwrap().0);
+    assert_eq!(listed, "2,1 KB");
+    assert_eq!(MetadataSummary::from_listing(&file).size_text(), "2,1 KB");
+    let drive = SidebarVolume::new(
+        "usb",
+        "USB",
+        PathBuf::from("/media/usb"),
+        BYTES,
+        BYTES,
+        true,
+    );
+    assert_eq!(drive.capacity_summary(), "2,1 KB livres de 2,1 KB");
+    assert_eq!(format_selection_summary(1, BYTES), "1 selecionado (2,1 KB)");
+    state.update(cx, |state, _| {
+        state.set_view_mode(ViewMode::Grid);
+        state.select_index(0);
+        assert_eq!(
+            format_status_selection_metadata(state, &Local),
+            "a.bin · 2,1 KB"
+        );
+    });
+}
+
+#[gpui::test]
+fn folders_and_unknown_values_read_as_a_dash(cx: &mut TestAppContext) {
+    let folder = Entry::new(OsString::from("docs"), PathBuf::from("/tmp/docs"), true);
+    let folder = folder.with_size(4096);
+    let file = Entry::new(OsString::from("a.bin"), PathBuf::from("/tmp/a.bin"), false);
+    let entries = vec![folder, file];
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
+        state.set_entries(entries.clone());
+        state
+    });
+    let (list, cx) = cx.add_window_view(|_, cx| ListView::new(state, cx));
+    cx.run_until_parked();
+
+    for (ix, entry) in entries.iter().enumerate() {
+        let (size, date) = list.read_with(cx, |list, _| list.cached_row_details(ix).unwrap());
+        assert_eq!((size.as_ref(), date.as_ref()), ("—", "—"));
+        assert_eq!(MetadataSummary::from_listing(entry).size_text(), "—");
+    }
+    let on_disk = MetadataSummary::from_path(&std::env::temp_dir(), false);
+    assert_eq!(on_disk.size_text(), "—");
 }

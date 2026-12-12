@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+    point, px, size, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
+use kwati_core::grouping::system_time_to_local_date;
 use kwati_core::{
-    Entry, Location, MotionPreference, Settings, SortColumn, SortDirection, ViewMode,
+    Entry, FixedOffset, Local, Location, MotionPreference, NaiveDate, Settings, SortColumn,
+    SortDirection, ViewMode,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
@@ -153,6 +155,7 @@ fn grid_columns_for_width_calculations() {
 
 #[test]
 fn status_bar_metadata_when_size_and_date_columns_hidden() {
+    let tz = FixedOffset::west_opt(3 * 3600).unwrap();
     let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
     let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(86400 * 365 + 3600 * 14);
     let dir = Entry::new(OsString::from("docs"), PathBuf::from("/tmp/docs"), true)
@@ -168,32 +171,32 @@ fn status_bar_metadata_when_size_and_date_columns_hidden() {
 
     // Details mode already shows Size and Modified columns, so no extra metadata is needed.
     assert_eq!(state.view_mode, ViewMode::Details);
-    assert_eq!(format_status_selection_metadata(&state), "");
+    assert_eq!(format_status_selection_metadata(&state, &tz), "");
 
     // Grid and CompactList surface sort state when nothing is selected, and entry details on single selection.
     for mode in [ViewMode::Grid, ViewMode::CompactList] {
         state.set_view_mode(mode);
         state.clear_selection();
         assert_eq!(
-            format_status_selection_metadata(&state),
+            format_status_selection_metadata(&state, &tz),
             "Ordenação: Nome ▲"
         );
 
         state.select_index(1);
         assert_eq!(
-            format_status_selection_metadata(&state),
-            "report.txt · 2.0 KB · 1971-01-01 14:00"
+            format_status_selection_metadata(&state, &tz),
+            "report.txt · 2,0 KB · 01 jan 1971 11:00"
         );
 
         state.select_index(0);
         assert_eq!(
-            format_status_selection_metadata(&state),
-            "docs · Pasta · 1971-01-01 14:00"
+            format_status_selection_metadata(&state, &tz),
+            "docs · Pasta · 01 jan 1971 11:00"
         );
 
         state.select_all_entries();
         assert_eq!(
-            format_status_selection_metadata(&state),
+            format_status_selection_metadata(&state, &tz),
             "Ordenação: Nome ▲"
         );
     }
@@ -202,7 +205,7 @@ fn status_bar_metadata_when_size_and_date_columns_hidden() {
     state.set_sort(SortColumn::Size, SortDirection::Descending);
     state.show_hidden = true;
     assert_eq!(
-        format_status_selection_metadata(&state),
+        format_status_selection_metadata(&state, &tz),
         "Ordenação: Tamanho ▼ · Ocultos"
     );
 }
@@ -835,7 +838,7 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
     main.read_with(cx, |main, cx| {
         let state = main.app_state.read(cx);
         assert!(state.is_grouped_grid());
-        assert!(format_status_selection_metadata(state).contains("Agrupado"));
+        assert!(format_status_selection_metadata(state, &Local).contains("Agrupado"));
         // Entries are now grouped by date, with week1_dir inside "Uma semana atrás" before its files.
         let names: Vec<String> = state.entries.iter().map(Entry::display_name).collect();
         assert_eq!(
@@ -955,6 +958,121 @@ fn grouped_grid_virtualizes_large_directory_and_switches_sort_columns(cx: &mut T
     main.read_with(cx, |main, cx| {
         let labels = main.list.read(cx).grouped_section_labels();
         assert_eq!(labels, vec!["Pastas", "TXT"]);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn date_groups_are_rebuilt_when_the_local_day_changes(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let day = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+    let noon = |date: NaiveDate| -> SystemTime {
+        date.and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap()
+            .into()
+    };
+    let file = Entry::new(OsString::from("a.txt"), dir.join("a.txt"), false);
+    let folder = Entry::new(OsString::from("a_sub"), dir.join("a_sub"), true);
+    let entries = vec![
+        folder.with_modified(noon(day(7))),
+        file.with_modified(noon(day(13))),
+    ];
+    let show_on = |today: u32, cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.list.update(cx, |list, cx| {
+                list.clock = Box::new(move || day(today));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        main.read_with(cx, |main, cx| {
+            let names: Vec<String> = main
+                .app_state
+                .read(cx)
+                .entries
+                .iter()
+                .map(Entry::display_name)
+                .collect();
+            (names, main.list.read(cx).grouped_section_labels())
+        })
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_current_view_mode(ViewMode::Grid);
+            state.set_current_group_items(true);
+            state.set_current_sort(SortColumn::Date, SortDirection::Descending);
+            state.set_entries(entries);
+            cx.notify();
+        });
+    });
+
+    // Both are 7 to 13 days old: one group, with the folder first.
+    let (names, labels) = show_on(20, cx);
+    assert_eq!(names, ["a_sub", "a.txt"]);
+    assert_eq!(labels, ["Uma semana atrás (Dezembro, 2026)"]);
+
+    // A day later the folder leaves the group, so the order has to change with the headings.
+    let (names, labels) = show_on(21, cx);
+    assert_eq!(names, ["a.txt", "a_sub"]);
+    assert_eq!(
+        labels,
+        [
+            "Uma semana atrás (Dezembro, 2026)",
+            "Duas semanas atrás (Dezembro, 2026)"
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rebuilding_date_groups_at_midnight_keeps_the_scroll_position(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_scroll", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let saved = SystemTime::now();
+    let entries: Vec<Entry> = (0..200)
+        .map(|i| {
+            let name = format!("file_{i:03}.txt");
+            Entry::new(OsString::from(&name), dir.join(&name), false).with_modified(saved)
+        })
+        .collect();
+    let today = system_time_to_local_date(saved);
+    let top = ListOffset {
+        item_ix: 10,
+        offset_in_item: px(20.),
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_current_view_mode(ViewMode::Grid);
+            state.set_current_group_items(true);
+            state.set_current_sort(SortColumn::Date, SortDirection::Descending);
+            state.set_entries(entries);
+            cx.notify();
+        });
+        main.list
+            .update(cx, |list, _| list.clock = Box::new(move || today));
+    });
+    cx.run_until_parked();
+
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.grouped_list_state.scroll_to(top);
+            list.clock = Box::new(move || today.succ_opt().unwrap());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(list.grouped_section_labels()[0].starts_with("Ontem ("));
+        let shown = list.grouped_list_state.logical_scroll_top();
+        assert_eq!(shown.item_ix, top.item_ix);
+        assert_eq!(shown.offset_in_item, top.offset_in_item);
     });
 
     let _ = fs::remove_dir_all(&dir);

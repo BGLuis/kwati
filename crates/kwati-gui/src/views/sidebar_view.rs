@@ -17,9 +17,9 @@ use gpui::{
     Window,
 };
 use kwati_core::{
-    device_volumes, eject, is_trash_browsing_supported, mount, network_mounts, unmounted_drives,
-    ConnectionState, DriveError, IconPreferences, IconResolver, Location, NetworkMount, PlaceEntry,
-    PlaceKind, ResolvedIcon, UnmountedDrive, Volume,
+    device_volumes, eject, format_size, is_trash_browsing_supported, mount, network_mounts,
+    unmounted_drives, ConnectionState, DriveError, IconPreferences, IconResolver, Location,
+    NetworkMount, PlaceEntry, PlaceKind, ResolvedIcon, UnmountedDrive, Volume,
 };
 
 use crate::actions::{open_system_trash, ManageServers};
@@ -42,26 +42,6 @@ use crate::views::drag_drop::{
     validate_internal_drop_fast, DropOperation,
 };
 use crate::views::list_view::DragEntries;
-
-/// Formats byte quantities into human-readable strings (B, KB, MB, GB, TB).
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    const TB: u64 = 1024 * GB;
-
-    if bytes >= TB {
-        format!("{:.1} TB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
-}
 
 /// Distinguishes folder entries from the built-in Trash entry in the unified Places list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,8 +224,8 @@ impl SidebarVolume {
     }
 
     pub fn capacity_summary(&self) -> String {
-        let free_str = format_bytes(self.available_bytes);
-        let total_str = format_bytes(self.total_bytes);
+        let free_str = format_size(Some(self.available_bytes));
+        let total_str = format_size(Some(self.total_bytes));
         format!("{} livres de {}", free_str, total_str)
     }
 }
@@ -1617,10 +1597,10 @@ impl SidebarView {
         match (drive.total_space > 0, drive.file_system.is_empty()) {
             (true, false) => format!(
                 "{} · {}",
-                format_bytes(drive.total_space),
+                format_size(Some(drive.total_space)),
                 drive.file_system
             ),
-            (true, true) => format_bytes(drive.total_space),
+            (true, true) => format_size(Some(drive.total_space)),
             (false, false) => format!("Não montado · {}", drive.file_system),
             (false, true) => "Não montado".to_string(),
         }
