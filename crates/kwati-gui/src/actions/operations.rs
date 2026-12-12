@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 
 use gpui::actions;
 use kwati_core::{
-    copy_between, move_between, move_entry, purge_trash_items, restore_conflict,
+    copy_between, is_already_in, move_between, move_entry, purge_trash_items, restore_conflict,
     restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
     CopyOutcome, EntryKind, LocalBackend, Location, Progress, TrashItem, UndoAction, UndoStack,
 };
 
+use super::replaceable::Replaceable;
 use crate::state::{AppState, JobKind, JobStatus};
 
 actions!(
@@ -161,7 +162,10 @@ fn is_not_found(err: &BackendError) -> bool {
     matches!(err, BackendError::Io(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
-fn backend_exists(backend: &dyn Backend, location: &Location) -> Result<bool, BackendError> {
+pub(super) fn backend_exists(
+    backend: &dyn Backend,
+    location: &Location,
+) -> Result<bool, BackendError> {
     match backend.stat(location) {
         Ok(_) => Ok(true),
         Err(err) if is_not_found(&err) => Ok(false),
@@ -415,11 +419,20 @@ fn run_transfer(
     }
 
     let mut finished_bytes = 0u64;
+    let mut replaceable = Replaceable::new(
+        &transfer.sources,
+        &transfer.dest_dir,
+        dst_backend,
+        &transfer.cancel,
+    );
 
-    for src in &transfer.sources {
+    for (index, src) in transfer.sources.iter().enumerate() {
         if transfer.cancel.load(Ordering::Relaxed) {
             report.outcome = CopyOutcome::Cancelled;
             break;
+        }
+        if transfer.is_move() && is_already_in(src, &transfer.dest_dir) {
+            continue;
         }
 
         let Some(src_backend) = transfer.src_backends.get(&backend_key(src)).map(|b| &**b) else {
@@ -440,7 +453,11 @@ fn run_transfer(
             true
         };
 
-        let options = CopyOptions::new(transfer.policy, transfer.cancel.clone());
+        let policy = match &target {
+            Some(target) => replaceable.policy_for(index, target, transfer.policy),
+            None => transfer.policy,
+        };
+        let options = CopyOptions::new(policy, transfer.cancel.clone());
         let mut last_src_done = 0u64;
         let mut on_progress = |p: Progress| {
             last_src_done = p.bytes_done;
@@ -480,6 +497,9 @@ fn run_transfer(
                 bytes_done.store(finished_bytes, Ordering::Relaxed);
                 if let Some(target) = target {
                     report.transferred += 1;
+                    if policy == ConflictPolicy::Replace {
+                        replaceable.mark_replaced(&target);
+                    }
                     if both_local && !target_existed {
                         if let (Location::Local(from), Location::Local(to)) = (src, target) {
                             report.undo_from.push(from.clone());
