@@ -3,7 +3,7 @@
 //! Provides navigation buttons (Back, Forward, Up) and the interactive address bar.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{
@@ -13,7 +13,9 @@ use gpui::{
 
 use kwati_core::{ConnectionState, Location, ViewMode};
 
-use crate::actions::navigation::{ToggleGroupItems, TogglePreview, ToggleSidebar};
+use crate::actions::navigation::{
+    resolve_typed_path, ToggleGroupItems, TogglePreview, ToggleSidebar,
+};
 use crate::actions::{DisconnectRemote, OpenSettings, ReconnectRemote, RefreshListing};
 use crate::components::interactive::hover_bg;
 use crate::components::{animated_icon_sized, IconMotion, IconName, TextInput, Tooltip};
@@ -244,7 +246,7 @@ impl HeaderView {
             });
             self.sync_address_input(cx);
         } else {
-            let target_path = PathBuf::from(&typed);
+            let target_path = resolve_typed_path(Path::new(&typed));
             if target_path.exists() && target_path.is_dir() {
                 self.app_state.update(cx, |state, _cx| {
                     state.navigate_to(target_path.clone().into());

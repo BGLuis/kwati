@@ -13,7 +13,7 @@ use kwati_core::{
 };
 use kwati_gui::actions::operations::{
     cancel_active_job, check_paste_conflict_at, clear_clipboard, copy_locations_to_clipboard,
-    cut_locations_to_clipboard, get_location_clipboard, start_transfer,
+    cut_locations_to_clipboard, execute_transfer, get_location_clipboard, start_transfer,
     trash_locations_on_backends, Transfer,
 };
 use kwati_gui::actions::register_keybindings;
@@ -311,6 +311,73 @@ impl Backend for MemBackend {
                 }
             }
         }
+    }
+}
+
+/// A server that ignores case, which it does by storing every name in lower case.
+struct CaseInsensitive {
+    files: MemBackend,
+    stats: AtomicUsize,
+    cancel_on_stat: Option<Arc<AtomicBool>>,
+}
+
+impl CaseInsensitive {
+    fn new(files: MemBackend) -> Self {
+        Self {
+            files,
+            stats: AtomicUsize::new(0),
+            cancel_on_stat: None,
+        }
+    }
+}
+
+fn lower_case(location: &Location) -> Location {
+    Location::Remote {
+        profile_id: "srv".into(),
+        path: location.path().to_string_lossy().to_lowercase().into(),
+    }
+}
+
+impl Backend for CaseInsensitive {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        self.files.list(&lower_case(location))
+    }
+
+    fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.stats.fetch_add(1, Ordering::Relaxed);
+        if let Some(cancel) = &self.cancel_on_stat {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.files.stat(&lower_case(location))
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
+        self.files.open_read(&lower_case(location))
+    }
+
+    fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        self.files.open_write(&lower_case(location))
+    }
+
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.files.rename(&lower_case(from), &lower_case(to))
+    }
+
+    fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.create_dir(&lower_case(location))
+    }
+
+    fn delete_permanently(
+        &self,
+        location: &Location,
+        confirmed: Confirmed,
+    ) -> Result<(), BackendError> {
+        self.files
+            .delete_permanently(&lower_case(location), confirmed)
+    }
+
+    fn trash(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.trash(&lower_case(location))
     }
 }
 
@@ -816,4 +883,59 @@ fn confirm_delete_blocks_plain_enter_but_allows_tab_to_button_and_enter(cx: &mut
     );
     assert_eq!(remote.delete_calls(), 1);
     assert!(!remote.has_file("/share/alpha.txt"));
+}
+
+#[test]
+fn a_server_that_ignores_case_keeps_every_source() {
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+    let cases = [
+        (["/a/IMG.JPG", "/b/img.jpg"], "/dest/img.jpg"),
+        (["/a/App", "/dest/app/notes.txt"], "/dest/app/other.txt"),
+    ];
+    for (sources, existing) in cases {
+        let files = MemBackend::new(TrashMode::Unavailable);
+        files.insert_file(existing, b"old".to_vec());
+        for source in sources {
+            files.insert_file(source.to_lowercase(), source.into());
+        }
+        let backend: Arc<dyn Backend> = Arc::new(CaseInsensitive::new(files.clone()));
+        let transfer = Transfer::moving(sources.map(at), at("/dest"), ConflictPolicy::Replace)
+            .with_source_backend(Some("srv".into()), backend.clone())
+            .with_dest_backend(backend);
+        let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+        execute_transfer(&mut state, transfer).unwrap();
+
+        let held = files.state.lock().unwrap().files.clone();
+        for source in sources {
+            assert!(
+                held.values().any(|content| content == source.as_bytes()),
+                "{source} was lost: {held:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cancelling_stops_the_checks_made_before_a_transfer() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(CaseInsensitive {
+        cancel_on_stat: Some(cancel.clone()),
+        ..CaseInsensitive::new(MemBackend::new(TrashMode::Unavailable))
+    });
+    let sources = (0..50).map(|n| PathBuf::from(format!("/nowhere/{n}")));
+    let dest = Location::Remote {
+        profile_id: "srv".into(),
+        path: "/".into(),
+    };
+    let mut transfer =
+        Transfer::copy(sources, dest, ConflictPolicy::Replace).with_dest_backend(backend.clone());
+    transfer.cancel = cancel;
+    let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+
+    let _ = execute_transfer(&mut state, transfer);
+
+    assert_eq!(backend.stats.load(Ordering::Relaxed), 1);
 }

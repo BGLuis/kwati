@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::same_dir::{refuse_into_itself, refuse_replacing_holder};
+
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 
 /// What to do when a target already exists. Applied per entry, so inside a merged folder each
@@ -67,6 +69,7 @@ pub fn copy_entry(
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
+    refuse_into_itself(&src.into(), &dest_dir.into())?;
     let mut job = Job {
         options,
         on_progress,
@@ -157,7 +160,7 @@ impl Job<'_> {
             return Ok(false);
         }
         let meta = fs::symlink_metadata(src)?;
-        let Some(dst) = self.resolve_conflict(&meta, dst)? else {
+        let Some(dst) = self.resolve_conflict(src, &meta, dst)? else {
             self.done += size_of(src)?;
             self.report();
             return Ok(true);
@@ -184,7 +187,12 @@ impl Job<'_> {
     }
 
     /// `None` means skip. Folders merge into an existing folder unless the policy is KeepBoth.
-    fn resolve_conflict(&self, src: &fs::Metadata, dst: &Path) -> io::Result<Option<PathBuf>> {
+    fn resolve_conflict(
+        &self,
+        src: &Path,
+        src_meta: &fs::Metadata,
+        dst: &Path,
+    ) -> io::Result<Option<PathBuf>> {
         let existing = match fs::symlink_metadata(dst) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -193,17 +201,18 @@ impl Job<'_> {
             Err(err) => return Err(err),
         };
         let policy = self.options.policy;
-        if src.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
+        if src_meta.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
             return Ok(Some(dst.to_path_buf()));
         }
         match policy {
             ConflictPolicy::Skip => Ok(None),
             ConflictPolicy::Replace => {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
-                if src.is_file() && !existing.is_dir() {
+                if src_meta.is_file() && !existing.is_dir() {
                     return Ok(Some(dst.to_path_buf()));
                 }
                 if existing.is_dir() {
+                    refuse_replacing_holder(&src.into(), &dst.into())?;
                     fs::remove_dir_all(dst)?;
                 } else {
                     fs::remove_file(dst)?;

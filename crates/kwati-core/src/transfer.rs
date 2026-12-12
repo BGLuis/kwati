@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 
+use crate::same_dir::{is_already_in, refuse_into_itself, refuse_replacing_holder};
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
     EntryMeta, Location, Progress,
@@ -26,7 +27,7 @@ pub fn copy_between(
 
 /// [`copy_between`], then removes the source once the copy completed. Entries skipped by
 /// [`ConflictPolicy::Skip`] stay on `src`, and so do the folders that still hold them. A failed
-/// or cancelled copy leaves the source intact.
+/// or cancelled copy leaves the source intact, and an entry already in `dest_dir` is left alone.
 pub fn move_between(
     src: &dyn Backend,
     from: &Location,
@@ -35,6 +36,10 @@ pub fn move_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
+    // Replacing the target with `from` and then removing `from` would delete the only copy.
+    if is_already_in(from, dest_dir) {
+        return Ok(CopyOutcome::Completed);
+    }
     let (outcome, skipped) = run(src, from, dst, dest_dir, options, on_progress)?;
     if outcome == CopyOutcome::Completed {
         remove_moved(src, from, &skipped)?;
@@ -56,6 +61,7 @@ fn run(
             "source has no file name",
         ))
     })?;
+    refuse_into_itself(from, dest_dir)?;
     let mut job = Job {
         src,
         dst,
@@ -211,7 +217,7 @@ impl Job<'_> {
         if meta.kind == EntryKind::Symlink {
             return Ok(true);
         }
-        let Some(to) = self.resolve_conflict(&meta, to)? else {
+        let Some(to) = self.resolve_conflict(from, &meta, to)? else {
             self.done += size_of(self.src, from)?;
             self.skipped.push(from.clone());
             self.report();
@@ -237,6 +243,7 @@ impl Job<'_> {
     /// `None` means skip. Folders merge into an existing folder unless the policy is KeepBoth.
     fn resolve_conflict(
         &self,
+        from: &Location,
         src: &EntryMeta,
         to: &Location,
     ) -> Result<Option<Location>, BackendError> {
@@ -255,6 +262,9 @@ impl Job<'_> {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
                 if !src_is_dir && !existing_is_dir {
                     return Ok(Some(to.clone()));
+                }
+                if existing_is_dir {
+                    refuse_replacing_holder(from, to)?;
                 }
                 self.dst
                     .delete_permanently(to, Confirmed::user_confirmed())?;

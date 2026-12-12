@@ -3,6 +3,7 @@ pub mod open_with;
 pub mod operations;
 pub mod remote_files;
 pub mod remote_sync;
+mod replaceable;
 
 pub use navigation::*;
 pub use open_with::*;

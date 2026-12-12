@@ -314,7 +314,10 @@ fn move_between_backends_keeps_skipped_source() {
         &src,
         &remote("/docs"),
         &dst,
-        &remote("/"),
+        &Location::Remote {
+            profile_id: "other".to_string(),
+            path: PathBuf::from("/"),
+        },
         &options(ConflictPolicy::Skip),
         &mut |_| {},
     )
@@ -439,4 +442,75 @@ fn a_remote_parent_stays_on_the_same_server() {
         Location::Local("/a/b".into()).parent(),
         Some(Location::Local("/a".into()))
     );
+}
+
+#[test]
+fn a_folder_is_not_copied_into_itself() {
+    let dir = TestDir::new("copy_into_itself");
+    let folder = dir.path.join("folder");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::write(folder.join("a.txt"), "a").unwrap();
+
+    for dest in [folder.clone(), folder.join("sub")] {
+        let result = copy_between(
+            &LocalBackend::new(),
+            &Location::Local(folder.clone()),
+            &LocalBackend::new(),
+            &Location::Local(dest),
+            &options(ConflictPolicy::Skip),
+            &mut |_| {},
+        );
+        assert!(result.is_err());
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(folder.join("sub")).unwrap().count(), 0);
+
+    let server = MemBackend::with(&[("/docs", None), ("/docs/a.txt", Some("a"))]);
+    let result = copy_between(
+        &server,
+        &remote("/docs"),
+        &server,
+        &remote("/docs"),
+        &options(ConflictPolicy::Skip),
+        &mut |_| {},
+    );
+    assert!(result.is_err());
+    assert_eq!(server.get("/docs/docs"), None);
+}
+
+#[test]
+fn copying_over_the_folder_that_holds_the_source_is_refused() {
+    let dir = TestDir::new("copy_replaces_parent");
+    let holder = dir.path.join("app");
+    fs::create_dir(&holder).unwrap();
+    fs::write(holder.join("app"), "binary").unwrap();
+
+    let result = copy_between(
+        &LocalBackend::new(),
+        &Location::Local(holder.join("app")),
+        &LocalBackend::new(),
+        &Location::Local(dir.path.clone()),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    );
+
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(holder.join("app")).unwrap(), "binary");
+}
+
+#[test]
+fn moving_a_remote_entry_onto_itself_keeps_it() {
+    let server = MemBackend::with(&[("/docs", None), ("/docs/a.txt", Some("a"))]);
+
+    move_between(
+        &server,
+        &remote("/docs/a.txt"),
+        &server,
+        &remote("/docs"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/docs/a.txt"), Some(Some(b"a".to_vec())));
 }

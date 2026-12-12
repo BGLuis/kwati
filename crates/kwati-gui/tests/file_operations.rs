@@ -7,13 +7,13 @@ use kwati_core::{
 };
 use kwati_gui::actions::operations::{
     check_paste_conflict, clear_clipboard, copy_to_clipboard, cut_to_clipboard, execute_copy,
-    execute_create_folder, execute_move, execute_permanent_delete, execute_rename, execute_trash,
-    execute_undo, get_clipboard, validate_entry_name,
+    execute_create_folder, execute_move, execute_permanent_delete, execute_rename,
+    execute_transfer, execute_trash, execute_undo, get_clipboard, validate_entry_name, Transfer,
 };
 use kwati_gui::state::AppState;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -285,9 +285,17 @@ fn test_trash_cancel_leaves_file_in_place() {
 // Issue #21: Copy & Paste with jobs panel, progress, cancel, and conflict resolution
 // =========================================================================
 
+/// Kwatí's side of the clipboard is one per process, so these tests must not overlap.
+fn clipboard() -> MutexGuard<'static, ()> {
+    static CLIPBOARD_IN_USE: Mutex<()> = Mutex::new(());
+    let guard = CLIPBOARD_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+    clear_clipboard();
+    guard
+}
+
 #[test]
 fn test_clipboard_copy_and_paste_flow() {
-    clear_clipboard();
+    let _clipboard = clipboard();
     assert!(get_clipboard().is_none());
 
     let src_dir = create_temp_test_dir("clip_src");
@@ -451,7 +459,7 @@ fn test_copy_conflict_policies_skip_keep_both_replace() {
 
 #[test]
 fn test_cut_and_move_same_fs_completes_and_removes_source() {
-    clear_clipboard();
+    let _clipboard = clipboard();
     let src_dir = create_temp_test_dir("move_src");
     let file = src_dir.join("move_me.txt");
     fs::write(&file, "move content").unwrap();
@@ -865,4 +873,223 @@ fn test_undo_empty_stack_reports_nothing_to_undo() {
     assert!(res.is_err());
     assert_eq!(res.unwrap_err(), "Nothing to undo");
     assert_eq!(state.status_message.as_deref(), Some("Nothing to undo"));
+}
+
+fn transfer_files(
+    files: &[&str],
+    existing: &[&str],
+    policy: ConflictPolicy,
+    is_move: bool,
+) -> Vec<(String, String)> {
+    transfer_files_to("dest", files, existing, policy, is_move)
+}
+
+/// Moves or copies `files` (path under the test root, which is also the content) into `dest`,
+/// which starts with the files of `existing`. Returns what `dest` holds afterwards. `spelled` is
+/// the path the job gets for `dest`; on Unix `link` is a symlink to it.
+fn transfer_files_to(
+    spelled: &str,
+    files: &[&str],
+    existing: &[&str],
+    policy: ConflictPolicy,
+    is_move: bool,
+) -> Vec<(String, String)> {
+    let root = create_temp_test_dir("spanning");
+    let dest = root.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dest, root.join("link")).unwrap();
+    let write = |path: PathBuf, content: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    for name in existing {
+        write(dest.join(name), "old");
+    }
+    for file in files {
+        write(root.join(file), file);
+    }
+    let sources: Vec<PathBuf> = files.iter().map(|file| root.join(file)).collect();
+    let dest_arg = root.join(spelled);
+    let transfer = if is_move {
+        Transfer::moving(sources, dest_arg.clone(), policy)
+    } else {
+        Transfer::copy(sources, dest_arg.clone(), policy)
+    };
+    let mut state = AppState::new(Location::Local(dest_arg));
+    execute_transfer(&mut state, transfer).unwrap();
+
+    let mut held: Vec<(String, String)> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, fs::read_to_string(entry.path()).unwrap())
+        })
+        .collect();
+    held.sort();
+    let _ = fs::remove_dir_all(&root);
+    held
+}
+
+fn held(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(name, content)| (name.to_string(), content.to_string()))
+        .collect()
+}
+
+/// Files selected across folders, as in search results, can share a name. None may take the place
+/// of another one that the same job has just moved.
+#[test]
+fn files_with_the_same_name_all_arrive() {
+    let files = ["a/f.txt", "b/f.txt", "c/f.txt"];
+    let expected = held(&[
+        ("f (1).txt", "b/f.txt"),
+        ("f (2).txt", "c/f.txt"),
+        ("f.txt", "a/f.txt"),
+    ]);
+    for is_move in [false, true] {
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+            assert_eq!(transfer_files(&files, &[], policy, is_move), expected);
+        }
+        let replaced = transfer_files(&files, &["f.txt"], ConflictPolicy::Replace, is_move);
+        assert_eq!(replaced, expected);
+    }
+}
+
+/// Browsers number repeated downloads the same way as `KeepBoth` does.
+#[test]
+fn a_file_named_like_the_renamed_one_arrives_too() {
+    let files = ["a/f.txt", "b/f.txt", "b/f (1).txt"];
+    let expected = held(&[
+        ("f (1) (1).txt", "b/f (1).txt"),
+        ("f (1).txt", "b/f.txt"),
+        ("f.txt", "a/f.txt"),
+    ]);
+    for is_move in [false, true] {
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+            assert_eq!(transfer_files(&files, &[], policy, is_move), expected);
+        }
+        let replaced = transfer_files(&files, &["f.txt"], ConflictPolicy::Replace, is_move);
+        assert_eq!(replaced, expected);
+    }
+}
+
+#[test]
+fn skipping_an_existing_file_skips_every_source_with_its_name() {
+    let files = ["a/f.txt", "b/f.txt"];
+    let kept = transfer_files(&files, &["f.txt"], ConflictPolicy::Skip, true);
+    assert_eq!(kept, held(&[("f.txt", "old")]));
+}
+
+#[test]
+fn a_folder_holding_another_source_is_not_replaced() {
+    let files = ["a/app", "dest/app/notes.txt"];
+    let spellings: &[&str] = if cfg!(unix) {
+        &["dest", "a/../dest", "link"]
+    } else {
+        &["dest"]
+    };
+    for spelled in spellings {
+        for is_move in [false, true] {
+            assert_eq!(
+                transfer_files_to(spelled, &files, &[], ConflictPolicy::Replace, is_move),
+                held(&[("app (1)", "a/app"), ("notes.txt", "dest/app/notes.txt")]),
+                "{spelled}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_holding_a_source_reached_through_a_link_is_not_replaced() {
+    let root = create_temp_test_dir("shortcut");
+    let dest = root.join("dest");
+    fs::create_dir_all(dest.join("app/inner")).unwrap();
+    fs::write(dest.join("app/inner/notes.txt"), "notes").unwrap();
+    std::os::unix::fs::symlink(dest.join("app/inner"), root.join("shortcut")).unwrap();
+    fs::write(root.join("app"), "app").unwrap();
+    let sources = [root.join("app"), root.join("shortcut/notes.txt")];
+    let mut state = AppState::new(Location::Local(dest.clone()));
+
+    let transfer = Transfer::moving(sources, dest.clone(), ConflictPolicy::Replace);
+    execute_transfer(&mut state, transfer).unwrap();
+
+    assert_eq!(fs::read_to_string(dest.join("app (1)")).unwrap(), "app");
+    assert_eq!(fs::read_to_string(dest.join("notes.txt")).unwrap(), "notes");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_source_already_in_the_destination_is_not_replaced() {
+    for files in [["a/f.txt", "dest/f.txt"], ["dest/f.txt", "a/f.txt"]] {
+        for is_move in [false, true] {
+            assert_eq!(
+                transfer_files(&files, &[], ConflictPolicy::Replace, is_move),
+                held(&[("f (1).txt", "a/f.txt"), ("f.txt", "dest/f.txt")])
+            );
+        }
+    }
+}
+
+/// The folder that holds the only source is the one the user agreed to replace.
+#[test]
+fn a_folder_still_merges_into_the_one_that_holds_it() {
+    let root = create_temp_test_dir("flatten");
+    let dest = root.join("dest");
+    fs::create_dir_all(dest.join("app/app")).unwrap();
+    fs::write(dest.join("app/app/f.txt"), "f").unwrap();
+    let mut state = AppState::new(Location::Local(dest.clone()));
+
+    let transfer = Transfer::moving(
+        [dest.join("app/app")],
+        dest.clone(),
+        ConflictPolicy::Replace,
+    );
+    execute_transfer(&mut state, transfer).unwrap();
+
+    assert_eq!(fs::read_to_string(dest.join("app/f.txt")).unwrap(), "f");
+    assert!(!dest.join("app (1)").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Covers Windows and macOS, whose file systems ignore case; elsewhere the names do not clash.
+#[test]
+fn names_that_differ_only_in_case_all_arrive() {
+    for existing in [&[][..], &["img.jpg"]] {
+        for is_move in [false, true] {
+            let files = ["a/IMG.JPG", "b/img.jpg"];
+            let held = transfer_files(&files, existing, ConflictPolicy::Replace, is_move);
+            let contents: Vec<&str> = held.iter().map(|(_, content)| content.as_str()).collect();
+            assert!(files.iter().all(|file| contents.contains(file)), "{held:?}");
+        }
+    }
+    let files = ["a/App", "dest/app/notes.txt"];
+    let held = transfer_files(&files, &[], ConflictPolicy::Replace, true);
+    assert_eq!(held.len(), 2, "{held:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn links_to_the_same_file_are_each_replaced() {
+    let root = create_temp_test_dir("links");
+    let dest = root.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(root.join("shared"), "shared").unwrap();
+    let sources = ["l1", "l2"].map(|name| {
+        std::os::unix::fs::symlink(root.join("shared"), dest.join(name)).unwrap();
+        std::os::unix::fs::symlink(root.join("shared"), root.join(name)).unwrap();
+        root.join(name)
+    });
+    let mut state = AppState::new(Location::Local(dest.clone()));
+
+    let transfer = Transfer::moving(sources, dest.clone(), ConflictPolicy::Replace);
+    execute_transfer(&mut state, transfer).unwrap();
+
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+    assert_eq!(fs::read_to_string(root.join("shared")).unwrap(), "shared");
+    let _ = fs::remove_dir_all(&root);
 }

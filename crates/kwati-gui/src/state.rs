@@ -259,6 +259,8 @@ pub struct AppState {
     stream_launcher_override: Option<StreamLauncherResolver>,
     settings_path: Option<PathBuf>,
     icons_path: Option<PathBuf>,
+    /// Entries moved away since `MainView`, which can reach the OS clipboard, last took them.
+    pub(crate) moved_sources: Vec<Location>,
     foreground: Option<Foreground>,
     pending_navigation: Option<(Location, Arrival)>,
     reconnect_target: Option<Location>,
@@ -343,6 +345,7 @@ impl AppState {
             pending_remote_edit_resync: HashSet::new(),
             remote_opener: None,
             local_opener: None,
+            moved_sources: Vec::new(),
             stream_launcher_override: None,
             settings_path: None,
             icons_path: None,

@@ -27,7 +27,7 @@
 O workspace é dividido em duas crates:
 
 - **`kwati-core`** — operações de sistema de arquivos (copiar, mover, renomear, lixeira, exclusão permanente, pilha de desfazer), monitoramento de diretórios locais, busca fuzzy (`nucleo-matcher`), detecção de volumes e unidades, armazenamento de credenciais no keyring do sistema, backends remotos via **SFTP** (`russh` / `russh-sftp`), **SMB** (`smb`) e **FTP/FTPS** (`suppaftp`), além de geração limitada de miniaturas para imagens, SVGs (`resvg`) e PDFs (`hayro`).
-- **`kwati-gui`** — interface desktop em GPUI com visualizações em lista, compacta e grade, painel de pré-visualização, barra lateral redimensionável para locais, favoritos, unidades e montagens de rede, arrastar e soltar, progresso de transferências, temas claro e escuro integrados ao sistema e animações com curva spring.
+- **`kwati-gui`** — interface desktop em GPUI com visualizações em lista, compacta e grade, painel de pré-visualização, barra lateral redimensionável para locais, favoritos, unidades e montagens de rede, arrastar e soltar, copiar e colar arquivos com outros aplicativos, progresso de transferências, temas claro e escuro integrados ao sistema e animações com curva spring.
 
 # 📋 Motivo
 

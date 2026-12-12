@@ -142,3 +142,61 @@ fn move_skip_keeps_skipped_source() {
     assert_eq!(fs::read(dest.join("src/sub/big.bin")).unwrap(), [7u8; 64]);
     assert_eq!(fs::read(dest.join("src/small.txt")).unwrap(), b"existing");
 }
+
+fn replace() -> CopyOptions {
+    CopyOptions::new(ConflictPolicy::Replace, Arc::new(AtomicBool::new(false)))
+}
+
+#[test]
+fn replacing_an_entry_with_itself_keeps_it() {
+    let t = TestDir::new("move_onto_itself");
+    let (src, _) = tree(t.path());
+
+    let outcome = move_entry(&src.join("small.txt"), &src, &replace(), &mut |_| {}).unwrap();
+    assert_eq!(outcome, CopyOutcome::Completed);
+    move_entry(&src, t.path(), &replace(), &mut |_| {}).unwrap();
+
+    assert_eq!(fs::read(src.join("small.txt")).unwrap(), b"hi");
+    assert_eq!(fs::read(src.join("sub/big.bin")).unwrap(), [7u8; 64]);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_an_entry_with_itself_through_a_symlinked_folder_keeps_it() {
+    let t = TestDir::new("move_onto_itself_symlink");
+    let (src, _) = tree(t.path());
+    let alias = t.path().join("alias");
+    std::os::unix::fs::symlink(&src, &alias).unwrap();
+
+    move_entry(&src.join("small.txt"), &alias, &replace(), &mut |_| {}).unwrap();
+
+    assert_eq!(fs::read(src.join("small.txt")).unwrap(), b"hi");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_another_hard_link_moves_the_entry() {
+    let t = TestDir::new("move_hard_link");
+    let (src, dest) = tree(t.path());
+    fs::hard_link(src.join("small.txt"), dest.join("small.txt")).unwrap();
+
+    move_entry(&src.join("small.txt"), &dest, &replace(), &mut |_| {}).unwrap();
+
+    assert!(!src.join("small.txt").exists());
+    assert_eq!(fs::read(dest.join("small.txt")).unwrap(), b"hi");
+}
+
+#[test]
+fn replacing_the_folder_that_holds_the_source_is_refused() {
+    let t = TestDir::new("move_replaces_parent");
+    let holder = t.path().join("app");
+    fs::create_dir(&holder).unwrap();
+    fs::write(holder.join("app"), b"binary").unwrap();
+    fs::write(holder.join("other.txt"), b"other").unwrap();
+
+    let result = move_entry(&holder.join("app"), t.path(), &replace(), &mut |_| {});
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(holder.join("app")).unwrap(), b"binary");
+    assert_eq!(fs::read(holder.join("other.txt")).unwrap(), b"other");
+}

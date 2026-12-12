@@ -15,6 +15,11 @@ smb = { path = "patches/smb-0.12.1" }
 # `extern crate proc_macro`, triggering a future-incompatibility warning (E0365).
 # Drop this patch once proc-macro-error2 releases a fix or gpui updates stacksafe.
 proc-macro-error2 = { path = "patches/proc-macro-error2-2.0.1" }
+# gpui 0.2.2 cannot put files on the OS clipboard, and reads them back as text at best (#132).
+# gpui 0.3.0 still has no file clipboard on Linux, writes no files on any system and has no
+# cut marker, so upgrading does not remove the need for this patch. examples/, docs/ and tests/
+# are left out of the copy.
+gpui = { path = "patches/gpui-0.2.2" }
 
 # Pure-Rust media/raster decoders are 10x-50x slower at opt-level = 0 and freeze dev runs.
 [profile.dev.package.hayro]
