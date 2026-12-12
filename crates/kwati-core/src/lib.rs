@@ -15,6 +15,7 @@ mod profiles;
 mod remote;
 mod remote_edit;
 pub mod remote_poll;
+mod same_dir;
 mod search;
 mod secrets;
 mod settings;
@@ -65,6 +66,7 @@ pub use remote_edit::{
     content_digest, PrepareOutcome, RemoteEditWatcher, RemoteFileCache, SyncOutcome,
 };
 pub use remote_poll::{RemotePoller, MIN_POLL_INTERVAL};
+pub use same_dir::is_already_in;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{

@@ -1,4 +1,5 @@
 use crate::copy::{copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress};
+use crate::same_dir::is_local_already_in;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,8 @@ use std::path::{Path, PathBuf};
 /// [`io::ErrorKind::CrossesDevices`], falls back to [`copy_entry`] (so `options` and
 /// `on_progress` behave as there) and removes `src` only after the copy completed. A failed or
 /// cancelled copy leaves `src` intact. Under `Skip`, entries whose target already existed are not
-/// copied and therefore stay in `src`; only what was actually copied is removed.
+/// copied and therefore stay in `src`; only what was actually copied is removed. An entry that is
+/// already in `dest_dir` is left alone.
 pub fn move_entry(
     src: &Path,
     dest_dir: &Path,
@@ -33,6 +35,10 @@ pub fn move_entry_with(
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
+    // Replacing the target with `src` and then removing `src` would delete the only copy.
+    if is_local_already_in(src, dest_dir) {
+        return Ok(CopyOutcome::Completed);
+    }
     let target = dest_dir.join(name);
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
