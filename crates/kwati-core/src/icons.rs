@@ -670,38 +670,19 @@ fn parse_icon_color_value(val: &Value) -> Result<IconColor, String> {
     }
 }
 
-/// Returns the default theme-aware [`IconColor`] for `type_key` (normalizing aliases first).
+/// Returns the default theme-aware [`IconColor`] for `type_key` (normalizing aliases first), shared
+/// by every type of its [`IconGroup`].
 ///
 /// Every color pair maintains at least 4.5:1 contrast on light and dark primary surfaces.
 pub fn default_icon_color(type_key: &str) -> IconColor {
-    let key = normalize_type_key(type_key);
-    if key == "folder" || key.starts_with("folder-") {
-        return IconColor::Accent;
-    }
-    match key.as_str() {
-        "file-pdf" => IconColor::adaptive(0xB3261E, 0xF2746B),
-        "file-document" => IconColor::adaptive(0x1E5AA8, 0x7AAEF2),
-        "file-spreadsheet" => IconColor::adaptive(0x2D6A3E, 0x74C289),
-        "file-presentation" => IconColor::adaptive(0xA64214, 0xF09459),
-        "file-markdown" => IconColor::adaptive(0x435399, 0x92A4F0),
-        "file-ebook" => IconColor::adaptive(0x7A3E8F, 0xC88CE0),
-        "file-image" => IconColor::adaptive(0x0F6E6E, 0x5EC7BD),
-        "file-vector" => IconColor::adaptive(0x9C2D6D, 0xE384BB),
-        "file-code" => IconColor::adaptive(0x146487, 0x6BBCE0),
-        "file-script" => IconColor::Secondary,
-        "file-web" => IconColor::adaptive(0x964B00, 0xE8A84C),
-        "file-data" | "file-key" => IconColor::Warning,
-        "file-config" | "file-log" | "file-partial" => IconColor::Muted,
-        "file-database" => IconColor::adaptive(0x5B42A3, 0xA895F0),
-        "file-archive" => IconColor::adaptive(0x8F5314, 0xE09C52),
-        "file-package" => IconColor::adaptive(0x9E431E, 0xE0824F),
-        "file-disk-image" => IconColor::adaptive(0x465C70, 0x92B2CC),
-        "file-audio" => IconColor::adaptive(0x763D99, 0xC48EE8),
-        "file-video" => IconColor::adaptive(0xA32956, 0xEA7CA4),
-        "file-binary" => IconColor::adaptive(0x2B6B5F, 0x6EBFA8),
-        "file-font" => IconColor::adaptive(0x824163, 0xD48AB0),
-        "file-symlink" => IconColor::adaptive(0x0F6B82, 0x68C3D9),
-        _ => IconColor::Text,
+    match group_for_type_key(type_key) {
+        IconGroup::Folders | IconGroup::SpecialFolders => IconColor::Accent,
+        IconGroup::Documents => IconColor::adaptive(0x1E5AA8, 0x7AAEF2),
+        IconGroup::Images => IconColor::adaptive(0x0F6E6E, 0x5EC7BD),
+        IconGroup::Code => IconColor::adaptive(0x435399, 0x92A4F0),
+        IconGroup::AudioVideo => IconColor::adaptive(0x763D99, 0xC48EE8),
+        IconGroup::Archives => IconColor::adaptive(0x8F5314, 0xE09C52),
+        IconGroup::Other => IconColor::Text,
     }
 }
 
@@ -1806,14 +1787,13 @@ images = { image = "/tmp/images.png" }
         let path = dir.path.join("icons.toml");
 
         let mut prefs = IconPreferences::default();
-        // Built-in defaults give semantic colors (e.g. red for PDF, accent for folders, text for generic file).
+        // Built-in defaults: accent for folders, the family color for a known type, text for a generic file.
         assert_eq!(prefs.effective_color("folder"), IconColor::Accent);
         assert_eq!(prefs.effective_color("folder-downloads"), IconColor::Accent);
         assert_eq!(
             prefs.effective_color("file-pdf"),
-            IconColor::adaptive(0xB3261E, 0xF2746B)
+            IconColor::adaptive(0x1E5AA8, 0x7AAEF2)
         );
-        assert_ne!(prefs.effective_color("file-pdf"), IconColor::Text);
         assert_eq!(prefs.effective_color("file"), IconColor::Text);
 
         // Precedence: type > group > base > default.
@@ -1906,5 +1886,93 @@ audio_video = "#8e44ad"
 
         assert!(IconColor::parse("#GGGGGG").is_err());
         assert!(IconColor::parse("unknown-token").is_err());
+    }
+
+    #[test]
+    fn icon_color_default_is_shared_by_every_type_of_a_family() {
+        let documents = IconColor::adaptive(0x1E5AA8, 0x7AAEF2);
+        let images = IconColor::adaptive(0x0F6E6E, 0x5EC7BD);
+        let code = IconColor::adaptive(0x435399, 0x92A4F0);
+        let media = IconColor::adaptive(0x763D99, 0xC48EE8);
+        let archives = IconColor::adaptive(0x8F5314, 0xE09C52);
+        let expected = BTreeMap::from([
+            ("folder", IconColor::Accent),
+            ("folder-home", IconColor::Accent),
+            ("folder-desktop", IconColor::Accent),
+            ("folder-documents", IconColor::Accent),
+            ("folder-downloads", IconColor::Accent),
+            ("folder-pictures", IconColor::Accent),
+            ("folder-music", IconColor::Accent),
+            ("folder-videos", IconColor::Accent),
+            ("folder-public", IconColor::Accent),
+            ("folder-projects", IconColor::Accent),
+            ("folder-network", IconColor::Accent),
+            ("file-text", documents),
+            ("file-markdown", documents),
+            ("file-document", documents),
+            ("file-pdf", documents),
+            ("file-spreadsheet", documents),
+            ("file-presentation", documents),
+            ("file-ebook", documents),
+            ("file-image", images),
+            ("file-vector", images),
+            ("file-code", code),
+            ("file-script", code),
+            ("file-web", code),
+            ("file-data", code),
+            ("file-config", code),
+            ("file-database", code),
+            ("file-audio", media),
+            ("file-video", media),
+            ("file-archive", archives),
+            ("file-package", archives),
+            ("file-disk-image", archives),
+            ("file", IconColor::Text),
+            ("file-binary", IconColor::Text),
+            ("file-font", IconColor::Text),
+            ("file-key", IconColor::Text),
+            ("file-log", IconColor::Text),
+            ("file-partial", IconColor::Text),
+            ("file-symlink", IconColor::Text),
+        ]);
+        let actual: BTreeMap<_, _> = ICON_TYPE_SPECS
+            .iter()
+            .map(|spec| (spec.key, default_icon_color(spec.key)))
+            .collect();
+        assert_eq!(actual, expected);
+
+        // Keys outside the table, as written by hand in icons.toml.
+        assert_eq!(default_icon_color("folder-custom"), IconColor::Accent);
+        assert_eq!(default_icon_color(".pdf"), documents);
+        assert_eq!(default_icon_color("unknown"), IconColor::Text);
+    }
+
+    #[test]
+    fn icon_color_user_type_and_group_overrides_survive_the_family_defaults() {
+        let dir = TestDir::new("colors_kept");
+        let path = dir.path.join("icons.toml");
+        let written = r##"version = 1
+
+[group_colors]
+documents = "#2563EB"
+
+[type_colors]
+file-pdf = "#B3261E"
+"##;
+        fs::write(&path, written).unwrap();
+
+        let loaded = IconConfig::load_from(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+
+        loaded.save_to(&path).unwrap();
+        for cfg in [loaded, IconConfig::load_from(&path).unwrap()] {
+            let prefs = &cfg.active;
+            assert_eq!(prefs.effective_color("file-pdf"), IconColor::rgb(0xB3261E));
+            assert_eq!(prefs.effective_color("file-text"), IconColor::rgb(0x2563EB));
+            assert_eq!(
+                prefs.effective_color("file-code"),
+                default_icon_color("file-code")
+            );
+        }
     }
 }
