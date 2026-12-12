@@ -1054,6 +1054,12 @@ impl App {
         self.platform.read_from_clipboard()
     }
 
+    /// Whether the clipboard offers files, without transferring them. [`Self::read_from_clipboard`]
+    /// may still find none, such as when they are all on a remote server.
+    pub fn clipboard_has_external_paths(&self) -> bool {
+        self.platform.clipboard_has_external_paths()
+    }
+
     /// Writes credentials to the platform keychain.
     pub fn write_credentials(
         &self,

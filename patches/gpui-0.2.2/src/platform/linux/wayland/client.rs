@@ -81,11 +81,12 @@ use crate::{
 };
 use crate::{
     SharedString,
+    platform::file_clipboard::URI_LIST_MIME_TYPE,
     platform::linux::{
         LinuxClient, get_xkb_compose_state, is_within_click_distance, open_uri_internal, read_fd,
         reveal_path_internal,
         wayland::{
-            clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+            clipboard::{Clipboard, DataOffer, FILE_MIME_TYPES, TEXT_MIME_TYPES},
             cursor::Cursor,
             serial::{SerialKind, SerialTracker},
             window::WaylandWindow,
@@ -827,15 +828,28 @@ impl LinuxClient for WaylandClient {
         ) else {
             return;
         };
+        if item.entries().is_empty() {
+            // Without keyboard focus, we are not told when another application takes the selection,
+            // so clearing it could discard a newer copy.
+            if !state.clipboard.withdraw() && state.keyboard_focused_window.is_some() {
+                data_device.set_selection(None, state.serial_tracker.latest_press());
+            }
+            return;
+        }
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set(item);
-            let serial = state.serial_tracker.get(SerialKind::KeyPress);
+            let serial = state.serial_tracker.latest_press();
             let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+            if item.external_paths().is_some() {
+                for mime_type in FILE_MIME_TYPES {
+                    data_source.offer(mime_type.to_string());
+                }
+            }
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial);
+            state.clipboard.set(item, data_source);
         }
     }
 
@@ -845,6 +859,10 @@ impl LinuxClient for WaylandClient {
 
     fn read_from_clipboard(&self) -> Option<crate::ClipboardItem> {
         self.0.borrow_mut().clipboard.read()
+    }
+
+    fn clipboard_has_external_paths(&self) -> bool {
+        self.0.borrow().clipboard.has_external_paths()
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -1910,7 +1928,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
                     let pipe = Pipe::new().unwrap();
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
+                    data_offer.receive(URI_LIST_MIME_TYPE.to_string(), unsafe {
                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
                     });
                     let fd = pipe.read;
@@ -2030,7 +2048,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
             // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
+            if mime_type == URI_LIST_MIME_TYPE {
                 let serial = state.serial_tracker.get(SerialKind::DataDevice);
                 let mime_type = mime_type.clone();
                 data_offer.accept(serial, Some(mime_type));
@@ -2065,6 +2083,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
                 state.clipboard.send(mime_type, fd);
             }
             wl_data_source::Event::Cancelled => {
+                state.clipboard.source_cancelled(data_source);
                 data_source.destroy();
             }
             _ => {}

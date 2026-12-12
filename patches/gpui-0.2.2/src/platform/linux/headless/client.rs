@@ -121,6 +121,10 @@ impl LinuxClient for HeadlessClient {
         None
     }
 
+    fn clipboard_has_external_paths(&self) -> bool {
+        false
+    }
+
     fn run(&self) {
         let mut event_loop = self
             .0

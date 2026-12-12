@@ -412,6 +412,13 @@ impl Platform for TestPlatform {
         self.current_clipboard_item.lock().clone()
     }
 
+    fn clipboard_has_external_paths(&self) -> bool {
+        self.current_clipboard_item
+            .lock()
+            .as_ref()
+            .is_some_and(|item| item.external_paths().is_some())
+    }
+
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }

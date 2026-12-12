@@ -47,7 +47,14 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::{ClipboardItem, Image, ImageFormat, hash};
+use crate::{
+    ClipboardItem, Image, ImageFormat, hash,
+    platform::file_clipboard::{
+        GNOME_COPIED_FILES_MIME_TYPE, KDE_CUT_SELECTION_MIME_TYPE, URI_LIST_MIME_TYPE,
+        decode_gnome_copied_files, decode_kde_cut_selection, decode_uri_list,
+        encode_gnome_copied_files, encode_kde_cut_selection, encode_uri_list,
+    },
+};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -77,7 +84,9 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: URI_LIST_MIME_TYPE.as_bytes(),
+        GNOME_COPIED_FILES: GNOME_COPIED_FILES_MIME_TYPE.as_bytes(),
+        KDE_CUT_SELECTION: KDE_CUT_SELECTION_MIME_TYPE.as_bytes(),
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -101,6 +110,11 @@ thread_local! {
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
 const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+
+// Listing the formats needs no conversion, so an owner that takes this long is not responding.
+const TARGETS_TIMEOUT: Duration = Duration::from_secs(1);
+// Used while a menu opens, where a wrong "no files" costs less than a visible delay.
+const TARGETS_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -298,7 +312,7 @@ impl Inner {
         let reader = XContext::new()?;
 
         let highest_precedence_format =
-            match self.read_single(&reader, selection, self.atoms.TARGETS) {
+            match self.read_single(&reader, selection, self.atoms.TARGETS, LONG_TIMEOUT_DUR) {
                 Err(err) => {
                     log::trace!("Clipboard TARGETS query failed with {err:?}");
                     None
@@ -320,7 +334,7 @@ impl Inner {
             };
 
         if let Some(&format) = highest_precedence_format {
-            let data = self.read_single(&reader, selection, format)?;
+            let data = self.read_single(&reader, selection, format, LONG_TIMEOUT_DUR)?;
             if !formats.contains(&data.format) {
                 // This shouldn't happen since the format is from the TARGETS list.
                 log::trace!(
@@ -335,7 +349,7 @@ impl Inner {
 
         log::trace!("Falling back on attempting to convert clipboard to each format.");
         for format in formats {
-            match self.read_single(&reader, selection, *format) {
+            match self.read_single(&reader, selection, *format, LONG_TIMEOUT_DUR) {
                 Ok(data) => {
                     if formats.contains(&data.format) {
                         return Ok(data);
@@ -361,6 +375,21 @@ impl Inner {
         Err(Error::ContentNotAvailable)
     }
 
+    /// Lists the formats the clipboard owner offers, or none when nobody owns the clipboard.
+    fn available_formats(&self, selection: ClipboardKind, timeout: Duration) -> Result<Vec<Atom>> {
+        let owner = self.owner(selection)?;
+        if owner == NONE {
+            return Ok(Vec::new());
+        }
+        if owner == self.server.win_id {
+            let data = self.selection_of(selection).data.read();
+            return Ok(data.iter().flatten().map(|data| data.format).collect());
+        }
+        let targets =
+            self.read_single(&XContext::new()?, selection, self.atoms.TARGETS, timeout)?;
+        Ok(Self::parse_formats(&targets.bytes))
+    }
+
     fn parse_formats(bytes: &[u8]) -> Vec<Atom> {
         bytes
             .chunks_exact(4)
@@ -373,6 +402,7 @@ impl Inner {
         reader: &XContext,
         selection: ClipboardKind,
         target_format: Atom,
+        timeout: Duration,
     ) -> Result<ClipboardData> {
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
@@ -399,7 +429,7 @@ impl Inner {
         let mut incr_data: Vec<u8> = Vec::new();
         let mut using_incr = false;
 
-        let mut timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
+        let mut timeout_end = Instant::now() + timeout;
 
         while Instant::now() < timeout_end {
             let event = reader.conn.poll_for_event().map_err(into_unknown)?;
@@ -458,7 +488,7 @@ impl Inner {
             }
         }
         log::info!("Time-out hit while reading the clipboard.");
-        Err(Error::ContentNotAvailable)
+        Err(Error::OwnerNotResponding)
     }
 
     fn atom_of(&self, selection: ClipboardKind) -> Atom {
@@ -486,17 +516,19 @@ impl Inner {
         }
     }
 
-    fn is_owner(&self, selection: ClipboardKind) -> Result<bool> {
-        let current = self
+    fn owner(&self, selection: ClipboardKind) -> Result<u32> {
+        Ok(self
             .server
             .conn
             .get_selection_owner(self.atom_of(selection))
             .map_err(into_unknown)?
             .reply()
             .map_err(into_unknown)?
-            .owner;
+            .owner)
+    }
 
-        Ok(current == self.server.win_id)
+    fn is_owner(&self, selection: ClipboardKind) -> Result<bool> {
+        Ok(self.owner(selection)? == self.server.win_id)
     }
 
     fn query_atom_name(&self, atom: x11rb::protocol::xproto::Atom) -> Result<String> {
@@ -988,6 +1020,79 @@ impl Clipboard {
         self.inner.write(data, selection, wait)
     }
 
+    /// Offers the files in `item`, along with their paths as text.
+    pub(crate) fn set_files(
+        &self,
+        item: &ClipboardItem,
+        selection: ClipboardKind,
+        wait: WaitConfig,
+    ) -> Result<()> {
+        let atoms = &self.inner.atoms;
+        let paths = item.external_paths().unwrap_or_default();
+        let data = [
+            (atoms.URI_LIST, encode_uri_list(paths)),
+            (
+                atoms.GNOME_COPIED_FILES,
+                encode_gnome_copied_files(paths, item.is_cut()),
+            ),
+            (
+                atoms.KDE_CUT_SELECTION,
+                encode_kde_cut_selection(item.is_cut()).to_string(),
+            ),
+            (atoms.UTF8_STRING, item.text().unwrap_or_default()),
+        ]
+        .into_iter()
+        .map(|(format, text)| ClipboardData {
+            bytes: text.into_bytes(),
+            format,
+        })
+        .collect();
+        self.inner.write(data, selection, wait)
+    }
+
+    pub(crate) fn clear(&self, selection: ClipboardKind) -> Result<()> {
+        self.inner
+            .server
+            .conn
+            .set_selection_owner(NONE, self.inner.atom_of(selection), Time::CURRENT_TIME)
+            .map_err(into_unknown)?;
+        self.inner.server.conn.flush().map_err(into_unknown)
+    }
+
+    pub(crate) fn has_files(&self, selection: ClipboardKind) -> bool {
+        self.inner
+            .available_formats(selection, TARGETS_PROBE_TIMEOUT)
+            .is_ok_and(|formats| {
+                formats.contains(&self.inner.atoms.URI_LIST)
+                    || formats.contains(&self.inner.atoms.GNOME_COPIED_FILES)
+            })
+    }
+
+    fn get_files(&self, selection: ClipboardKind) -> Result<Option<ClipboardItem>> {
+        let atoms = &self.inner.atoms;
+        let formats = self.inner.available_formats(selection, TARGETS_TIMEOUT)?;
+        if formats.contains(&atoms.GNOME_COPIED_FILES)
+            && let Ok(data) = self.inner.read(&[atoms.GNOME_COPIED_FILES], selection)
+            && let Some((paths, is_cut)) = decode_gnome_copied_files(&data.bytes)
+            && !paths.is_empty()
+        {
+            return Ok(Some(ClipboardItem::new_external_paths(paths, is_cut)));
+        }
+        if !formats.contains(&atoms.URI_LIST) {
+            return Ok(None);
+        }
+        let paths = decode_uri_list(&self.inner.read(&[atoms.URI_LIST], selection)?.bytes);
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let is_cut = formats.contains(&atoms.KDE_CUT_SELECTION)
+            && self
+                .inner
+                .read(&[atoms.KDE_CUT_SELECTION], selection)
+                .is_ok_and(|data| decode_kde_cut_selection(&data.bytes));
+        Ok(Some(ClipboardItem::new_external_paths(paths, is_cut)))
+    }
+
     #[allow(unused)]
     pub(crate) fn set_image(
         &self,
@@ -1012,6 +1117,12 @@ impl Clipboard {
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
+        match self.get_files(selection) {
+            Ok(Some(item)) => return Ok(item),
+            Err(Error::OwnerNotResponding) => return Err(Error::OwnerNotResponding),
+            Ok(None) | Err(_) => {}
+        }
+
         const IMAGE_FORMAT_COUNT: usize = 7;
         let image_format_atoms: [Atom; IMAGE_FORMAT_COUNT] = [
             self.inner.atoms.PNG__MIME,
@@ -1219,6 +1330,9 @@ pub enum Error {
     /// converted to the appropriate format.
     ConversionFailure,
 
+    /// The application that owns the clipboard did not answer in time.
+    OwnerNotResponding,
+
     /// Any error that doesn't fit the other error types.
     ///
     /// The `description` field is only meant to help the developer and should not be relied on as a
@@ -1232,6 +1346,7 @@ impl std::fmt::Display for Error {
 			Error::ContentNotAvailable => f.write_str("The clipboard contents were not available in the requested format or the clipboard is empty."),
 			Error::ClipboardOccupied => f.write_str("The native clipboard is not accessible due to being held by an other party."),
 			Error::ConversionFailure => f.write_str("The image or the text that was about the be transferred to/from the clipboard could not be converted to the appropriate format."),
+			Error::OwnerNotResponding => f.write_str("The application that owns the clipboard did not answer in time."),
 			Error::Unknown { description } => f.write_fmt(format_args!("Unknown error while interacting with the clipboard: {description}")),
 		}
     }
@@ -1255,6 +1370,7 @@ impl std::fmt::Debug for Error {
             ContentNotAvailable,
             ClipboardOccupied,
             ConversionFailure,
+            OwnerNotResponding,
             Unknown { .. }
         );
         f.write_fmt(format_args!("{name} - \"{self}\""))

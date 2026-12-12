@@ -1,4 +1,6 @@
 mod app_menu;
+#[doc(hidden)]
+pub mod file_clipboard;
 mod keyboard;
 mod keystroke;
 
@@ -265,6 +267,7 @@ pub(crate) trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    fn clipboard_has_external_paths(&self) -> bool;
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
@@ -1503,22 +1506,58 @@ impl Default for CursorStyle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClipboardItem {
     entries: Vec<ClipboardEntry>,
+    is_cut: bool,
 }
 
-/// Either a ClipboardString or a ClipboardImage
+/// A ClipboardString, a ClipboardImage, or files
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClipboardEntry {
     /// A string entry
     String(ClipboardString),
     /// An image entry
     Image(Image),
+    /// A file entry
+    ExternalPaths(crate::ExternalPaths),
 }
 
 impl ClipboardItem {
+    /// Create a ClipboardItem without entries. Writing it clears the clipboard.
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            is_cut: false,
+        }
+    }
+
+    /// Create a ClipboardItem holding absolute paths of local files. `is_cut` asks the application
+    /// that pastes them to move the files instead of copying them.
+    pub fn new_external_paths(paths: impl IntoIterator<Item = PathBuf>, is_cut: bool) -> Self {
+        Self {
+            entries: vec![ClipboardEntry::ExternalPaths(crate::ExternalPaths(
+                paths.into_iter().collect(),
+            ))],
+            is_cut,
+        }
+    }
+
+    /// Returns the files in this item, if it has any.
+    pub fn external_paths(&self) -> Option<&[PathBuf]> {
+        self.entries.iter().find_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) if !paths.0.is_empty() => Some(paths.paths()),
+            _ => None,
+        })
+    }
+
+    /// Whether the files in this item were cut rather than copied.
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
     /// Create a new ClipboardItem::String with no associated metadata
     pub fn new_string(text: String) -> Self {
         Self {
             entries: vec![ClipboardEntry::String(ClipboardString::new(text))],
+            is_cut: false,
         }
     }
 
@@ -1529,6 +1568,7 @@ impl ClipboardItem {
                 text,
                 metadata: Some(metadata),
             })],
+            is_cut: false,
         }
     }
 
@@ -1538,6 +1578,7 @@ impl ClipboardItem {
             entries: vec![ClipboardEntry::String(
                 ClipboardString::new(text).with_json_metadata(metadata),
             )],
+            is_cut: false,
         }
     }
 
@@ -1545,11 +1586,13 @@ impl ClipboardItem {
     pub fn new_image(image: &Image) -> Self {
         Self {
             entries: vec![ClipboardEntry::Image(image.clone())],
+            is_cut: false,
         }
     }
 
-    /// Concatenates together all the ClipboardString entries in the item.
-    /// Returns None if there were no ClipboardString entries.
+    /// Concatenates together all the ClipboardString entries in the item, or lists one path per
+    /// line when it only has files.
+    /// Returns None if there were neither.
     pub fn text(&self) -> Option<String> {
         let mut answer = String::new();
         let mut any_entries = false;
@@ -1561,7 +1604,11 @@ impl ClipboardItem {
             }
         }
 
-        if any_entries { Some(answer) } else { None }
+        if any_entries {
+            return Some(answer);
+        }
+        self.external_paths()
+            .map(|paths| file_clipboard::paths_as_text(paths.iter().map(PathBuf::as_path)))
     }
 
     /// If this item is one ClipboardEntry::String, returns its metadata.
@@ -1608,6 +1655,7 @@ impl From<ClipboardEntry> for ClipboardItem {
     fn from(value: ClipboardEntry) -> Self {
         Self {
             entries: vec![value],
+            is_cut: false,
         }
     }
 }

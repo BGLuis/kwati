@@ -575,6 +575,10 @@ impl Platform for WindowsPlatform {
         read_from_clipboard()
     }
 
+    fn clipboard_has_external_paths(&self) -> bool {
+        clipboard_has_files()
+    }
+
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         let mut password = password.to_vec();
         let mut username = username.encode_utf16().chain(Some(0)).collect_vec();

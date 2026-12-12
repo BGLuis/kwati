@@ -1554,13 +1554,17 @@ impl LinuxClient for X11Client {
 
     fn write_to_clipboard(&self, item: crate::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set_text(
-                std::borrow::Cow::Owned(item.text().unwrap_or_default()),
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
+        let kind = clipboard::ClipboardKind::Clipboard;
+        let wait = clipboard::WaitConfig::None;
+        let written = if item.entries().is_empty() {
+            state.clipboard.clear(kind)
+        } else if item.external_paths().is_some() {
+            state.clipboard.set_files(&item, kind, wait)
+        } else {
+            let text = std::borrow::Cow::Owned(item.text().unwrap_or_default());
+            state.clipboard.set_text(text, kind, wait)
+        };
+        written
             .context("X11: Failed to write to clipboard (clipboard)")
             .log_with_level(log::Level::Debug);
         state.clipboard_item.replace(item);
@@ -1590,6 +1594,13 @@ impl LinuxClient for X11Client {
             .get_any(clipboard::ClipboardKind::Clipboard)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
+    }
+
+    fn clipboard_has_external_paths(&self) -> bool {
+        self.0
+            .borrow()
+            .clipboard
+            .has_files(clipboard::ClipboardKind::Clipboard)
     }
 
     fn run(&self) {

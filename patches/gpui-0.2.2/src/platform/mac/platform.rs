@@ -50,7 +50,7 @@ use ptr::null_mut;
 use std::{
     cell::Cell,
     convert::TryInto,
-    ffi::{CStr, OsStr, c_void},
+    ffi::{CStr, CString, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     process::Command,
@@ -64,6 +64,11 @@ use util::ResultExt;
 
 #[allow(non_upper_case_globals)]
 const NSUTF8StringEncoding: NSUInteger = 4;
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSPasteboardURLReadingFileURLsOnlyKey: id;
+}
 
 const MAC_PLATFORM_IVAR: &str = "platform";
 static mut APP_CLASS: *const Class = ptr::null();
@@ -165,6 +170,9 @@ pub(crate) struct MacPlatformState {
     pasteboard: id,
     text_hash_pasteboard_type: id,
     metadata_pasteboard_type: id,
+    /// `changeCount` of the pasteboard when this app last cut files. macOS has no cut marker, so
+    /// the cut holds only until something else is written to the pasteboard.
+    cut_change_count: Option<NSInteger>,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     quit: Option<Box<dyn FnMut()>>,
@@ -207,6 +215,7 @@ impl MacPlatform {
             pasteboard: unsafe { NSPasteboard::generalPasteboard(nil) },
             text_hash_pasteboard_type: unsafe { ns_string("zed-text-hash") },
             metadata_pasteboard_type: unsafe { ns_string("zed-metadata") },
+            cut_change_count: None,
             reopen: None,
             quit: None,
             menu_command: None,
@@ -1038,6 +1047,9 @@ impl Platform for MacPlatform {
                         ClipboardEntry::Image(image) => {
                             self.write_image_to_clipboard(image);
                         }
+                        ClipboardEntry::ExternalPaths(paths) => {
+                            self.write_files_to_clipboard(paths.paths(), item.is_cut());
+                        }
                     },
                     None => {
                         // Writing an empty list of entries just clears the clipboard.
@@ -1103,7 +1115,17 @@ impl Platform for MacPlatform {
         let state = self.0.lock();
         let pasteboard = state.pasteboard;
 
-        // First, see if it's a string.
+        // First, see if it's files. They come with their names as a string.
+        unsafe {
+            let paths = read_files_from_pasteboard(pasteboard);
+            if !paths.is_empty() {
+                let change_count: NSInteger = msg_send![pasteboard, changeCount];
+                let is_cut = state.cut_change_count == Some(change_count);
+                return Some(ClipboardItem::new_external_paths(paths, is_cut));
+            }
+        }
+
+        // Then, see if it's a string.
         unsafe {
             let types: id = pasteboard.types();
             let string_type: id = ns_string("public.utf8-plain-text");
@@ -1134,6 +1156,15 @@ impl Platform for MacPlatform {
 
         // If it wasn't a string or a supported image type, give up.
         None
+    }
+
+    fn clipboard_has_external_paths(&self) -> bool {
+        let state = self.0.lock();
+        unsafe {
+            let types: id = state.pasteboard.types();
+            let has_files: BOOL = msg_send![types, containsObject: ns_string("public.file-url")];
+            has_files == YES
+        }
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1265,9 +1296,7 @@ impl MacPlatform {
                     }
                 });
 
-            ClipboardItem {
-                entries: vec![ClipboardEntry::String(ClipboardString { text, metadata })],
-            }
+            ClipboardEntry::String(ClipboardString { text, metadata }).into()
         }
     }
 
@@ -1308,6 +1337,31 @@ impl MacPlatform {
         }
     }
 
+    unsafe fn write_files_to_clipboard(&self, paths: &[PathBuf], is_cut: bool) {
+        unsafe {
+            let mut state = self.0.lock();
+            let urls: Vec<id> = paths
+                .iter()
+                .filter_map(|path| CString::new(path.as_os_str().as_bytes()).ok())
+                .map(|path| {
+                    // fileURLWithPath: would decompose accented names, so they would not be read
+                    // back as they were written.
+                    msg_send![
+                        class!(NSURL),
+                        fileURLWithFileSystemRepresentation: path.as_ptr()
+                        isDirectory: NO
+                        relativeToURL: nil
+                    ]
+                })
+                .collect();
+            state.pasteboard.clearContents();
+            let urls = NSArray::arrayWithObjects(nil, &urls);
+            let _: BOOL = msg_send![state.pasteboard, writeObjects: urls];
+            let change_count: NSInteger = msg_send![state.pasteboard, changeCount];
+            state.cut_change_count = is_cut.then_some(change_count);
+        }
+    }
+
     unsafe fn write_image_to_clipboard(&self, image: &Image) {
         unsafe {
             let state = self.0.lock();
@@ -1323,6 +1377,28 @@ impl MacPlatform {
                 .pasteboard
                 .setData_forType(bytes, Into::<UTType>::into(image.format).inner_mut());
         }
+    }
+}
+
+unsafe fn read_files_from_pasteboard(pasteboard: id) -> Vec<PathBuf> {
+    unsafe {
+        let classes = NSArray::arrayWithObject(nil, class!(NSURL) as *const Class as id);
+        let files_only: id = msg_send![class!(NSNumber), numberWithBool: YES];
+        let options: id = msg_send![
+            class!(NSDictionary),
+            dictionaryWithObject: files_only
+            forKey: NSPasteboardURLReadingFileURLsOnlyKey
+        ];
+        let urls: id = msg_send![pasteboard, readObjectsForClasses: classes options: options];
+        if urls == nil {
+            return Vec::new();
+        }
+        (0..urls.count())
+            .filter_map(|index| {
+                let path: id = msg_send![urls.objectAtIndex(index), path];
+                (path != nil).then(|| path_from_objc(path))
+            })
+            .collect()
     }
 }
 
@@ -1342,9 +1418,7 @@ fn try_clipboard_image(pasteboard: id, format: ImageFormat) -> Option<ClipboardI
                 ));
                 let id = hash(&bytes);
 
-                Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                })
+                Some(ClipboardEntry::Image(Image { format, bytes, id }).into())
             }
         } else {
             None
@@ -1674,11 +1748,7 @@ mod tests {
         platform.write_to_clipboard(item.clone());
         assert_eq!(platform.read_from_clipboard(), Some(item));
 
-        let item = ClipboardItem {
-            entries: vec![ClipboardEntry::String(
-                ClipboardString::new("2".to_string()).with_json_metadata(vec![3, 4]),
-            )],
-        };
+        let item = ClipboardItem::new_string_with_json_metadata("2".to_string(), vec![3, 4]);
         platform.write_to_clipboard(item.clone());
         assert_eq!(platform.read_from_clipboard(), Some(item));
 

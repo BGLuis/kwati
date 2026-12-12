@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{os::windows::ffi::OsStrExt, path::PathBuf, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use collections::{FxHashMap, FxHashSet};
@@ -18,7 +18,10 @@ use windows::Win32::{
 };
 use windows_core::PCWSTR;
 
-use crate::{ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat, hash};
+use crate::{
+    ClipboardEntry, ClipboardItem, ClipboardString, Image, ImageFormat, hash,
+    platform::file_clipboard::{decode_drop_effect, encode_drop_effect, encode_drop_files},
+};
 
 // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-dragqueryfilew
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
@@ -28,6 +31,9 @@ static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal text hash")));
 static CLIPBOARD_METADATA_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GPUI internal metadata")));
+// CFSTR_PREFERREDDROPEFFECT
+static CLIPBOARD_DROP_EFFECT_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("Preferred DropEffect")));
 static CLIPBOARD_SVG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("image/svg+xml")));
 static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
@@ -45,7 +51,6 @@ static FORMATS_MAP: LazyLock<FxHashMap<u32, ClipboardFormatType>> = LazyLock::ne
     formats_map.insert(*CLIPBOARD_GIF_FORMAT, ClipboardFormatType::Image);
     formats_map.insert(*CLIPBOARD_JPG_FORMAT, ClipboardFormatType::Image);
     formats_map.insert(*CLIPBOARD_SVG_FORMAT, ClipboardFormatType::Image);
-    formats_map.insert(CF_HDROP.0 as u32, ClipboardFormatType::Files);
     formats_map
 });
 static FORMATS_SET: LazyLock<FxHashSet<u32>> = LazyLock::new(|| {
@@ -55,7 +60,6 @@ static FORMATS_SET: LazyLock<FxHashSet<u32>> = LazyLock::new(|| {
     formats_map.insert(*CLIPBOARD_GIF_FORMAT);
     formats_map.insert(*CLIPBOARD_JPG_FORMAT);
     formats_map.insert(*CLIPBOARD_SVG_FORMAT);
-    formats_map.insert(CF_HDROP.0 as u32);
     formats_map
 });
 static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
@@ -71,7 +75,6 @@ static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(
 enum ClipboardFormatType {
     Text,
     Image,
-    Files,
 }
 
 pub(crate) fn write_to_clipboard(item: ClipboardItem) {
@@ -80,13 +83,18 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
 
 pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
     with_clipboard(|| {
-        with_best_match_format(|item_format| match format_to_type(item_format) {
-            ClipboardFormatType::Text => read_string_from_clipboard(),
-            ClipboardFormatType::Image => read_image_from_clipboard(item_format),
-            ClipboardFormatType::Files => read_files_from_clipboard(),
+        read_files_from_clipboard().or_else(|| {
+            with_best_match_format(|item_format| match format_to_type(item_format) {
+                ClipboardFormatType::Text => read_string_from_clipboard(),
+                ClipboardFormatType::Image => read_image_from_clipboard(item_format),
+            })
         })
     })
     .flatten()
+}
+
+pub(crate) fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
@@ -111,11 +119,25 @@ where
     }
 }
 
+/// Opens the clipboard, retrying because it fails while another process has it open.
+fn open_clipboard() -> windows::core::Result<()> {
+    const RETRIES: u32 = 5;
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    for _ in 0..RETRIES {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(RETRY_DELAY);
+    }
+    unsafe { OpenClipboard(None) }
+}
+
 fn with_clipboard<F, T>(f: F) -> Option<T>
 where
     F: FnOnce() -> T,
 {
-    match unsafe { OpenClipboard(None) } {
+    match open_clipboard() {
         Ok(()) => {
             let result = f();
             if let Err(e) = unsafe { CloseClipboard() } {
@@ -159,12 +181,25 @@ fn write_to_clipboard_inner(item: ClipboardItem) -> Result<()> {
             ClipboardEntry::Image(image) => {
                 write_image_to_clipboard(image)?;
             }
+            ClipboardEntry::ExternalPaths(paths) => {
+                write_files_to_clipboard(paths.paths(), item.is_cut())?;
+            }
         },
         None => {
             // Writing an empty list of entries just clears the clipboard.
         }
     }
     Ok(())
+}
+
+fn write_files_to_clipboard(paths: &[PathBuf], is_cut: bool) -> Result<()> {
+    let drop_files = encode_drop_files(
+        paths
+            .iter()
+            .map(|path| path.as_os_str().encode_wide().collect()),
+    );
+    set_data_to_clipboard(&drop_files, CF_HDROP.0 as u32)?;
+    set_data_to_clipboard(&encode_drop_effect(is_cut), *CLIPBOARD_DROP_EFFECT_FORMAT)
 }
 
 fn write_string_to_clipboard(item: &ClipboardString) -> Result<()> {
@@ -257,9 +292,7 @@ where
             continue;
         };
         if let Some(entry) = f(*item_format) {
-            return Some(ClipboardItem {
-                entries: vec![entry],
-            });
+            return Some(entry.into());
         }
     }
     // log the formats that we don't support yet.
@@ -345,19 +378,31 @@ fn read_image_for_type(format_number: u32, format: ImageFormat) -> Option<Clipbo
     Some(ClipboardEntry::Image(Image { format, bytes, id }))
 }
 
-fn read_files_from_clipboard() -> Option<ClipboardEntry> {
-    let text = with_clipboard_data(CF_HDROP.0 as u32, |data_ptr, _size| {
-        let hdrop = HDROP(data_ptr);
-        let mut filenames = String::new();
-        with_file_names(hdrop, |file_name| {
-            filenames.push_str(&file_name);
+fn read_files_from_clipboard() -> Option<ClipboardItem> {
+    if !clipboard_has_files() {
+        return None;
+    }
+    let paths = with_clipboard_data(CF_HDROP.0 as u32, |data_ptr, _size| {
+        let mut paths = Vec::new();
+        with_file_names(HDROP(data_ptr), |file_name| {
+            paths.push(PathBuf::from(file_name));
         });
-        filenames
+        paths
     })?;
-    Some(ClipboardEntry::String(ClipboardString {
-        text,
-        metadata: None,
-    }))
+    if paths.is_empty() {
+        return None;
+    }
+    Some(ClipboardItem::new_external_paths(paths, read_is_cut()))
+}
+
+fn read_is_cut() -> bool {
+    if unsafe { IsClipboardFormatAvailable(*CLIPBOARD_DROP_EFFECT_FORMAT).is_err() } {
+        return false;
+    }
+    with_clipboard_data(*CLIPBOARD_DROP_EFFECT_FORMAT, |data_ptr, size| {
+        decode_drop_effect(unsafe { std::slice::from_raw_parts(data_ptr.cast::<u8>(), size) })
+    })
+    .unwrap_or(false)
 }
 
 fn with_clipboard_data<F, R>(format: u32, f: F) -> Option<R>
