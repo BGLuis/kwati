@@ -5,6 +5,7 @@ pub mod header_view;
 pub mod jobs_view;
 pub mod list_view;
 pub mod network_view;
+pub mod path_bar;
 pub mod preview_view;
 pub mod remote_dialogs;
 pub mod search_view;
@@ -17,7 +18,7 @@ pub use context_menu::{
 };
 pub use dialogs::{DialogKind, DialogsView};
 pub use drag_drop::{DropOperation, DropRejection};
-pub use header_view::HeaderView;
+pub use header_view::{HeaderView, HeaderViewEvent};
 pub use jobs_view::JobsView;
 pub use list_view::{ListView, ListViewEvent};
 pub use network_view::NetworkView;
@@ -198,6 +199,21 @@ impl MainView {
                 clear_moved_cut_from_os_clipboard(&moved, cx);
             }
             remote_sync_for_window.update(cx, |host, cx| host.on_window_activation(focused, cx));
+        })
+        .detach();
+
+        cx.subscribe_in(&header, window, |this, _, event, window, cx| {
+            match event {
+                HeaderViewEvent::AddressClosed => this.focus_active_content(window, cx),
+                HeaderViewEvent::ListHiddenSegments { segments, position } => {
+                    if !this.any_blocking_modal_open(cx) {
+                        this.context_menu.update(cx, |menu, cx| {
+                            menu.open_for_path_segments_at(segments.clone(), *position, window, cx);
+                        });
+                    }
+                }
+            }
+            cx.notify();
         })
         .detach();
 
@@ -729,6 +745,21 @@ impl MainView {
                     self.set_status(err, cx);
                 }
                 self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::OpenPathSegment(index) => {
+                let target = self
+                    .context_menu
+                    .read(cx)
+                    .path_targets()
+                    .get(index)
+                    .cloned();
+                self.focus_active_content(window, cx);
+                if let Some(target) = target {
+                    self.app_state.update(cx, |state, cx| {
+                        state.navigate_to(target);
+                        cx.notify();
+                    });
+                }
             }
             ContextMenuAction::SetViewMode(mode) => {
                 self.set_view_mode(mode, cx);

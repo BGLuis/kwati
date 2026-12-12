@@ -7,7 +7,7 @@ use std::time::Instant;
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, AnyElement, Context, CursorStyle, Entity,
     EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, SharedString, Size, Task, Window,
+    Point, ScrollHandle, SharedString, Size, Task, Window,
 };
 use kwati_core::{
     all_local_volumes, volume_kind, Location, SortColumn, SortDirection, ViewMode, VolumeKind,
@@ -23,6 +23,7 @@ use crate::motion::{
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::views::path_bar::PathSegment;
 
 /// Actions offered by the file list or sidebar Places context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum ContextMenuAction {
     SidebarOpen(usize),
     SidebarRename(usize),
     SidebarRemove(usize),
+    OpenPathSegment(usize),
     SetViewMode(ViewMode),
     SetSortColumn(SortColumn),
     SetSortDirection(SortDirection),
@@ -631,12 +633,14 @@ pub struct ContextMenuView {
     entries: Vec<ContextMenuEntry>,
     open_with_target: Option<PathBuf>,
     open_with_apps: Vec<AppInfo>,
+    path_targets: Vec<Location>,
     focused_index: Option<usize>,
     hovered_index: Option<usize>,
     open_submenu: Option<usize>,
     submenu_focused_index: Option<usize>,
     submenu_hovered_index: Option<usize>,
     opened_at: Option<Instant>,
+    scroll_handle: ScrollHandle,
     motion: MotionTracker<usize>,
     load_generation: u64,
     load_task: Option<Task<()>>,
@@ -660,12 +664,14 @@ impl ContextMenuView {
             entries: Vec::new(),
             open_with_target: None,
             open_with_apps: Vec::new(),
+            path_targets: Vec::new(),
             focused_index: None,
             hovered_index: None,
             open_submenu: None,
             submenu_focused_index: None,
             submenu_hovered_index: None,
             opened_at: None,
+            scroll_handle: ScrollHandle::new(),
             motion: MotionTracker::new(),
             load_generation: 0,
             load_task: None,
@@ -717,6 +723,10 @@ impl ContextMenuView {
 
     pub fn open_with_apps(&self) -> &[AppInfo] {
         &self.open_with_apps
+    }
+
+    pub fn path_targets(&self) -> &[Location] {
+        &self.path_targets
     }
 
     pub fn position(&self) -> Point<Pixels> {
@@ -893,6 +903,7 @@ impl ContextMenuView {
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
         self.opened_at = Some(Instant::now());
+        self.scroll_handle = ScrollHandle::new();
         self.motion.clear();
         self.is_open = true;
         self.focus_handle.focus(window);
@@ -908,10 +919,54 @@ impl ContextMenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_entries(
+            build_sidebar_place_menu_entries(index, is_trash),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` with the path bar's collapsed `segments`.
+    pub fn open_for_path_segments_at(
+        &mut self,
+        segments: Vec<PathSegment>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (labels, targets): (Vec<_>, Vec<_>) = segments
+            .into_iter()
+            .filter_map(|segment| Some((segment.label, segment.target?)))
+            .unzip();
+        let entries = labels
+            .into_iter()
+            .enumerate()
+            .map(|(ix, label)| {
+                menu_item(
+                    ContextMenuAction::OpenPathSegment(ix),
+                    label.to_string(),
+                    None,
+                    true,
+                    false,
+                )
+            })
+            .collect();
+        self.path_targets = targets;
+        self.open_entries(entries, position, window, cx);
+    }
+
+    fn open_entries(
+        &mut self,
+        entries: Vec<ContextMenuEntry>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_load();
         self.open_with_target = None;
         self.open_with_apps.clear();
-        self.entries = build_sidebar_place_menu_entries(index, is_trash);
+        self.entries = entries;
         self.position = position;
         self.focused_index = first_enabled_index_in(&self.entries);
         self.hovered_index = None;
@@ -919,6 +974,7 @@ impl ContextMenuView {
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
         self.opened_at = Some(Instant::now());
+        self.scroll_handle = ScrollHandle::new();
         self.motion.clear();
         self.is_open = true;
         self.focus_handle.focus(window);
@@ -988,6 +1044,7 @@ impl ContextMenuView {
 
         if let Some(next) = next_enabled_index_in(&self.entries, self.focused_index, forward) {
             self.focused_index = Some(next);
+            self.scroll_handle.scroll_to_item(next);
             if self.open_submenu != Some(next) {
                 self.open_submenu = None;
                 self.submenu_focused_index = None;
@@ -1076,7 +1133,7 @@ impl ContextMenuView {
 
 fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
-        ContextMenuAction::Open => Some(IconName::Folder),
+        ContextMenuAction::Open | ContextMenuAction::OpenPathSegment(_) => Some(IconName::Folder),
         ContextMenuAction::Copy => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
@@ -1164,6 +1221,9 @@ impl Render for ContextMenuView {
         let mut card = div()
             .id("context-menu-card")
             .w(px(CARD_W))
+            .max_h((window.viewport_size().height - px(16.)).max(size::ROW * 4.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
             .py(space::S4)
             .px(space::S4)
             .rounded(radius::CONTROL)
@@ -1232,6 +1292,7 @@ impl Render for ContextMenuView {
                         .left(px(item_dx))
                         .opacity(item_opacity)
                         .h(size::ROW)
+                        .flex_none()
                         .px(space::S8)
                         .rounded(radius::CONTROL)
                         .bg(row_bg)
@@ -1355,6 +1416,7 @@ impl Render for ContextMenuView {
                         .left(px(item_dx))
                         .opacity(item_opacity)
                         .h(size::ROW)
+                        .flex_none()
                         .px(space::S8)
                         .rounded(radius::CONTROL)
                         .bg(row_bg)
@@ -1398,10 +1460,17 @@ impl Render for ContextMenuView {
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(space::S8)
                                 .children(icon_el)
-                                .child(SharedString::from(label.clone())),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .ellipsize()
+                                        .child(SharedString::from(label.clone())),
+                                ),
                         )
                         .when_some(*shortcut, |el, key| {
                             el.child(
@@ -1602,6 +1671,7 @@ impl Render for ContextMenuView {
                 .top_0()
                 .left_0()
                 .size_full()
+                .occlude()
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .on_mouse_down(
