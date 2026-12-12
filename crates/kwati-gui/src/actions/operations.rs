@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::actions;
+use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
     copy_between, is_already_in, move_between, move_entry, purge_trash_items, restore_conflict,
     restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
@@ -78,9 +78,92 @@ pub fn get_location_clipboard() -> Option<LocationClipboard> {
         .map(|stored| stored.clipboard.clone())
 }
 
-/// Returns whether the clipboard currently holds any locations in O(1) without cloning them.
-pub fn has_location_clipboard() -> bool {
-    CLIPBOARD.lock().unwrap().is_some()
+/// Copies or cuts `sources` and replaces the OS clipboard, so the latest copy made in any
+/// application is the one Paste uses.
+pub fn write_clipboard(sources: Vec<Location>, is_cut: bool, cx: &App) {
+    cx.write_to_clipboard(os_clipboard_item(&sources, is_cut));
+    if is_cut {
+        cut_locations_to_clipboard(sources);
+    } else {
+        copy_locations_to_clipboard(sources);
+    }
+}
+
+/// Returns what Paste should transfer: files from the OS clipboard, whoever wrote them, or the
+/// remote entries copied here if nothing replaced them since.
+pub fn read_clipboard(cx: &App) -> Option<LocationClipboard> {
+    let item = cx.read_from_clipboard()?;
+    if let Some(stored) = get_location_clipboard() {
+        if item == os_clipboard_item(&stored.sources, stored.is_cut) {
+            return Some(stored);
+        }
+        clear_clipboard();
+    }
+    let paths = item.external_paths()?;
+    Some(LocationClipboard {
+        sources: paths.iter().cloned().map(Location::Local).collect(),
+        is_cut: item.is_cut(),
+    })
+}
+
+/// Returns whether Paste may have something to transfer, without reading the OS clipboard.
+/// Remote entries count even if another application has replaced them since.
+pub fn can_paste(cx: &App) -> bool {
+    let holds_remote = CLIPBOARD.lock().unwrap().as_ref().is_some_and(|stored| {
+        let mut sources = stored.clipboard.sources.iter();
+        sources.any(|source| matches!(source, Location::Remote { .. }))
+    });
+    holds_remote || cx.clipboard_has_external_paths()
+}
+
+fn os_clipboard_item(sources: &[Location], is_cut: bool) -> ClipboardItem {
+    if let Some(paths) = local_paths(sources) {
+        return ClipboardItem::new_external_paths(paths, is_cut);
+    }
+    // Other applications cannot open remote entries: a file:// URI would name a local file that
+    // does not exist, or the wrong one.
+    ClipboardItem::new_string(paths_as_text(sources.iter().map(Location::path)))
+}
+
+fn local_paths(sources: &[Location]) -> Option<Vec<PathBuf>> {
+    sources
+        .iter()
+        .map(|source| match source {
+            Location::Local(path) => Some(path.clone()),
+            Location::Remote { .. } => None,
+        })
+        .collect()
+}
+
+fn forget_moved_cut(moved: &[Location]) {
+    let mut cb = CLIPBOARD.lock().unwrap();
+    if cb.as_ref().is_some_and(|stored| {
+        stored.clipboard.is_cut && moved.iter().any(|source| stored.cut_set.contains(source))
+    }) {
+        *cb = None;
+    }
+}
+
+/// Clears the OS clipboard if it still holds a cut of any of the `moved` entries, so no
+/// application offers to move files that are gone.
+pub(crate) fn clear_moved_cut_from_os_clipboard(moved: &[Location], cx: &App) {
+    let moved: HashSet<&Path> = moved
+        .iter()
+        .filter_map(|source| match source {
+            Location::Local(path) => Some(path.as_path()),
+            Location::Remote { .. } => None,
+        })
+        .collect();
+    if moved.is_empty() || !cx.clipboard_has_external_paths() {
+        return;
+    }
+    let Some(item) = cx.read_from_clipboard().filter(ClipboardItem::is_cut) else {
+        return;
+    };
+    let mut paths = item.external_paths().unwrap_or_default().iter();
+    if paths.any(|path| moved.contains(path.as_path())) {
+        cx.write_to_clipboard(ClipboardItem::empty());
+    }
 }
 
 /// Returns the cached `HashSet` of cut locations in O(1) via `Arc::clone` when a Cut is active.
@@ -100,15 +183,7 @@ pub fn cut_to_clipboard(sources: Vec<PathBuf>) {
 
 pub fn get_clipboard() -> Option<Clipboard> {
     let cb = get_location_clipboard()?;
-    let paths: Option<Vec<PathBuf>> = cb
-        .sources
-        .into_iter()
-        .map(|loc| match loc {
-            Location::Local(p) => Some(p),
-            Location::Remote { .. } => None,
-        })
-        .collect();
-    paths.map(|sources| Clipboard {
+    local_paths(&cb.sources).map(|sources| Clipboard {
         sources,
         is_cut: cb.is_cut,
     })
@@ -587,7 +662,8 @@ fn finish_transfer(
             }
         }
         if transfer.is_move() {
-            clear_clipboard();
+            forget_moved_cut(&transfer.sources);
+            state.moved_sources.extend(transfer.sources.iter().cloned());
         }
     }
     state.set_completion_status(format!("{past} {} item(s)", report.transferred));

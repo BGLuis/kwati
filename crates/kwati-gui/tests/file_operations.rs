@@ -13,7 +13,7 @@ use kwati_gui::actions::operations::{
 use kwati_gui::state::AppState;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -285,9 +285,17 @@ fn test_trash_cancel_leaves_file_in_place() {
 // Issue #21: Copy & Paste with jobs panel, progress, cancel, and conflict resolution
 // =========================================================================
 
+/// Kwatí's side of the clipboard is one per process, so these tests must not overlap.
+fn clipboard() -> MutexGuard<'static, ()> {
+    static CLIPBOARD_IN_USE: Mutex<()> = Mutex::new(());
+    let guard = CLIPBOARD_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+    clear_clipboard();
+    guard
+}
+
 #[test]
 fn test_clipboard_copy_and_paste_flow() {
-    clear_clipboard();
+    let _clipboard = clipboard();
     assert!(get_clipboard().is_none());
 
     let src_dir = create_temp_test_dir("clip_src");
@@ -451,7 +459,7 @@ fn test_copy_conflict_policies_skip_keep_both_replace() {
 
 #[test]
 fn test_cut_and_move_same_fs_completes_and_removes_source() {
-    clear_clipboard();
+    let _clipboard = clipboard();
     let src_dir = create_temp_test_dir("move_src");
     let file = src_dir.join("move_me.txt");
     fs::write(&file, "move content").unwrap();

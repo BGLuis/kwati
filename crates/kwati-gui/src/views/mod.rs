@@ -41,8 +41,8 @@ use crate::actions::navigation::{
 };
 use crate::actions::open_with::{launch_application, OpenWithPicker};
 use crate::actions::operations::{
-    self, apply_undo_result, copy_locations_to_clipboard, cut_locations_to_clipboard,
-    get_location_clipboard, run_undo_step,
+    self, apply_undo_result, clear_moved_cut_from_os_clipboard, read_clipboard, run_undo_step,
+    write_clipboard,
 };
 use crate::actions::remote_sync::RemotePollerHost;
 use crate::actions::{
@@ -97,6 +97,7 @@ pub struct MainView {
     status_pop_started_at: Option<Instant>,
     undo_in_flight: bool,
     cached_status_summary: Option<(StatusSummaryKey, u64, String)>,
+    moved_while_inactive: Vec<Location>,
 }
 
 impl MainView {
@@ -124,6 +125,7 @@ impl MainView {
                     this.focus_active_content(window, cx);
                 }
             }
+            this.forget_moved_cut(window, cx);
             cx.notify();
         })
         .detach();
@@ -189,8 +191,12 @@ impl MainView {
         .detach();
 
         let remote_sync_for_window = remote_sync.clone();
-        cx.observe_window_activation(window, move |_, window, cx| {
+        cx.observe_window_activation(window, move |this, window, cx| {
             let focused = window.is_window_active();
+            if focused {
+                let moved = std::mem::take(&mut this.moved_while_inactive);
+                clear_moved_cut_from_os_clipboard(&moved, cx);
+            }
             remote_sync_for_window.update(cx, |host, cx| host.on_window_activation(focused, cx));
         })
         .detach();
@@ -315,6 +321,7 @@ impl MainView {
             status_pop_started_at: None,
             undo_in_flight: false,
             cached_status_summary: None,
+            moved_while_inactive: Vec::new(),
         }
     }
 }
@@ -427,8 +434,8 @@ impl MainView {
             return;
         }
         let count = locations.len();
+        write_clipboard(locations, is_cut, cx);
         if is_cut {
-            cut_locations_to_clipboard(locations);
             let msg = if count == 1 {
                 "1 item recortado".to_string()
             } else {
@@ -436,13 +443,26 @@ impl MainView {
             };
             self.set_status(msg, cx);
         } else {
-            copy_locations_to_clipboard(locations);
             let msg = if count == 1 {
                 "1 item copiado para a área de transferência".to_string()
             } else {
                 format!("{count} itens copiados para a área de transferência")
             };
             self.set_status(msg, cx);
+        }
+    }
+
+    fn forget_moved_cut(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.app_state.read(cx).moved_sources.is_empty() {
+            return;
+        }
+        let moved = self
+            .app_state
+            .update(cx, |state, _| std::mem::take(&mut state.moved_sources));
+        clear_moved_cut_from_os_clipboard(&moved, cx);
+        // On Wayland, another application's selection can only be cleared with keyboard focus.
+        if !window.is_window_active() {
+            self.moved_while_inactive.extend(moved);
         }
     }
 
@@ -454,7 +474,7 @@ impl MainView {
     }
 
     fn paste_into_current(&mut self, cx: &mut Context<Self>) {
-        let Some(clipboard) = get_location_clipboard() else {
+        let Some(clipboard) = read_clipboard(cx) else {
             self.set_status("Nada para colar", cx);
             return;
         };
@@ -477,17 +497,8 @@ impl MainView {
         if sources.is_empty() {
             return;
         }
-        let is_cut = operation.is_move();
-        let in_place = sources
-            .iter()
-            .all(|src| src.parent().as_ref() == Some(&dest_dir));
-        if is_cut && in_place {
-            self.set_status("Os itens já estão nesta pasta", cx);
-            return;
-        }
-
         self.dialogs.update(cx, |dialogs, cx| {
-            dialogs.begin_paste(sources, dest_dir, is_cut, cx);
+            dialogs.begin_paste(sources, dest_dir, operation.is_move(), cx);
         });
         cx.notify();
     }

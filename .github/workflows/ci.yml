@@ -64,6 +64,8 @@ jobs:
 
       # --no-fail-fast: a failing kwati-core test must not hide the kwati-gui results.
       - name: Run workspace tests
+        env:
+          KWATI_NATIVE_CLIPBOARD_TEST: "1" # native_clipboard.rs may overwrite the runner's clipboard
         run: cargo test --workspace --locked --no-fail-fast
 
   smb-remote-tests:

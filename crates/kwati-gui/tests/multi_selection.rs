@@ -11,7 +11,7 @@ use gpui::{
 use kwati_core::{Entry, Location};
 use kwati_gui::actions::operations::{
     clear_clipboard, copy_locations_to_clipboard, cut_location_set, cut_locations_to_clipboard,
-    has_location_clipboard,
+    get_location_clipboard,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
@@ -343,11 +343,11 @@ fn large_directory_selection_lookups_total_size_and_cut_cache() {
 
     let locs = state.selected_locations();
     copy_locations_to_clipboard(locs.clone());
-    assert!(has_location_clipboard());
+    assert!(get_location_clipboard().is_some());
     assert!(cut_location_set().is_none());
 
     cut_locations_to_clipboard(locs.clone());
-    assert!(has_location_clipboard());
+    assert!(get_location_clipboard().is_some());
     let set_1 = cut_location_set().expect("cut set should be cached");
     let set_2 = cut_location_set().expect("cut set should be shared via Arc");
     assert!(std::sync::Arc::ptr_eq(&set_1, &set_2));
@@ -356,6 +356,6 @@ fn large_directory_selection_lookups_total_size_and_cut_cache() {
     assert!(set_1.contains(&locs[4_999]));
 
     clear_clipboard();
-    assert!(!has_location_clipboard());
+    assert!(get_location_clipboard().is_none());
     assert!(cut_location_set().is_none());
 }

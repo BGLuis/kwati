@@ -15,7 +15,7 @@ use gpui::{
     MouseButton, ScrollHandle, Task, Window,
 };
 use kwati_core::{
-    volume_kind, Backend, Confirmed, ConflictPolicy, Location, TrashItem, VolumeKind,
+    is_already_in, volume_kind, Backend, Confirmed, ConflictPolicy, Location, TrashItem, VolumeKind,
 };
 
 use crate::actions::open_with::{
@@ -393,7 +393,8 @@ impl DialogsView {
     }
 
     /// Checks for paste conflicts on the background executor and either opens
-    /// `ConflictResolution` or starts the transfer immediately.
+    /// `ConflictResolution` or starts the transfer immediately. Cut entries that are already in
+    /// `dest_dir` stay there, so they cause no conflict.
     pub fn begin_paste(
         &mut self,
         sources: impl IntoIterator<Item = impl Into<Location>>,
@@ -414,15 +415,28 @@ impl DialogsView {
             return;
         };
 
-        let sources_check = sources.clone();
         let dest_check = dest_dir.clone();
         cx.spawn(async move |this, cx| {
-            let conflict_res = cx
+            let (sources, nothing_to_do, conflict_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    check_paste_conflict_at(&sources_check, &dest_check, &*dest_backend)
+                    let mut arriving = sources.clone();
+                    if is_cut {
+                        arriving.retain(|source| !is_already_in(source, &dest_check));
+                    }
+                    let conflict = check_paste_conflict_at(&arriving, &dest_check, &*dest_backend);
+                    (sources, arriving.is_empty(), conflict)
                 })
                 .await;
+            if nothing_to_do {
+                let _ = this.update(cx, |this, cx| {
+                    this.app_state.update(cx, |state, cx| {
+                        state.set_status("Os itens já estão nesta pasta");
+                        cx.notify();
+                    });
+                });
+                return;
+            }
 
             let _ = this.update(cx, |this, cx| match conflict_res {
                 Ok(Some(conflict)) => {

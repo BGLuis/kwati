@@ -27,7 +27,7 @@
 The workspace is split into two crates:
 
 - **`kwati-core`** — filesystem operations (copy, move, rename, trash, permanent delete, undo stack), local directory watching, fuzzy search (`nucleo-matcher`), drive and volume detection, OS credential keyring storage, remote backends over **SFTP** (`russh` / `russh-sftp`), **SMB** (`smb`), and **FTP/FTPS** (`suppaftp`), and bounded thumbnail generation for images, SVGs (`resvg`), and PDFs (`hayro`).
-- **`kwati-gui`** — GPUI desktop interface featuring list, compact, and grid views, a file preview panel, a resizable sidebar for places, bookmarks, drives, and network mounts, drag-and-drop transfers, transfer job progress, system-matched light and dark themes, and spring-based animations.
+- **`kwati-gui`** — GPUI desktop interface featuring list, compact, and grid views, a file preview panel, a resizable sidebar for places, bookmarks, drives, and network mounts, drag-and-drop transfers, copy and paste of files with other applications, transfer job progress, system-matched light and dark themes, and spring-based animations.
 
 # 📋 Motivation
 

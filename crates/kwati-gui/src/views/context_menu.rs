@@ -14,7 +14,7 @@ use kwati_core::{
 };
 
 use crate::actions::open_with::{menu_applications_for, AppInfo};
-use crate::actions::operations::has_location_clipboard;
+use crate::actions::operations::can_paste;
 use crate::components::{animated_icon, popup_entrance_metrics, Ellipsize, IconMotion, IconName};
 use crate::motion::{
     color_lerp, is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
@@ -802,7 +802,7 @@ impl ContextMenuView {
             };
             (selection_kind, folder_state, state.undo_stack.undo_label())
         };
-        let has_clipboard = has_location_clipboard();
+        let has_clipboard = can_paste(cx);
         match selection_kind {
             MenuSelectionKind::Empty => {
                 self.open_with_target = None;

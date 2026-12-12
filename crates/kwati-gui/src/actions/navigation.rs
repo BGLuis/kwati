@@ -1,7 +1,7 @@
 //! Navigation actions (owned by guinav-worker for #9, #13, #25).
 
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,17 @@ actions!(
         FocusAddress,
     ]
 );
+
+/// Makes a path given by the user mean the same folder in the applications that get it through the
+/// clipboard: they cannot resolve a relative one, and may take `link/..` for the folder that holds
+/// the link.
+pub fn resolve_typed_path(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if path.components().any(|part| part == Component::ParentDir) {
+        return path.canonicalize().unwrap_or(path);
+    }
+    path
+}
 
 /// Hook that opens a local file in an external application (overridable in tests).
 pub type LocalOpener = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
