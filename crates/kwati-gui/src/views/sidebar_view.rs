@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, relative, transparent_black, AnyElement, App, Context, Div, Entity,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, Pixels, Point, ScrollHandle, Stateful, StyleRefinement, Subscription, Task,
-    Window,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, Length, Modifiers,
+    MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, Stateful, StyleRefinement,
+    Subscription, Task, Window,
 };
 use kwati_core::{
     device_volumes, eject, format_size, is_trash_browsing_supported, mount, network_mounts,
@@ -1396,10 +1396,17 @@ impl SidebarView {
             .h(head_height)
             .line_height(head_height)
             .gap_x(space::S8);
+        // A longer name in capitals, such as "KINGSTON", is wider than the readable part it
+        // would shrink to, and would push the free space out.
+        let name_basis = if vol.name.chars().count() <= 6 {
+            Length::Auto
+        } else {
+            px(56.).into()
+        };
         let name = div()
             .debug_selector(move || format!("drive-name-{ix}"))
             .flex_1()
-            .flex_basis(px(56.))
+            .flex_basis(name_basis)
             .ellipsize()
             .child(vol.name);
         let head = if vol.is_busy {

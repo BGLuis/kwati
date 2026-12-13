@@ -613,7 +613,10 @@ fn the_name_shrinks_to_a_readable_part_before_the_free_space_is_dropped(cx: &mut
         cx,
         SidebarWidth::Expanded(SIDEBAR_DEFAULT),
         std::env::temp_dir(),
-        vec![fixed_volume("File System of the family photos", 512, 107)],
+        vec![
+            fixed_volume("File System of the family photos", 512, 107),
+            fixed_volume("KINGSTON", 512, 107),
+        ],
     );
     let set_width = |cx: &mut VisualTestContext, width: Pixels| {
         main.update(cx, |main, cx| {
@@ -637,6 +640,8 @@ fn the_name_shrinks_to_a_readable_part_before_the_free_space_is_dropped(cx: &mut
         assert_eq!(free.top(), name.top(), "at {width:?}");
         assert_eq!(free.left(), name.right() + GAP, "at {width:?}");
         assert_eq!(free.right(), bounds(cx, "drive-usage-track-0").right());
+        let (name, free) = (bounds(cx, "drive-name-1"), bounds(cx, "drive-free-1"));
+        assert_eq!(free.top(), name.top(), "KINGSTON at {width:?}");
     }
 
     for width in [tightest - px(1.), SIDEBAR_MIN] {
@@ -652,6 +657,29 @@ fn the_name_shrinks_to_a_readable_part_before_the_free_space_is_dropped(cx: &mut
             "the name takes the whole line at {width:?}"
         );
     }
+}
+
+fn assert_the_free_space_is_beside_the_name(cx: &mut VisualTestContext) {
+    let (name, free) = (bounds(cx, "drive-name-0"), bounds(cx, "drive-free-0"));
+    assert_eq!(free.top(), name.top(), "{free:?} is not beside {name:?}");
+    assert!(name.right() <= free.left());
+}
+
+#[gpui::test]
+fn a_short_name_keeps_the_free_space_beside_the_eject_button(cx: &mut TestAppContext) {
+    let usb = removable_volume("USB", PathBuf::from("/media/usb"), 64, 16);
+    let width = SidebarWidth::Expanded(SIDEBAR_DEFAULT);
+    let (_main, cx) = window_with_drives(cx, width, std::env::temp_dir(), vec![usb]);
+    assert_the_free_space_is_beside_the_name(cx);
+    assert!(bounds(cx, "drive-free-0").right() <= bounds(cx, "drive-eject-0").left());
+}
+
+#[gpui::test]
+fn a_short_name_keeps_the_free_space_in_the_narrowest_sidebar(cx: &mut TestAppContext) {
+    let width = SidebarWidth::Expanded(SIDEBAR_MIN);
+    let drive = fixed_volume("w", 64, 16);
+    let (_main, cx) = window_with_drives(cx, width, std::env::temp_dir(), vec![drive]);
+    assert_the_free_space_is_beside_the_name(cx);
 }
 
 #[gpui::test]
