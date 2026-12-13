@@ -10,6 +10,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
+use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
 use kwati_core::{
     Entry, FixedOffset, Local, Location, MotionPreference, NaiveDate, Settings, SortColumn,
     SortDirection, ViewMode,
@@ -962,68 +963,150 @@ fn grouped_grid_virtualizes_large_directory_and_switches_sort_columns(cx: &mut T
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn noon(date: NaiveDate) -> SystemTime {
+    date.and_hms_opt(12, 0, 0)
+        .unwrap()
+        .and_local_timezone(Local)
+        .unwrap()
+        .into()
+}
+
+fn days_before(today: NaiveDate, days: usize) -> NaiveDate {
+    today.iter_days().rev().nth(days).unwrap()
+}
+
+fn saved_on(name: &str, date: NaiveDate) -> Entry {
+    Entry::new(
+        OsString::from(name),
+        PathBuf::from("/tmp").join(name),
+        false,
+    )
+    .with_modified(noon(date))
+}
+
+fn show_on(main: &Entity<MainView>, today: NaiveDate, cx: &mut VisualTestContext) {
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.clock = Box::new(move || today);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// Shows `entries` in a grid grouped by `column`, newest first, on the day `today`.
+fn show_grouped(
+    main: &Entity<MainView>,
+    column: SortColumn,
+    mut entries: Vec<Entry>,
+    today: NaiveDate,
+    cx: &mut VisualTestContext,
+) {
+    let newest_first = SortDirection::Descending;
+    sort_entries_grouped_with_date(
+        &mut entries,
+        column,
+        newest_first,
+        true,
+        false,
+        today,
+        system_time_to_local_date,
+    );
+    show_on(main, today, cx);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_current_view_mode(ViewMode::Grid);
+            state.set_current_group_items(true);
+            state.set_current_sort(column, newest_first);
+            state.set_entries(entries);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn scroll_grouped_to(
+    main: &Entity<MainView>,
+    item_ix: usize,
+    offset_in_item: Pixels,
+    cx: &mut VisualTestContext,
+) {
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.grouped_list_state.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item,
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn grouped_scroll_top(main: &Entity<MainView>, cx: &mut VisualTestContext) -> (usize, Pixels) {
+    main.read_with(cx, |main, cx| {
+        let top = main.list.read(cx).grouped_list_state.logical_scroll_top();
+        (top.item_ix, top.offset_in_item)
+    })
+}
+
+fn listed_names(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<String> {
+    main.read_with(cx, |main, cx| {
+        let entries = &main.app_state.read(cx).entries;
+        entries.iter().map(Entry::display_name).collect()
+    })
+}
+
 #[gpui::test]
 fn date_groups_are_rebuilt_when_the_local_day_changes(cx: &mut TestAppContext) {
     let dir = fixture("grouped_grid_midnight", 0);
     let (main, cx) = open_window(cx, &dir);
     let day = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
-    let noon = |date: NaiveDate| -> SystemTime {
-        date.and_hms_opt(12, 0, 0)
-            .unwrap()
-            .and_local_timezone(Local)
-            .unwrap()
-            .into()
+    let labels = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).grouped_section_labels())
     };
-    let file = Entry::new(OsString::from("a.txt"), dir.join("a.txt"), false);
-    let folder = Entry::new(OsString::from("a_sub"), dir.join("a_sub"), true);
-    let entries = vec![
-        folder.with_modified(noon(day(7))),
-        file.with_modified(noon(day(13))),
-    ];
-    let show_on = |today: u32, cx: &mut VisualTestContext| {
-        main.update(cx, |main, cx| {
-            main.list.update(cx, |list, cx| {
-                list.clock = Box::new(move || day(today));
-                cx.notify();
-            })
-        });
-        cx.run_until_parked();
-        main.read_with(cx, |main, cx| {
-            let names: Vec<String> = main
-                .app_state
-                .read(cx)
-                .entries
-                .iter()
-                .map(Entry::display_name)
-                .collect();
-            (names, main.list.read(cx).grouped_section_labels())
-        })
-    };
-    main.update(cx, |main, cx| {
-        main.app_state.update(cx, |state, cx| {
-            state.set_current_view_mode(ViewMode::Grid);
-            state.set_current_group_items(true);
-            state.set_current_sort(SortColumn::Date, SortDirection::Descending);
-            state.set_entries(entries);
-            cx.notify();
-        });
-    });
 
-    // Both are 7 to 13 days old: one group, with the folder first.
-    let (names, labels) = show_on(20, cx);
-    assert_eq!(names, ["a_sub", "a.txt"]);
-    assert_eq!(labels, ["Uma semana atrás (Dezembro, 2026)"]);
+    for column in [SortColumn::Date, SortColumn::Created, SortColumn::Accessed] {
+        let entry = |name: &str, is_dir, time| {
+            let mut entry = Entry::new(OsString::from(name), dir.join(name), is_dir);
+            match column {
+                SortColumn::Created => entry.created = Some(time),
+                SortColumn::Accessed => entry.accessed = Some(time),
+                _ => entry.modified = Some(time),
+            }
+            entry
+        };
+        // The text of the two files is the same, so only their times can tell them apart.
+        let entries = vec![
+            entry("a_sub", true, noon(day(7))),
+            entry("newer.txt", false, noon(day(13)) + Duration::from_secs(1)),
+            entry("a.txt", false, noon(day(13))),
+        ];
 
-    // A day later the folder leaves the group, so the order has to change with the headings.
-    let (names, labels) = show_on(21, cx);
-    assert_eq!(names, ["a.txt", "a_sub"]);
-    assert_eq!(
-        labels,
-        [
-            "Uma semana atrás (Dezembro, 2026)",
-            "Duas semanas atrás (Dezembro, 2026)"
-        ]
-    );
+        // All are 7 to 13 days old: one group, with the folder first.
+        show_grouped(&main, column, entries, day(20), cx);
+        assert_eq!(
+            listed_names(&main, cx),
+            ["a_sub", "newer.txt", "a.txt"],
+            "{column:?}"
+        );
+        assert_eq!(labels(cx), ["Uma semana atrás (Dezembro, 2026)"]);
+
+        // A day later the folder leaves the group, so the order has to change with the headings.
+        show_on(&main, day(21), cx);
+        assert_eq!(
+            listed_names(&main, cx),
+            ["newer.txt", "a.txt", "a_sub"],
+            "{column:?}"
+        );
+        assert_eq!(
+            labels(cx),
+            [
+                "Uma semana atrás (Dezembro, 2026)",
+                "Duas semanas atrás (Dezembro, 2026)"
+            ]
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1033,22 +1116,6 @@ fn rebuilding_date_groups_at_midnight_keeps_the_files_on_screen(cx: &mut TestApp
     let dir = fixture("grouped_grid_midnight_scroll", 0);
     let (main, cx) = open_window(cx, &dir);
     let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
-    let show_on = |today: NaiveDate, cx: &mut VisualTestContext| {
-        main.update(cx, |main, cx| {
-            main.list.update(cx, |list, cx| {
-                list.clock = Box::new(move || today);
-                cx.notify();
-            })
-        });
-        cx.run_until_parked();
-    };
-    main.update(cx, |main, cx| {
-        main.app_state.update(cx, |state, _| {
-            state.set_current_view_mode(ViewMode::Grid);
-            state.set_current_group_items(true);
-            state.set_current_sort(SortColumn::Date, SortDirection::Descending);
-        });
-    });
 
     // Except at the start, groups above these rows merge or split overnight.
     for (files_per_day, top_rows) in [(1, [0, 14, 17, 20]), (5, [0, 20, 33, 50])] {
@@ -1056,38 +1123,13 @@ fn rebuilding_date_groups_at_midnight_keeps_the_files_on_screen(cx: &mut TestApp
         let entries: Vec<Entry> = days
             .flat_map(|day| (0..files_per_day).map(move |_| day))
             .enumerate()
-            .map(|(i, day)| {
-                let name = format!("file_{i:03}.txt");
-                let saved = day
-                    .and_hms_opt(12, 0, 0)
-                    .unwrap()
-                    .and_local_timezone(Local)
-                    .unwrap();
-                Entry::new(OsString::from(&name), dir.join(&name), false)
-                    .with_modified(saved.into())
-            })
+            .map(|(i, day)| saved_on(&format!("file_{i:03}.txt"), day))
             .collect();
-        show_on(today, cx);
-        main.update(cx, |main, cx| {
-            main.app_state.update(cx, |state, cx| {
-                state.set_entries(entries);
-                cx.notify();
-            })
-        });
-        cx.run_until_parked();
+        show_grouped(&main, SortColumn::Date, entries, today, cx);
 
         for (top_row, hidden_part) in top_rows.map(|row| [(row, px(0.)), (row, px(20.))]).concat() {
-            show_on(today, cx);
-            main.update(cx, |main, cx| {
-                main.list.update(cx, |list, cx| {
-                    list.grouped_list_state.scroll_to(ListOffset {
-                        item_ix: top_row,
-                        offset_in_item: hidden_part,
-                    });
-                    cx.notify();
-                })
-            });
-            cx.run_until_parked();
+            show_on(&main, today, cx);
+            scroll_grouped_to(&main, top_row, hidden_part, cx);
 
             // The first file whose tile is at least partly visible.
             let (name, height) = main.read_with(cx, |main, cx| {
@@ -1100,7 +1142,7 @@ fn rebuilding_date_groups_at_midnight_keeps_the_files_on_screen(cx: &mut TestApp
                 (entries[ix].display_name(), y)
             });
 
-            show_on(today.succ_opt().unwrap(), cx);
+            show_on(&main, today.succ_opt().unwrap(), cx);
             let height_after = main.read_with(cx, |main, cx| {
                 let entries = &main.app_state.read(cx).entries;
                 let ix = entries.iter().position(|e| e.display_name() == name);
@@ -1113,6 +1155,118 @@ fn rebuilding_date_groups_at_midnight_keeps_the_files_on_screen(cx: &mut TestApp
             );
         }
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_list_at_its_start_stays_there_when_date_groups_are_rebuilt(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_start", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let mut entries: Vec<Entry> = days_before(today, 7)
+        .iter_days()
+        .rev()
+        .take(30)
+        .enumerate()
+        .map(|(i, day)| saved_on(&format!("file_{i:03}.txt"), day))
+        .collect();
+    entries[6].is_dir = true;
+
+    show_grouped(&main, SortColumn::Date, entries, today, cx);
+    scroll_grouped_to(&main, 0, px(0.), cx);
+    assert_eq!(listed_names(&main, cx)[0], "file_006.txt");
+
+    // The folder that led the first group is now in a later one.
+    show_on(&main, today.succ_opt().unwrap(), cx);
+    assert_eq!(listed_names(&main, cx)[0], "file_000.txt");
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_listing_that_arrives_with_the_new_day_opens_at_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_listing", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = |prefix: &str| -> Vec<Entry> {
+        (0..60)
+            .map(|i| saved_on(&format!("{prefix}_{i:02}.txt"), days_before(today, i)))
+            .collect()
+    };
+    show_grouped(&main, SortColumn::Date, files("old"), today, cx);
+    scroll_grouped_to(&main, 14, px(0.), cx);
+
+    main.update(cx, |main, cx| {
+        main.app_state
+            .update(cx, |state, _| state.set_entries(files("new")))
+    });
+    show_on(&main, today.succ_opt().unwrap(), cx);
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_ends_of_the_list_limit_the_scroll_when_date_groups_are_rebuilt(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_ends", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = |prefix: &'static str, count: usize, age: usize| {
+        (0..count).map(move |i| saved_on(&format!("{prefix}_{i:02}.txt"), days_before(today, age)))
+    };
+
+    // The last two groups merge, so the list gets shorter below the files on screen.
+    let entries = files("a", 60, 1)
+        .chain(files("b", 1, 6))
+        .chain(files("c", 1, 7));
+    show_grouped(&main, SortColumn::Date, entries.collect(), today, cx);
+    scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+    let space_below = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let last = main.app_state.read(cx).entries.len() - 1;
+            let visible = list.grouped_list_state.viewport_bounds().size.height;
+            visible - list.grouped_row_y(last).unwrap() - GRID_ROW_HEIGHT
+        })
+    };
+    assert!(space_below(cx).abs() < px(0.5), "{}", space_below(cx));
+    show_on(&main, today.succ_opt().unwrap(), cx);
+    assert!(space_below(cx).abs() < px(0.5), "{}", space_below(cx));
+
+    // The first two groups merge, and the heading of the first one is the shorter.
+    let entries = files("a", 1, 6).chain(files("b", 60, 7));
+    show_grouped(&main, SortColumn::Date, entries.collect(), today, cx);
+    scroll_grouped_to(&main, 2, px(0.), cx);
+    show_on(&main, today.succ_opt().unwrap(), cx);
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_height_of_a_grouped_row_is_where_it_is_painted(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_row_height", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let entries = (0..60).map(|i| saved_on(&format!("file_{i:02}.txt"), today));
+    show_grouped(&main, SortColumn::Date, entries.collect(), today, cx);
+    scroll_grouped_to(&main, 1, px(20.), cx);
+
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let painted = |row| {
+            let rows = &list.grouped_list_state;
+            rows.bounds_for_item(row).unwrap().top() - rows.viewport_bounds().top()
+        };
+        let first_row = list.grouped_row_y(0).unwrap();
+        let second_row = (1..60)
+            .map(|ix| list.grouped_row_y(ix).unwrap())
+            .find(|y| *y != first_row);
+        assert_eq!((first_row, painted(1)), (px(-20.), px(-20.)));
+        assert_eq!(second_row, Some(painted(2)));
+    });
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1593,7 +1593,7 @@ impl SidebarView {
             .child(if is_mounting { "Montando…" } else { "Montar" })
     }
 
-    fn unmounted_drive_subtitle(drive: &UnmountedDrive) -> String {
+    pub fn unmounted_drive_subtitle(drive: &UnmountedDrive) -> String {
         match (drive.total_space > 0, drive.file_system.is_empty()) {
             (true, false) => format!(
                 "{} · {}",

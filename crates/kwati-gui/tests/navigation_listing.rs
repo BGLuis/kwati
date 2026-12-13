@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{AppContext as _, TestAppContext};
 use kwati_core::{
-    DriveError, Entry, Local, Location, NaiveDate, NetworkMount, UnmountedDrive, ViewMode, Volume,
+    time_until_next_day, DriveError, Entry, Local, Location, NaiveDate, NetworkMount,
+    UnmountedDrive, ViewMode, Volume,
 };
 use kwati_gui::components::ScrollbarState;
 use kwati_gui::state::AppState;
@@ -481,11 +482,17 @@ fn cached_dates_are_renewed_when_the_local_day_changes(cx: &mut TestAppContext) 
     let shown_date = |list: &ListView| list.cached_row_details(0).unwrap().1.to_string();
     assert_eq!(list.read_with(cx, |list, _| shown_date(list)), "Hoje 12:00");
 
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
     list.update(cx, |list, cx| {
-        list.clock = Box::new(|| day(13));
+        list.clock = Box::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            day(13)
+        });
         cx.notify();
     });
     cx.run_until_parked();
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "one read per render");
     assert_eq!(
         list.read_with(cx, |list, _| shown_date(list)),
         "Ontem 12:00"
@@ -533,6 +540,12 @@ fn an_idle_window_is_refreshed_at_every_local_midnight(cx: &mut TestAppContext) 
         })
     });
 
+    // Both clocks run in this test, so stop a minute short of the real midnight.
+    let wait = time_until_next_day(Local::now());
+    if let Some(before_midnight) = wait.checked_sub(Duration::from_secs(60)) {
+        cx.executor().advance_clock(before_midnight);
+        assert_eq!(refreshes.load(Ordering::Relaxed), 0);
+    }
     for midnights in 1..=2 {
         // A day can last 25 hours where daylight saving time ends.
         cx.executor().advance_clock(Duration::from_secs(25 * 3600));
@@ -565,6 +578,21 @@ fn a_size_reads_the_same_in_every_part_of_the_window(cx: &mut TestAppContext) {
         true,
     );
     assert_eq!(drive.capacity_summary(), "2,1 KB livres de 2,1 KB");
+    let unmounted = UnmountedDrive {
+        id: "usb".into(),
+        drive_id: None,
+        name: "USB".into(),
+        device: "/dev/sdb1".into(),
+        file_system: "exfat".into(),
+        total_space: BYTES,
+    };
+    let subtitle = |drive: &UnmountedDrive| SidebarView::unmounted_drive_subtitle(drive);
+    assert_eq!(subtitle(&unmounted), "2,1 KB · exfat");
+    let unformatted = UnmountedDrive {
+        file_system: String::new(),
+        ..unmounted
+    };
+    assert_eq!(subtitle(&unformatted), "2,1 KB");
     assert_eq!(format_selection_summary(1, BYTES), "1 selecionado (2,1 KB)");
     state.update(cx, |state, _| {
         state.set_view_mode(ViewMode::Grid);
@@ -590,6 +618,10 @@ fn folders_and_unknown_values_read_as_a_dash(cx: &mut TestAppContext) {
     let (list, cx) = cx.add_window_view(|_, cx| ListView::new(state, cx));
     cx.run_until_parked();
 
+    assert_eq!(
+        list.read_with(cx, |list, _| list.cached_row_details(2)),
+        None
+    );
     for (ix, entry) in entries.iter().enumerate() {
         let (size, date) = list.read_with(cx, |list, _| list.cached_row_details(ix).unwrap());
         assert_eq!((size.as_ref(), date.as_ref()), ("—", "—"));
