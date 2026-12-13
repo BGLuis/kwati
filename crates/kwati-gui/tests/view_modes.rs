@@ -10,7 +10,6 @@ use gpui::{
     point, px, size, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
-use kwati_core::grouping::system_time_to_local_date;
 use kwati_core::{
     Entry, FixedOffset, Local, Location, MotionPreference, NaiveDate, Settings, SortColumn,
     SortDirection, ViewMode,
@@ -1030,50 +1029,90 @@ fn date_groups_are_rebuilt_when_the_local_day_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rebuilding_date_groups_at_midnight_keeps_the_scroll_position(cx: &mut TestAppContext) {
+fn rebuilding_date_groups_at_midnight_keeps_the_files_on_screen(cx: &mut TestAppContext) {
     let dir = fixture("grouped_grid_midnight_scroll", 0);
     let (main, cx) = open_window(cx, &dir);
-    let saved = SystemTime::now();
-    let entries: Vec<Entry> = (0..200)
-        .map(|i| {
-            let name = format!("file_{i:03}.txt");
-            Entry::new(OsString::from(&name), dir.join(&name), false).with_modified(saved)
-        })
-        .collect();
-    let today = system_time_to_local_date(saved);
-    let top = ListOffset {
-        item_ix: 10,
-        offset_in_item: px(20.),
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let show_on = |today: NaiveDate, cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.list.update(cx, |list, cx| {
+                list.clock = Box::new(move || today);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
     };
     main.update(cx, |main, cx| {
-        main.app_state.update(cx, |state, cx| {
+        main.app_state.update(cx, |state, _| {
             state.set_current_view_mode(ViewMode::Grid);
             state.set_current_group_items(true);
             state.set_current_sort(SortColumn::Date, SortDirection::Descending);
-            state.set_entries(entries);
-            cx.notify();
-        });
-        main.list
-            .update(cx, |list, _| list.clock = Box::new(move || today));
-    });
-    cx.run_until_parked();
-
-    main.update(cx, |main, cx| {
-        main.list.update(cx, |list, cx| {
-            list.grouped_list_state.scroll_to(top);
-            list.clock = Box::new(move || today.succ_opt().unwrap());
-            cx.notify();
         });
     });
-    cx.run_until_parked();
 
-    main.read_with(cx, |main, cx| {
-        let list = main.list.read(cx);
-        assert!(list.grouped_section_labels()[0].starts_with("Ontem ("));
-        let shown = list.grouped_list_state.logical_scroll_top();
-        assert_eq!(shown.item_ix, top.item_ix);
-        assert_eq!(shown.offset_in_item, top.offset_in_item);
-    });
+    // Except at the start, groups above these rows merge or split overnight.
+    for (files_per_day, top_rows) in [(1, [0, 14, 17, 20]), (5, [0, 20, 33, 50])] {
+        let days = today.iter_days().rev().take(60);
+        let entries: Vec<Entry> = days
+            .flat_map(|day| (0..files_per_day).map(move |_| day))
+            .enumerate()
+            .map(|(i, day)| {
+                let name = format!("file_{i:03}.txt");
+                let saved = day
+                    .and_hms_opt(12, 0, 0)
+                    .unwrap()
+                    .and_local_timezone(Local)
+                    .unwrap();
+                Entry::new(OsString::from(&name), dir.join(&name), false)
+                    .with_modified(saved.into())
+            })
+            .collect();
+        show_on(today, cx);
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_entries(entries);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+
+        for (top_row, hidden_part) in top_rows.map(|row| [(row, px(0.)), (row, px(20.))]).concat() {
+            show_on(today, cx);
+            main.update(cx, |main, cx| {
+                main.list.update(cx, |list, cx| {
+                    list.grouped_list_state.scroll_to(ListOffset {
+                        item_ix: top_row,
+                        offset_in_item: hidden_part,
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+
+            // The first file whose tile is at least partly visible.
+            let (name, height) = main.read_with(cx, |main, cx| {
+                let entries = &main.app_state.read(cx).entries;
+                let list = main.list.read(cx);
+                let (ix, y) = (0..entries.len())
+                    .map(|ix| (ix, list.grouped_row_y(ix).unwrap()))
+                    .find(|(_, y)| *y + GRID_ROW_HEIGHT > px(0.))
+                    .unwrap();
+                (entries[ix].display_name(), y)
+            });
+
+            show_on(today.succ_opt().unwrap(), cx);
+            let height_after = main.read_with(cx, |main, cx| {
+                let entries = &main.app_state.read(cx).entries;
+                let ix = entries.iter().position(|e| e.display_name() == name);
+                main.list.read(cx).grouped_row_y(ix.unwrap()).unwrap()
+            });
+            assert!(
+                (height_after - height).abs() < px(0.5),
+                "{files_per_day} files a day, from row {top_row} + {hidden_part}: \
+                 {name} moved from {height} to {height_after}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

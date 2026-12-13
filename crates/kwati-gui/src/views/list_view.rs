@@ -485,16 +485,60 @@ impl ListView {
         }
         self.today = today;
         self.row_text_cache.clear();
+        let anchor = self.first_file_on_screen(cx);
         self.app_state
             .update(cx, |state, _| state.regroup_by_date(today));
-        if self.last_grouped_grid {
-            // Nobody asked for this rebuild, so it must not move the list under the reader.
-            let top = self.grouped_list_state.logical_scroll_top();
-            let cols = self.active_grid_columns(true);
-            let state = self.app_state.read(cx);
-            self.sync_grouped_layout(state, cols, false);
-            self.grouped_list_state.scroll_to(top);
+        let Some((path, y)) = anchor else {
+            return;
+        };
+        let cols = self.active_grid_columns(true);
+        let state = self.app_state.read(cx);
+        self.sync_grouped_layout(state, cols, false);
+        let layout = &self.grouped_layout;
+        let position = state
+            .entry_index_of(&path)
+            .and_then(|ix| layout.entry_pos.get(ix));
+        if let Some(&(row_ix, _)) = position {
+            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
+                .max_scroll_px;
+            let target = (px(layout.row_tops[row_ix]) - y).min(max);
+            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
         }
+    }
+
+    /// The first file in the first row of files that is on screen, and where that row starts (see
+    /// [`Self::grouped_row_y`]). Scrolling the row back there after a rebuild keeps the file at
+    /// the same height, unless it is now too close to either end of the list. `None` when the
+    /// list is at its start, which is where it then stays.
+    fn first_file_on_screen(&self, cx: &gpui::App) -> Option<(PathBuf, Pixels)> {
+        let state = self.app_state.read(cx);
+        let layout = &self.grouped_layout;
+        if !self.last_grouped_grid || layout.revision != state.listing_revision {
+            return None;
+        }
+        let top = self.grouped_list_state.logical_scroll_top();
+        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
+            return None;
+        }
+        let ix = layout
+            .rows
+            .get(top.item_ix..)?
+            .iter()
+            .find_map(|row| match row {
+                GroupedGridRow::Tiles { start, .. } => Some(*start),
+                GroupedGridRow::Header { .. } => None,
+            })?;
+        Some((state.entries.get(ix)?.path.clone(), self.grouped_row_y(ix)?))
+    }
+
+    /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
+    /// of the visible area; negative when the row starts above it.
+    pub fn grouped_row_y(&self, ix: usize) -> Option<Pixels> {
+        let layout = &self.grouped_layout;
+        let &(row_ix, _) = layout.entry_pos.get(ix)?;
+        let top = self.grouped_list_state.logical_scroll_top();
+        let scrolled = px(*layout.row_tops.get(top.item_ix)?) + top.offset_in_item;
+        Some(px(*layout.row_tops.get(row_ix)?) - scrolled)
     }
 
     fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
