@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{point, px, size, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext,
+};
 use kwati_core::{
     is_trash_browsing_supported, list_trash, purge_trash_items, trash, Confirmed, ListDensity,
     Location, SortDirection, TrashItem,
@@ -555,5 +558,19 @@ fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppConte
         );
         assert_eq!(handle.base_handle.offset().y, px(-28. * 10.));
         assert_eq!(view.scrollbar_state.current_offset, 10);
+    });
+
+    let track = trash_view.read_with(cx, |view, _| view.scrollbar_drag.borrow().track_bounds);
+    let track_end = point(track.center().x, track.bottom() - px(1.));
+    cx.simulate_mouse_move(track_end, None, Modifiers::none());
+    cx.simulate_mouse_down(track_end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(track_end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    trash_view.read_with(cx, |view, _| {
+        let handle = view.scroll_handle.0.borrow().base_handle.clone();
+        assert_eq!(
+            handle.offset().y,
+            handle.bounds().size.height - px(28. * 60.)
+        );
     });
 }

@@ -159,7 +159,7 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
         key: SettingKey::ListDensity,
         section: SettingsSectionId::General,
         label: "Densidade da lista",
-        description: "Altura das linhas: 24 px na padrão, 28 px na confortável.",
+        description: "Altura das linhas no modo Detalhes, na lixeira e na busca: 24 px na padrão, 28 px na confortável.",
         kind: SettingControlKind::ListDensity,
     },
     SettingRowSpec {

@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use gpui::{point, px, size, AppContext as _, Modifiers, MouseButton, TestAppContext};
+use gpui::{
+    point, px, size, AppContext as _, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent,
+    TestAppContext,
+};
 use kwati_core::{
     group_for_type_key, AuthMethod, ConnectionProfile, FolderSettingsScope, IconConfig, IconGroup,
     IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit, Settings, SortColumn,
@@ -376,12 +379,11 @@ fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppC
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[gpui::test]
-fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
-    let dir = temp_dir("settings_density_search");
-    let settings_file = dir.join("settings.toml");
-    std::fs::write(&settings_file, "version = 1\n").unwrap();
-    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+fn show_search_hits(
+    main: &gpui::Entity<MainView>,
+    cx: &mut gpui::VisualTestContext,
+    dir: &std::path::Path,
+) {
     main.update(cx, |main, cx| {
         main.search.update(cx, |search, cx| {
             search.is_active = true;
@@ -395,6 +397,53 @@ fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
         })
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn switching_density_keeps_the_first_visible_search_result(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_density_search_scroll");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "motion_preference = \"reduced\"\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    show_search_hits(&main, cx, &dir);
+
+    let first = cx.debug_bounds("search-result-0").unwrap();
+    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+    cx.simulate_event(ScrollWheelEvent {
+        position: first.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-24. * 10.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("search-result-10").unwrap().top(),
+        first.top()
+    );
+
+    for density in [ListDensity::Comfortable, ListDensity::Compact] {
+        main.update(cx, |main, cx| {
+            main.settings
+                .update(cx, |view, cx| view.set_list_density(density, cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("search-result-10").unwrap().top(),
+            first.top(),
+            "{density:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_density_search");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    show_search_hits(&main, cx, &dir);
 
     for (density, height) in [
         (ListDensity::Compact, px(24.)),
