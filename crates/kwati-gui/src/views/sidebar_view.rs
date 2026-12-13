@@ -213,7 +213,8 @@ impl SidebarVolume {
         self.total_bytes.saturating_sub(self.available_bytes)
     }
 
-    /// The part of the drive in use, from 0 to 1, or `None` when its capacity is unknown.
+    /// The part of the drive in use, from 0 to 1, or `None` when the drive is not mounted or
+    /// reports no capacity.
     pub fn used_ratio(&self) -> Option<f32> {
         (self.is_mounted && self.total_bytes > 0)
             .then(|| (self.used_bytes() as f64 / self.total_bytes as f64) as f32)
@@ -1419,8 +1420,8 @@ impl SidebarView {
                     .child("Em uso"),
             )
         } else {
-            // Wrapping compares the name's basis, not its text, with the room left by the free
-            // space. When both do not fit, the free space goes to a second line, which is clipped.
+            // When `name_basis` and the free space do not fit side by side, the free space wraps
+            // to a second line, which is clipped.
             head.flex_wrap()
                 .overflow_hidden()
                 .child(name)

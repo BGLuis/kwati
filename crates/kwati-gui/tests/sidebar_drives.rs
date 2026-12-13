@@ -584,6 +584,32 @@ fn the_compact_sidebar_draws_no_bar(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn the_part_in_use_goes_from_empty_to_full() {
+    let used = |available| {
+        SidebarVolume::new("id", "Data", PathBuf::from("/"), 1000, available, false).used_ratio()
+    };
+    assert_eq!(used(1000), Some(0.));
+    assert_eq!(used(2000), Some(0.), "more free space than capacity");
+    assert_eq!(used(0), Some(1.));
+}
+
+#[test]
+fn the_tooltip_gives_the_full_name_the_place_and_the_capacity() {
+    let mut drive = SidebarVolume::from(removable_volume(
+        "Photos",
+        PathBuf::from("/media/usb"),
+        128,
+        64,
+    ));
+    assert_eq!(
+        drive.tooltip(),
+        "Photos (/media/usb) — 64 GB livres de 128 GB"
+    );
+    drive.is_mounted = false;
+    assert_eq!(drive.tooltip(), "Photos (não montado)");
+}
+
+#[test]
 fn the_bar_turns_to_danger_only_above_90_percent_in_use() {
     let used = |total: u64, available: u64| {
         SidebarVolume::new("id", "Data", PathBuf::from("/"), total, available, false)
@@ -596,6 +622,7 @@ fn the_bar_turns_to_danger_only_above_90_percent_in_use() {
             theme.danger,
             "90.9 % is above 90 %"
         );
+        assert_eq!(usage_bar_color(used(1000, 99), false, &theme), theme.danger);
         assert_eq!(
             usage_bar_color(used(1000, 100), false, &theme),
             theme.text_muted
@@ -616,6 +643,8 @@ fn the_name_shrinks_to_a_readable_part_before_the_free_space_is_dropped(cx: &mut
         vec![
             fixed_volume("File System of the family photos", 512, 107),
             fixed_volume("KINGSTON", 512, 107),
+            fixed_volume("backup", 512, 107),
+            fixed_volume("SAMSUNG", 512, 107),
         ],
     );
     let set_width = |cx: &mut VisualTestContext, width: Pixels| {
@@ -657,6 +686,17 @@ fn the_name_shrinks_to_a_readable_part_before_the_free_space_is_dropped(cx: &mut
             "the name takes the whole line at {width:?}"
         );
     }
+
+    set_width(cx, tightest - px(1.));
+    assert_eq!(
+        bounds(cx, "drive-free-2").top(),
+        bounds(cx, "drive-name-2").top(),
+        "a name of 6 characters reserves only its own width"
+    );
+    assert!(
+        bounds(cx, "drive-free-3").top() >= bounds(cx, "drive-name-3").bottom(),
+        "a name of 7 characters reserves the readable part"
+    );
 }
 
 fn assert_the_free_space_is_beside_the_name(cx: &mut VisualTestContext) {
