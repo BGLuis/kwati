@@ -897,13 +897,8 @@ fn switching_to_another_window_keeps_the_text_being_typed(cx: &mut TestAppContex
 
 #[gpui::test]
 fn a_narrow_bar_lists_its_middle_segments_in_one_item(cx: &mut TestAppContext) {
-    let names = [
-        "alfa",
-        "bravo",
-        "charlie",
-        "delta",
-        "a-name-wider-than-the-whole-path-bar",
-    ];
+    // Short enough for the long temporary folder of macOS to fit in the wide window.
+    let names = ["alfa", "bravo", "a-name-wider-than-that-bar"];
     let root = fixture("narrow", &names.join("/"));
     let deepest = root.join(names.join("/"));
     let (main, cx) = open_window(cx, Location::Local(deepest.clone()), |_| {});
