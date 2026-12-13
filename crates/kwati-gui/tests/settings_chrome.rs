@@ -379,14 +379,24 @@ fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppC
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// Opening a window always reports the system appearance (light here) to its observers.
+// Opening a window always reports the system appearance (light here) to its observers. The folder
+// is not listed: a finished listing notifies `AppState`, which would apply the theme once more and
+// hide a wrong one.
 #[gpui::test]
 fn a_saved_dark_theme_survives_a_restart_on_a_light_system(cx: &mut TestAppContext) {
     let dir = temp_dir("settings_theme_restart");
     let settings_file = dir.join("settings.toml");
     std::fs::write(&settings_file, "theme = \"dark\"\n").unwrap();
 
-    let (_main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    let (_main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.load_settings_from(&settings_file).unwrap();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
     // `Theme::get` falls back to dark, so only the global proves that a theme was applied.
     assert_eq!(
         cx.update(|_, cx| cx.try_global::<Theme>().copied()),
