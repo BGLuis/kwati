@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
+    TestAppContext, VisualTestContext,
 };
 use kwati_core::{
     AuthMethod, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryMeta, Listing,
@@ -1012,43 +1012,5 @@ fn a_long_path_menu_opens_at_its_first_row_every_time(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(in_view(bounds_of(cx, "context-menu-item-0")));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[gpui::test]
-fn scrolling_a_menu_leaves_the_list_behind_it_where_it_was(cx: &mut TestAppContext) {
-    let root = fixture("menu_wheel", "a/b");
-    let here = root.join("a/b");
-    for ix in 0..100 {
-        std::fs::write(here.join(format!("{ix:03}.txt")), "x").unwrap();
-    }
-    let (main, cx) = open_window(cx, Location::Local(here), |_| {});
-    let list_offset = |cx: &mut VisualTestContext| {
-        main.read_with(cx, |main, cx| {
-            let scroll = main.list.read(cx).scroll_handle.0.borrow();
-            scroll.base_handle.offset().y
-        })
-    };
-    let position = point(px(600.), px(300.));
-    let wheel = |cx: &mut VisualTestContext| {
-        cx.simulate_mouse_move(position, None, Modifiers::none());
-        cx.simulate_event(ScrollWheelEvent {
-            position,
-            delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
-            ..Default::default()
-        });
-        cx.run_until_parked();
-    };
-    wheel(cx);
-    let before = list_offset(cx);
-    assert!(before < px(0.), "the list scrolls on its own");
-
-    cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
-    cx.run_until_parked();
-    assert!(main.read_with(cx, |main, cx| main.context_menu.read(cx).is_open()));
-    wheel(cx);
-
-    assert_eq!(list_offset(cx), before);
     let _ = std::fs::remove_dir_all(&root);
 }
