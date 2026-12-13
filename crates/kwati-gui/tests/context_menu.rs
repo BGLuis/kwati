@@ -9,19 +9,21 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
-    TestAppContext, VisualTestContext,
+    point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
 use kwati_core::{
     AuthMethod, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryMeta,
-    FolderSettingsScope, Listing, Location, Protocol, ReconnectingBackend, RetryPolicy, Settings,
-    SortColumn, SortDirection, SortOrder, ViewMode,
+    FolderSettingsScope, Listing, Location, MotionPreference, Protocol, ReconnectingBackend,
+    RetryPolicy, Settings, SortColumn, SortDirection, SortOrder, ViewMode,
 };
 use kwati_gui::actions::operations::{clear_clipboard, execute_rename};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
-use kwati_gui::views::{ContextMenuAction, ContextMenuEntry, DialogKind, MainView};
+use kwati_gui::views::{
+    menu_action_icon, ContextMenuAction, ContextMenuEntry, DialogKind, MainView,
+};
 
 fn clipboard() -> MutexGuard<'static, ()> {
     static CLIPBOARD_IN_USE: Mutex<()> = Mutex::new(());
@@ -146,7 +148,7 @@ fn submenu_entries_for(
             .entries()
             .iter()
             .find_map(|e| match e {
-                ContextMenuEntry::Submenu { label, items } if label == submenu_label => {
+                ContextMenuEntry::Submenu { label, items, .. } if label == submenu_label => {
                     Some(items.clone())
                 }
                 _ => None,
@@ -469,10 +471,319 @@ fn shift_f10_and_escape_toggle_context_menu_and_keyboard_runs_action(cx: &mut Te
     let _ = fs::remove_dir_all(&root);
 }
 
-fn menu_item_bounds(cx: &mut VisualTestContext, selector: &str) -> Point<Pixels> {
+fn element_bounds(cx: &mut VisualTestContext, selector: &str) -> Bounds<Pixels> {
     cx.debug_bounds(Box::leak(selector.to_string().into_boxed_str()))
         .unwrap_or_else(|| panic!("missing bounds for {selector}"))
-        .center()
+}
+
+fn menu_item_bounds(cx: &mut VisualTestContext, selector: &str) -> Point<Pixels> {
+    element_bounds(cx, selector).center()
+}
+
+fn contains(outer: Bounds<Pixels>, inner: Bounds<Pixels>) -> bool {
+    outer.contains(&inner.origin)
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+/// Opens the empty-space menu at the bottom right corner of a `width` by `height` window,
+/// with reduced motion so the cards have their final size at once.
+fn open_menu_in_corner<'a>(
+    cx: &'a mut TestAppContext,
+    root: &Path,
+    width: f32,
+    height: f32,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let (main, cx) = open_window(cx, root);
+    cx.simulate_resize(size(px(width), px(height)));
+    cx.update(|window, cx| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, _| {
+                state.settings.motion_preference = MotionPreference::Reduced;
+            });
+            main.context_menu.update(cx, |menu, cx| {
+                menu.open_at(point(px(width - 1.), px(height - 1.)), window, cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    (main, cx)
+}
+
+// The position of a submenu is computed from the row heights before layout runs, so a row
+// height that changes in one place only pushes the cards out of the window.
+#[gpui::test]
+fn menu_and_submenus_stay_inside_the_window_at_the_bottom_right_corner(cx: &mut TestAppContext) {
+    let root = fixture("corner");
+    let _clipboard = clipboard();
+
+    for (width, height) in [(1024., 720.), (540., 360.)] {
+        let window = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
+        let (main, cx) = open_menu_in_corner(cx, &root, width, height);
+        let card = element_bounds(cx, "context-menu-card");
+        assert!(contains(window, card), "menu {card:?} leaves {window:?}");
+
+        let entries = main.read_with(cx, |main, cx| main.context_menu.read(cx).entries().to_vec());
+        for (ix, entry) in entries.iter().enumerate() {
+            if matches!(entry, ContextMenuEntry::Separator) {
+                continue;
+            }
+            let row = element_bounds(cx, &format!("context-menu-item-{ix}"));
+            assert_eq!(row.size.height, px(28.));
+            assert!(contains(card, row), "row {ix} {row:?} leaves {card:?}");
+
+            let ContextMenuEntry::Submenu { label, items, .. } = entry else {
+                continue;
+            };
+            left_click(cx, row.center(), Modifiers::none());
+            let sub_card = element_bounds(cx, "context-submenu-card");
+            assert!(
+                contains(window, sub_card),
+                "submenu {label} {sub_card:?} leaves {window:?}"
+            );
+            for (sub_ix, sub_entry) in items.iter().enumerate() {
+                if matches!(sub_entry, ContextMenuEntry::Separator) {
+                    continue;
+                }
+                let sub_row = element_bounds(cx, &format!("context-menu-subitem-{sub_ix}"));
+                assert_eq!(sub_row.size.height, px(28.));
+                assert!(
+                    contains(sub_card, sub_row),
+                    "row {sub_ix} of {label} {sub_row:?} leaves {sub_card:?}"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Away from the bottom edge nothing clamps the submenu, so this is where a wrong row offset
+// shows: the first submenu row must line up with the row that opened it.
+#[gpui::test]
+fn submenu_opens_beside_its_parent_row(cx: &mut TestAppContext) {
+    let root = fixture("beside");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 720.);
+    cx.update(|window, cx| {
+        main.read(cx).context_menu.clone().update(cx, |menu, cx| {
+            menu.open_at(point(px(300.), px(40.)), window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let entries = main.read_with(cx, |main, cx| main.context_menu.read(cx).entries().to_vec());
+    for (ix, entry) in entries.iter().enumerate() {
+        if !matches!(entry, ContextMenuEntry::Submenu { .. }) {
+            continue;
+        }
+        let row = element_bounds(cx, &format!("context-menu-item-{ix}"));
+        left_click(cx, row.center(), Modifiers::none());
+        let first = element_bounds(cx, "context-menu-subitem-0");
+        assert!(
+            (first.top() - row.top()).abs() <= px(1.),
+            "submenu of row {ix} starts at {:?}, its row at {:?}",
+            first.top(),
+            row.top()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_menu_taller_than_the_window_scrolls_to_the_focused_row(cx: &mut TestAppContext) {
+    let root = fixture("scroll");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 200.);
+    let window = Bounds::new(point(px(0.), px(0.)), size(px(1024.), px(200.)));
+    let last = main.read_with(cx, |main, cx| {
+        main.context_menu.read(cx).entries().len() - 1
+    });
+    let last_row = format!("context-menu-item-{last}");
+
+    let card = element_bounds(cx, "context-menu-card");
+    assert!(contains(window, card), "menu {card:?} leaves {window:?}");
+    let row = element_bounds(cx, &last_row);
+    assert_eq!(row.size.height, px(28.));
+    assert!(!contains(card, row), "the menu was meant to overflow");
+
+    // Up from the first enabled row wraps to the last one.
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    let row = element_bounds(cx, &last_row);
+    assert!(contains(card, row), "focused {row:?} is outside {card:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn scroll_wheel(cx: &mut VisualTestContext, position: Point<Pixels>, delta_y: f32) {
+    cx.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+fn hover_submenu_row(main: &Entity<MainView>, cx: &mut VisualTestContext) -> usize {
+    let ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|entry| matches!(entry, ContextMenuEntry::Submenu { .. }))
+            .unwrap()
+    });
+    let row = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+    cx.simulate_mouse_move(row, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(open_submenu(main, cx), Some(ix));
+    ix
+}
+
+fn open_submenu(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Option<usize> {
+    main.read_with(cx, |main, cx| main.context_menu.read(cx).open_submenu())
+}
+
+// gpui adds the wheel delta to the scroll offset without a limit until the next prepaint, so
+// the raw offset moves even in a menu that has nothing to scroll.
+#[gpui::test]
+fn the_wheel_does_not_move_the_submenu_of_a_menu_that_fits(cx: &mut TestAppContext) {
+    let root = fixture("wheel_fits");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 720.);
+
+    hover_submenu_row(&main, cx);
+    let before = element_bounds(cx, "context-submenu-card");
+    let over_menu = element_bounds(cx, "context-menu-card").center();
+    scroll_wheel(cx, over_menu, -60.);
+    assert_eq!(element_bounds(cx, "context-submenu-card"), before);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Rows move under a still pointer, which gets no hover event: a highlight kept from before
+// would name one action while a click runs another.
+#[gpui::test]
+fn scrolling_a_menu_drops_the_hover_and_the_submenu_it_opened(cx: &mut TestAppContext) {
+    let root = fixture("wheel_scrolls");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 200.);
+
+    let ix = hover_submenu_row(&main, cx);
+    let row = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+    scroll_wheel(cx, row, -30.);
+    assert_ne!(
+        menu_item_bounds(cx, &format!("context-menu-item-{ix}")),
+        row,
+        "the menu was meant to scroll"
+    );
+    assert_eq!(open_submenu(&main, cx), None);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// A row that stays under the pointer never reports a new hover on its own.
+#[gpui::test]
+fn the_pointer_takes_the_menu_back_after_a_scroll_or_a_key(cx: &mut TestAppContext) {
+    let root = fixture("pointer_back");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 200.);
+
+    let ix = hover_submenu_row(&main, cx);
+    let pointer = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+    scroll_wheel(cx, pointer, -5.);
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_mouse_move(pointer + point(px(1.), px(0.)), None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), Some(ix), "after the wheel");
+
+    // The first Down moves the focus to the hovered row, the second one past it.
+    cx.simulate_keystrokes("down down");
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_mouse_move(pointer, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), Some(ix), "after the keys");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn entering_a_scrolled_submenu_shows_its_focused_row(cx: &mut TestAppContext) {
+    let root = fixture("submenu_enter");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 200.);
+
+    let ix = hover_submenu_row(&main, cx);
+    let card = element_bounds(cx, "context-submenu-card");
+    scroll_wheel(cx, card.center(), -500.);
+    let first = element_bounds(cx, "context-menu-subitem-0");
+    assert!(!contains(card, first), "the submenu was meant to scroll");
+
+    let parent = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+    left_click(cx, parent, Modifiers::none());
+    let first = element_bounds(cx, "context-menu-subitem-0");
+    assert!(
+        contains(card, first),
+        "focused {first:?} is outside {card:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The action after `action` in a walk over every variant. The match is exhaustive so that a
+/// new variant does not compile until it joins the walk.
+fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
+    use ContextMenuAction::*;
+    Some(match action {
+        Open => OpenWithApp(0),
+        OpenWithApp(_) => OpenWithOther,
+        OpenWithOther => Rename,
+        Rename => Bookmark,
+        Bookmark => Copy,
+        Copy => Cut,
+        Cut => Paste,
+        Paste => Remove,
+        Remove => NewFolder,
+        NewFolder => Undo,
+        Undo => Refresh,
+        Refresh => SidebarOpen(0),
+        SidebarOpen(_) => SidebarRename(0),
+        SidebarRename(_) => SidebarRemove(0),
+        SidebarRemove(_) => ApplyFolderSettingsToAll,
+        ApplyFolderSettingsToAll => SetViewMode(ViewMode::Grid),
+        SetViewMode(_) => SetSortColumn(SortColumn::Name),
+        SetSortColumn(_) => SetSortDirection(SortDirection::Ascending),
+        SetSortDirection(_) => ToggleShowHidden,
+        ToggleShowHidden => ToggleFoldersFirst,
+        ToggleFoldersFirst => ToggleHiddenLast,
+        ToggleHiddenLast => ToggleGroupItems,
+        ToggleGroupItems => ToggleSidebar,
+        ToggleSidebar => TogglePreview,
+        TogglePreview => return None,
+    })
+}
+
+#[test]
+fn every_action_has_an_icon_unless_it_is_a_checked_option() {
+    let walk = std::iter::successors(Some(ContextMenuAction::Open), |a| next_action(*a));
+    let without_icon: Vec<_> = walk.filter(|a| menu_action_icon(*a).is_none()).collect();
+    assert_eq!(
+        without_icon,
+        [
+            ContextMenuAction::SetViewMode(ViewMode::Grid),
+            ContextMenuAction::SetSortColumn(SortColumn::Name),
+            ContextMenuAction::SetSortDirection(SortDirection::Ascending),
+            ContextMenuAction::ToggleShowHidden,
+            ContextMenuAction::ToggleFoldersFirst,
+            ContextMenuAction::ToggleHiddenLast,
+            ContextMenuAction::ToggleGroupItems,
+            ContextMenuAction::ToggleSidebar,
+            ContextMenuAction::TogglePreview,
+        ]
+    );
 }
 
 #[cfg(windows)]

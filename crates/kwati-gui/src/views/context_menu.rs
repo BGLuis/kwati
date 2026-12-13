@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, AnyElement, Context, CursorStyle, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
-    Point, SharedString, Size, Task, Window,
+    EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, Size, Task, Window,
 };
 use kwati_core::{
     all_local_volumes, volume_kind, Location, SortColumn, SortDirection, ViewMode, VolumeKind,
@@ -96,6 +96,7 @@ pub enum ContextMenuEntry {
         checked: bool,
     },
     Submenu {
+        icon: IconName,
         label: Cow<'static, str>,
         items: Vec<ContextMenuEntry>,
     },
@@ -142,8 +143,13 @@ fn checked_menu_item(
     }
 }
 
-fn submenu(label: impl Into<Cow<'static, str>>, items: Vec<ContextMenuEntry>) -> ContextMenuEntry {
+fn submenu(
+    icon: IconName,
+    label: impl Into<Cow<'static, str>>,
+    items: Vec<ContextMenuEntry>,
+) -> ContextMenuEntry {
     ContextMenuEntry::Submenu {
+        icon,
         label: label.into(),
         items,
     }
@@ -247,6 +253,7 @@ pub fn build_context_menu_entries(
             ),
             ContextMenuEntry::Separator,
             submenu(
+                IconName::ViewGrid,
                 "Exibir",
                 vec![
                     checked_menu_item(
@@ -293,6 +300,7 @@ pub fn build_context_menu_entries(
                 ],
             ),
             submenu(
+                IconName::Sort,
                 "Ordenar por",
                 vec![
                     checked_menu_item(
@@ -418,7 +426,11 @@ pub fn build_context_menu_entries(
             ));
         }
         if let Some(apps) = open_with_apps {
-            entries.push(submenu("Abrir com", build_open_with_submenu_items(apps)));
+            entries.push(submenu(
+                IconName::OpenWith,
+                "Abrir com",
+                build_open_with_submenu_items(apps),
+            ));
         }
         entries.extend([
             ContextMenuEntry::Separator,
@@ -573,7 +585,7 @@ fn estimated_menu_height(entries: &[ContextMenuEntry]) -> Pixels {
     let rows: Pixels = entries.iter().fold(px(0.), |acc, entry| {
         acc + match entry {
             ContextMenuEntry::Separator => px(1.) + space::S2 * 2.0,
-            ContextMenuEntry::Item { .. } | ContextMenuEntry::Submenu { .. } => size::ROW,
+            ContextMenuEntry::Item { .. } | ContextMenuEntry::Submenu { .. } => size::MENU_ROW,
         }
     });
     pad + rows + gaps
@@ -584,16 +596,27 @@ fn row_y_offset(entries: &[ContextMenuEntry], target_ix: usize) -> Pixels {
     for entry in entries.iter().take(target_ix) {
         y += match entry {
             ContextMenuEntry::Separator => px(1.) + space::S2 * 2.0,
-            ContextMenuEntry::Item { .. } | ContextMenuEntry::Submenu { .. } => size::ROW,
+            ContextMenuEntry::Item { .. } | ContextMenuEntry::Submenu { .. } => size::MENU_ROW,
         };
         y += space::S2;
     }
     y
 }
 
+fn menu_max_height(viewport: Size<Pixels>) -> Pixels {
+    (viewport.height - px(16.)).max(size::MENU_ROW * 4.0)
+}
+
+/// Whether scrolling can slide rows under a still pointer. The hover must then be dropped
+/// until the pointer moves, or the highlight names one action and a click runs another.
+fn can_scroll(handle: &ScrollHandle) -> bool {
+    handle.max_offset().height > px(0.)
+}
+
 fn submenu_anchor_position(
     menu_pos: Point<Pixels>,
     main_entries: &[ContextMenuEntry],
+    main_scroll_y: Pixels,
     parent_ix: usize,
     submenu_entries: &[ContextMenuEntry],
     viewport: Size<Pixels>,
@@ -615,7 +638,7 @@ fn submenu_anchor_position(
     } else {
         (main_x - px(SUBMENU_W) + px(2.)).max(margin)
     };
-    let raw_sub_y = main_y + row_y_offset(main_entries, parent_ix) - space::S4;
+    let raw_sub_y = main_y + main_scroll_y + row_y_offset(main_entries, parent_ix) - space::S4;
     let sub_y = raw_sub_y
         .min((viewport.height - sub_h - margin).max(margin))
         .max(margin);
@@ -636,6 +659,8 @@ pub struct ContextMenuView {
     open_submenu: Option<usize>,
     submenu_focused_index: Option<usize>,
     submenu_hovered_index: Option<usize>,
+    menu_scroll: ScrollHandle,
+    submenu_scroll: ScrollHandle,
     opened_at: Option<Instant>,
     motion: MotionTracker<usize>,
     load_generation: u64,
@@ -665,6 +690,8 @@ impl ContextMenuView {
             open_submenu: None,
             submenu_focused_index: None,
             submenu_hovered_index: None,
+            menu_scroll: ScrollHandle::new(),
+            submenu_scroll: ScrollHandle::new(),
             opened_at: None,
             motion: MotionTracker::new(),
             load_generation: 0,
@@ -892,6 +919,7 @@ impl ContextMenuView {
         self.open_submenu = None;
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
+        self.menu_scroll = ScrollHandle::new();
         self.opened_at = Some(Instant::now());
         self.motion.clear();
         self.is_open = true;
@@ -918,6 +946,7 @@ impl ContextMenuView {
         self.open_submenu = None;
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
+        self.menu_scroll = ScrollHandle::new();
         self.opened_at = Some(Instant::now());
         self.motion.clear();
         self.is_open = true;
@@ -963,6 +992,9 @@ impl ContextMenuView {
         let Some(ContextMenuEntry::Submenu { items, .. }) = self.entries.get(ix) else {
             return;
         };
+        if self.open_submenu != Some(ix) {
+            self.submenu_scroll = ScrollHandle::new();
+        }
         self.open_submenu = Some(ix);
         self.submenu_hovered_index = None;
         self.submenu_focused_index = if focus_first {
@@ -970,6 +1002,9 @@ impl ContextMenuView {
         } else {
             None
         };
+        if let Some(first) = self.submenu_focused_index {
+            self.submenu_scroll.scroll_to_item(first);
+        }
         cx.notify();
     }
 
@@ -980,6 +1015,10 @@ impl ContextMenuView {
                     next_enabled_index_in(items, self.submenu_focused_index, forward)
                 {
                     self.submenu_focused_index = Some(next);
+                    self.submenu_scroll.scroll_to_item(next);
+                    if can_scroll(&self.submenu_scroll) {
+                        self.submenu_hovered_index = None;
+                    }
                     cx.notify();
                 }
             }
@@ -988,6 +1027,10 @@ impl ContextMenuView {
 
         if let Some(next) = next_enabled_index_in(&self.entries, self.focused_index, forward) {
             self.focused_index = Some(next);
+            self.menu_scroll.scroll_to_item(next);
+            if can_scroll(&self.menu_scroll) {
+                self.hovered_index = None;
+            }
             if self.open_submenu != Some(next) {
                 self.open_submenu = None;
                 self.submenu_focused_index = None;
@@ -1074,7 +1117,8 @@ impl ContextMenuView {
     }
 }
 
-fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
+/// The leading icon of `action`, or `None` for an option that shows a check mark in its place.
+pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
         ContextMenuAction::Open => Some(IconName::Folder),
         ContextMenuAction::Copy => Some(IconName::Copy),
@@ -1082,16 +1126,17 @@ fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         ContextMenuAction::NewFolder => Some(IconName::Folder),
         ContextMenuAction::Refresh => Some(IconName::Refresh),
         ContextMenuAction::SidebarRemove(_) => Some(IconName::Close),
-        ContextMenuAction::OpenWithApp(_)
-        | ContextMenuAction::OpenWithOther
-        | ContextMenuAction::Rename
-        | ContextMenuAction::Bookmark
-        | ContextMenuAction::Cut
-        | ContextMenuAction::Paste
-        | ContextMenuAction::Undo
-        | ContextMenuAction::SidebarOpen(_)
-        | ContextMenuAction::SidebarRename(_)
-        | ContextMenuAction::SetViewMode(_)
+        ContextMenuAction::OpenWithApp(_) | ContextMenuAction::OpenWithOther => {
+            Some(IconName::OpenWith)
+        }
+        ContextMenuAction::Rename | ContextMenuAction::SidebarRename(_) => Some(IconName::Rename),
+        ContextMenuAction::Bookmark => Some(IconName::Bookmark),
+        ContextMenuAction::Cut => Some(IconName::Cut),
+        ContextMenuAction::Paste => Some(IconName::Paste),
+        ContextMenuAction::Undo => Some(IconName::Undo),
+        ContextMenuAction::SidebarOpen(_) => Some(IconName::Folder),
+        ContextMenuAction::ApplyFolderSettingsToAll => Some(IconName::Settings),
+        ContextMenuAction::SetViewMode(_)
         | ContextMenuAction::SetSortColumn(_)
         | ContextMenuAction::SetSortDirection(_)
         | ContextMenuAction::ToggleShowHidden
@@ -1099,8 +1144,7 @@ fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         | ContextMenuAction::ToggleHiddenLast
         | ContextMenuAction::ToggleGroupItems
         | ContextMenuAction::ToggleSidebar
-        | ContextMenuAction::TogglePreview
-        | ContextMenuAction::ApplyFolderSettingsToAll => None,
+        | ContextMenuAction::TogglePreview => None,
     }
 }
 
@@ -1161,20 +1205,48 @@ impl Render for ContextMenuView {
 
         let visible_w = px(CARD_W * card_scale);
 
-        let mut card = div()
-            .id("context-menu-card")
-            .w(px(CARD_W))
-            .py(space::S4)
-            .px(space::S4)
-            .rounded(radius::CONTROL)
-            .bg(theme.surface_raised)
-            .border_1()
-            .border_color(theme.border_strong)
-            .flex()
-            .flex_col()
-            .gap(space::S2)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        let max_h = menu_max_height(window.viewport_size());
+        // The card holds the padding, not the scroll area, so a row cut by the scroll edge
+        // stays clear of the rounded corners.
+        let card_shell = |id: &'static str, width: f32| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .w(px(width))
+                .max_h(max_h)
+                .p(space::S4)
+                .rounded(radius::PANEL)
+                .bg(theme.menu)
+                .border_1()
+                .border_color(theme.border_strong)
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        };
+        let scroll_area = |id: &'static str, handle: &ScrollHandle| {
+            div()
+                .id(id)
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+        };
+
+        let separator = || div().h(px(1.)).flex_none().my(space::S2).bg(theme.border);
+
+        let mut rows = scroll_area("context-menu-scroll", &self.menu_scroll).on_scroll_wheel(
+            cx.listener(|this, _, _, cx| {
+                if can_scroll(&this.menu_scroll) {
+                    this.hovered_index = None;
+                    this.open_submenu = None;
+                    this.submenu_focused_index = None;
+                    this.submenu_hovered_index = None;
+                    cx.notify();
+                }
+            }),
+        );
 
         let mut cascade_animating = open_t < 1.0;
         let mut item_slot: usize = 0;
@@ -1182,9 +1254,9 @@ impl Render for ContextMenuView {
         for (ix, entry) in self.entries.iter().enumerate() {
             match entry {
                 ContextMenuEntry::Separator => {
-                    card = card.child(div().h(px(1.)).my(space::S2).bg(theme.border));
+                    rows = rows.child(separator());
                 }
-                ContextMenuEntry::Submenu { label, items } => {
+                ContextMenuEntry::Submenu { icon, label, items } => {
                     let has_enabled = items.iter().any(is_entry_navigable);
                     let is_open_sub = self.open_submenu == Some(ix);
                     let is_focused = focused == Some(ix);
@@ -1223,7 +1295,7 @@ impl Render for ContextMenuView {
                     } else {
                         theme.text_muted
                     };
-                    let row_bg = color_lerp(theme.surface_raised, theme.selection, active_t);
+                    let row_bg = color_lerp(theme.menu, theme.menu_hover, active_t);
 
                     let row = div()
                         .id(("context-menu-item", ix))
@@ -1231,7 +1303,8 @@ impl Render for ContextMenuView {
                         .relative()
                         .left(px(item_dx))
                         .opacity(item_opacity)
-                        .h(size::ROW)
+                        .h(size::MENU_ROW)
+                        .flex_none()
                         .px(space::S8)
                         .rounded(radius::CONTROL)
                         .bg(row_bg)
@@ -1243,11 +1316,16 @@ impl Render for ContextMenuView {
                         .text_color(label_color)
                         .when(has_enabled, |el| {
                             el.cursor(CursorStyle::PointingHand)
+                                .on_mouse_move(cx.listener(
+                                    move |this, _: &MouseMoveEvent, _, cx| {
+                                        if this.hovered_index != Some(ix) {
+                                            this.hovered_index = Some(ix);
+                                            this.open_submenu_at(ix, false, cx);
+                                        }
+                                    },
+                                ))
                                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hovered_index = Some(ix);
-                                        this.open_submenu_at(ix, false, cx);
-                                    } else if this.hovered_index == Some(ix) {
+                                    if !*hovered && this.hovered_index == Some(ix) {
                                         this.hovered_index = None;
                                         cx.notify();
                                     }
@@ -1268,7 +1346,7 @@ impl Render for ContextMenuView {
                                 .min_w_0()
                                 .items_center()
                                 .gap(space::S8)
-                                .child(div().w(size::ICON).h(size::ICON).flex_none())
+                                .child(animated_icon(*icon, IconMotion::Rest, label_color))
                                 .child(
                                     div()
                                         .flex_1()
@@ -1282,7 +1360,7 @@ impl Render for ContextMenuView {
                             theme.text_muted,
                         ));
 
-                    card = card.child(row);
+                    rows = rows.child(row);
                 }
                 ContextMenuEntry::Item {
                     action,
@@ -1344,7 +1422,7 @@ impl Render for ContextMenuView {
                     } else {
                         theme.text
                     };
-                    let row_bg = color_lerp(theme.surface_raised, theme.selection, active_t);
+                    let row_bg = color_lerp(theme.menu, theme.menu_hover, active_t);
                     let icon_el =
                         render_leading_icon(action, checked, true, icon_t, label_color.into());
 
@@ -1354,7 +1432,8 @@ impl Render for ContextMenuView {
                         .relative()
                         .left(px(item_dx))
                         .opacity(item_opacity)
-                        .h(size::ROW)
+                        .h(size::MENU_ROW)
+                        .flex_none()
                         .px(space::S8)
                         .rounded(radius::CONTROL)
                         .bg(row_bg)
@@ -1366,24 +1445,20 @@ impl Render for ContextMenuView {
                         .text_color(label_color)
                         .when(enabled, |el| {
                             el.cursor(CursorStyle::PointingHand)
-                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    let changed = if *hovered {
-                                        let prev_hover = this.hovered_index;
-                                        let had_sub = this.open_submenu.is_some();
-                                        this.hovered_index = Some(ix);
-                                        if had_sub {
+                                .on_mouse_move(cx.listener(
+                                    move |this, _: &MouseMoveEvent, _, cx| {
+                                        if this.hovered_index != Some(ix) {
+                                            this.hovered_index = Some(ix);
                                             this.open_submenu = None;
                                             this.submenu_focused_index = None;
                                             this.submenu_hovered_index = None;
+                                            cx.notify();
                                         }
-                                        prev_hover != Some(ix) || had_sub
-                                    } else if this.hovered_index == Some(ix) {
+                                    },
+                                ))
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if !*hovered && this.hovered_index == Some(ix) {
                                         this.hovered_index = None;
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if changed {
                                         cx.notify();
                                     }
                                 }))
@@ -1407,53 +1482,44 @@ impl Render for ContextMenuView {
                             el.child(
                                 div()
                                     .text_data(&fonts)
-                                    .text_color(theme.text_muted)
+                                    .text_color(color_lerp(theme.text_muted, theme.text, active_t))
                                     .child(key),
                             )
                         });
 
-                    card = card.child(row);
+                    rows = rows.child(row);
                 }
             }
         }
 
         let submenu_element = if let Some(parent_ix) = self.open_submenu {
             if let Some(ContextMenuEntry::Submenu { items, .. }) = self.entries.get(parent_ix) {
+                // The wheel moves the offset past its limits until the next prepaint.
+                let main_scroll_y = self
+                    .menu_scroll
+                    .offset()
+                    .y
+                    .clamp(-self.menu_scroll.max_offset().height, px(0.));
                 let submenu_pos = submenu_anchor_position(
                     self.position,
                     &self.entries,
+                    main_scroll_y,
                     parent_ix,
                     items,
                     window.viewport_size(),
                 );
-                let sub_max_h = (window.viewport_size().height - px(16.)).max(size::ROW * 4.0);
-                let sub_card = div()
-                    .id("context-submenu-card")
-                    .w(px(SUBMENU_W))
-                    .max_h(sub_max_h)
-                    .rounded(radius::CONTROL)
-                    .bg(theme.surface_raised)
-                    .border_1()
-                    .border_color(theme.border_strong)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-
-                let mut sub_scroll = div()
-                    .id("context-submenu-scroll")
-                    .max_h(sub_max_h - px(2.))
-                    .overflow_y_scroll()
-                    .py(space::S4)
-                    .px(space::S4)
-                    .flex()
-                    .flex_col()
-                    .gap(space::S2);
+                let mut sub_rows = scroll_area("context-submenu-scroll", &self.submenu_scroll)
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        if can_scroll(&this.submenu_scroll) {
+                            this.submenu_hovered_index = None;
+                            cx.notify();
+                        }
+                    }));
 
                 for (sub_ix, sub_entry) in items.iter().enumerate() {
                     match sub_entry {
                         ContextMenuEntry::Separator => {
-                            sub_scroll =
-                                sub_scroll.child(div().h(px(1.)).my(space::S2).bg(theme.border));
+                            sub_rows = sub_rows.child(separator());
                         }
                         ContextMenuEntry::Item {
                             action,
@@ -1490,15 +1556,15 @@ impl Render for ContextMenuView {
                             } else {
                                 theme.text
                             };
-                            let row_bg =
-                                color_lerp(theme.surface_raised, theme.selection, active_t);
+                            let row_bg = color_lerp(theme.menu, theme.menu_hover, active_t);
                             let icon_el =
                                 render_leading_icon(action, checked, true, 0.0, label_color.into());
 
                             let row = div()
                                 .id(("context-menu-subitem", sub_ix))
                                 .debug_selector(move || format!("context-menu-subitem-{sub_ix}"))
-                                .h(size::ROW)
+                                .h(size::MENU_ROW)
+                                .flex_none()
                                 .px(space::S8)
                                 .rounded(radius::CONTROL)
                                 .bg(row_bg)
@@ -1510,20 +1576,20 @@ impl Render for ContextMenuView {
                                 .text_color(label_color)
                                 .when(enabled, |el| {
                                     el.cursor(CursorStyle::PointingHand)
+                                        .on_mouse_move(cx.listener(
+                                            move |this, _: &MouseMoveEvent, _, cx| {
+                                                if this.submenu_hovered_index != Some(sub_ix) {
+                                                    this.submenu_hovered_index = Some(sub_ix);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
                                         .on_hover(cx.listener(
                                             move |this, hovered: &bool, _, cx| {
-                                                let changed = if *hovered {
-                                                    let prev = this.submenu_hovered_index;
-                                                    this.submenu_hovered_index = Some(sub_ix);
-                                                    prev != Some(sub_ix)
-                                                } else if this.submenu_hovered_index == Some(sub_ix)
+                                                if !*hovered
+                                                    && this.submenu_hovered_index == Some(sub_ix)
                                                 {
                                                     this.submenu_hovered_index = None;
-                                                    true
-                                                } else {
-                                                    false
-                                                };
-                                                if changed {
                                                     cx.notify();
                                                 }
                                             },
@@ -1555,18 +1621,24 @@ impl Render for ContextMenuView {
                                     el.child(
                                         div()
                                             .text_data(&fonts)
-                                            .text_color(theme.text_muted)
+                                            .text_color(color_lerp(
+                                                theme.text_muted,
+                                                theme.text,
+                                                active_t,
+                                            ))
                                             .child(key),
                                     )
                                 });
 
-                            sub_scroll = sub_scroll.child(row);
+                            sub_rows = sub_rows.child(row);
                         }
                         ContextMenuEntry::Submenu { .. } => {}
                     }
                 }
 
-                let sub_card = sub_card.child(sub_scroll);
+                let sub_card = card_shell("context-submenu-card", SUBMENU_W)
+                    .shadow(theme.floating_shadow())
+                    .child(sub_rows);
 
                 Some(
                     anchored()
@@ -1589,11 +1661,11 @@ impl Render for ContextMenuView {
 
         let animated_card = div()
             .w(visible_w)
-            .rounded(radius::CONTROL)
-            .shadow_lg()
+            .rounded(radius::PANEL)
+            .shadow(theme.floating_shadow())
             .overflow_hidden()
             .opacity(card_opacity)
-            .child(card);
+            .child(card_shell("context-menu-card", CARD_W).child(rows));
 
         deferred(
             div()

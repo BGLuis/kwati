@@ -147,13 +147,13 @@ impl Render for JobsView {
                         div()
                             .w_full()
                             .h(px(4.))
-                            .rounded_sm()
+                            .rounded(radius::PART)
                             .bg(theme.border)
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(display))
-                                    .rounded_sm()
+                                    .rounded(radius::PART)
                                     .bg(theme.accent),
                             ),
                     )
@@ -200,9 +200,9 @@ impl Render for JobsView {
                         div()
                             .w_full()
                             .h(px(4.))
-                            .rounded(radius::CONTROL)
+                            .rounded(radius::PART)
                             .bg(theme.border)
-                            .child(div().h_full().w_full().rounded(radius::CONTROL).bg(bar_col)),
+                            .child(div().h_full().w_full().rounded(radius::PART).bg(bar_col)),
                     )
             })
             .collect();
