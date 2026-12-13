@@ -29,7 +29,8 @@ pub mod size {
 pub mod radius {
     use gpui::{px, Pixels};
 
-    /// Parts inside a control: check box, key cap, badge, switcher segment, progress bar.
+    /// Parts inside a control: check box, key cap, badge, switcher segment, progress bar. Also
+    /// buttons smaller than a control, which [`CONTROL`] would turn into circles.
     pub const PART: Pixels = px(4.);
     /// Rows, buttons, and fields.
     pub const CONTROL: Pixels = px(8.);
