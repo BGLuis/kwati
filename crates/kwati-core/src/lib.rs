@@ -1,3 +1,4 @@
+mod access;
 mod bounded;
 pub mod chunking;
 mod connection;
@@ -33,6 +34,7 @@ mod watcher;
 
 pub use chrono::{FixedOffset, Local, NaiveDate, TimeZone};
 
+pub use access::{file_access, FileAccess};
 pub use bounded::{
     list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, DEFAULT_MAX_ABANDONED,
 };

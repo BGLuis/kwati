@@ -2,16 +2,21 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
-use gpui::{AppContext as _, TestAppContext};
-use kwati_core::{Entry, Location};
+use gpui::{
+    point, px, size, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollWheelEvent,
+    TestAppContext, VisualTestContext,
+};
+use kwati_core::{Entry, FileAccess, FixedOffset, Local, Location};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
+use kwati_gui::views::preview_info::{information_rows, SelectionTotals};
 use kwati_gui::views::preview_view::{
-    file_kind_label, generate_preview_for, is_image_path, prepare_preview_lines,
+    file_kind_label, generate_preview_for, is_image_path, prepare_preview_lines, MetadataSummary,
 };
 use kwati_gui::views::MainView;
 
@@ -598,6 +603,8 @@ fn preview_loads_asynchronously_cancels_stale_and_skips_when_closed(cx: &mut Tes
         });
     });
 
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("12 B"));
+
     // Immediately after selection, preview enters Loading state without blocking the UI thread.
     let loading_path = main.read_with(cx, |main, cx| {
         main.app_state
@@ -629,6 +636,7 @@ fn preview_loads_asynchronously_cancels_stale_and_skips_when_closed(cx: &mut Tes
         loaded_text,
         Some((second_path.clone(), "beta content".into()))
     );
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("12 B"));
 
     // Closing the preview panel stops loading new selections until reopened.
     cx.simulate_keystrokes("alt-p");
@@ -1024,4 +1032,449 @@ fn open_with_up_down_selects_between_apps(cx: &mut TestAppContext) {
     ));
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+fn info(main: &Entity<MainView>, cx: &VisualTestContext, label: &str) -> Option<String> {
+    main.read_with(cx, |main, cx| {
+        let rows = &main.preview.read(cx).information;
+        let row = rows.iter().find(|row| row.label == label)?;
+        Some(row.value.to_string())
+    })
+}
+
+fn info_labels(main: &Entity<MainView>, cx: &VisualTestContext) -> Vec<&'static str> {
+    main.read_with(cx, |main, cx| {
+        let rows = &main.preview.read(cx).information;
+        rows.iter().map(|row| row.label).collect()
+    })
+}
+
+fn finish_preview_load(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+}
+
+/// A window that lists `entries` as the contents of `dir`, which need not exist.
+fn window_listing(
+    cx: &mut TestAppContext,
+    dir: PathBuf,
+    entries: Vec<Entry>,
+) -> (Entity<MainView>, Entity<AppState>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(dir));
+        state.set_entries(entries);
+        state
+    });
+    let for_view = state.clone();
+    let (main, cx) = cx.add_window_view(|window, cx| MainView::new(for_view, window, cx));
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    (main, state, cx)
+}
+
+fn select(state: &Entity<AppState>, cx: &mut VisualTestContext, ix: usize) {
+    state.update(cx, |state, cx| {
+        state.select_index(ix);
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn known_entry(dir: &Path, name: &str) -> Entry {
+    let day = Duration::from_secs(86_400);
+    Entry::new(name.into(), dir.join(name), false)
+        .with_size(2150)
+        .with_modified(UNIX_EPOCH + day)
+        .with_created(UNIX_EPOCH)
+}
+
+#[test]
+fn information_rows_leave_out_what_is_unknown() {
+    let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+    let home = Path::new("/home/ana");
+    let rows = |summary: &MetadataSummary, location: &Location, home: &Path| {
+        information_rows(summary, location, Some(home), &tz)
+            .into_iter()
+            .map(|row| (row.label, row.value.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let row = |label, value: &str| (label, value.to_string());
+
+    let local = PathBuf::from("/home/ana/Projetos/README.md");
+    let entry = known_entry(local.parent().unwrap(), "README.md");
+    let mut summary = MetadataSummary::from_listing(&entry);
+    summary.access = Some(FileAccess::ReadWrite);
+    assert_eq!(
+        rows(&summary, &Location::Local(local.clone()), home),
+        [
+            row("Tipo", "Documento Markdown"),
+            row("Tamanho", "2,1 KB"),
+            row("Modificado", "01 jan 1970 21:00"),
+            row("Criado", "31 dez 1969 21:00"),
+            row(
+                "Local",
+                &Path::new("~").join("Projetos").display().to_string()
+            ),
+            row("Permissões", "Leitura e escrita"),
+        ]
+    );
+
+    summary.created = None;
+    summary.access = None;
+    let remote = Location::Remote {
+        profile_id: "srv".into(),
+        path: local,
+    };
+    assert_eq!(
+        rows(&summary, &remote, home),
+        [
+            row("Tipo", "Documento Markdown"),
+            row("Tamanho", "2,1 KB"),
+            row("Modificado", "01 jan 1970 21:00"),
+            row("Local", "/home/ana/Projetos"),
+        ]
+    );
+
+    let folder = Entry::new("docs".into(), home.join("docs"), true).with_size(4096);
+    let mut summary = MetadataSummary::from_listing(&folder);
+    summary.access = Some(FileAccess::ReadOnly);
+    let location = Location::Local(home.join("docs"));
+    assert_eq!(
+        rows(&summary, &location, home),
+        [
+            row("Tipo", "Pasta"),
+            row("Local", "~"),
+            row("Permissões", "Somente leitura"),
+        ]
+    );
+    for not_a_home in ["/", ""] {
+        assert!(
+            rows(&summary, &location, Path::new(not_a_home)).contains(&row("Local", "/home/ana"))
+        );
+    }
+}
+
+#[gpui::test]
+fn the_listing_fills_the_information_before_the_file_is_read(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_preview_info_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("notes.txt");
+    fs::write(&path, "hello").unwrap();
+    let entries = kwati_core::list_dir(&dir).unwrap().into_entries();
+    let has_created = entries[0].created.is_some();
+    let (main, state, cx) = window_listing(cx, dir.clone(), entries);
+
+    select(&state, cx, 0);
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("5 B"));
+    assert!(info(&main, cx, "Modificado").is_some());
+    assert_eq!(info(&main, cx, "Permissões"), None);
+
+    finish_preview_load(cx);
+    let mut expected = vec![
+        "Tipo",
+        "Tamanho",
+        "Modificado",
+        "Criado",
+        "Local",
+        "Permissões",
+    ];
+    if !has_created {
+        expected.retain(|label| *label != "Criado");
+    }
+    assert_eq!(info_labels(&main, cx), expected);
+    assert_eq!(
+        info(&main, cx, "Permissões").as_deref(),
+        Some("Leitura e escrita")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_load_that_learns_nothing_keeps_what_the_listing_knew(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let (main, state, cx) = window_listing(cx, dir.clone(), vec![known_entry(&dir, "a.txt")]);
+    select(&state, cx, 0);
+    let labels = ["Tipo", "Tamanho", "Modificado", "Criado", "Local"];
+    assert_eq!(info_labels(&main, cx), labels);
+
+    finish_preview_load(cx);
+    let loaded = state.read_with(cx, |state, _| state.preview_state.clone().unwrap());
+    assert!(!matches!(loaded.kind, PreviewKind::Loading));
+    assert_eq!(info_labels(&main, cx), labels);
+}
+
+#[gpui::test]
+fn the_last_read_of_the_file_is_the_one_shown(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_preview_newer_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "hello").unwrap();
+    let next_year = std::time::SystemTime::now() + Duration::from_secs(365 * 86_400);
+    let outdated = known_entry(&dir, "a.txt").with_modified(next_year);
+    let reloaded = known_entry(&dir, "a.txt").with_size(99);
+    let (main, state, cx) = window_listing(cx, dir.clone(), vec![outdated.clone()]);
+    let relist = |cx: &mut VisualTestContext, entry: &Entry| {
+        state.update(cx, |state, cx| {
+            state.set_entries(vec![entry.clone()]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+
+    // The file was replaced by an older one, and nothing told the listing.
+    select(&state, cx, 0);
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("2,1 KB"));
+    finish_preview_load(cx);
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("5 B"));
+    // Sorting lists the same entries again.
+    relist(cx, &outdated);
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("5 B"));
+
+    state.update(cx, |state, cx| {
+        state.selection.clear();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    select(&state, cx, 0);
+    relist(cx, &reloaded);
+    finish_preview_load(cx);
+    assert_eq!(
+        info(&main, cx, "Tamanho").as_deref(),
+        Some("99 B"),
+        "the folder was read again after the load started"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_folder_that_cannot_be_read_is_still_a_folder(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let folder = Entry::new("docs".into(), dir.join("docs"), true);
+    let (main, state, cx) = window_listing(cx, dir, vec![folder]);
+    select(&state, cx, 0);
+    finish_preview_load(cx);
+    assert_eq!(info(&main, cx, "Tipo").as_deref(), Some("Pasta"));
+    assert!(cx.debug_bounds("preview-open-with").is_none());
+}
+
+#[gpui::test]
+fn a_load_that_ends_in_the_trash_shows_nothing(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let (_main, state, cx) = window_listing(cx, dir.clone(), vec![known_entry(&dir, "a.txt")]);
+    let show_trash = |cx: &mut VisualTestContext, active| {
+        state.update(cx, |state, cx| {
+            state.trash_active = active;
+            state.preview_state = None;
+            cx.notify();
+        });
+        finish_preview_load(cx);
+    };
+    select(&state, cx, 0);
+
+    show_trash(cx, true);
+    assert!(cx.debug_bounds("preview-open").is_none());
+
+    show_trash(cx, false);
+    assert!(cx.debug_bounds("preview-open").is_some());
+}
+
+#[gpui::test]
+fn a_reloaded_listing_refreshes_the_information_and_keeps_the_content(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let entry = known_entry(&dir, "a.txt");
+    let (main, state, cx) = window_listing(cx, dir, vec![entry.clone()]);
+    select(&state, cx, 0);
+    finish_preview_load(cx);
+    let content = state.read_with(cx, |state, _| state.preview_state.clone());
+
+    let edited = UNIX_EPOCH + Duration::from_secs(90 * 86_400);
+    state.update(cx, |state, cx| {
+        state.set_entries(vec![entry.with_size(5).with_modified(edited)]);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("5 B"));
+    assert_eq!(
+        info(&main, cx, "Modificado"),
+        Some(kwati_core::format_date_long(Some(edited), &Local))
+    );
+    assert_eq!(
+        state.read_with(cx, |state, _| state.preview_state.clone()),
+        content
+    );
+}
+
+#[gpui::test]
+fn the_open_button_opens_the_file_without_the_list_having_the_keyboard(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let (main, state, cx) = window_listing(cx, dir.clone(), vec![known_entry(&dir, "a.txt")]);
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&opened);
+    state.update(cx, |state, _| {
+        state.set_local_opener_for_test(Arc::new(move |path| {
+            log.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }))
+    });
+    select(&state, cx, 0);
+    cx.simulate_keystrokes("ctrl-l");
+    let list_focus = main.read_with(cx, |main, cx| main.list.read(cx).focus_handle.clone());
+    assert!(!cx.update(|window, _| list_focus.is_focused(window)));
+
+    click(cx, "preview-open");
+
+    assert_eq!(*opened.lock().unwrap(), [dir.join("a.txt")]);
+    assert!(
+        cx.update(|window, _| list_focus.is_focused(window)),
+        "the keyboard returns to the list, as after the context menu"
+    );
+}
+
+#[gpui::test]
+fn the_open_button_enters_a_folder_and_open_with_is_only_for_files(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let folder = Entry::new("docs".into(), dir.join("docs"), true);
+    let (_main, state, cx) = window_listing(cx, dir.clone(), vec![folder, known_entry(&dir, "a")]);
+
+    select(&state, cx, 1);
+    assert!(cx.debug_bounds("preview-open-with").is_some());
+    select(&state, cx, 0);
+    assert!(cx.debug_bounds("preview-open-with").is_none());
+
+    let target = std::env::temp_dir();
+    let folder = Entry::new("tmp".into(), target.clone(), true);
+    state.update(cx, |state, cx| {
+        state.set_entries(vec![folder]);
+        cx.notify();
+    });
+    select(&state, cx, 0);
+    click(cx, "preview-open");
+    state.read_with(cx, |state, _| {
+        assert_eq!(*state.current_location(), Location::Local(target));
+    });
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn the_open_with_button_shows_the_application_dialog(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("preview_open_with_button");
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let (main, state, cx) = window_listing(cx, dir.clone(), vec![known_entry(&dir, "a.png")]);
+    select(&state, cx, 0);
+    cx.simulate_keystrokes("ctrl-l");
+
+    click(cx, "preview-open-with");
+
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(
+        matches!(&dialog, DialogKind::OpenWith { target_path, .. } if *target_path == dir.join("a.png")),
+        "got {dialog:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::None,
+        "the dialog has the keyboard"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn several_selected_items_show_their_count_and_total_size(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder");
+    let file = |name: &str, bytes| Entry::new(name.into(), dir.join(name), false).with_size(bytes);
+    let folder = |name: &str| Entry::new(name.into(), dir.join(name), true).with_size(4096);
+    let unknown = Entry::new("z".into(), dir.join("z"), false);
+    let entries = vec![
+        folder("a"),
+        folder("b"),
+        file("c", 1000),
+        file("d", 1150),
+        unknown,
+    ];
+    let (main, state, cx) = window_listing(cx, dir.clone(), entries);
+    let totals = |cx: &mut VisualTestContext, names: &[&str]| {
+        state.update(cx, |state, cx| {
+            state.selection.clear();
+            for name in names {
+                state.selection.select(Location::Local(dir.join(name)));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        main.read_with(cx, |main, cx| {
+            let preview = main.preview.read(cx);
+            assert!(preview.information.is_empty());
+            let totals = preview.selection_totals.as_ref().unwrap();
+            (
+                totals.count,
+                totals.size.as_ref().map(|size| size.to_string()),
+            )
+        })
+    };
+
+    assert_eq!(totals(cx, &["c", "d"]), (2, Some("2,1 KB".into())));
+    assert_eq!(totals(cx, &["a", "c", "d"]), (3, Some("2,1 KB".into())));
+    assert_eq!(totals(cx, &["a", "b"]), (2, None));
+    assert_eq!(totals(cx, &["c", "z"]), (2, None));
+
+    state.read_with(cx, |state, _| {
+        let mut counted = None;
+        assert!(SelectionTotals::refresh(&mut counted, state));
+        assert!(!SelectionTotals::refresh(&mut counted, state));
+    });
+
+    select(&state, cx, 2);
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.preview.read(cx).selection_totals, None);
+    });
+    assert_eq!(info(&main, cx, "Tamanho").as_deref(), Some("1000 B"));
+}
+
+#[gpui::test]
+fn in_a_short_window_the_information_scrolls_and_starts_at_the_top(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-no-such-folder").join("a-long-folder-name/".repeat(12));
+    let entries = vec![known_entry(&dir, &"n".repeat(200)), known_entry(&dir, "b")];
+    let (_main, state, cx) = window_listing(cx, dir, entries);
+    cx.simulate_resize(size(px(900.), px(360.)));
+    select(&state, cx, 0);
+
+    let area = cx.debug_bounds("preview-information").unwrap();
+    let folder = cx.debug_bounds("preview-info-Local").unwrap();
+    assert!(area.bottom() <= px(360.));
+    assert!(
+        folder.right() <= area.right(),
+        "a long path stays in the panel"
+    );
+    assert!(folder.bottom() > area.bottom(), "the rows do not fit");
+    assert!(cx.debug_bounds("preview-content").unwrap().size.height >= px(96.));
+
+    let top = cx.debug_bounds("preview-info-Tipo").unwrap().top();
+    cx.simulate_event(ScrollWheelEvent {
+        position: area.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preview-info-Local").unwrap().bottom() <= area.bottom());
+
+    select(&state, cx, 1);
+    assert_eq!(cx.debug_bounds("preview-info-Tipo").unwrap().top(), top);
 }

@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kwati_core::{
@@ -30,6 +30,8 @@ struct RemoteMemState {
     dirs: BTreeSet<PathBuf>,
     files: BTreeMap<PathBuf, Vec<u8>>,
     seekable: bool,
+    modified: BTreeMap<PathBuf, SystemTime>,
+    calls: Vec<&'static str>,
 }
 
 impl RemoteMemBackend {
@@ -41,6 +43,8 @@ impl RemoteMemBackend {
                 dirs,
                 files: BTreeMap::new(),
                 seekable,
+                modified: BTreeMap::new(),
+                calls: Vec::new(),
             })),
         }
     }
@@ -60,6 +64,11 @@ impl RemoteMemBackend {
             self.insert_dir(parent);
         }
         self.state.lock().unwrap().files.insert(p, data);
+    }
+
+    /// The date `stat_modified` reports; the listing never carries it, as over SFTP and FTP.
+    fn set_modified(&self, path: PathBuf, modified: SystemTime) {
+        self.state.lock().unwrap().modified.insert(path, modified);
     }
 
     fn read_file(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
@@ -154,8 +163,15 @@ impl Backend for RemoteMemBackend {
         Err(io::Error::from(io::ErrorKind::NotFound).into())
     }
 
+    fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
+        let mut st = self.state.lock().unwrap();
+        st.calls.push("stat_modified");
+        Ok(st.modified.get(location.path()).copied())
+    }
+
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        st.calls.push("open_read");
         let data = st
             .files
             .get(location.path())
@@ -508,6 +524,127 @@ fn preview_panel_loads_remote_text_and_image_files(cx: &mut TestAppContext) {
         };
         assert_eq!(fs::read(img_path).unwrap(), minimal_png);
     });
+}
+
+#[gpui::test]
+fn preview_of_a_remote_file_asks_the_server_for_its_date(cx: &mut TestAppContext) {
+    let backend = RemoteMemBackend::new(true);
+    let file = PathBuf::from("/share/notes.txt");
+    backend.insert_file(&file, b"hello".to_vec());
+    let modified = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    backend.set_modified(file, modified);
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from(path),
+    };
+    let (main, state, opened, vcx) = open_remote_harness(cx, at("/share"), "srv", backend.clone());
+    let information = |vcx: &VisualTestContext| {
+        main.read_with(vcx, |main, cx| {
+            let rows = &main.preview.read(cx).information;
+            rows.iter()
+                .map(|row| (row.label, row.value.to_string()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let row = |label, value: &str| (label, value.to_string());
+
+    vcx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    state.update(vcx, |st, cx| {
+        st.select_location(at("/share/notes.txt"));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        information(vcx),
+        [
+            row("Tipo", "Documento de texto"),
+            row("Tamanho", "5 B"),
+            row("Local", "/share"),
+        ],
+        "the listing has no dates"
+    );
+
+    vcx.executor().advance_clock(Duration::from_millis(60));
+    wait_until(vcx, Duration::from_secs(3), |vcx| {
+        information(vcx).len() > 3
+    });
+    assert_eq!(
+        information(vcx),
+        [
+            row("Tipo", "Documento de texto"),
+            row("Tamanho", "5 B"),
+            row(
+                "Modificado",
+                &kwati_core::format_date_long(Some(modified), &kwati_core::Local)
+            ),
+            row("Local", "/share"),
+        ]
+    );
+
+    assert_eq!(
+        backend.state.lock().unwrap().calls,
+        ["open_read", "stat_modified"],
+        "an FTP server lists the whole folder for the date, so the content goes first"
+    );
+
+    assert!(vcx.debug_bounds("preview-open-with").is_none());
+    let open = vcx.debug_bounds("preview-open").unwrap().center();
+    vcx.simulate_click(open, gpui::Modifiers::default());
+    wait_until(vcx, Duration::from_secs(3), |_| {
+        !opened.lock().unwrap().is_empty()
+    });
+    assert_eq!(opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn preview_of_a_remote_link_does_not_claim_the_size_of_the_link() {
+    struct LinkBackend;
+    impl Backend for LinkBackend {
+        fn list(&self, _: &Location) -> Result<Listing, BackendError> {
+            unimplemented!()
+        }
+        fn stat(&self, _: &Location) -> Result<EntryMeta, BackendError> {
+            Ok(EntryMeta {
+                kind: EntryKind::Symlink,
+                len: 0,
+            })
+        }
+    }
+    let path = PathBuf::from("/share/current.log");
+    let listed = Entry::new("current.log".into(), path.clone(), false);
+    let location = Location::Remote {
+        profile_id: "srv".into(),
+        path,
+    };
+
+    let (_, summary) = generate_remote_preview_for(
+        &LinkBackend,
+        &location,
+        &RemoteFileCache::new(),
+        Some(&listed),
+    );
+
+    assert_eq!(summary.size, None);
+}
+
+#[test]
+fn preview_keeps_the_date_a_server_already_listed() {
+    let backend = RemoteMemBackend::new(true);
+    let path = PathBuf::from("/share/notes.txt");
+    backend.insert_file(&path, b"hello".to_vec());
+    let listed_date = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let listed = Entry::new("notes.txt".into(), path.clone(), false)
+        .with_size(5)
+        .with_modified(listed_date);
+    let location = Location::Remote {
+        profile_id: "srv".into(),
+        path,
+    };
+
+    let (_, summary) =
+        generate_remote_preview_for(&backend, &location, &RemoteFileCache::new(), Some(&listed));
+
+    assert_eq!(summary.modified, Some(listed_date));
 }
 
 #[test]

@@ -7,33 +7,38 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
-    div, img, prelude::*, px, uniform_list, Context, Entity, FontWeight, ObjectFit, Pixels,
-    RenderImage, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window,
+    div, img, prelude::*, px, uniform_list, App, Context, Div, Entity, EventEmitter, FocusHandle,
+    ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::preview::{preview_from_reader, read_preview, Preview};
 use kwati_core::thumbnail::generate_preview_image;
 use kwati_core::{
-    format_size, is_streamable_media, Backend, Entry, EntryKind, IconConfig, Location,
-    RemoteFileCache,
+    file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
+    IconConfig, Local, Location, RemoteFileCache,
 };
 
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::components::{
-    fast_icon_for_entry, icon, resolve_icon_color, resolved_icon, Ellipsize, IconMotion, IconName,
-    SpecialFolders,
+    fast_icon_for_entry, icon, resolve_icon_color, resolved_icon, ui_button, Ellipsize, IconMotion,
+    IconName, SpecialFolders, UiButtonTone,
 };
 use crate::state::{AppState, PreviewData, PreviewKind};
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole, DATA_SIZE};
+use crate::views::preview_info::{information_rows, information_table, InfoRow, SelectionTotals};
+use crate::views::sidebar_view::system_home_dir;
 
 const MAX_IMAGE_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PREVIEW_IMAGE_PX: u32 = 1024;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
+/// In a short panel the content keeps this height and the information below it scrolls.
+const CONTENT_MIN_HEIGHT: Pixels = px(96.);
 
 /// Checks if a file path is a supported image extension for `img` rendering.
 pub fn is_image_path(path: &Path) -> bool {
@@ -96,6 +101,10 @@ pub struct MetadataSummary {
     pub path: PathBuf,
     /// `None` for folders and when the size is unknown.
     pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// `None` until the file is read, and for remote files.
+    pub access: Option<FileAccess>,
     pub is_dir: bool,
     pub is_image: bool,
     pub is_binary: bool,
@@ -122,6 +131,9 @@ impl MetadataSummary {
             name,
             path: path.to_path_buf(),
             size,
+            modified: meta.and_then(|m| m.modified().ok()),
+            created: meta.and_then(|m| m.created().ok()),
+            access: meta.and_then(|m| file_access(path, m)),
             is_dir,
             is_image,
             is_binary,
@@ -140,11 +152,39 @@ impl MetadataSummary {
             name: entry.display_name(),
             path: entry.path.clone(),
             size: entry.size.filter(|_| !is_dir),
+            modified: entry.modified,
+            created: entry.created,
+            access: None,
             is_dir,
             is_image: is_image_path(&entry.path),
             is_binary: false,
             kind_label: file_kind_label(&entry.path, is_dir, false).to_string(),
         }
+    }
+
+    /// Takes the size and the dates of a listing that was just reloaded. Returns whether
+    /// anything changed.
+    pub fn apply_listing(&mut self, entry: &Entry) -> bool {
+        let size = entry.size.or(self.size).filter(|_| !self.is_dir);
+        let modified = entry.modified.or(self.modified);
+        let created = entry.created.or(self.created);
+        let changed = (size, modified, created) != (self.size, self.modified, self.created);
+        (self.size, self.modified, self.created) = (size, modified, created);
+        changed
+    }
+
+    /// Completes what a load read with what the listing said before it. The load is the fresher
+    /// of the two.
+    pub fn complete_from_listing(&mut self, entry: &Entry) {
+        let could_not_read = !self.is_dir && self.size.is_none();
+        if could_not_read && entry.is_dir() {
+            self.is_dir = true;
+            self.is_binary = false;
+            self.kind_label = file_kind_label(&self.path, true, false).to_string();
+        }
+        self.size = self.size.or(entry.size).filter(|_| !self.is_dir);
+        self.modified = self.modified.or(entry.modified);
+        self.created = self.created.or(entry.created);
     }
 }
 
@@ -283,7 +323,7 @@ pub fn generate_remote_preview_for(
         None => match backend.stat(location).ok() {
             Some(m) => (
                 m.kind == EntryKind::Dir,
-                Some(m.len),
+                (m.kind == EntryKind::File).then_some(m.len),
                 m.kind == EntryKind::File,
             ),
             None => match listed {
@@ -293,6 +333,9 @@ pub fn generate_remote_preview_for(
                         name,
                         path: path.to_path_buf(),
                         size: None,
+                        modified: None,
+                        created: None,
+                        access: None,
                         is_dir: false,
                         is_image: is_image_path(path),
                         is_binary: true,
@@ -319,6 +362,9 @@ pub fn generate_remote_preview_for(
         name: name.clone(),
         path: path.to_path_buf(),
         size: shown_size,
+        modified: listed.and_then(|entry| entry.modified),
+        created: listed.and_then(|entry| entry.created),
+        access: None,
         is_dir,
         is_image: is_image_path(path),
         is_binary,
@@ -447,17 +493,32 @@ fn download_preview_file(
     result
 }
 
+pub enum PreviewViewEvent {
+    Open,
+    OpenWith,
+}
+
+impl EventEmitter<PreviewViewEvent> for PreviewView {}
+
 pub struct PreviewView {
     pub app_state: Entity<AppState>,
     pub current_path: Option<PathBuf>,
     current_location: Option<Location>,
     pub metadata: Option<MetadataSummary>,
+    /// Built when `metadata` changes: reading the time zone can touch the disk.
+    pub information: Vec<InfoRow>,
+    pub selection_totals: Option<SelectionTotals>,
+    information_scroll: ScrollHandle,
+    open_handle: FocusHandle,
+    open_with_handle: FocusHandle,
     text_lines: Arc<Vec<SharedString>>,
     text_lines_path: Option<PathBuf>,
     decoded_image: Option<(PathBuf, Arc<RenderImage>)>,
     decoded_image_failed_path: Option<PathBuf>,
     text_scroll_handle: UniformListScrollHandle,
     load_task: Option<Task<()>>,
+    /// The entry behind `current_location` when the panel last took its size and dates.
+    listed: Option<Entry>,
     request_generation: u64,
     preview_generation: Arc<AtomicU64>,
     last_icon_config: IconConfig,
@@ -477,12 +538,18 @@ impl PreviewView {
             current_path: None,
             current_location: None,
             metadata: None,
+            information: Vec::new(),
+            selection_totals: None,
+            information_scroll: ScrollHandle::new(),
+            open_handle: cx.focus_handle(),
+            open_with_handle: cx.focus_handle(),
             text_lines: Arc::new(Vec::new()),
             text_lines_path: None,
             decoded_image: None,
             decoded_image_failed_path: None,
             text_scroll_handle: UniformListScrollHandle::new(),
             load_task: None,
+            listed: None,
             request_generation: 0,
             preview_generation: Arc::new(AtomicU64::new(0)),
             last_icon_config,
@@ -502,6 +569,20 @@ impl PreviewView {
         })
     }
 
+    fn set_metadata(&mut self, metadata: Option<MetadataSummary>) {
+        self.metadata = metadata;
+        self.rebuild_information();
+    }
+
+    fn rebuild_information(&mut self) {
+        self.information = match (&self.metadata, &self.current_location) {
+            (Some(summary), Some(location)) => {
+                information_rows(summary, location, system_home_dir().as_deref(), &Local)
+            }
+            _ => Vec::new(),
+        };
+    }
+
     fn clear_text_cache(&mut self) {
         if !self.text_lines.is_empty() {
             self.text_lines = Arc::new(Vec::new());
@@ -516,14 +597,18 @@ impl PreviewView {
         self.decoded_image_failed_path = None;
     }
 
+    /// `read_modified` runs after the content is shown, and only if the date is still unknown:
+    /// an FTP server answers it by listing the whole folder again.
     fn spawn_preview_load(
         &mut self,
         target_path: PathBuf,
         cx: &mut Context<Self>,
         compute: impl FnOnce() -> (PreviewData, MetadataSummary) + Send + 'static,
+        read_modified: impl FnOnce() -> Option<SystemTime> + Send + 'static,
     ) {
         let generation = self.request_generation;
         let preview_gen = Arc::clone(&self.preview_generation);
+        let listed_before = self.listed.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
             let still_current = this
@@ -560,15 +645,23 @@ impl PreviewView {
                 None
             };
 
-            let _ = this.update(cx, |view, cx| {
+            let wants_date = this.update(cx, |view, cx| {
                 if view.request_generation != generation {
                     if let Some(unused) = decoded_image {
                         cx.drop_image(unused, None);
                     }
-                    return;
+                    return false;
                 }
-                view.load_task = None;
-                view.metadata = Some(summary);
+                let mut summary = summary;
+                if let Some(entry) = &view.listed {
+                    summary.complete_from_listing(entry);
+                    if view.listed != listed_before {
+                        summary.apply_listing(entry);
+                    }
+                }
+                // A remote file of unknown size is a link or could not be reached.
+                let wants_date = summary.modified.is_none() && summary.size.is_some();
+                view.set_metadata(Some(summary));
                 view.text_lines = Arc::new(lines);
                 view.text_lines_path = Some(target_path.clone());
                 view.clear_image_cache(cx);
@@ -588,6 +681,25 @@ impl PreviewView {
                     state.set_preview(Some(preview_data));
                 });
                 cx.notify();
+                wants_date
+            });
+            if !wants_date.unwrap_or(false) {
+                return;
+            }
+
+            let modified = cx
+                .background_executor()
+                .spawn(async move { read_modified() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.request_generation != generation {
+                    return;
+                }
+                if let Some(summary) = &mut view.metadata {
+                    summary.modified = summary.modified.or(modified);
+                    view.rebuild_information();
+                    cx.notify();
+                }
             });
         }));
     }
@@ -601,9 +713,9 @@ impl PreviewView {
 
     /// Synchronizes preview with the currently selected entry in AppState.
     pub fn sync_with_selection(&mut self, app_state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (preview_open, selected_location, icons_changed) = {
+        let (preview_open, selected_location, icons_changed, totals_changed) = {
             let state = app_state.read(cx);
-            let selected = if state.selection.len() == 1 {
+            let selected = if state.selection.len() == 1 && !state.trash_active {
                 state.selection.iter().next().cloned()
             } else {
                 None
@@ -612,7 +724,8 @@ impl PreviewView {
             if changed {
                 self.last_icon_config = state.icon_config.clone();
             }
-            (state.panels.preview_open, selected, changed)
+            let totals_changed = SelectionTotals::refresh(&mut self.selection_totals, state);
+            (state.panels.preview_open, selected, changed, totals_changed)
         };
 
         if !preview_open {
@@ -625,7 +738,7 @@ impl PreviewView {
             {
                 self.current_path = None;
                 self.current_location = None;
-                self.metadata = None;
+                self.set_metadata(None);
                 self.clear_text_cache();
             }
             return;
@@ -642,13 +755,13 @@ impl PreviewView {
             {
                 self.current_path = None;
                 self.current_location = None;
-                self.metadata = None;
+                self.set_metadata(None);
                 self.clear_text_cache();
                 app_state.update(cx, |state, _cx| {
                     state.set_preview(None);
                 });
                 cx.notify();
-            } else if icons_changed {
+            } else if icons_changed || totals_changed {
                 cx.notify();
             }
             return;
@@ -656,11 +769,23 @@ impl PreviewView {
 
         let path = location.path().to_path_buf();
         if self.current_location.as_ref() == Some(&location) {
-            if icons_changed {
+            let listed = app_state.read(cx).entry_by_path(&path);
+            let mut information_changed = false;
+            if listed != self.listed.as_ref() {
+                self.listed = listed.cloned();
+                if let (Some(summary), Some(entry)) = (&mut self.metadata, &self.listed) {
+                    information_changed = summary.apply_listing(entry);
+                }
+            }
+            if information_changed {
+                self.rebuild_information();
+            }
+            if icons_changed || information_changed {
                 cx.notify();
             }
             return;
         }
+        self.information_scroll.set_offset(Point::default());
 
         let (listed, remote_ctx) = {
             let state = app_state.read(cx);
@@ -676,12 +801,14 @@ impl PreviewView {
             (listed, remote_ctx)
         };
 
+        self.listed = listed.clone();
+
         match location {
             remote_loc @ Location::Remote { .. } => {
                 self.cancel_pending_load();
                 self.current_path = Some(path.clone());
                 self.current_location = Some(remote_loc.clone());
-                self.metadata = listed.as_ref().map(MetadataSummary::from_listing);
+                self.set_metadata(listed.as_ref().map(MetadataSummary::from_listing));
                 self.clear_text_cache();
                 self.clear_image_cache(cx);
 
@@ -719,15 +846,22 @@ impl PreviewView {
                 });
                 cx.notify();
 
-                self.spawn_preview_load(path, cx, move || {
-                    generate_remote_preview_for(&*backend, &remote_loc, &cache, listed.as_ref())
-                });
+                let dated_backend = Arc::clone(&backend);
+                let dated_location = remote_loc.clone();
+                self.spawn_preview_load(
+                    path,
+                    cx,
+                    move || {
+                        generate_remote_preview_for(&*backend, &remote_loc, &cache, listed.as_ref())
+                    },
+                    move || dated_backend.stat_modified(&dated_location).ok().flatten(),
+                );
             }
             local_loc @ Location::Local(_) => {
                 self.cancel_pending_load();
                 self.current_path = Some(path.clone());
                 self.current_location = Some(local_loc);
-                self.metadata = listed.as_ref().map(MetadataSummary::from_listing);
+                self.set_metadata(listed.as_ref().map(MetadataSummary::from_listing));
                 self.clear_text_cache();
                 self.clear_image_cache(cx);
 
@@ -740,7 +874,12 @@ impl PreviewView {
                 cx.notify();
 
                 let path_for_bg = path.clone();
-                self.spawn_preview_load(path, cx, move || generate_preview_for(&path_for_bg));
+                self.spawn_preview_load(
+                    path,
+                    cx,
+                    move || generate_preview_for(&path_for_bg),
+                    || None,
+                );
             }
         }
     }
@@ -749,13 +888,13 @@ impl PreviewView {
 enum RenderPreviewBody {
     Text(Arc<Vec<SharedString>>),
     Image(Arc<RenderImage>),
-    Binary { name: String },
+    Binary,
     Unavailable(String),
     Loading,
 }
 
 impl Render for PreviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
 
@@ -786,9 +925,7 @@ impl Render for PreviewView {
                             Ok(RenderPreviewBody::Loading)
                         }
                     }
-                    PreviewKind::Binary { name, .. } => {
-                        Ok(RenderPreviewBody::Binary { name: name.clone() })
-                    }
+                    PreviewKind::Binary { .. } => Ok(RenderPreviewBody::Binary),
                     PreviewKind::Unavailable(reason) => {
                         Ok(RenderPreviewBody::Unavailable(reason.clone()))
                     }
@@ -804,6 +941,13 @@ impl Render for PreviewView {
         };
 
         let Some((preview_path, body_or_uncached)) = preview_snapshot else {
+            let (message, size) = match &self.selection_totals {
+                Some(totals) => (
+                    format!("{} itens selecionados", totals.count).into(),
+                    totals.size.clone(),
+                ),
+                None => (SharedString::from("Nenhum arquivo selecionado"), None),
+            };
             return div()
                 .size_full()
                 .p_4()
@@ -820,8 +964,14 @@ impl Render for PreviewView {
                     div()
                         .text_body()
                         .text_color(theme.text_muted)
-                        .child("Nenhum arquivo selecionado"),
-                );
+                        .child(message),
+                )
+                .children(size.map(|size| {
+                    div()
+                        .text_data(&fonts)
+                        .text_color(theme.text_muted)
+                        .child(size)
+                }));
         };
 
         let body = match body_or_uncached {
@@ -839,21 +989,73 @@ impl Render for PreviewView {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| preview_path.to_string_lossy().to_string());
 
-        let size_str = self
-            .metadata
-            .as_ref()
-            .map(MetadataSummary::size_text)
-            .unwrap_or_default();
-        let kind_str = self
-            .metadata
-            .as_ref()
-            .map(|m| m.kind_label.clone())
-            .unwrap_or_else(|| "Arquivo".to_string());
+        let summary_text = self.metadata.as_ref().map(|summary| match summary.size {
+            Some(_) => format!("{} · {}", summary.kind_label, summary.size_text()),
+            None => summary.kind_label.clone(),
+        });
         let is_dir = self.metadata.as_ref().is_some_and(|m| m.is_dir);
         let is_remote = matches!(self.current_location, Some(Location::Remote { .. }));
         let header_icon =
             fast_icon_for_entry(&preview_path, is_dir, is_remote, &self.special_folders).0;
         let header_icon_color = resolve_icon_color(header_icon.key_name(), &icon_prefs, &theme);
+
+        let can_open_with = !is_remote && self.metadata.as_ref().is_some_and(|m| !m.is_dir);
+        let open_focused = self.open_handle.is_focused(window);
+        let open_with_focused = self.open_with_handle.is_focused(window);
+        let emit = |event: fn() -> PreviewViewEvent| {
+            let view = cx.entity();
+            move |_: &mut Window, cx: &mut App| view.update(cx, |_, cx| cx.emit(event()))
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(space::S4)
+            .child(
+                ui_button(
+                    "preview-open",
+                    "Abrir",
+                    UiButtonTone::Primary,
+                    &self.open_handle,
+                    open_focused,
+                    &theme,
+                    emit(|| PreviewViewEvent::Open),
+                )
+                .debug_selector(|| "preview-open".into()),
+            )
+            .when(can_open_with, |actions| {
+                actions.child(
+                    ui_button(
+                        "preview-open-with",
+                        "Abrir com…",
+                        UiButtonTone::Ghost,
+                        &self.open_with_handle,
+                        open_with_focused,
+                        &theme,
+                        emit(|| PreviewViewEvent::OpenWith),
+                    )
+                    .debug_selector(|| "preview-open-with".into()),
+                )
+            });
+
+        let content = div()
+            .debug_selector(|| "preview-content".into())
+            .flex_1()
+            .min_h(CONTENT_MIN_HEIGHT)
+            .p(space::S8)
+            .rounded(radius::CONTROL)
+            .bg(theme.surface_raised)
+            .overflow_hidden();
+        let centered = |content: Div| {
+            content
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(space::S8)
+                .text_center()
+                .text_body()
+                .text_color(theme.text_muted)
+        };
 
         div()
             .size_full()
@@ -865,134 +1067,54 @@ impl Render for PreviewView {
             .flex_col()
             .gap(space::S12)
             .overflow_hidden()
-            // Header: Name and Metadata Summary
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(space::S4)
-                    .pb(space::S8)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(space::S8)
-                            .min_w_0()
-                            .child(resolved_icon(
-                                header_icon,
-                                IconMotion::Rest,
-                                size::ICON,
-                                header_icon_color,
-                                &icon_prefs,
-                                &icon_resolver,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .ellipsize()
-                                    .text_title()
-                                    .text_color(theme.text)
-                                    .child(file_name),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .text_label()
-                            .text_color(theme.text_muted)
-                            .child(div().child(kind_str))
-                            .child(div().child(size_str.clone())),
-                    ),
-            )
-            // Preview Body
             .child(match body {
-                RenderPreviewBody::Text(lines) => {
-                    if lines.is_empty() {
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p(space::S8)
-                            .rounded(radius::CONTROL)
-                            .bg(theme.surface)
-                            .text_data(&fonts)
-                            .text_color(theme.text_muted)
-                            .child("Arquivo vazio")
-                    } else {
-                        let line_count = lines.len();
-                        let line_color = theme.text;
-                        let mono_font = fonts.mono.clone();
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.surface)
-                            .overflow_hidden()
-                            .child(
-                                uniform_list(
-                                    "preview_text_lines",
-                                    line_count,
-                                    cx.processor(
-                                        move |_this: &mut PreviewView,
-                                              range: std::ops::Range<usize>,
-                                              _window,
-                                              _cx| {
-                                            range
-                                                .filter_map(|ix| {
-                                                    lines.get(ix).map(|line| {
-                                                        div()
-                                                            .id(ix)
-                                                            .w_full()
-                                                            .h(PREVIEW_LINE_HEIGHT)
-                                                            .font_family(mono_font.clone())
-                                                            .text_size(DATA_SIZE)
-                                                            .text_color(line_color)
-                                                            .whitespace_nowrap()
-                                                            .overflow_hidden()
-                                                            .child(line.clone())
-                                                            .into_any_element()
-                                                    })
-                                                })
-                                                .collect()
-                                        },
-                                    ),
-                                )
-                                .track_scroll(self.text_scroll_handle.clone())
-                                .size_full(),
-                            )
-                    }
+                RenderPreviewBody::Text(lines) if lines.is_empty() => {
+                    centered(content).child("Arquivo vazio")
                 }
-                RenderPreviewBody::Image(image) => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(space::S8)
-                    .bg(theme.surface)
-                    .rounded(radius::CONTROL)
-                    .child(
-                        img(image)
-                            .max_w_full()
-                            .max_h_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
-                RenderPreviewBody::Binary { name } => div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(space::S8)
-                    .p(space::S16)
-                    .rounded(radius::CONTROL)
-                    .bg(theme.surface)
+                RenderPreviewBody::Text(lines) => {
+                    let line_count = lines.len();
+                    let line_color = theme.text;
+                    let mono_font = fonts.mono.clone();
+                    content.child(
+                        uniform_list(
+                            "preview_text_lines",
+                            line_count,
+                            cx.processor(
+                                move |_this: &mut PreviewView,
+                                      range: std::ops::Range<usize>,
+                                      _window,
+                                      _cx| {
+                                    range
+                                        .filter_map(|ix| {
+                                            lines.get(ix).map(|line| {
+                                                div()
+                                                    .id(ix)
+                                                    .w_full()
+                                                    .h(PREVIEW_LINE_HEIGHT)
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(DATA_SIZE)
+                                                    .text_color(line_color)
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .child(line.clone())
+                                                    .into_any_element()
+                                            })
+                                        })
+                                        .collect()
+                                },
+                            ),
+                        )
+                        .track_scroll(self.text_scroll_handle.clone())
+                        .size_full(),
+                    )
+                }
+                RenderPreviewBody::Image(image) => centered(content).child(
+                    img(image)
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+                RenderPreviewBody::Binary => centered(content)
                     .child(resolved_icon(
                         header_icon,
                         IconMotion::Rest,
@@ -1001,46 +1123,49 @@ impl Render for PreviewView {
                         &icon_prefs,
                         &icon_resolver,
                     ))
-                    .child(
-                        div()
-                            .w_full()
-                            .ellipsize()
-                            .text_center()
-                            .text_body()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_data(&fonts)
-                            .text_color(theme.text_muted)
-                            .child(format!("Tamanho: {size_str}")),
-                    )
-                    .child(
-                        div()
-                            .text_label()
-                            .text_color(theme.text_muted)
-                            .child("Arquivo binário — pré-visualização indisponível"),
-                    ),
-                RenderPreviewBody::Unavailable(reason) => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(space::S16)
-                    .text_align(gpui::TextAlign::Center)
-                    .text_color(theme.text_muted)
-                    .text_body()
-                    .child(reason),
-                RenderPreviewBody::Loading => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.text_muted)
-                    .text_body()
-                    .child("Carregando pré-visualização..."),
+                    .when(!is_dir, |content| {
+                        content.child("Arquivo binário — pré-visualização indisponível")
+                    }),
+                RenderPreviewBody::Unavailable(reason) => centered(content).child(reason),
+                RenderPreviewBody::Loading => {
+                    centered(content).child("Carregando pré-visualização...")
+                }
             })
+            .child(
+                div()
+                    .id("preview-information")
+                    .debug_selector(|| "preview-information".into())
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.information_scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(space::S12)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(space::S4)
+                                    .child(
+                                        div()
+                                            .ellipsize()
+                                            .text_title()
+                                            .text_color(theme.text)
+                                            .child(file_name),
+                                    )
+                                    .children(summary_text.map(|text| {
+                                        div()
+                                            .ellipsize()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .child(text)
+                                    })),
+                            )
+                            .child(actions)
+                            .child(information_table(&self.information, &theme, &fonts)),
+                    ),
+            )
     }
 }
