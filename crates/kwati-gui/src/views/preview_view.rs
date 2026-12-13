@@ -933,7 +933,7 @@ impl Render for PreviewView {
                             .flex_1()
                             .min_h_0()
                             .p_2()
-                            .rounded_md()
+                            .rounded(radius::CONTROL)
                             .bg(theme.surface)
                             .overflow_hidden()
                             .child(

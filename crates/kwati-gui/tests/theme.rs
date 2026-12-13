@@ -64,6 +64,29 @@ fn text_stays_legible_on_selection_and_accent_fills() {
 }
 
 #[test]
+fn menus_and_the_view_switcher_stay_legible() {
+    for (name, t) in themes() {
+        // text_muted is left out of menu_hover: it is 4.44:1 there in the dark theme, so a
+        // highlighted row shows its shortcut in text.
+        for (pair, fg, bg) in [
+            ("text on menu", t.text, t.menu),
+            ("text_muted on menu", t.text_muted, t.menu),
+            ("danger on menu", t.danger, t.menu),
+            ("text on menu_hover", t.text, t.menu_hover),
+            ("danger on menu_hover", t.danger, t.menu_hover),
+            ("text on segment", t.text, t.segment),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{name}: {pair} is {ratio:.2}:1");
+        }
+        assert_ne!(
+            t.segment, t.surface_raised,
+            "{name}: the active segment is invisible on its track"
+        );
+    }
+}
+
+#[test]
 fn border_strong_reaches_3_on_every_surface() {
     for (name, t) in themes() {
         for (bg_name, bg) in [

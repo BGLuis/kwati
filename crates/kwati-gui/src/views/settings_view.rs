@@ -1865,7 +1865,7 @@ impl SettingsView {
                                 div()
                                     .px(space::S4)
                                     .py(px(1.))
-                                    .rounded(radius::CONTROL)
+                                    .rounded(radius::PART)
                                     .bg(theme.surface_raised)
                                     .text_label()
                                     .text_color(theme.text_muted)
