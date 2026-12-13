@@ -39,6 +39,7 @@ use crate::components::{
     variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize, IconMotion, IconName,
     ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
+use crate::layout::SHEET_BORDER;
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     MotionTracker, DELETE_THROW, DELETE_THROW_PX, INSTANT, LIST_CASCADE_CAP, LIST_CASCADE_STEP,
@@ -1051,6 +1052,11 @@ impl ListView {
             let ix = row * cols + col;
             return (ix < entry_count).then_some(ix);
         }
+        if position.x < list_bounds.left() + size::ROW_INSET
+            || position.x > list_bounds.right() - size::ROW_INSET
+        {
+            return None;
+        }
         let row_h = self.effective_row_height(view_mode, entry_count);
         if row_h <= px(0.) {
             return None;
@@ -1603,6 +1609,9 @@ impl ListView {
 const SIZE_COLUMN: Pixels = px(72.);
 const DATE_COLUMN: Pixels = px(128.);
 const SCROLLBAR_WIDTH: Pixels = px(10.);
+/// Where a row's content starts inside the row: past its focus ring and its padding. The column
+/// header adds it too, so its titles sit over their columns.
+pub(crate) const ROW_CONTENT_INSET: Pixels = px(9.);
 
 pub const COMPACT_ROW_HEIGHT: Pixels = px(22.);
 pub const GRID_TILE_WIDTH: Pixels = px(104.);
@@ -1720,6 +1729,12 @@ fn build_thumbnail(
         None => location.path().to_path_buf(),
     };
     generate_thumbnail(&local_path, max_px)
+}
+
+/// Holds a scrollbar over the right edge of a list in the sheet: the thumb runs in the gutter
+/// left by [`size::ROW_INSET`], so the rows keep the same inset on both sides.
+pub(crate) fn sheet_scrollbar_lane() -> Div {
+    div().absolute().top_0().right_0().bottom_0()
 }
 
 fn base_row_height(mode: ViewMode) -> Pixels {
@@ -3319,9 +3334,9 @@ impl Render for ListView {
 
                     div()
                         .absolute()
-                        .left(px(x_throw))
+                        .left(size::ROW_INSET + px(x_throw))
+                        .right(size::ROW_INSET - px(x_throw))
                         .top(px(top_px))
-                        .w_full()
                         .h(base_row_height(view_mode))
                         .px(space::S8)
                         .gap(space::S8)
@@ -3397,7 +3412,6 @@ impl Render for ListView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.surface)
             .key_context("ListView")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(|this, _: &SelectAll, _window, cx| this.select_all(cx)))
@@ -3467,13 +3481,13 @@ impl Render for ListView {
                         .flex()
                         .flex_row()
                         .h(size::ROW)
-                        .pl(space::S8)
-                        .pr(space::S8 + SCROLLBAR_WIDTH)
+                        .mx(size::ROW_INSET)
+                        .pl(ROW_CONTENT_INSET + size::ICON + space::S8)
+                        .pr(ROW_CONTENT_INSET)
                         .gap(space::S8)
                         .items_center()
                         .border_b_1()
                         .border_color(theme.border)
-                        .bg(theme.surface_raised)
                         .text_color(theme.text_muted)
                         .text_label()
                         // Name column header (with inline hidden-files toggle on the right so rows
@@ -3612,6 +3626,7 @@ impl Render for ListView {
             // Row / Grid list + Scrollbar container
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
@@ -3622,6 +3637,7 @@ impl Render for ListView {
                             .id("list-drop-zone")
                             .debug_selector(|| "list-drop-zone".into())
                             .relative()
+                            .rounded(radius::PANEL - SHEET_BORDER)
                             .flex_1()
                             .h_full()
                             .drag_over::<DragEntries>(move |style, dragged, window, cx| {
@@ -4164,6 +4180,9 @@ impl Render for ListView {
                                     ),
                                 )
                                 .track_scroll(self.scroll_handle.clone())
+                                .when(view_mode != ViewMode::Grid, |rows| {
+                                    rows.px(size::ROW_INSET)
+                                })
                                 .size_full()
                                 .into_any_element()
                             })
@@ -4210,12 +4229,14 @@ impl Render for ListView {
                                         self.scroll_handle.0.borrow().base_handle.bounds()
                                     };
                                     let (left, top, right, bottom) = rb.rect();
-                                    let rel_left = (left - list_bounds.left()).max(px(0.));
-                                    let rel_top = (top - list_bounds.top()).max(px(0.));
-                                    let rel_right =
-                                        (right - list_bounds.left()).min(list_bounds.size.width);
-                                    let rel_bottom =
-                                        (bottom - list_bounds.top()).min(list_bounds.size.height);
+                                    // Off the edges, so its corners stay inside the sheet's.
+                                    let edge = space::S4;
+                                    let rel_left = (left - list_bounds.left()).max(edge);
+                                    let rel_top = (top - list_bounds.top()).max(edge);
+                                    let rel_right = (right - list_bounds.left())
+                                        .min(list_bounds.size.width - edge);
+                                    let rel_bottom = (bottom - list_bounds.top())
+                                        .min(list_bounds.size.height - edge);
                                     let w = (rel_right - rel_left).max(px(0.));
                                     let h = (rel_bottom - rel_top).max(px(0.));
                                     let mut fill = theme.accent;
@@ -4235,7 +4256,7 @@ impl Render for ListView {
                                 },
                             ),
                     )
-                    .child(if is_grouped_grid {
+                    .child(sheet_scrollbar_lane().child(if is_grouped_grid {
                         variable_list_scrollbar(
                             self.grouped_list_state.clone(),
                             Rc::clone(&self.scrollbar_drag),
@@ -4256,7 +4277,7 @@ impl Render for ListView {
                             &theme,
                         )
                         .into_any_element()
-                    }),
+                    })),
             );
 
         self.prune_list_motion(now, reduced);

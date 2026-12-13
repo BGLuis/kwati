@@ -17,12 +17,15 @@ pub mod size {
     use gpui::{px, Pixels};
 
     pub const ROW: Pixels = px(24.);
-    pub const SIDEBAR_ROW: Pixels = px(26.);
+    /// Space between a row and the edge of the sheet, which keeps the row's background out of
+    /// the sheet's rounded corners.
+    pub const ROW_INSET: Pixels = px(6.);
+    pub const SIDEBAR_ROW: Pixels = px(28.);
     pub const MENU_ROW: Pixels = px(28.);
-    pub const TOOLBAR: Pixels = px(32.);
-    pub const STATUS_BAR: Pixels = px(22.);
+    pub const TOOLBAR: Pixels = px(48.);
+    pub const STATUS_BAR: Pixels = px(28.);
     /// Path bar, search field, and other controls that sit inside the toolbar.
-    pub const CONTROL: Pixels = px(24.);
+    pub const CONTROL: Pixels = px(28.);
     pub const ICON: Pixels = px(16.);
 }
 
@@ -34,7 +37,7 @@ pub mod radius {
     pub const PART: Pixels = px(4.);
     /// Rows, buttons, and fields.
     pub const CONTROL: Pixels = px(8.);
-    /// Menus and dialogs.
+    /// The sheet, menus, and dialogs.
     pub const PANEL: Pixels = px(12.);
 }
 

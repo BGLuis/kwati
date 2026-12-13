@@ -15,6 +15,11 @@ pub const LIST_MIN: Pixels = px(480.);
 /// The narrowest window: a compact sidebar beside the list, with the preview hidden.
 pub const WINDOW_MIN_WIDTH: Pixels = px(540.);
 pub const WINDOW_MIN_HEIGHT: Pixels = px(360.);
+/// Frame between the sheet (list and preview) and a window edge. The sheet touches the sidebar,
+/// so it has this margin on the left only while the sidebar is hidden.
+pub const SHEET_MARGIN: Pixels = px(8.);
+/// The outline the sheet draws on each side of its content.
+pub const SHEET_BORDER: Pixels = px(1.);
 
 /// Dragging the sidebar edge left of this point collapses it to icons.
 const SIDEBAR_SNAP: Pixels = px(104.);
@@ -65,10 +70,21 @@ impl Default for PanelLayout {
 }
 
 impl PanelLayout {
+    /// What the sidebar, the list, and the preview share once the sheet's margins and outline
+    /// are taken.
+    fn panes_width(&self, window_width: Pixels) -> Pixels {
+        let left_margin = if self.sidebar_open {
+            px(0.)
+        } else {
+            SHEET_MARGIN
+        };
+        window_width - left_margin - SHEET_MARGIN - SHEET_BORDER * 2.
+    }
+
     /// Gives way in order of least loss: the preview narrows, then the sidebar narrows, then
     /// the sidebar drops to icons, and only then the preview hides.
     pub fn resolve(&self, window_width: Pixels) -> ResolvedLayout {
-        let room = window_width - LIST_MIN;
+        let room = self.panes_width(window_width) - LIST_MIN;
         let preview = self.preview;
 
         if !self.sidebar_open {
@@ -138,7 +154,7 @@ impl PanelLayout {
         } else {
             px(0.)
         };
-        let fits = window_width - LIST_MIN - preview;
+        let fits = self.panes_width(window_width) - LIST_MIN - preview;
         let max = SIDEBAR_MAX.min(fits).max(SIDEBAR_MIN);
         self.sidebar = SidebarWidth::Expanded(pointer.clamp(SIDEBAR_MIN, max));
     }
@@ -157,16 +173,18 @@ impl PanelLayout {
     }
 
     /// Sets the preview from the pointer's distance to the right edge of the window, closing
-    /// it near that edge. The preview stops widening where it would push the list below its
-    /// minimum.
+    /// it near that edge. The preview's own edge stays under the pointer, so the sheet's margin
+    /// and outline come off that distance. The preview stops widening where it would push the
+    /// list below its minimum.
     pub fn drag_preview(&mut self, pointer_from_right: Pixels, window_width: Pixels) {
         if pointer_from_right < PREVIEW_SNAP {
             self.preview_open = false;
             return;
         }
         let sidebar = self.resolve(window_width).sidebar;
-        let fits = window_width - LIST_MIN - sidebar;
+        let fits = self.panes_width(window_width) - LIST_MIN - sidebar;
         let max = PREVIEW_MAX.min(fits).max(PREVIEW_MIN);
-        self.preview = pointer_from_right.clamp(PREVIEW_MIN, max);
+        let width = pointer_from_right - SHEET_MARGIN - SHEET_BORDER;
+        self.preview = width.clamp(PREVIEW_MIN, max);
     }
 }

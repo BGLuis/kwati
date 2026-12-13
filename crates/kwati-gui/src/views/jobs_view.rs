@@ -217,7 +217,6 @@ impl Render for JobsView {
             .w_full()
             .p(space::S8)
             .gap(space::S8)
-            .bg(theme.surface)
             .border_t_1()
             .border_color(theme.border)
             .children(active_rows)

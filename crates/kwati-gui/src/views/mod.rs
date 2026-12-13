@@ -51,14 +51,14 @@ use crate::actions::{
     ToggleSidebar,
 };
 use crate::components::Ellipsize;
-use crate::layout::{PanelLayout, PREVIEW_DEFAULT, SIDEBAR_DEFAULT};
+use crate::layout::{PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT};
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     ScalarTransition, SETTLE, STATUS_POP_START_SCALE,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
-use crate::tokens::{size, space, Fonts, TextRole};
+use crate::tokens::{radius, size, space, Fonts, TextRole};
 use crate::views::list_view::{format_modified, format_size};
 use crate::views::search_view::ToggleSearch;
 
@@ -1111,14 +1111,14 @@ impl Render for MainView {
             .child(self.network.clone())
             // Search field (if active)
             .child(self.search.clone())
-            // Middle Body: Sidebar + File List + Preview
+            // Middle Body: Sidebar + Sheet (File List + Preview)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .w_full()
-                    .overflow_hidden()
+                    .min_h_0()
                     .on_drag_move(cx.listener(Self::on_sidebar_edge_drag))
                     .on_drag_move(cx.listener(Self::on_preview_edge_drag))
                     .child(
@@ -1145,40 +1145,56 @@ impl Render for MainView {
                     )
                     .child(
                         div()
+                            .debug_selector(|| "sheet".into())
                             .flex()
-                            .flex_col()
+                            .flex_row()
                             .flex_1()
-                            .min_w_0()
                             .h_full()
-                            .child(if trash_active {
-                                self.trash.clone().into_any_element()
-                            } else {
-                                self.list.clone().into_any_element()
-                            })
-                            .child(self.jobs.clone()),
-                    )
-                    .when(display_preview > 1.0, |row| {
-                        row.child(
-                            div()
-                                .relative()
-                                .flex_shrink_0()
-                                .w(px(display_preview))
-                                .h_full()
-                                .overflow_hidden()
-                                .child(
+                            .ml((SHEET_MARGIN - px(display_sidebar)).max(px(0.)))
+                            .mr(SHEET_MARGIN)
+                            .overflow_hidden()
+                            .rounded(radius::PANEL)
+                            .border(SHEET_BORDER)
+                            .border_color(theme.border)
+                            .bg(theme.surface)
+                            .shadow(theme.sheet_shadow())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .child(if trash_active {
+                                        self.trash.clone().into_any_element()
+                                    } else {
+                                        self.list.clone().into_any_element()
+                                    })
+                                    .child(self.jobs.clone()),
+                            )
+                            .when(display_preview > 1.0, |row| {
+                                row.child(
                                     div()
-                                        .w(inner_preview_width)
+                                        .relative()
+                                        .flex_shrink_0()
+                                        .w(px(display_preview))
                                         .h_full()
-                                        .child(self.preview.clone()),
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w(inner_preview_width)
+                                                .h_full()
+                                                .child(self.preview.clone()),
+                                        )
+                                        .child(resize_handle(
+                                            "preview-edge",
+                                            PreviewEdge,
+                                            Edge::Left,
+                                            &theme,
+                                        )),
                                 )
-                                .child(resize_handle(
-                                    "preview-edge",
-                                    PreviewEdge,
-                                    Edge::Left,
-                                    &theme,
-                                )),
-                        )
-                    }),
+                            }),
+                    ),
             )
             // Footer: Status Bar
             .child(
@@ -1188,10 +1204,7 @@ impl Render for MainView {
                     .justify_between()
                     .items_center()
                     .h(size::STATUS_BAR)
-                    .px(space::S8)
-                    .bg(theme.bg)
-                    .border_t_1()
-                    .border_color(theme.border)
+                    .px(space::S16)
                     .text_data(&fonts)
                     .text_color(theme.text_muted)
                     .child(

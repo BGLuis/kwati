@@ -412,7 +412,7 @@ impl HeaderView {
             .id(id)
             .debug_selector(move || format!("#{id}"))
             .w(size::CONTROL)
-            .h(size::CONTROL)
+            .h_full()
             .flex()
             .items_center()
             .justify_center()
@@ -743,6 +743,7 @@ impl Render for HeaderView {
 
         let view_switcher = div()
             .id("header-view-switcher")
+            .h(size::CONTROL)
             .flex()
             .flex_row()
             .items_center()
@@ -837,7 +838,7 @@ impl Render for HeaderView {
                 HeaderControl::Sidebar,
                 IconName::PanelLeft,
                 true,
-                sidebar_open,
+                false,
                 sidebar_hover,
                 sidebar_press,
                 reduced,
@@ -892,16 +893,19 @@ impl Render for HeaderView {
             .flex_row()
             .h(size::TOOLBAR)
             .w_full()
-            .pl(space::S12)
-            .pr(space::S8)
+            .px(space::S12)
             .items_center()
             .gap(space::S8)
-            .bg(theme.bg)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(back_btn)
-            .child(fwd_btn)
-            .child(up_btn)
+            .child(sidebar_btn)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(space::S2)
+                    .child(back_btn)
+                    .child(fwd_btn)
+                    .child(up_btn),
+            )
             // Remote connection badge & controls
             .when_some(remote_info, |el, info| {
                 let badge_color = match info.state {
@@ -1140,7 +1144,6 @@ impl Render for HeaderView {
             .child(view_switcher)
             .when_some(group_btn, |el, btn| el.child(btn))
             .child(search_btn)
-            .child(sidebar_btn)
             .child(preview_btn)
             .child(settings_btn)
     }

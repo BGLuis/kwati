@@ -267,6 +267,8 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
     },
 ];
 
+const SECTION_ROW_HEIGHT: gpui::Pixels = px(26.);
+
 const NUMERIC_KEYS: &[SettingKey] = &[
     SettingKey::ListTimeoutSecs,
     SettingKey::RefreshIntervalSecs,
@@ -2124,7 +2126,7 @@ impl SettingsView {
                 div()
                     .id(("settings-nav-item", ix))
                     .track_focus(&handle)
-                    .h(size::SIDEBAR_ROW)
+                    .h(SECTION_ROW_HEIGHT)
                     .px(space::S8)
                     .rounded(radius::CONTROL)
                     .border_1()

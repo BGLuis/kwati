@@ -38,7 +38,7 @@ use crate::motion::{
 use crate::state::{AppState, TrashSortColumn};
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
-use crate::views::list_view::format_modified;
+use crate::views::list_view::{format_modified, sheet_scrollbar_lane, ROW_CONTENT_INSET};
 
 /// Events emitted by [`TrashView`] to [`super::MainView`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +63,7 @@ enum TrashMotionKey {
 
 const DATE_COLUMN: Pixels = px(140.);
 const SCROLLBAR_WIDTH: Pixels = px(10.);
+const ACTION_BAR_HEIGHT: Pixels = px(32.);
 
 /// View rendering system trash items with Restore and Empty Trash controls.
 pub struct TrashView {
@@ -450,6 +451,7 @@ impl Render for TrashView {
                 .into_any_element()
         } else {
             div()
+                .relative()
                 .flex()
                 .flex_row()
                 .flex_1()
@@ -689,10 +691,11 @@ impl Render for TrashView {
                             ),
                         )
                         .track_scroll(self.scroll_handle.clone())
+                        .px(size::ROW_INSET)
                         .size_full(),
                     ),
                 )
-                .child(uniform_list_scrollbar(
+                .child(sheet_scrollbar_lane().child(uniform_list_scrollbar(
                     self.scroll_handle.clone(),
                     Rc::clone(&self.scrollbar_drag),
                     size::ROW,
@@ -700,7 +703,7 @@ impl Render for TrashView {
                     25,
                     SCROLLBAR_WIDTH,
                     &theme,
-                ))
+                )))
                 .into_any_element()
         };
 
@@ -715,7 +718,6 @@ impl Render for TrashView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.surface)
             .key_context("TrashView")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(|this, _: &SelectAll, _window, cx| this.select_all(cx)))
@@ -795,9 +797,8 @@ impl Render for TrashView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(size::TOOLBAR)
-                    .px(space::S8)
-                    .bg(theme.surface)
+                    .h(ACTION_BAR_HEIGHT)
+                    .px(size::ROW_INSET + ROW_CONTENT_INSET)
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
@@ -948,13 +949,13 @@ impl Render for TrashView {
                     .flex()
                     .flex_row()
                     .h(size::ROW)
-                    .pl(space::S8)
-                    .pr(space::S8 + SCROLLBAR_WIDTH)
+                    .mx(size::ROW_INSET)
+                    .pl(ROW_CONTENT_INSET + size::ICON + space::S8)
+                    .pr(ROW_CONTENT_INSET)
                     .gap(space::S8)
                     .items_center()
                     .border_b_1()
                     .border_color(theme.border)
-                    .bg(theme.surface_raised)
                     .text_color(theme.text_muted)
                     .text_label()
                     .child(
