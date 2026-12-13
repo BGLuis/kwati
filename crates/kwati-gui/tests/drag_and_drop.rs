@@ -639,6 +639,45 @@ fn drop_onto_empty_space_in_same_folder_is_noop_without_modifier(cx: &mut TestAp
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The folder row ends 6 px before the sheet's edge: a drop on the row moves the file into it,
+// and a drop beside the row goes to the folder on screen, where the file already is.
+#[gpui::test]
+fn a_drop_lands_on_the_row_under_the_pointer_or_beside_it(cx: &mut TestAppContext) {
+    let dir = temp_dir("row_gutter_drop");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(dir.join("doc.txt"), "hello").unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let list = cx.debug_bounds("list-drop-zone").unwrap();
+    let row_y = list_row_center(&main, cx, "sub").y;
+    for x in [list.left() + px(5.), list.right() - px(5.)] {
+        let from = list_row_center(&main, cx, "doc.txt");
+        pointer_drag_with_modifiers(cx, from, point(x, row_y), Modifiers::none());
+        assert!(dir.join("doc.txt").exists(), "dropped at {x:?}");
+        assert!(!sub.join("doc.txt").exists(), "dropped at {x:?}");
+    }
+
+    let from = list_row_center(&main, cx, "doc.txt");
+    let on_row = point(list.right() - px(7.), row_y);
+    pointer_drag_with_modifiers(cx, from, on_row, Modifiers::none());
+    assert!(sub.join("doc.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[gpui::test]
 fn external_file_drop_copies_into_current_folder_and_refuses_self(cx: &mut TestAppContext) {
     let dir = temp_dir("external_drop");

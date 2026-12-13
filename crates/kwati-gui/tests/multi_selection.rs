@@ -8,7 +8,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{Entry, Location};
+use kwati_core::{Entry, Location, ViewMode};
 use kwati_gui::actions::operations::{
     clear_clipboard, copy_locations_to_clipboard, cut_location_set, cut_locations_to_clipboard,
     get_location_clipboard,
@@ -216,6 +216,62 @@ fn rubber_band_drag_selects_exact_touched_rows(cx: &mut TestAppContext) {
         ["bravo.txt", "charlie.txt", "delta.txt"]
     );
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+// Rows end 6 px before the sheet's edge, and the pointer in that gap is on empty space.
+#[gpui::test]
+fn the_gap_beside_the_rows_acts_as_empty_space(cx: &mut TestAppContext) {
+    let root = fixture("row_gutter");
+    let (main, cx) = open_window(cx, &root);
+    for view_mode in [ViewMode::Details, ViewMode::CompactList] {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_view_mode(view_mode);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let bounds = list_bounds(&main, cx);
+        let y = |cx: &mut VisualTestContext, ix| row_center(&main, cx, ix).y;
+
+        for (gap, row) in [
+            (bounds.left() + px(5.), bounds.left() + px(7.)),
+            (bounds.right() - px(5.), bounds.right() - px(7.)),
+        ] {
+            let y1 = y(cx, 1);
+            click_at(cx, point(row, y1), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(selected_names(&main, cx), ["alpha.txt"], "{view_mode:?}");
+            click_at(cx, point(gap, y1), Modifiers::none());
+            cx.run_until_parked();
+            assert!(selected_names(&main, cx).is_empty(), "{view_mode:?}");
+
+            // A rubber band may start there, and selects the rows it crosses.
+            let y3 = y(cx, 3);
+            let end = point(bounds.center().x, y3);
+            let start = point(gap, y1);
+            cx.simulate_mouse_move(start, None, Modifiers::none());
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                selected_names(&main, cx),
+                ["alpha.txt", "bravo.txt", "charlie.txt"],
+                "{view_mode:?}"
+            );
+            cx.simulate_mouse_move(point(row, y1), None, Modifiers::none());
+            cx.simulate_mouse_down(point(gap, y1), MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            assert!(
+                selected_names(&main, cx).is_empty(),
+                "a right click there opens the folder's menu, not the row's"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -226,16 +226,15 @@ fn thumb_lane(track: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// Paints the thumb narrower than the area that answers the pointer.
-fn paint_thumb(grab_area: Bounds<Pixels>, color: Rgba, window: &mut Window) {
-    let thumb = Bounds::new(
+/// The painted thumb, which is narrower than the area that answers the pointer.
+fn thumb_quad(grab_area: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(
         point(
             grab_area.right() - THUMB_EDGE_GAP - THUMB_WIDTH,
             grab_area.top(),
         ),
         size(THUMB_WIDTH, grab_area.size.height),
-    );
-    window.paint_quad(fill(thumb, color).corner_radii(THUMB_WIDTH / 2.));
+    )
 }
 
 fn thumb_geometry(
@@ -312,7 +311,9 @@ pub fn uniform_list_scrollbar(
                 } else {
                     thumb_color
                 };
-                paint_thumb(thumb_bounds, color, window);
+                window.paint_quad(
+                    fill(thumb_quad(thumb_bounds), color).corner_radii(THUMB_WIDTH / 2.),
+                );
 
                 let current_view = window.current_view();
 
@@ -556,7 +557,9 @@ pub fn variable_list_scrollbar(
                 } else {
                     thumb_color
                 };
-                paint_thumb(thumb_bounds, color, window);
+                window.paint_quad(
+                    fill(thumb_quad(thumb_bounds), color).corner_radii(THUMB_WIDTH / 2.),
+                );
 
                 let current_view = window.current_view();
 
@@ -783,7 +786,9 @@ pub fn scroll_handle_scrollbar(
                 } else {
                     thumb_color
                 };
-                paint_thumb(thumb_bounds, color, window);
+                window.paint_quad(
+                    fill(thumb_quad(thumb_bounds), color).corner_radii(THUMB_WIDTH / 2.),
+                );
 
                 let current_view = window.current_view();
 
@@ -916,5 +921,35 @@ impl Render for Scrollbar {
                     .hover(|s| s.bg(self.thumb_hover_color))
                     .cursor(CursorStyle::Arrow),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::SHEET_BORDER;
+    use crate::tokens::radius;
+
+    // gpui clips children to a rectangle, so nothing else keeps the thumb inside the corner.
+    #[test]
+    fn the_thumb_at_the_end_of_its_lane_stays_inside_the_sheets_corner() {
+        let track = Bounds::new(point(px(90.), px(0.)), size(px(10.), px(100.)));
+        let lane = thumb_lane(track);
+        let (top, height, _) = thumb_geometry(lane, 0.2, 1.0);
+        let thumb = thumb_quad(Bounds::new(
+            point(lane.left(), top),
+            size(lane.size.width, height),
+        ));
+        assert!(thumb.left() >= track.left() && thumb.right() <= track.right());
+
+        let corner = radius::PANEL - SHEET_BORDER;
+        let cap = THUMB_WIDTH / 2.;
+        let from_centre = |x: Pixels, y: Pixels| {
+            let dx = (x - (track.right() - corner)) / px(1.);
+            let dy = (y - (track.bottom() - corner)) / px(1.);
+            px(dx.hypot(dy))
+        };
+        let reach = from_centre(thumb.right() - cap, thumb.bottom() - cap) + cap;
+        assert!(reach <= corner, "the thumb reaches {reach:?} of {corner:?}");
     }
 }

@@ -1,8 +1,9 @@
 //! Contrast rules from DESIGN.md ("Colour"). A palette change that breaks
 //! legibility in either theme must fail here, not in a screenshot review.
 
-use gpui::{point, px, rgb, Rgba, TestAppContext, WindowAppearance};
+use gpui::{point, px, rgb, transparent_black, Rgba, TestAppContext, WindowAppearance};
 use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
+use kwati_gui::components::interactive::hover_bg;
 use kwati_gui::theme::Theme;
 
 fn luminance(c: Rgba) -> f32 {
@@ -47,6 +48,24 @@ fn text_and_state_colours_reach_4_5_on_every_surface() {
                 assert!(
                     ratio >= 4.5,
                     "{name}: {fg_name} on {bg_name} is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+}
+
+// A drive's free space is muted and a reconnecting server is a warning, and both are small text
+// on sidebar rows, which sit on the frame.
+#[test]
+fn small_text_stays_legible_on_a_hovered_row() {
+    for (name, t) in themes() {
+        for under in [t.bg, t.surface] {
+            let row = Rgba::from(under).blend(hover_bg(transparent_black(), 1., &t).into());
+            for (fg_name, fg) in [("text_muted", t.text_muted), ("warning", t.warning)] {
+                let ratio = contrast(fg, row);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: {fg_name} on a hovered row is {ratio:.2}:1"
                 );
             }
         }
