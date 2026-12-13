@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kwati_core::{
     AuthMethod, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta,
-    Listing, Location, Protocol, ReadSeek, ReconnectingBackend, RetryPolicy,
+    Listing, Location, Protocol, ReadSeek, ReconnectingBackend, RemoteFileCache, RetryPolicy,
 };
 use kwati_gui::actions::{
     open_remote_file, register_keybindings, stream_launcher_from_desktop_id, AppInfo,
@@ -18,6 +18,7 @@ use kwati_gui::actions::{
 };
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
+use kwati_gui::views::preview_view::generate_remote_preview_for;
 use kwati_gui::views::MainView;
 
 #[derive(Clone)]
@@ -507,6 +508,23 @@ fn preview_panel_loads_remote_text_and_image_files(cx: &mut TestAppContext) {
         };
         assert_eq!(fs::read(img_path).unwrap(), minimal_png);
     });
+}
+
+#[test]
+fn preview_of_a_remote_folder_shows_no_size() {
+    let backend = RemoteMemBackend::new(true);
+    let folder = Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from("/share/docs"),
+    };
+    // Some servers report the size of the directory itself.
+    let listed = Entry::new("docs".into(), PathBuf::from("/share/docs"), true).with_size(4096);
+
+    let (_, summary) =
+        generate_remote_preview_for(&backend, &folder, &RemoteFileCache::new(), Some(&listed));
+
+    assert!(summary.is_dir);
+    assert_eq!(summary.size_text(), "—");
 }
 
 #[test]
