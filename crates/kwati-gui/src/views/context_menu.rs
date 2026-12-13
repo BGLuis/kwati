@@ -1739,6 +1739,7 @@ impl Render for ContextMenuView {
                 .top_0()
                 .left_0()
                 .size_full()
+                .occlude()
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .on_mouse_down(

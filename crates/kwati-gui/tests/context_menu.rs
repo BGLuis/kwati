@@ -917,6 +917,86 @@ fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppCo
     let _ = fs::remove_dir_all(&root);
 }
 
+#[gpui::test]
+fn the_pointer_leaves_no_hover_or_submenu_behind(cx: &mut TestAppContext) {
+    let root = fixture("pointer_leaves");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 720.);
+    let outside = point(px(20.), px(20.));
+
+    hover_submenu_row(&main, cx);
+    let sub_row = menu_item_bounds(cx, "context-menu-subitem-1");
+    hover(cx, sub_row);
+    assert_eq!(hovered_rows(&main, cx), (None, Some(1)));
+    hover(cx, outside);
+    assert_eq!(hovered_rows(&main, cx), (None, None));
+
+    // Row 1 is "Nova pasta", which opens no submenu.
+    let plain_row = menu_item_bounds(cx, "context-menu-item-1");
+    hover(cx, plain_row);
+    assert_eq!(hovered_rows(&main, cx), (Some(1), None));
+    assert_eq!(open_submenu(&main, cx), None);
+    hover(cx, outside);
+    assert_eq!(hovered_rows(&main, cx), (None, None));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_submenu_stays_open_while_part_of_its_parent_row_is_in_view(cx: &mut TestAppContext) {
+    let root = fixture("parent_cut");
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 150.);
+
+    let first = element_bounds(cx, "context-menu-item-0");
+    let ix = hover_submenu_row(&main, cx);
+    let selector = format!("context-menu-item-{ix}");
+    let row = element_bounds(cx, &selector);
+    let past_the_top = row.top() - first.top() + px(5.);
+    scroll_wheel(cx, row.center(), -(past_the_top / px(1.)));
+    assert_eq!(
+        element_bounds(cx, &selector).top(),
+        first.top() - px(5.),
+        "the row was meant to be cut"
+    );
+    assert_eq!(open_submenu(&main, cx), Some(ix));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_wheel_does_not_scroll_the_list_behind_an_open_menu(cx: &mut TestAppContext) {
+    let root = fixture("list_behind");
+    for i in 0..100 {
+        fs::write(root.join(format!("file{i:03}.txt")), "").unwrap();
+    }
+    let _clipboard = clipboard();
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 360.);
+    open_menu_at(&main, cx, 300., 60.);
+    let card = element_bounds(cx, "context-menu-card");
+    let beside = point(card.right() + px(20.), card.center().y);
+    let list_offset = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let state = list.scroll_handle.0.borrow();
+            state.base_handle.offset().y
+        })
+    };
+
+    for position in [card.center(), beside] {
+        scroll_wheel(cx, position, -60.);
+        assert_eq!(list_offset(cx), px(0.));
+    }
+
+    cx.simulate_keystrokes("escape");
+    for (position, offset) in [(card.center(), px(-60.)), (beside, px(-120.))] {
+        scroll_wheel(cx, position, -60.);
+        assert_eq!(list_offset(cx), offset, "the list was meant to scroll");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 // With room on neither side of the menu, the submenu covers part of it.
 #[gpui::test]
 fn a_submenu_over_the_menu_keeps_the_pointer_to_itself(cx: &mut TestAppContext) {
