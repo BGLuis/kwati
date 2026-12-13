@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, transparent_black, AnyElement, App, Context, Div, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, KeyDownEvent, Modifiers, MouseButton,
+    div, prelude::*, px, relative, transparent_black, AnyElement, App, Context, Div, Entity,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, Stateful, StyleRefinement, Subscription, Task,
     Window,
 };
@@ -24,7 +24,7 @@ use kwati_core::{
 
 use crate::actions::{open_system_trash, ManageServers};
 use crate::components::{
-    animated_icon_sized, icon, icon_for_with, render_resolved_icon, resolve_icon_color,
+    animated_icon_sized, icon_for_with, render_resolved_icon, resolve_icon_color,
     scroll_handle_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag, SpecialFolders,
     TextInput, Tooltip,
 };
@@ -213,20 +213,57 @@ impl SidebarVolume {
         self.total_bytes.saturating_sub(self.available_bytes)
     }
 
-    pub fn used_percentage(&self) -> u8 {
-        if self.total_bytes == 0 {
-            0
-        } else {
-            let used = self.used_bytes() as f64;
-            let total = self.total_bytes as f64;
-            ((used / total) * 100.0).min(100.0) as u8
-        }
+    /// The part of the drive in use, from 0 to 1, or `None` when its capacity is unknown.
+    pub fn used_ratio(&self) -> Option<f32> {
+        (self.is_mounted && self.total_bytes > 0)
+            .then(|| (self.used_bytes() as f64 / self.total_bytes as f64) as f32)
+    }
+
+    pub fn free_summary(&self) -> String {
+        format!("{} livres", format_size(Some(self.available_bytes)))
     }
 
     pub fn capacity_summary(&self) -> String {
-        let free_str = format_size(Some(self.available_bytes));
         let total_str = format_size(Some(self.total_bytes));
-        format!("{} livres de {}", free_str, total_str)
+        format!("{} de {}", self.free_summary(), total_str)
+    }
+
+    pub fn tooltip(&self) -> String {
+        if !self.is_mounted {
+            return format!("{} (não montado)", self.name);
+        }
+        let text = format!(
+            "{} ({}) — {}",
+            self.name,
+            self.mount_point.display(),
+            self.capacity_summary()
+        );
+        match &self.busy_reason {
+            Some(reason) if self.is_busy => format!("{text} ({reason})"),
+            _ => text,
+        }
+    }
+}
+
+/// The fill of a drive's usage bar, for the part in use from [`SidebarVolume::used_ratio`].
+pub fn usage_bar_color(used: f32, is_active: bool, theme: &Theme) -> gpui::Rgba {
+    if used > 0.9 {
+        theme.danger
+    } else if is_active {
+        theme.text
+    } else {
+        theme.text_muted
+    }
+}
+
+/// The track of a drive's usage bar. `border` is the hover background and nearly matches
+/// `selection`, so on those rows the track is the row's own background mixed with `text`.
+pub fn usage_track_color(is_active: bool, hover: f32, theme: &Theme) -> gpui::Hsla {
+    const TEXT_MIX: f32 = 0.13;
+    if is_active {
+        color_lerp(theme.selection, theme.text, TEXT_MIX)
+    } else {
+        color_lerp(theme.border, theme.text, TEXT_MIX * hover)
     }
 }
 
@@ -317,6 +354,10 @@ pub fn server_items(state: &AppState) -> Vec<SidebarServerItem> {
 /// How often drives and shares are listed again, so a plugged-in disk or a newly mounted
 /// share shows up without a restart.
 const DEVICE_POLL: Duration = Duration::from_secs(3);
+
+/// How long a drive is shown as busy after a failed eject. Nothing reports when the drive
+/// becomes free, so the mark cannot last until then.
+const BUSY_MARK: Duration = Duration::from_secs(30);
 
 /// Backend operations used by [`SidebarView`] to list, mount, and safely eject drives.
 pub trait DriveBackend: Send + Sync + 'static {
@@ -581,11 +622,8 @@ pub struct SidebarView {
     pub volumes: Vec<SidebarVolume>,
     pub unmounted_drives: Vec<UnmountedDrive>,
     pub network: Vec<NetworkMount>,
-    /// Drives show as rows with their free space unless the user asks for capacity cards with
-    /// a right click.
-    pub drive_details: bool,
     drive_backend: Arc<dyn DriveBackend>,
-    busy_volumes: HashMap<PathBuf, String>,
+    busy_volumes: HashMap<PathBuf, (String, Instant)>,
     ejecting_mounts: HashSet<PathBuf>,
     mounting_drives: HashSet<String>,
     editing_place: Option<usize>,
@@ -652,7 +690,6 @@ impl SidebarView {
             volumes: Vec::new(),
             unmounted_drives: Vec::new(),
             network: Vec::new(),
-            drive_details: false,
             drive_backend,
             busy_volumes: HashMap::new(),
             ejecting_mounts: HashSet::new(),
@@ -746,14 +783,17 @@ impl SidebarView {
         network: Vec<NetworkMount>,
         cx: &mut Context<Self>,
     ) {
-        self.busy_volumes
-            .retain(|mp, _| volumes.iter().any(|v| &v.mount_point == mp));
+        let now = cx.background_executor().now();
+        self.busy_volumes.retain(|mp, (_, marked_at)| {
+            now.duration_since(*marked_at) < BUSY_MARK
+                && volumes.iter().any(|v| &v.mount_point == mp)
+        });
 
         let volumes: Vec<SidebarVolume> = volumes
             .into_iter()
             .map(|v| {
                 let mut sv = SidebarVolume::from(v);
-                if let Some(reason) = self.busy_volumes.get(&sv.mount_point) {
+                if let Some((reason, _)) = self.busy_volumes.get(&sv.mount_point) {
                     sv.is_busy = true;
                     sv.busy_reason = Some(reason.clone());
                 }
@@ -1030,9 +1070,9 @@ impl SidebarView {
         self.volumes.push(volume);
     }
 
-    fn mark_volume_busy(&mut self, mount_point: &Path, reason: String) {
+    fn mark_volume_busy(&mut self, mount_point: &Path, reason: String, now: Instant) {
         self.busy_volumes
-            .insert(mount_point.to_path_buf(), reason.clone());
+            .insert(mount_point.to_path_buf(), (reason.clone(), now));
         for vol in &mut self.volumes {
             if vol.mount_point == mount_point {
                 vol.is_busy = true;
@@ -1096,7 +1136,8 @@ impl SidebarView {
                         cx.notify();
                     }
                     Err(DriveError::Busy(reason)) => {
-                        this.mark_volume_busy(&mount_point, reason.clone());
+                        let now = cx.background_executor().now();
+                        this.mark_volume_busy(&mount_point, reason.clone(), now);
                         this.app_state.update(cx, |state, _| {
                             state.set_status(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
@@ -1289,12 +1330,7 @@ impl SidebarView {
         }
     }
 
-    fn toggle_drive_details(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.drive_details = !self.drive_details;
-        cx.notify();
-    }
-
-    /// A drive as a row like a place, with its free space on a second line.
+    /// A drive as a row like a place, with its free space and a bar of the space in use.
     #[allow(clippy::too_many_arguments)]
     fn drive_row(
         &mut self,
@@ -1311,18 +1347,7 @@ impl SidebarView {
         let is_active =
             !trash_active && matches!(current_loc, Location::Local(p) if p == &vol.mount_point);
         let is_kb_focused = sidebar_focused && self.focused_nav == Some(SidebarKey::Drive(ix));
-        let tooltip = if vol.is_mounted {
-            match &vol.busy_reason {
-                Some(reason) if vol.is_busy => format!(
-                    "{} — {} ({reason})",
-                    vol.mount_point.display(),
-                    vol.capacity_summary()
-                ),
-                _ => format!("{} — {}", vol.mount_point.display(), vol.capacity_summary()),
-            }
-        } else {
-            format!("{} (não montado)", vol.name)
-        };
+        let tooltip = vol.tooltip();
         let path = vol.mount_point.clone();
         let row_key = SidebarKey::Drive(ix);
         let (hover_t, press_t) = self.step_row_factors(row_key, now, reduced);
@@ -1361,7 +1386,53 @@ impl SidebarView {
         let eject_mount_point = vol.mount_point.clone();
         let is_ejecting = self.ejecting_mounts.contains(&eject_mount_point);
 
-        let free_space = (vol.is_mounted && vol.total_bytes > 0).then(|| vol.capacity_summary());
+        let used = vol.used_ratio();
+        let free_space = vol.free_summary();
+        let head_height = size::SIDEBAR_ROW - (space::S2 + px(1.)) * 2.;
+        let head = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h(head_height)
+            .line_height(head_height)
+            .gap_x(space::S8);
+        let name = div()
+            .debug_selector(move || format!("drive-name-{ix}"))
+            .flex_1()
+            .flex_basis(px(56.))
+            .ellipsize()
+            .child(vol.name);
+        let head = if vol.is_busy {
+            head.child(name).child(
+                div()
+                    .debug_selector(move || format!("drive-busy-{ix}"))
+                    .flex_none()
+                    .text_label()
+                    .text_color(if is_active { theme.text } else { theme.warning })
+                    .child("Em uso"),
+            )
+        } else {
+            // Wrapping compares the name's basis, not its text, with the room left by the free
+            // space. When both do not fit, the free space goes to a second line, which is clipped.
+            head.flex_wrap()
+                .overflow_hidden()
+                .child(name)
+                .when(used.is_some(), |head| {
+                    head.child(
+                        div()
+                            .debug_selector(move || format!("drive-free-{ix}"))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_label()
+                            .text_color(if is_active {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(free_space),
+                    )
+                })
+        };
         let app_state_drag = self.app_state.clone();
         let path_drag_over = path.clone();
         let path_drop = path.clone();
@@ -1390,9 +1461,8 @@ impl SidebarView {
                 theme.text_muted
             })
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(space::S8)
+            .flex_col()
+            .gap(space::S2)
             .tooltip(Tooltip::text(tooltip))
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.set_hover(row_key, *hovered, cx);
@@ -1400,8 +1470,6 @@ impl SidebarView {
             .child(
                 div()
                     .flex()
-                    .flex_1()
-                    .min_w_0()
                     .items_center()
                     .gap(space::S8)
                     .child(animated_icon_sized(
@@ -1414,88 +1482,94 @@ impl SidebarView {
                             theme.text
                         },
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().ellipsize().child(vol.name))
-                            .when_some(free_space, |col, free| {
-                                col.child(
-                                    div()
-                                        .ellipsize()
-                                        .text_label()
-                                        .text_color(theme.text_muted)
-                                        .child(free),
+                    .child(head)
+                    .when(vol.is_removable && vol.is_mounted, |el| {
+                        el.child(
+                            div()
+                                .id(("drive-eject", ix))
+                                .debug_selector(move || format!("drive-eject-{ix}"))
+                                .p(space::S2)
+                                .rounded(radius::CONTROL)
+                                .bg(color_lerp(
+                                    transparent_black(),
+                                    theme.surface_raised,
+                                    eject_hover,
+                                ))
+                                .tooltip(Tooltip::text(if is_ejecting {
+                                    "Ejetando…"
+                                } else {
+                                    "Ejetar"
+                                }))
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered && !this.hovered.contains(&eject_key) {
+                                        this.motion.trigger_pulse(
+                                            SidebarMotionKey::EjectHop(ix),
+                                            QUICK,
+                                            MotionKind::MovementOrScale,
+                                            Instant::now(),
+                                        );
+                                    }
+                                    this.set_hover(eject_key, *hovered, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.set_press(eject_key, true, cx);
+                                        this.motion.trigger_pulse(
+                                            SidebarMotionKey::EjectHop(ix),
+                                            QUICK,
+                                            MotionKind::MovementOrScale,
+                                            Instant::now(),
+                                        );
+                                        this.eject_drive(
+                                            eject_mount_point.clone(),
+                                            eject_name.clone(),
+                                            cx,
+                                        );
+                                    }),
                                 )
-                            }),
-                    ),
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_press(eject_key, false, cx);
+                                    }),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_press(eject_key, false, cx);
+                                    }),
+                                )
+                                .child(animated_icon_sized(
+                                    IconName::Eject,
+                                    eject_motion,
+                                    size::ICON * eject_scale,
+                                    if vol.is_busy {
+                                        theme.warning
+                                    } else {
+                                        theme.text_muted
+                                    },
+                                )),
+                        )
+                    }),
             )
-            .when(vol.is_removable && vol.is_mounted, |el| {
-                el.child(
+            .when_some(used, |row, used| {
+                row.child(
                     div()
-                        .id(("drive-eject", ix))
-                        .debug_selector(move || format!("drive-eject-{ix}"))
-                        .p(space::S2)
-                        .rounded(radius::CONTROL)
-                        .bg(color_lerp(
-                            transparent_black(),
-                            theme.surface_raised,
-                            eject_hover,
-                        ))
-                        .tooltip(Tooltip::text(if is_ejecting {
-                            "Ejetando…"
-                        } else {
-                            "Ejetar"
-                        }))
-                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            if *hovered && !this.hovered.contains(&eject_key) {
-                                this.motion.trigger_pulse(
-                                    SidebarMotionKey::EjectHop(ix),
-                                    QUICK,
-                                    MotionKind::MovementOrScale,
-                                    Instant::now(),
-                                );
-                            }
-                            this.set_hover(eject_key, *hovered, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.set_press(eject_key, true, cx);
-                                this.motion.trigger_pulse(
-                                    SidebarMotionKey::EjectHop(ix),
-                                    QUICK,
-                                    MotionKind::MovementOrScale,
-                                    Instant::now(),
-                                );
-                                this.eject_drive(eject_mount_point.clone(), eject_name.clone(), cx);
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_press(eject_key, false, cx);
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_press(eject_key, false, cx);
-                            }),
-                        )
-                        .child(animated_icon_sized(
-                            IconName::Eject,
-                            eject_motion,
-                            size::ICON * eject_scale,
-                            if vol.is_busy {
-                                theme.warning
-                            } else {
-                                theme.text_muted
-                            },
-                        )),
+                        .debug_selector(move || format!("drive-usage-track-{ix}"))
+                        .ml(size::ICON + space::S8)
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(usage_track_color(is_active, hover_t, &theme))
+                        .child(
+                            div()
+                                .debug_selector(move || format!("drive-usage-fill-{ix}"))
+                                .w(relative(used))
+                                .h_full()
+                                .rounded_full()
+                                .bg(usage_bar_color(used, is_active, &theme)),
+                        ),
                 )
             })
             .when(vol.is_mounted, |s| {
@@ -2373,7 +2447,6 @@ impl Render for SidebarView {
         let volumes = self.volumes.clone();
         let unmounted_drives = self.unmounted_drives.clone();
         let network = self.network.clone();
-        let drive_details = self.drive_details;
         let editing_place = self.editing_place;
         let (current_loc, trash_active, servers, reduced, icon_prefs, icon_resolver) = {
             let state = self.app_state.read(cx);
@@ -2830,277 +2903,25 @@ impl Render for SidebarView {
             .cloned()
             .enumerate()
             .map(|(ix, vol)| {
-                if !drive_details {
-                    return self
-                        .drive_row(
-                            ix,
-                            vol,
-                            &current_loc,
-                            trash_active,
-                            sidebar_focused,
-                            now,
-                            reduced,
-                            cx,
-                        )
-                        .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
-                        .into_any_element();
-                }
-                let is_mounted = vol.is_mounted;
-                let is_busy = vol.is_busy;
-                let busy_reason = vol.busy_reason.clone();
-                let is_removable = vol.is_removable;
-                let capacity_text = vol.capacity_summary();
-                let used_pct = vol.used_percentage();
-                let p_nav = vol.mount_point.clone();
-                let eject_mount_point = vol.mount_point.clone();
-                let eject_name = vol.name.clone();
-                let p_drag_over = p_nav.clone();
-                let p_drop = p_nav.clone();
-                let p_ext_over = p_nav.clone();
-                let p_ext_drop = p_nav.clone();
-                let app_state_card_drag = self.app_state.clone();
-                let is_active = !trash_active && current_loc.path() == vol.mount_point;
-
-                let row_key = SidebarKey::Drive(ix);
-                let (hover_t, _) = self.step_row_factors(row_key, now, reduced);
-                let eject_key = SidebarKey::DriveEject(ix);
-                let (eject_hover, _) = if is_removable && is_mounted {
-                    self.step_row_factors(eject_key, now, reduced)
-                } else {
-                    (0.0, 0.0)
-                };
-                let is_kb_focused =
-                    self.focus_handle.is_focused(window) && self.focused_nav == Some(row_key);
-
-                div()
-                    .id(("drive-card", ix))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        this.set_hover(row_key, *hovered, cx);
-                    }))
-                    .when(is_mounted, |card| {
-                        card.drag_over::<DragEntries>(move |style, dragged, window, cx| {
-                            let theme = Theme::get(cx);
-                            let mounts = app_state_card_drag.read(cx).volume_mounts.clone();
-                            style_drag_over_local_dir(
-                                style,
-                                dragged,
-                                &p_drag_over,
-                                window.modifiers(),
-                                &mounts,
-                                &theme,
-                            )
-                        })
-                        .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
-                            this.handle_local_dir_entries_drop(
-                                dragged,
-                                &p_drop,
-                                window.modifiers(),
-                                cx,
-                            );
-                        }))
-                        .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
-                            let theme = Theme::get(cx);
-                            style_drag_over_external_local_dir(style, paths, &p_ext_over, &theme)
-                        })
-                        .on_drop(cx.listener(
-                            move |this, paths: &ExternalPaths, _, cx| {
-                                this.handle_external_paths_drop(paths.paths(), &p_ext_drop, cx);
-                            },
-                        ))
-                    })
-                    .p(space::S8)
-                    .rounded(radius::CONTROL)
-                    .bg(if is_active {
-                        theme.selection.into()
-                    } else {
-                        color_lerp(transparent_black(), theme.border, hover_t)
-                    })
-                    .border_1()
-                    .border_color(if is_active || is_kb_focused {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(space::S4)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(space::S8)
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.navigate_to_path(&p_nav, cx);
-                                        }),
-                                    )
-                                    .child(icon(IconName::Drive).text_color(theme.text))
-                                    .child(
-                                        div()
-                                            .text_body()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.text)
-                                            .child(vol.name),
-                                    ),
-                            )
-                            .when(is_removable && is_mounted, |p| {
-                                p.child(
-                                    div()
-                                        .id(("drive-card-eject", ix))
-                                        .p(space::S2)
-                                        .rounded(radius::CONTROL)
-                                        .bg(color_lerp(
-                                            transparent_black(),
-                                            theme.surface_raised,
-                                            eject_hover,
-                                        ))
-                                        .cursor_pointer()
-                                        .tooltip(Tooltip::text("Ejetar"))
-                                        .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                            this.set_hover(eject_key, *hovered, cx);
-                                        }))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.eject_drive(
-                                                    eject_mount_point.clone(),
-                                                    eject_name.clone(),
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(animated_icon_sized(
-                                            IconName::Eject,
-                                            IconMotion::Rest,
-                                            size::ICON,
-                                            if is_busy {
-                                                theme.warning
-                                            } else {
-                                                theme.text_muted
-                                            },
-                                        )),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_label()
-                            .text_color(theme.text_muted)
-                            .child(capacity_text),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_sm()
-                            .bg(theme.border)
-                            .child(
-                                div()
-                                    .w(gpui::DefiniteLength::Fraction(
-                                        (used_pct as f32 / 100.0).min(1.0),
-                                    ))
-                                    .h_full()
-                                    .rounded_sm()
-                                    .bg(if used_pct > 90 {
-                                        theme.danger
-                                    } else {
-                                        theme.accent
-                                    }),
-                            ),
-                    )
-                    .when(is_busy, |p| {
-                        p.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(space::S4)
-                                .text_label()
-                                .text_color(theme.warning)
-                                .child(icon(IconName::Alert).text_color(theme.warning))
-                                .child(
-                                    busy_reason.unwrap_or_else(|| {
-                                        "Em uso por arquivos abertos".to_string()
-                                    }),
-                                ),
-                        )
-                    })
-                    .into_any_element()
+                self.drive_row(
+                    ix,
+                    vol,
+                    &current_loc,
+                    trash_active,
+                    sidebar_focused,
+                    now,
+                    reduced,
+                    cx,
+                )
             })
             .collect();
 
-        let unmounted_drive_elements: Vec<AnyElement> = unmounted_drives
+        let unmounted_drive_elements: Vec<_> = unmounted_drives
             .iter()
             .cloned()
             .enumerate()
             .map(|(ux, drive)| {
-                if !drive_details {
-                    return self
-                        .unmounted_drive_row(ux, drive, sidebar_focused, now, reduced, cx)
-                        .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
-                        .into_any_element();
-                }
-                let card_key = SidebarKey::UnmountedDrive(ux);
-                let (card_hover, _) = self.step_row_factors(card_key, now, reduced);
-                let is_kb_focused =
-                    self.focus_handle.is_focused(window) && self.focused_nav == Some(card_key);
-                let subtitle = Self::unmounted_drive_subtitle(&drive);
-                let drive_name = drive.name.clone();
-                let mount_button = self.mount_drive_button(ux, drive, now, reduced, cx);
-                div()
-                    .id(("unmounted-drive-card", ux))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::toggle_drive_details))
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        this.set_hover(card_key, *hovered, cx);
-                    }))
-                    .p(space::S8)
-                    .rounded(radius::CONTROL)
-                    .bg(color_lerp(transparent_black(), theme.border, card_hover))
-                    .border_1()
-                    .border_color(if is_kb_focused {
-                        theme.accent
-                    } else {
-                        theme.border
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(space::S4)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(space::S8)
-                                    .child(icon(IconName::Drive).text_color(theme.text_muted))
-                                    .child(
-                                        div()
-                                            .text_body()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.text_muted)
-                                            .child(drive_name),
-                                    ),
-                            )
-                            .child(mount_button),
-                    )
-                    .child(
-                        div()
-                            .text_label()
-                            .text_color(theme.text_muted)
-                            .child(subtitle),
-                    )
-                    .into_any_element()
+                self.unmounted_drive_row(ux, drive, sidebar_focused, now, reduced, cx)
             })
             .collect();
 
@@ -3519,8 +3340,7 @@ impl Render for SidebarView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .when(drive_details, |s| s.gap_2())
-                                    .when(!drive_details, |s| s.gap_1())
+                                    .gap_1()
                                     .child(
                                         div()
                                             .px(space::S8)
@@ -3528,10 +3348,6 @@ impl Render for SidebarView {
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .on_mouse_down(
-                                                MouseButton::Right,
-                                                cx.listener(Self::toggle_drive_details),
-                                            )
                                             .child(
                                                 div()
                                                     .text_label()
@@ -3541,6 +3357,9 @@ impl Render for SidebarView {
                                             .child(
                                                 div()
                                                     .id("sidebar-refresh-drives")
+                                                    .debug_selector(|| {
+                                                        "sidebar-refresh-drives".into()
+                                                    })
                                                     .p(space::S2)
                                                     .rounded(radius::CONTROL)
                                                     .cursor_pointer()
@@ -3580,6 +3399,7 @@ impl Render for SidebarView {
                                                                 MotionKind::MovementOrScale,
                                                                 Instant::now(),
                                                             );
+                                                            this.busy_volumes.clear();
                                                             this.refresh_devices(cx);
                                                         }),
                                                     )
