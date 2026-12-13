@@ -1712,7 +1712,8 @@ fn open_with_submenu_launches_desktop_script_and_reports_missing_executable(
     fs::create_dir_all(&sys_config).unwrap();
     let _env = XdgEnvGuard::isolate(&data_home, &config_home, &sys_data, &sys_config);
 
-    let marker = root.join("launched_arg.txt");
+    // Outside the listed folder, whose reload would shift the rows before the second click.
+    let marker = root.join("sub/launched_arg.txt");
     let script = root.join("open_script.sh");
     write_executable_script(&script, &marker);
 
