@@ -28,7 +28,7 @@ pub use settings_view::SettingsView;
 pub use sidebar_view::{SidebarView, SidebarViewEvent};
 pub use trash_view::{TrashView, TrashViewEvent};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity, Pixels,
@@ -73,6 +73,9 @@ struct StatusSummaryKey {
     sort_direction: SortDirection,
     show_hidden: bool,
 }
+
+/// A timer of zero is ready at once, so waiting on it in a loop would never yield the UI thread.
+const MIN_MIDNIGHT_WAIT: Duration = Duration::from_secs(1);
 
 /// The root shell view of kwati-gui.
 pub struct MainView {
@@ -296,7 +299,7 @@ impl MainView {
         // An idle window is not rendered, so without this "Hoje" would outlive the day.
         let midnight_refresh = cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(time_until_next_day(Local::now()))
+                .timer(time_until_next_day(Local::now()).max(MIN_MIDNIGHT_WAIT))
                 .await;
             if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;

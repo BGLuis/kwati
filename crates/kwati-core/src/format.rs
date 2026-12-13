@@ -64,9 +64,18 @@ pub fn format_date_long<Tz: TimeZone>(time: Option<SystemTime>, tz: &Tz) -> Stri
 pub fn time_until_next_day<Tz: TimeZone>(now: DateTime<Tz>) -> Duration {
     let local = now.naive_local();
     let midnight = local.date().and_time(NaiveTime::MIN) + TimeDelta::days(1);
-    // Where the clock skips midnight for daylight saving time, the day starts at the skip.
-    let wait = match midnight.and_local_timezone(now.timezone()).earliest() {
-        Some(midnight) => midnight.signed_duration_since(now),
+    let tz = now.timezone();
+    let candidates = midnight.and_local_timezone(tz.clone());
+    // On a clock change chrono may return the candidates in either order, and include an instant
+    // at which the clock does not read midnight.
+    let next_day = [candidates.clone().earliest(), candidates.latest()]
+        .into_iter()
+        .flatten()
+        .filter(|start| *start > now && start.with_timezone(&tz).naive_local() == midnight)
+        .min();
+    let wait = match next_day {
+        Some(start) => start.signed_duration_since(now),
+        // The clock skips midnight, so the day starts at the skip.
         None => midnight - local,
     };
     wait.to_std().unwrap_or_default()
@@ -93,7 +102,7 @@ fn naive_in<Tz: TimeZone>(time: SystemTime, tz: &Tz) -> Option<NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::FixedOffset;
+    use chrono::{FixedOffset, MappedLocalTime};
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -198,5 +207,115 @@ mod tests {
         assert_eq!(time_until_next_day(late), Duration::from_secs(60));
         let midnight = at(brasilia(), day(2026, 12, 31), 0, 0);
         assert_eq!(time_until_next_day(midnight), Duration::from_secs(86_400));
+    }
+
+    /// A zone whose clock changes once, at `at` (UTC). `midnight` is what chrono answers for the
+    /// local midnight under test: its order and its edge cases vary between platforms.
+    #[derive(Clone, Copy, Debug)]
+    struct ClockChange {
+        at: NaiveDateTime,
+        before: FixedOffset,
+        after: FixedOffset,
+        midnight: MappedLocalTime<FixedOffset>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ChangingOffset(ClockChange, FixedOffset);
+
+    impl Offset for ChangingOffset {
+        fn fix(&self) -> FixedOffset {
+            self.1
+        }
+    }
+
+    impl TimeZone for ClockChange {
+        type Offset = ChangingOffset;
+
+        fn from_offset(offset: &ChangingOffset) -> Self {
+            offset.0
+        }
+
+        fn offset_from_local_date(&self, _: &NaiveDate) -> MappedLocalTime<ChangingOffset> {
+            unimplemented!()
+        }
+
+        fn offset_from_local_datetime(&self, _: &NaiveDateTime) -> MappedLocalTime<ChangingOffset> {
+            self.midnight.map(|offset| ChangingOffset(*self, offset))
+        }
+
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> ChangingOffset {
+            unimplemented!()
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> ChangingOffset {
+            let offset = if *utc < self.at {
+                self.before
+            } else {
+                self.after
+            };
+            ChangingOffset(*self, offset)
+        }
+    }
+
+    fn hours(hours: i32) -> FixedOffset {
+        FixedOffset::east_opt(hours * 3600).unwrap()
+    }
+
+    fn minutes_until_next_day(zone: ClockChange, utc: &str) -> u64 {
+        let utc: NaiveDateTime = utc.parse().unwrap();
+        time_until_next_day(zone.from_utc_datetime(&utc)).as_secs() / 60
+    }
+
+    #[test]
+    fn a_repeated_midnight_starts_the_day_the_first_time() {
+        // Azores, 2026-10-25: 01:00 goes back to 00:00.
+        let (before, after) = (hours(0), hours(-1));
+        for midnight in [
+            MappedLocalTime::Ambiguous(after, before),
+            MappedLocalTime::Ambiguous(before, after),
+        ] {
+            let zone = ClockChange {
+                at: "2026-10-25T01:00:00".parse().unwrap(),
+                before,
+                after,
+                midnight,
+            };
+            assert_eq!(minutes_until_next_day(zone, "2026-10-24T23:30:00"), 30);
+        }
+    }
+
+    #[test]
+    fn a_clock_going_back_at_midnight_repeats_the_last_hour_of_the_day() {
+        // São Paulo, 2019-02-17: 00:00 goes back to 23:00 of the 16th.
+        let (before, after) = (hours(-2), hours(-3));
+        for midnight in [
+            MappedLocalTime::Single(after),
+            MappedLocalTime::Ambiguous(after, before),
+            MappedLocalTime::Ambiguous(before, after),
+        ] {
+            let zone = ClockChange {
+                at: "2019-02-17T02:00:00".parse().unwrap(),
+                before,
+                after,
+                midnight,
+            };
+            assert_eq!(minutes_until_next_day(zone, "2019-02-17T01:30:00"), 90);
+            assert_eq!(minutes_until_next_day(zone, "2019-02-17T02:30:00"), 30);
+        }
+    }
+
+    #[test]
+    fn a_skipped_midnight_starts_the_day_at_the_skip() {
+        // São Paulo, 2018-11-04: 00:00 goes forward to 01:00.
+        let (before, after) = (hours(-3), hours(-2));
+        for midnight in [MappedLocalTime::None, MappedLocalTime::Single(before)] {
+            let zone = ClockChange {
+                at: "2018-11-04T03:00:00".parse().unwrap(),
+                before,
+                after,
+                midnight,
+            };
+            assert_eq!(minutes_until_next_day(zone, "2018-11-04T02:30:00"), 30);
+        }
     }
 }
