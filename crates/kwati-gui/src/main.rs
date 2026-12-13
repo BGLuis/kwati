@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
-use kwati_core::{Location, ThemePreference};
+use kwati_core::Location;
 use kwati_gui::actions::{register_keybindings, resolve_typed_path};
 use kwati_gui::components::{register_text_input_keybindings, Assets};
 use kwati_gui::layout::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
@@ -26,7 +26,6 @@ fn main() {
         .run(move |cx: &mut App| {
             register_keybindings(cx);
             register_text_input_keybindings(cx);
-            Theme::apply(ThemePreference::System, cx.window_appearance(), cx);
             cx.set_global(Fonts::system());
 
             let bounds = Bounds::centered(None, size(px(1024.0), px(720.0)), cx);

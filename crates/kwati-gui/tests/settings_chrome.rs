@@ -379,6 +379,23 @@ fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppC
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Opening a window always reports the system appearance (light here) to its observers.
+#[gpui::test]
+fn a_saved_dark_theme_survives_a_restart_on_a_light_system(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_theme_restart");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "theme = \"dark\"\n").unwrap();
+
+    let (_main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    // `Theme::get` falls back to dark, so only the global proves that a theme was applied.
+    assert_eq!(
+        cx.update(|_, cx| cx.try_global::<Theme>().copied()),
+        Some(Theme::dark())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn show_search_hits(
     main: &gpui::Entity<MainView>,
     cx: &mut gpui::VisualTestContext,

@@ -117,13 +117,9 @@ impl MainView {
         let remote_sync = cx.new(|cx| RemotePollerHost::new(app_state.clone(), cx));
 
         let mut was_trash_active = app_state.read(cx).trash_active;
-        let mut applied_theme = app_state.read(cx).settings.theme;
         cx.observe_in(&app_state, window, move |this, app_state, window, cx| {
-            let chosen_theme = app_state.read(cx).settings.theme;
-            if chosen_theme != applied_theme {
-                applied_theme = chosen_theme;
-                Theme::apply(chosen_theme, window.appearance(), cx);
-            }
+            let preference = app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx);
             let now_trash_active = app_state.read(cx).trash_active;
             if now_trash_active != was_trash_active {
                 was_trash_active = now_trash_active;
