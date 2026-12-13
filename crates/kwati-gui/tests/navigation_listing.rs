@@ -775,7 +775,7 @@ impl Backend for StubRemoteBackend {
 }
 
 #[gpui::test]
-fn clicking_a_middle_segment_stays_on_the_server(cx: &mut TestAppContext) {
+fn segments_and_typed_paths_stay_on_the_server(cx: &mut TestAppContext) {
     let (main, cx) = open_window(cx, remote("/srv/www/site"), |state| {
         let profile = ConnectionProfile {
             id: "srv".into(),
@@ -798,15 +798,24 @@ fn clicking_a_middle_segment_stays_on_the_server(cx: &mut TestAppContext) {
         state.remote.add_connection("srv", backend);
     });
 
+    let wait_for = |cx: &mut VisualTestContext, path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while location(&main, cx) != remote(path) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert_eq!(location(&main, cx), remote(path));
+    };
+
     // "/", "srv", "www", "site"
     click_on(cx, "path-segment-1");
+    wait_for(cx, "/srv");
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while location(&main, cx) != remote("/srv") && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        cx.run_until_parked();
-    }
-    assert_eq!(location(&main, cx), remote("/srv"));
+    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_input("/srv/www");
+    cx.simulate_keystrokes("enter");
+    assert!(list_has_focus(&main, cx));
+    wait_for(cx, "/srv/www");
 }
 
 #[gpui::test]
@@ -958,22 +967,51 @@ fn a_narrow_bar_lists_its_middle_segments_in_one_item(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_focused_row_of_a_long_path_menu_stays_in_view(cx: &mut TestAppContext) {
-    let names: Vec<String> = (0..40).map(|ix| format!("n{ix}")).collect();
+fn a_long_path_menu_opens_at_its_first_row_every_time(cx: &mut TestAppContext) {
+    let long_name = "a-name-much-wider-than-the-menu-".repeat(4);
+    let mut names = vec![long_name.as_str()];
+    names.extend(["n"; 40]);
     let root = fixture("long_menu", &names.join("/"));
     let (main, cx) = open_window(cx, Location::Local(root.join(names.join("/"))), |_| {});
     cx.simulate_resize(size(px(560.), px(400.)));
     cx.run_until_parked();
     click_on(cx, "path-segment-more");
-    let rows = main.read_with(cx, |main, cx| main.context_menu.read(cx).entries().len());
-    assert!(rows > 30);
+    let card = bounds_of(cx, "context-menu-card");
+    let in_view = |row: Bounds<Pixels>| row.top() >= card.top() && row.bottom() <= card.bottom();
+
+    let (rows, long_row) = main.read_with(cx, |main, cx| {
+        let entries = main.context_menu.read(cx).entries();
+        let long_row = entries.iter().position(
+            |entry| matches!(entry, ContextMenuEntry::Item { label, .. } if *label == long_name),
+        );
+        (entries.len(), long_row.unwrap())
+    });
+    let label: &'static str = Box::leak(format!("context-menu-label-{long_row}").into_boxed_str());
+    let label = bounds_of(cx, label);
+    assert!(label.right() < card.right() && label.size.height < px(28.));
 
     // Up from the first row wraps to the last one.
     cx.simulate_keystrokes("up");
-
     let last: &'static str = Box::leak(format!("context-menu-item-{}", rows - 1).into_boxed_str());
-    let row = bounds_of(cx, last);
-    assert!(row.top() >= px(0.) && row.bottom() <= px(400.), "{row:?}");
+    let last = bounds_of(cx, last);
+    assert!(in_view(last));
+    assert!(!in_view(bounds_of(cx, "context-menu-item-0")));
+    cx.simulate_mouse_move(last.center(), None, Modifiers::none());
+    let hovered = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.context_menu.read(cx).hovered_rows())
+    };
+    assert_eq!(hovered(cx), (Some(rows - 1), None));
+
+    main.update_in(cx, |main, window, cx| {
+        let location = main.app_state.read(cx).current_location.clone();
+        let segments = path_segments(&location, false, None);
+        main.context_menu.update(cx, |menu, cx| {
+            menu.open_for_path_segments_at(segments, card.origin, window, cx)
+        });
+        assert_eq!(main.context_menu.read(cx).hovered_rows(), (None, None));
+    });
+    cx.run_until_parked();
+    assert!(in_view(bounds_of(cx, "context-menu-item-0")));
     let _ = std::fs::remove_dir_all(&root);
 }
 
