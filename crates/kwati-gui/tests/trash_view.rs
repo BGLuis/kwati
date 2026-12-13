@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use gpui::{px, size, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kwati_core::{
-    is_trash_browsing_supported, list_trash, purge_trash_items, trash, Confirmed, Location,
-    SortDirection, TrashItem,
+    is_trash_browsing_supported, list_trash, purge_trash_items, trash, Confirmed, FixedOffset,
+    Location, NaiveDate, SortDirection, TrashItem,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::motion::INSTANT;
 use kwati_gui::state::{AppState, TrashSortColumn};
 use kwati_gui::views::dialogs::confirm_empty_trash_message;
+use kwati_gui::views::trash_view::deleted_text;
 use kwati_gui::views::{DialogKind, MainView};
 
 fn normalize_test_dir(raw: PathBuf) -> PathBuf {
@@ -507,4 +508,22 @@ fn trash_view_selection_animates_uniform_list_and_enter_restores(cx: &mut TestAp
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(fs::read(&file).unwrap(), b"keyboard restore");
+}
+
+#[test]
+fn an_item_trashed_at_night_keeps_its_local_day() {
+    let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+    let day = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+    let mut item = TrashItem {
+        id: "1".into(),
+        name: "notes.txt".into(),
+        original_parent: PathBuf::from("/docs"),
+        time_deleted: 1_797_121_800, // 2026-12-13 00:30 UTC
+    };
+    assert_eq!(deleted_text(&item, day(12), &tz), "Hoje 21:30");
+    assert_eq!(deleted_text(&item, day(13), &tz), "Ontem 21:30");
+    assert_eq!(deleted_text(&item, day(14), &tz), "12 dez 2026");
+
+    item.time_deleted = -1;
+    assert_eq!(deleted_text(&item, day(12), &tz), "—");
 }
