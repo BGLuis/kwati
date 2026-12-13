@@ -607,10 +607,52 @@ fn menu_max_height(viewport: Size<Pixels>) -> Pixels {
     (viewport.height - px(16.)).max(size::MENU_ROW * 4.0)
 }
 
-/// Whether scrolling can slide rows under a still pointer. The hover must then be dropped
-/// until the pointer moves, or the highlight names one action and a click runs another.
-fn can_scroll(handle: &ScrollHandle) -> bool {
-    handle.max_offset().height > px(0.)
+/// The scroll state of one card. A key moves the offset at once, not on the next prepaint, so
+/// that every way of scrolling looks the same to the render that follows it.
+#[derive(Default)]
+struct MenuScroll {
+    handle: ScrollHandle,
+    drawn_y: Pixels,
+}
+
+impl MenuScroll {
+    /// The offset within its limits, which the wheel overshoots until the next prepaint.
+    fn y(&self) -> Pixels {
+        self.handle
+            .offset()
+            .y
+            .clamp(-self.handle.max_offset().height, px(0.))
+    }
+
+    fn moved_since_last_render(&mut self) -> bool {
+        let y = self.y();
+        std::mem::replace(&mut self.drawn_y, y) != y
+    }
+
+    /// The distance from the top of the visible area to the row, and from the row to its bottom.
+    fn room_around(&self, ix: usize) -> Option<(Pixels, Pixels)> {
+        let row = self.handle.bounds_for_item(ix)?;
+        let view = self.handle.bounds();
+        let y = self.y();
+        Some((row.top() + y - view.top(), view.bottom() - row.bottom() - y))
+    }
+
+    fn hides(&self, ix: usize) -> bool {
+        self.room_around(ix)
+            .is_some_and(|(above, below)| above.min(below) <= -size::MENU_ROW)
+    }
+
+    fn reveal(&self, ix: usize) {
+        let Some((above, below)) = self.room_around(ix) else {
+            return;
+        };
+        let shift = if above < px(0.) {
+            -above
+        } else {
+            below.min(px(0.))
+        };
+        self.handle.set_offset(point(px(0.), self.y() + shift));
+    }
 }
 
 fn submenu_anchor_position(
@@ -659,8 +701,8 @@ pub struct ContextMenuView {
     open_submenu: Option<usize>,
     submenu_focused_index: Option<usize>,
     submenu_hovered_index: Option<usize>,
-    menu_scroll: ScrollHandle,
-    submenu_scroll: ScrollHandle,
+    menu_scroll: MenuScroll,
+    submenu_scroll: MenuScroll,
     opened_at: Option<Instant>,
     motion: MotionTracker<usize>,
     load_generation: u64,
@@ -690,8 +732,8 @@ impl ContextMenuView {
             open_submenu: None,
             submenu_focused_index: None,
             submenu_hovered_index: None,
-            menu_scroll: ScrollHandle::new(),
-            submenu_scroll: ScrollHandle::new(),
+            menu_scroll: MenuScroll::default(),
+            submenu_scroll: MenuScroll::default(),
             opened_at: None,
             motion: MotionTracker::new(),
             load_generation: 0,
@@ -752,6 +794,11 @@ impl ContextMenuView {
 
     pub fn open_submenu(&self) -> Option<usize> {
         self.open_submenu
+    }
+
+    /// The rows highlighted by the pointer, in the menu and in its submenu.
+    pub fn hovered_rows(&self) -> (Option<usize>, Option<usize>) {
+        (self.hovered_index, self.submenu_hovered_index)
     }
 
     pub fn open_submenu_entries(&self) -> Option<&[ContextMenuEntry]> {
@@ -919,7 +966,7 @@ impl ContextMenuView {
         self.open_submenu = None;
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
-        self.menu_scroll = ScrollHandle::new();
+        self.menu_scroll = MenuScroll::default();
         self.opened_at = Some(Instant::now());
         self.motion.clear();
         self.is_open = true;
@@ -946,7 +993,7 @@ impl ContextMenuView {
         self.open_submenu = None;
         self.submenu_focused_index = None;
         self.submenu_hovered_index = None;
-        self.menu_scroll = ScrollHandle::new();
+        self.menu_scroll = MenuScroll::default();
         self.opened_at = Some(Instant::now());
         self.motion.clear();
         self.is_open = true;
@@ -993,7 +1040,7 @@ impl ContextMenuView {
             return;
         };
         if self.open_submenu != Some(ix) {
-            self.submenu_scroll = ScrollHandle::new();
+            self.submenu_scroll = MenuScroll::default();
         }
         self.open_submenu = Some(ix);
         self.submenu_hovered_index = None;
@@ -1003,7 +1050,7 @@ impl ContextMenuView {
             None
         };
         if let Some(first) = self.submenu_focused_index {
-            self.submenu_scroll.scroll_to_item(first);
+            self.submenu_scroll.reveal(first);
         }
         cx.notify();
     }
@@ -1015,10 +1062,7 @@ impl ContextMenuView {
                     next_enabled_index_in(items, self.submenu_focused_index, forward)
                 {
                     self.submenu_focused_index = Some(next);
-                    self.submenu_scroll.scroll_to_item(next);
-                    if can_scroll(&self.submenu_scroll) {
-                        self.submenu_hovered_index = None;
-                    }
+                    self.submenu_scroll.reveal(next);
                     cx.notify();
                 }
             }
@@ -1027,10 +1071,7 @@ impl ContextMenuView {
 
         if let Some(next) = next_enabled_index_in(&self.entries, self.focused_index, forward) {
             self.focused_index = Some(next);
-            self.menu_scroll.scroll_to_item(next);
-            if can_scroll(&self.menu_scroll) {
-                self.hovered_index = None;
-            }
+            self.menu_scroll.reveal(next);
             if self.open_submenu != Some(next) {
                 self.open_submenu = None;
                 self.submenu_focused_index = None;
@@ -1040,11 +1081,50 @@ impl ContextMenuView {
         }
     }
 
+    /// The pointer gets no event when rows move under it, so a hover kept from before would
+    /// highlight one action while a click ran another.
+    fn drop_what_scrolled_away(&mut self) {
+        if self.menu_scroll.moved_since_last_render() {
+            self.hovered_index = None;
+            if self
+                .open_submenu
+                .is_some_and(|ix| self.menu_scroll.hides(ix))
+            {
+                self.open_submenu = None;
+                self.submenu_focused_index = None;
+                self.submenu_hovered_index = None;
+            }
+        }
+        if self.submenu_scroll.moved_since_last_render() {
+            self.submenu_hovered_index = None;
+        }
+    }
+
+    /// Brings the focused row back when the wheel took it out of view. Returns whether it did.
+    fn reveal_hidden_focus(&self) -> bool {
+        let (scroll, focused) = match self.submenu_focused_index {
+            Some(ix) => (&self.submenu_scroll, Some(ix)),
+            None => (&self.menu_scroll, self.focused_index),
+        };
+        let hidden = focused.filter(|ix| scroll.hides(*ix));
+        if let Some(ix) = hidden {
+            scroll.reveal(ix);
+        }
+        hidden.is_some()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_open {
             return;
         }
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        // The first press only shows the row: nobody should run an action they cannot see.
+        if matches!(key, "right" | "enter" | "space") && self.reveal_hidden_focus() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        match key {
             "escape" => {
                 cx.stop_propagation();
                 self.close(cx);
@@ -1190,6 +1270,8 @@ impl Render for ContextMenuView {
             return div().into_any_element();
         }
 
+        self.drop_what_scrolled_away();
+
         let now = Instant::now();
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
@@ -1236,17 +1318,7 @@ impl Render for ContextMenuView {
 
         let separator = || div().h(px(1.)).flex_none().my(space::S2).bg(theme.border);
 
-        let mut rows = scroll_area("context-menu-scroll", &self.menu_scroll).on_scroll_wheel(
-            cx.listener(|this, _, _, cx| {
-                if can_scroll(&this.menu_scroll) {
-                    this.hovered_index = None;
-                    this.open_submenu = None;
-                    this.submenu_focused_index = None;
-                    this.submenu_hovered_index = None;
-                    cx.notify();
-                }
-            }),
-        );
+        let mut rows = scroll_area("context-menu-scroll", &self.menu_scroll.handle);
 
         let mut cascade_animating = open_t < 1.0;
         let mut item_slot: usize = 0;
@@ -1320,7 +1392,10 @@ impl Render for ContextMenuView {
                                     move |this, _: &MouseMoveEvent, _, cx| {
                                         if this.hovered_index != Some(ix) {
                                             this.hovered_index = Some(ix);
-                                            this.open_submenu_at(ix, false, cx);
+                                            if this.open_submenu != Some(ix) {
+                                                this.open_submenu_at(ix, false, cx);
+                                            }
+                                            cx.notify();
                                         }
                                     },
                                 ))
@@ -1494,27 +1569,16 @@ impl Render for ContextMenuView {
 
         let submenu_element = if let Some(parent_ix) = self.open_submenu {
             if let Some(ContextMenuEntry::Submenu { items, .. }) = self.entries.get(parent_ix) {
-                // The wheel moves the offset past its limits until the next prepaint.
-                let main_scroll_y = self
-                    .menu_scroll
-                    .offset()
-                    .y
-                    .clamp(-self.menu_scroll.max_offset().height, px(0.));
                 let submenu_pos = submenu_anchor_position(
                     self.position,
                     &self.entries,
-                    main_scroll_y,
+                    self.menu_scroll.y(),
                     parent_ix,
                     items,
                     window.viewport_size(),
                 );
-                let mut sub_rows = scroll_area("context-submenu-scroll", &self.submenu_scroll)
-                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                        if can_scroll(&this.submenu_scroll) {
-                            this.submenu_hovered_index = None;
-                            cx.notify();
-                        }
-                    }));
+                let mut sub_rows =
+                    scroll_area("context-submenu-scroll", &self.submenu_scroll.handle);
 
                 for (sub_ix, sub_entry) in items.iter().enumerate() {
                     match sub_entry {
@@ -1637,6 +1701,7 @@ impl Render for ContextMenuView {
                 }
 
                 let sub_card = card_shell("context-submenu-card", SUBMENU_W)
+                    .occlude()
                     .shadow(theme.floating_shadow())
                     .child(sub_rows);
 
