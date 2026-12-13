@@ -1,7 +1,7 @@
 //! Contrast rules from DESIGN.md ("Colour"). A palette change that breaks
 //! legibility in either theme must fail here, not in a screenshot review.
 
-use gpui::{Rgba, TestAppContext, WindowAppearance};
+use gpui::{point, px, rgb, Rgba, TestAppContext, WindowAppearance};
 use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
 use kwati_gui::theme::Theme;
 
@@ -83,6 +83,57 @@ fn menus_and_the_view_switcher_stay_legible() {
             t.segment, t.surface_raised,
             "{name}: the active segment is invisible on its track"
         );
+    }
+}
+
+#[test]
+fn menu_and_segment_colours_match_the_design_document() {
+    let design = include_str!("../../../DESIGN.md");
+    for (token, light, dark) in [
+        ("menu", Theme::light().menu, Theme::dark().menu),
+        (
+            "menu-hover",
+            Theme::light().menu_hover,
+            Theme::dark().menu_hover,
+        ),
+        ("segment", Theme::light().segment, Theme::dark().segment),
+    ] {
+        let row = design
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{token}` |")))
+            .unwrap_or_else(|| panic!("DESIGN.md has no row for {token}"));
+        let documented: Vec<Rgba> = row
+            .split('`')
+            .filter_map(|cell| cell.strip_prefix('#'))
+            .map(|hex| rgb(u32::from_str_radix(hex, 16).unwrap()))
+            .collect();
+        assert_eq!(documented, [light, dark], "{token}");
+    }
+}
+
+// A dark theme hides a light shadow, so each layer is stronger there.
+#[test]
+fn the_floating_shadow_is_wide_below_and_tight_at_the_edge() {
+    for (name, theme, opacities) in [
+        ("light", Theme::light(), [0.14, 0.1]),
+        ("dark", Theme::dark(), [0.5, 0.3]),
+    ] {
+        let shadow = theme.floating_shadow();
+        let alphas: Vec<f32> = shadow.iter().map(|layer| layer.color.a).collect();
+        assert_eq!(alphas, opacities, "{name}");
+        let shape: Vec<_> = shadow
+            .iter()
+            .map(|layer| (layer.offset, layer.blur_radius, layer.spread_radius))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (point(px(0.), px(12.)), px(14.), px(0.)),
+                (point(px(0.), px(1.)), px(3.), px(0.)),
+            ],
+            "{name}"
+        );
+        assert!(shadow.iter().all(|layer| layer.color.l == 0.), "{name}");
     }
 }
 
