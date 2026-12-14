@@ -14,7 +14,7 @@ show.
 2. **Dense, not cramped.** Small type and tight rows, with alignment and
    consistent spacing doing the work that padding would otherwise do.
 3. **Earthy, not brown.** Surfaces are warm neutrals; saturated colour is
-   reserved for selection, focus, and state.
+   reserved for selection, focus, state, and the file-type icons.
 4. **The coati is a guest.** It appears in the app icon and in empty or error
    states, never in the working chrome.
 5. **Every pointer action has a keyboard path**, and focus is always visible.
@@ -30,10 +30,13 @@ settings.
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| `bg` | `#F4EEE4` | `#1C1714` | Window background, title bar, status bar |
-| `surface` | `#FBF7F0` | `#231D19` | File list, preview, text inputs |
-| `surface-raised` | `#ECE3D5` | `#2C2420` | Sidebar, column headers, menus, hovered row |
-| `border` | `#D9CCB8` | `#3D332C` | Dividers between panes and rows of chrome |
+| `bg` | `#F4EEE4` | `#1C1714` | Window frame: top bar, sidebar, status bar |
+| `surface` | `#FBF7F0` | `#231D19` | The sheet (file list and preview), text inputs, dialogs |
+| `surface-raised` | `#ECE3D5` | `#2C2420` | Hovered row, key caps, thumbnail tile |
+| `menu` | `#FBF7F0` | `#2C2420` | Menus and tooltips |
+| `menu-hover` | `#ECE3D5` | `#3D332C` | Highlighted menu item |
+| `segment` | `#FBF7F0` | `#3D332C` | Active part of the view switcher |
+| `border` | `#D9CCB8` | `#3D332C` | Outline of the sheet, dividers inside it |
 | `border-strong` | `#8C7B69` | `#8A7A6B` | Input outlines, scrollbar thumb, disabled icons |
 | `text` | `#2B211A` | `#EDE4D8` | Primary text and icons |
 | `text-muted` | `#6B5B4D` | `#A8998A` | Sizes, dates, secondary labels, placeholder |
@@ -48,13 +51,13 @@ Rules:
 
 - `text`, `text-muted`, `accent`, `secondary`, `danger`, and `warning` all
   reach at least 4.5:1 on `bg`, `surface`, and `surface-raised` in both themes.
-- On a `selection` background, use `text` for every column. `text-muted` and
-  `accent` fall below 4.5:1 there.
+- On a `selection` or `menu-hover` background, use `text` for every column and
+  shortcut. `text-muted` and `accent` can fall below 4.5:1 there.
 - `border-strong` reaches 3:1 on the surfaces and is for non-text shapes only.
 - Colour never carries meaning alone: a state colour is always paired with an
   icon or a word.
 - `accent` (rust) is the coati's coat and `secondary` (forest green) is its
-  habitat. No other hues enter the interface.
+  habitat. The only other hues are the file-type families listed in "Icons".
 
 ## Typography
 
@@ -75,21 +78,41 @@ everywhere; no all-caps labels.
 ## Spacing and shape
 
 - Spacing scale: 2, 4, 8, 12, 16, 24 px.
-- List row height: 24 px. Sidebar row: 26 px. Toolbar and path bar: 32 px.
-  Status bar: 22 px.
+- List row height: 24 px by default, 28 px in the comfortable density chosen in
+  settings. Sidebar and menu rows: 28 px. Top bar: 48 px, with 28 px controls.
+  Status bar: 28 px.
 - Horizontal padding inside rows and controls: 8 px. Icon-to-label gap: 8 px.
-- Corner radius: 4 px for controls, menus, and selected rows; 6 px for
-  dialogs. Panes have square corners.
-- Borders are 1 px. Panes are separated by a border, not by a gap or a shadow.
-- Shadows exist only on floating layers (menus, dialogs, drag preview).
+- Corner radius: 12 px for the sheet, menus, and dialogs; 8 px for rows,
+  buttons, and fields; 4 px for parts inside a control (key cap, checkbox).
+- The window is a frame with one raised sheet. The sidebar, top bar, and status
+  bar sit on the frame with no border between them. The sheet holds the file
+  list and the preview, divided by a 1 px border, with an 8 px margin on the
+  right.
+- Rows are inset 6 px from the edge of the sheet, so their background never
+  reaches its rounded corners.
+- Borders are 1 px.
+- Shadows are soft and wide, and exist only on the sheet (barely visible) and
+  on floating layers (menus, dialogs, drag preview).
 - Focus ring: 1 px `accent`, inset, on the focused control or row.
 
 ## Icons
 
 - Monochrome line icons, 16 px, 1.15 px stroke (scaled sublinearly at larger sizes), rounded caps and joins.
-- Icons take the colour of their text (`text` or `text-muted`).
-- Folder icons use `accent`; this is the only coloured file-type icon.
-- File types are told apart by icon shape, not by colour.
+- Icons take the colour of their text (`text` or `text-muted`), except folders
+  and file types.
+- Folder icons use `accent`. File icons use the colour of their family, and
+  types inside a family are told apart by icon shape. A type outside these
+  families takes the colour of its text. The user can override any of them in
+  settings.
+
+  | Family | Light | Dark | Types |
+  |---|---|---|---|
+  | Documents | `#1E5AA8` | `#7AAEF2` | Text, Markdown, PDF, document, spreadsheet, presentation, e-book |
+  | Images | `#0F6E6E` | `#5EC7BD` | Image, vector |
+  | Code | `#435399` | `#92A4F0` | Code, script, web, data, configuration, database |
+  | Media | `#763D99` | `#C48EE8` | Audio, video |
+  | Archives | `#8F5314` | `#E09C52` | Archive, package, disk image |
+
 - In the grid, images, SVGs, and PDFs show a thumbnail of their content in the
   icon slot, at the icon's size. The type icon stays while the thumbnail loads
   and whenever it cannot be built. Which types, the size limit, and remote
@@ -131,26 +154,31 @@ sentence and, where it helps, one action.
 ## Components
 
 - **File list:** one line per entry; name column flexes, size and date are
-  fixed-width mono columns. Hover uses `surface-raised`, selection uses
-  `selection`, and the focused row carries the focus ring.
-- **Sidebar:** `surface-raised` background, `label` section titles, the active
-  place marked with `selection`. Dragged near the window edge, or when the
-  window is too narrow, it collapses to icons that name themselves in a
-  tooltip.
+  fixed-width mono columns. Sizes read `2,1 KB`. Dates are in local time: `Hoje
+  09:12`, `Ontem 17:40`, then `09 dez 2026`. Hover uses `surface-raised`,
+  selection uses `selection`, and the focused row carries the focus ring.
+- **Sidebar:** sits on the frame (`bg`), `label` section titles, the active
+  place marked with `selection`. Each mounted drive shows its free space and a 3
+  px bar with the space in use. Dragged near the window edge, or when the window
+  is too narrow, it collapses to icons that name themselves in a tooltip.
 - **Panes:** the sidebar and preview resize by dragging their inner edge. The
   preview closes and opens from the toolbar button or Alt+P, or closes when its
   edge is dragged near the window edge; it reopens at its last width. When
   the window narrows, the file list keeps at least 480 px: the preview narrows
   first, then the sidebar, then the sidebar collapses to icons, and only then
   the preview hides.
-- **Path bar:** mono text; segments are clickable and the whole bar turns into
-  a text input on click or shortcut.
+- **Preview:** the content first, then name, type, size, dates, location, and
+  permissions, with actions to open the file.
+- **Path bar:** segments are clickable, the current folder in semibold. The bar
+  turns into a mono text input on a click outside the segments or by shortcut.
+- **Menus:** `menu` background, 4 px inset, an icon on every action, and the
+  shortcut in mono on the right.
 - **Buttons:** one primary button per dialog (`accent` fill, `on-accent`
   text). Others are borderless text on hover `surface-raised`. A destructive
   confirmation uses a `danger` fill.
 - **Jobs panel:** a 2 px progress bar in `accent`, turning `secondary` on
   completion and `danger` on failure, each with its text status.
-- **Dialogs:** `surface` background, 6 px radius, title in `title`, actions
+- **Dialogs:** `surface` background, 12 px radius, title in `title`, actions
   right-aligned with the primary action last.
 
 ## Writing

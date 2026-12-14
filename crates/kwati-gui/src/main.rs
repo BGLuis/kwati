@@ -26,7 +26,6 @@ fn main() {
         .run(move |cx: &mut App| {
             register_keybindings(cx);
             register_text_input_keybindings(cx);
-            Theme::apply_appearance(cx.window_appearance(), cx);
             cx.set_global(Fonts::system());
 
             let bounds = Bounds::centered(None, size(px(1024.0), px(720.0)), cx);
@@ -45,6 +44,8 @@ fn main() {
                             state.reload_entries();
                             state
                         });
+                        let preference = app_state.read(cx).settings.theme;
+                        Theme::apply(preference, window.appearance(), cx);
                         cx.new(|cx| MainView::new(app_state, window, cx))
                     },
                 )

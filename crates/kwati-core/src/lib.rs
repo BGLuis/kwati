@@ -1,3 +1,4 @@
+mod access;
 mod bounded;
 pub mod chunking;
 mod connection;
@@ -33,6 +34,7 @@ mod watcher;
 
 pub use chrono::{FixedOffset, Local, NaiveDate, TimeZone};
 
+pub use access::{file_access, FileAccess};
 pub use bounded::{
     list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, DEFAULT_MAX_ABANDONED,
 };
@@ -74,10 +76,10 @@ pub use same_dir::is_already_in;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
-    default_path as settings_path, FolderPreferences, FolderSettingsScope, MotionPreference,
-    ResolvedFolderSettings, Settings, SettingsWarning, ViewMode, DEFAULT_REFRESH_INTERVAL_SECS,
-    DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH, DEFAULT_REMOTE_SEARCH_PARALLEL,
-    MIN_REMOTE_POLL_INTERVAL_SECS,
+    default_path as settings_path, FolderPreferences, FolderSettingsScope, ListDensity,
+    MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning, ThemePreference, ViewMode,
+    DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH,
+    DEFAULT_REMOTE_SEARCH_PARALLEL, MIN_REMOTE_POLL_INTERVAL_SECS,
 };
 pub use sftp::{known_hosts_path, HostKeyChanged, HostKeyUnknown, KnownHosts, SftpBackend};
 pub use smb::SmbBackend;

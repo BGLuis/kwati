@@ -208,7 +208,7 @@ fn icon_theme_renders_custom_and_deleted_images_without_panic(cx: &mut TestAppCo
 }
 
 #[test]
-fn resolve_icon_color_gives_pdf_red_by_default_and_honors_user_overrides() {
+fn resolve_icon_color_gives_pdf_the_documents_colour_by_default_and_honors_user_overrides() {
     let dir = TempDir::new("color_overrides");
     let icons_path = dir.path.join("icons.toml");
 
@@ -216,15 +216,15 @@ fn resolve_icon_color_gives_pdf_red_by_default_and_honors_user_overrides() {
     let dark = Theme::dark();
     let defaults = IconPreferences::default();
 
-    // PDF defaults to a red hue in both themes, distinct from generic file/text color.
+    // PDF defaults to the blue of the documents family in both themes, distinct from generic file/text color.
     let pdf_light = resolve_icon_color(IconName::FilePdf.key_name(), &defaults, &light);
     let pdf_dark = resolve_icon_color(IconName::FilePdf.key_name(), &defaults, &dark);
     let text_light: Hsla = light.text.into();
     let text_dark: Hsla = dark.text.into();
     assert_ne!(pdf_light, text_light);
     assert_ne!(pdf_dark, text_dark);
-    assert_eq!(pdf_light, rgb(0xB3261E).into());
-    assert_eq!(pdf_dark, rgb(0xF2746B).into());
+    assert_eq!(pdf_light, rgb(0x1E5AA8).into());
+    assert_eq!(pdf_dark, rgb(0x7AAEF2).into());
 
     // Folders default to theme accent.
     assert_eq!(

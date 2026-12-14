@@ -142,7 +142,7 @@ pub fn animated_checkbox_row(
         .child(
             div()
                 .size(size::ICON)
-                .rounded(radius::CONTROL)
+                .rounded(radius::PART)
                 .border_1()
                 .border_color(border_col)
                 .bg(box_bg)
@@ -471,7 +471,7 @@ pub fn ui_toggle_control(
         })
 }
 
-/// Standard floating modal card container (`surface`, `1 px border`, `radius::DIALOG`, shadow).
+/// Standard floating modal card container (`surface`, `1 px border`, `radius::PANEL`, shadow).
 pub fn modal_card_shell(
     id: impl Into<ElementId>,
     width: Pixels,
@@ -481,11 +481,11 @@ pub fn modal_card_shell(
     div()
         .id(id)
         .w(width)
-        .rounded(radius::DIALOG)
+        .rounded(radius::PANEL)
         .bg(theme.surface)
         .border_1()
         .border_color(border_color)
-        .shadow_lg()
+        .shadow(theme.floating_shadow())
         .flex()
         .flex_col()
         .overflow_hidden()

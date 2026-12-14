@@ -15,21 +15,37 @@ pub mod space {
 
 pub mod size {
     use gpui::{px, Pixels};
+    use kwati_core::ListDensity;
 
     pub const ROW: Pixels = px(24.);
+    pub const ROW_COMFORTABLE: Pixels = px(28.);
     pub const SIDEBAR_ROW: Pixels = px(26.);
+    pub const MENU_ROW: Pixels = px(28.);
     pub const TOOLBAR: Pixels = px(32.);
     pub const STATUS_BAR: Pixels = px(22.);
     /// Path bar, search field, and other controls that sit inside the toolbar.
     pub const CONTROL: Pixels = px(24.);
     pub const ICON: Pixels = px(16.);
+
+    /// Height of an entry row in the details list, the trash, and the search results.
+    pub fn list_row(density: ListDensity) -> Pixels {
+        match density {
+            ListDensity::Compact => ROW,
+            ListDensity::Comfortable => ROW_COMFORTABLE,
+        }
+    }
 }
 
 pub mod radius {
     use gpui::{px, Pixels};
 
-    pub const CONTROL: Pixels = px(4.);
-    pub const DIALOG: Pixels = px(6.);
+    /// Parts inside a control: check box, key cap, badge, switcher segment, progress bar. Also
+    /// buttons smaller than a control, which [`CONTROL`] would turn into circles.
+    pub const PART: Pixels = px(4.);
+    /// Rows, buttons, and fields.
+    pub const CONTROL: Pixels = px(8.);
+    /// Menus and dialogs.
+    pub const PANEL: Pixels = px(12.);
 }
 
 pub const BODY_SIZE: Pixels = px(13.);
