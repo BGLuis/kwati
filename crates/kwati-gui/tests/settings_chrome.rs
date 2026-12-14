@@ -148,7 +148,7 @@ fn settings_view_thumbnail_options_validate_and_persist(cx: &mut TestAppContext)
     assert_eq!(disk.thumbnail_max_file_size_mb, 64);
 
     view.update(cx, |view, cx| {
-        view.reset_to_defaults(cx).unwrap();
+        view.reset_to_defaults(None, cx).unwrap();
         let shown = view
             .input_entity(SettingKey::ThumbnailExtensions)
             .unwrap()
@@ -240,7 +240,7 @@ fn settings_view_reset_to_defaults_restores_all_and_persists(cx: &mut TestAppCon
         let _ = view.set_numeric_input(SettingKey::RemoteSearchDepth, "0", cx);
         assert!(view.field_error(SettingKey::RemoteSearchDepth).is_some());
 
-        view.reset_to_defaults(cx).unwrap();
+        view.reset_to_defaults(None, cx).unwrap();
         assert!(view.field_error(SettingKey::RemoteSearchDepth).is_none());
         let timeout_text = view
             .input_entity(SettingKey::ListTimeoutSecs)
@@ -634,7 +634,7 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
 
     // Restaurar padrões returns every icon to built-in and keeps saved presets
     view.update(cx, |view, cx| {
-        view.reset_to_defaults(cx).unwrap();
+        view.reset_to_defaults(None, cx).unwrap();
     });
     let disk_after_reset = IconConfig::load_from(&icons_file).unwrap();
     assert_eq!(disk_after_reset.active.base, IconSource::BuiltIn);
@@ -1058,7 +1058,7 @@ fn frame_background_invalid_missing_and_oversized_fall_back_to_solid_with_one_wa
 
     for bad_path in [&missing_path, &invalid_path, &oversized_path] {
         settings_view.update(cx, |view, cx| {
-            view.set_background_image(Some(bad_path.clone()), cx)
+            view.set_background_image(Some(bad_path.clone()), None, cx)
                 .unwrap();
         });
         wait_frame_background_idle(&state, cx);
@@ -1122,7 +1122,8 @@ fn frame_background_replace_remove_and_stale_generation_drop_old_images(cx: &mut
 
     // 1. Load image A.
     settings_view.update(cx, |view, cx| {
-        view.set_background_image(Some(img_a.clone()), cx).unwrap();
+        view.set_background_image(Some(img_a.clone()), None, cx)
+            .unwrap();
     });
     wait_frame_background_idle(&state, cx);
     cx.run_until_parked();
@@ -1139,7 +1140,8 @@ fn frame_background_replace_remove_and_stale_generation_drop_old_images(cx: &mut
 
     // 2. Replace with image B: old texture A must be dropped via cx.drop_image.
     settings_view.update(cx, |view, cx| {
-        view.set_background_image(Some(img_b.clone()), cx).unwrap();
+        view.set_background_image(Some(img_b.clone()), None, cx)
+            .unwrap();
     });
     wait_frame_background_idle(&state, cx);
     cx.run_until_parked();
@@ -1153,8 +1155,9 @@ fn frame_background_replace_remove_and_stale_generation_drop_old_images(cx: &mut
 
     // 3. Rapidly replace C then immediately remove: stale C must never appear and B is dropped.
     settings_view.update(cx, |view, cx| {
-        view.set_background_image(Some(img_c.clone()), cx).unwrap();
-        view.set_background_image(None, cx).unwrap();
+        view.set_background_image(Some(img_c.clone()), None, cx)
+            .unwrap();
+        view.set_background_image(None, None, cx).unwrap();
     });
     wait_frame_background_idle(&state, cx);
     cx.run_until_parked();
@@ -1199,7 +1202,7 @@ fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
 
     settings_view.update(cx, |view, cx| {
         view.open(cx);
-        view.set_background_image(Some(black_img.clone()), cx)
+        view.set_background_image(Some(black_img.clone()), None, cx)
             .unwrap();
     });
     wait_frame_background_idle(&state, cx);
@@ -1305,6 +1308,304 @@ fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
         Some(&black_img)
     );
     assert_eq!(reloaded.settings.background_image_opacity, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestAppContext) {
+    let dir = temp_dir("frame_bg_atlas_drop");
+    let settings_file = dir.join("settings.toml");
+    let img_a = dir.join("a.png");
+    let img_b = dir.join("b.png");
+    let img_c = dir.join("c.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 40, 60, 255]))
+        .save(&img_a)
+        .unwrap();
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 180, 160, 255]))
+        .save(&img_b)
+        .unwrap();
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([90, 140, 190, 255]))
+        .save(&img_c)
+        .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()))
+                .with_settings_path(Some(settings_file.clone()));
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+
+    // 1. Load image A and verify it is cached in the active window's sprite atlas.
+    settings_view.update(cx, |view, cx| {
+        view.open(cx);
+        view.set_background_image(Some(img_a.clone()), None, cx)
+            .unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let render_img_a = state.read_with(cx, |s, _| {
+        s.frame_background
+            .as_ref()
+            .expect("image A loaded")
+            .image
+            .clone()
+    });
+    assert!(
+        cx.update(|window, _| window.has_image_in_atlas(&render_img_a)),
+        "image A must be cached in the active window sprite atlas after paint"
+    );
+
+    // 2. Click `Remover` via UI event dispatch (window popped from cx.windows): must drop A from atlas.
+    settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    cx.run_until_parked();
+    let remove_center = cx
+        .debug_bounds("settings-frame-bg-remove")
+        .expect("remove button bounds")
+        .center();
+    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        !cx.update(|window, _| window.has_image_in_atlas(&render_img_a)),
+        "clicking Remover must drop image A from the active window sprite atlas"
+    );
+
+    // 3. Load image B, then replace with image C inside an active window update callback: must drop B.
+    settings_view.update(cx, |view, cx| {
+        view.set_background_image(Some(img_b.clone()), None, cx)
+            .unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let render_img_b = state.read_with(cx, |s, _| {
+        s.frame_background
+            .as_ref()
+            .expect("image B loaded")
+            .image
+            .clone()
+    });
+    assert!(
+        cx.update(|window, _| window.has_image_in_atlas(&render_img_b)),
+        "image B must be cached in the active window sprite atlas after paint"
+    );
+
+    cx.update(|window, cx| {
+        settings_view.update(cx, |view, cx| {
+            view.set_background_image(Some(img_c.clone()), Some(window), cx)
+                .unwrap();
+        });
+    });
+    assert!(
+        !cx.update(|window, _| window.has_image_in_atlas(&render_img_b)),
+        "replacing background image during active window update must drop B from sprite atlas"
+    );
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let render_img_c = state.read_with(cx, |s, _| {
+        s.frame_background
+            .as_ref()
+            .expect("image C loaded")
+            .image
+            .clone()
+    });
+    assert!(
+        cx.update(|window, _| window.has_image_in_atlas(&render_img_c)),
+        "image C must be cached in the active window sprite atlas after paint"
+    );
+
+    // 4. Click `Restaurar padrões` via UI event dispatch (window popped from cx.windows): must drop C.
+    let reset_center = cx
+        .debug_bounds("settings-reset")
+        .expect("reset button bounds")
+        .center();
+    cx.simulate_mouse_move(reset_center, None, Modifiers::none());
+    cx.simulate_mouse_down(reset_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(reset_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(
+        !cx.update(|window, _| window.has_image_in_atlas(&render_img_c)),
+        "clicking Restaurar padrões must drop image C from the active window sprite atlas"
+    );
+    state.read_with(cx, |s, _| {
+        assert!(s.frame_background.is_none());
+        assert!(s.settings.background_image.is_none());
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_remove_clears_stale_opacity_warning(cx: &mut TestAppContext) {
+    let dir = temp_dir("frame_bg_remove_opacity_warning");
+    let settings_file = dir.join("settings.toml");
+    let img_path = dir.join("bg.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 40, 60, 255]))
+        .save(&img_path)
+        .unwrap();
+    std::fs::write(
+        &settings_file,
+        format!(
+            "motion_preference = \"reduced\"\nbackground_image = {:?}\nbackground_image_opacity = 5.0\n",
+            img_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.load_settings_from(&settings_file).unwrap();
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    wait_frame_background_idle(&state, cx);
+
+    settings_view.update(cx, |view, cx| {
+        view.open(cx);
+    });
+    cx.run_until_parked();
+    settings_view.update(cx, |view, cx| {
+        view.scroll_to_bottom(cx);
+    });
+    cx.run_until_parked();
+
+    state.read_with(cx, |s, _| {
+        assert!(s
+            .settings_warnings
+            .iter()
+            .any(|w| w.key == "background_image_opacity"));
+    });
+    settings_view.read_with(cx, |view, cx| {
+        assert!(view.frame_background_warning(cx).is_some());
+    });
+    assert!(cx.debug_bounds("settings-frame-bg-warning").is_some());
+
+    let remove_center = cx
+        .debug_bounds("settings-frame-bg-remove")
+        .expect("remove button bounds")
+        .center();
+    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    state.read_with(cx, |s, _| {
+        assert!(
+            s.settings.background_image.is_none(),
+            "clicking Remover must clear background_image"
+        );
+        assert!(
+            !s.settings_warnings
+                .iter()
+                .any(|w| w.key == "background_image_opacity"),
+            "removing background image must clear stale background_image_opacity warning"
+        );
+    });
+    settings_view.read_with(cx, |view, cx| {
+        assert!(view.frame_background_warning(cx).is_none());
+    });
+    assert!(cx.debug_bounds("settings-frame-bg-warning").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_reloads_same_path_on_apply_loaded_settings(cx: &mut TestAppContext) {
+    let dir = temp_dir("frame_bg_reload_same_path");
+    let settings_file = dir.join("settings.toml");
+    let img_path = dir.join("wall.png");
+    std::fs::write(
+        &settings_file,
+        format!("background_image = {:?}\n", img_path.to_string_lossy()),
+    )
+    .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.load_settings_from(&settings_file).unwrap();
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    // Initially missing on disk: no texture and one warning.
+    state.read_with(cx, |s, _| {
+        assert!(s.frame_background.is_none());
+        assert!(s
+            .settings_warnings
+            .iter()
+            .any(|w| w.key == "background_image"));
+    });
+
+    // Create the image at the exact same configured path and reload settings.toml.
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([240, 240, 240, 255]))
+        .save(&img_path)
+        .unwrap();
+    state.update(cx, |s, _| {
+        s.load_settings_from(&settings_file).unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let first_id = state.read_with(cx, |s, _| {
+        let bg = s
+            .frame_background
+            .as_ref()
+            .expect("reloading same path after file creation must decode image");
+        assert!(s.settings_warnings.is_empty());
+        bg.image.id
+    });
+
+    // Replace the file on disk at the same path and reload settings.toml again.
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 255]))
+        .save(&img_path)
+        .unwrap();
+    state.update(cx, |s, _| {
+        s.load_settings_from(&settings_file).unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    state.read_with(cx, |s, _| {
+        let bg = s
+            .frame_background
+            .as_ref()
+            .expect("reloading same path after file replacement must re-decode image");
+        assert_ne!(
+            bg.image.id, first_id,
+            "reloading replaced image at same path must produce a new RenderImage"
+        );
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }

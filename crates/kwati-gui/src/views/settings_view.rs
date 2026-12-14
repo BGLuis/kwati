@@ -913,12 +913,13 @@ impl SettingsView {
     pub fn set_background_image(
         &mut self,
         path: Option<PathBuf>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.frame_bg_error = None;
         let res = self
             .app_state
-            .update(cx, |state, cx| state.set_background_image(path, cx));
+            .update(cx, |state, cx| state.set_background_image(path, window, cx));
         if let Err(err) = &res {
             self.frame_bg_error = Some(err.clone());
         }
@@ -974,7 +975,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| match outcome {
                 Ok(Ok(Some(paths))) => {
                     if let Some(chosen) = paths.into_iter().next() {
-                        let _ = view.set_background_image(Some(chosen), cx);
+                        let _ = view.set_background_image(Some(chosen), None, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -987,11 +988,15 @@ impl SettingsView {
         }));
     }
 
-    pub fn reset_to_defaults(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn reset_to_defaults(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let res = self.app_state.update(cx, |state, cx| {
             state.reset_settings()?;
             state.reset_icon_preferences()?;
-            state.sync_frame_background(cx);
+            state.sync_frame_background(window, cx);
             let defaults = state.settings.clone();
             state.set_show_hidden(defaults.show_hidden);
             state.set_sort(
@@ -2463,9 +2468,9 @@ impl SettingsView {
                 remove_focused,
                 &remove_handle,
                 &theme,
-                move |_, cx| {
+                move |window, cx| {
                     entity_remove.update(cx, |this, cx| {
-                        let _ = this.set_background_image(None, cx);
+                        let _ = this.set_background_image(None, Some(window), cx);
                     });
                 },
             )
@@ -2844,19 +2849,22 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(ui_button(
-                        "settings-reset",
-                        "Restaurar padrões",
-                        UiButtonTone::Ghost,
-                        &reset_handle,
-                        reset_focused,
-                        &theme,
-                        move |_, cx| {
-                            entity_reset.update(cx, |this, cx| {
-                                let _ = this.reset_to_defaults(cx);
-                            });
-                        },
-                    ))
+                    .child(
+                        ui_button(
+                            "settings-reset",
+                            "Restaurar padrões",
+                            UiButtonTone::Ghost,
+                            &reset_handle,
+                            reset_focused,
+                            &theme,
+                            move |window, cx| {
+                                entity_reset.update(cx, |this, cx| {
+                                    let _ = this.reset_to_defaults(Some(window), cx);
+                                });
+                            },
+                        )
+                        .debug_selector(|| "settings-reset".into()),
+                    )
                     .child(ui_button(
                         "settings-close",
                         "Fechar",

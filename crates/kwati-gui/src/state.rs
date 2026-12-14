@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::StreamExt;
-use gpui::{App, AsyncApp, Context, RenderImage, Task, WeakEntity};
+use gpui::{App, AsyncApp, Context, RenderImage, Task, WeakEntity, Window};
 use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
@@ -447,12 +447,13 @@ impl AppState {
         set_active_motion_preference(settings.motion_preference);
         self.settings = settings;
         self.settings_warnings = warnings;
+        self.frame_bg_requested_path = None;
         if let Some(fg) = &self.foreground {
             let this = fg.this.clone();
             let async_cx = fg.cx.clone();
             async_cx
                 .spawn(async move |cx| {
-                    let _ = this.update(cx, |state, cx| state.sync_frame_background(cx));
+                    let _ = this.update(cx, |state, cx| state.sync_frame_background(None, cx));
                 })
                 .detach();
         }
@@ -592,7 +593,7 @@ impl AppState {
             let async_cx = fg.cx.clone();
             async_cx
                 .spawn(async move |cx| {
-                    let _ = this.update(cx, |state, cx| state.sync_frame_background(cx));
+                    let _ = this.update(cx, |state, cx| state.sync_frame_background(None, cx));
                 })
                 .detach();
         }
@@ -917,17 +918,18 @@ impl AppState {
             .find(|w| w.key == "background_image" || w.key == "background_image_opacity")
     }
 
-    fn clear_frame_background_image(&mut self, cx: &mut App) {
+    fn clear_frame_background_image(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if let Some(old) = self.frame_background.take() {
-            cx.drop_image(old.image, None);
+            cx.drop_image(old.image, window);
             self.frame_background_drops = self.frame_background_drops.saturating_add(1);
         }
     }
 
-    fn clear_frame_background_warnings(&mut self) {
+    fn clear_frame_background_warnings(&mut self, include_opacity: bool) {
         let mut cleared_messages = Vec::new();
         self.settings_warnings.retain(|w| {
-            let is_bg = w.key == "background_image";
+            let is_bg = w.key == "background_image"
+                || (include_opacity && w.key == "background_image_opacity");
             if is_bg {
                 cleared_messages.push(w.message.clone());
             }
@@ -952,7 +954,7 @@ impl AppState {
 
     /// Synchronizes the decoded/blurred frame background texture with `settings.background_image`.
     /// Heavy decoding and blurring run exclusively on `global_thumbnail_pool()`.
-    pub fn sync_frame_background(&mut self, cx: &mut Context<Self>) {
+    pub fn sync_frame_background(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let Some(target_path) = self.settings.background_image.clone() else {
             if self.frame_bg_task.is_some()
                 || self.frame_background.is_some()
@@ -961,7 +963,7 @@ impl AppState {
                 self.frame_bg_generation.fetch_add(1, Ordering::Relaxed);
                 self.frame_bg_task = None;
                 self.frame_bg_requested_path = None;
-                self.clear_frame_background_image(cx);
+                self.clear_frame_background_image(window, cx);
                 cx.notify();
             }
             return;
@@ -972,8 +974,8 @@ impl AppState {
         }
 
         self.frame_bg_requested_path = Some(target_path.clone());
-        self.clear_frame_background_image(cx);
-        self.clear_frame_background_warnings();
+        self.clear_frame_background_image(window, cx);
+        self.clear_frame_background_warnings(false);
 
         let generation = self.frame_bg_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let gen_counter = Arc::clone(&self.frame_bg_generation);
@@ -1017,16 +1019,16 @@ impl AppState {
                 state.frame_bg_task = None;
                 match received {
                     Ok(Some(Ok(loaded))) => {
-                        state.clear_frame_background_image(cx);
+                        state.clear_frame_background_image(None, cx);
                         state.frame_background = Some(loaded);
-                        state.clear_frame_background_warnings();
+                        state.clear_frame_background_warnings(false);
                     }
                     Ok(Some(Err(warning))) => {
-                        state.clear_frame_background_image(cx);
+                        state.clear_frame_background_image(None, cx);
                         state.record_frame_background_warning(warning);
                     }
                     Ok(None) | Err(_) => {
-                        state.clear_frame_background_image(cx);
+                        state.clear_frame_background_image(None, cx);
                         state.record_frame_background_warning(format_frame_image_unavailable(
                             &target_path,
                         ));
@@ -1042,6 +1044,7 @@ impl AppState {
     pub fn set_background_image(
         &mut self,
         path: Option<PathBuf>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let clear_opacity = path.is_none();
@@ -1053,8 +1056,8 @@ impl AppState {
             Ok(())
         })?;
         self.frame_bg_requested_path = None;
-        self.clear_frame_background_warnings();
-        self.sync_frame_background(cx);
+        self.clear_frame_background_warnings(clear_opacity);
+        self.sync_frame_background(window, cx);
         cx.notify();
         Ok(())
     }
@@ -1099,7 +1102,7 @@ impl AppState {
                 }
             }));
         }
-        self.sync_frame_background(cx);
+        self.sync_frame_background(None, cx);
     }
 
     pub(crate) fn stream_server_cell(&self) -> Arc<OnceLock<Result<RemoteStreamServer, String>>> {

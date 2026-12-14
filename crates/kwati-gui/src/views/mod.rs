@@ -294,7 +294,9 @@ impl MainView {
         .detach();
 
         let initial_status_rev = app_state.read(cx).status_revision;
-        app_state.update(cx, |state, cx| state.sync_frame_background(cx));
+        app_state.update(cx, |state, cx| {
+            state.sync_frame_background(Some(window), cx)
+        });
         Self {
             app_state,
             header,
