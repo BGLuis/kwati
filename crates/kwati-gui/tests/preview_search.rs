@@ -11,19 +11,9 @@ use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
 use kwati_gui::views::preview_view::{
-    file_kind_label, format_file_size, generate_preview_for, is_image_path, prepare_preview_lines,
+    file_kind_label, generate_preview_for, is_image_path, prepare_preview_lines,
 };
 use kwati_gui::views::MainView;
-
-#[test]
-fn format_file_size_units() {
-    assert_eq!(format_file_size(0), "0 B");
-    assert_eq!(format_file_size(512), "512 B");
-    assert_eq!(format_file_size(1024), "1.0 KB");
-    assert_eq!(format_file_size(2048), "2.0 KB");
-    assert_eq!(format_file_size(1024 * 1024), "1.0 MB");
-    assert_eq!(format_file_size(1024 * 1024 * 1024), "1.00 GB");
-}
 
 #[test]
 fn is_image_path_extensions() {
@@ -81,7 +71,7 @@ fn preview_png_image_shows_image() {
     let (preview_data, summary) = generate_preview_for(&png_path);
     assert!(matches!(preview_data.kind, PreviewKind::Image(ref p) if p == &png_path));
     assert_eq!(summary.name, "sample.png");
-    assert_eq!(summary.size, minimal_png.len() as u64);
+    assert_eq!(summary.size, Some(minimal_png.len() as u64));
     assert!(summary.is_image);
     assert!(!summary.is_binary);
 
@@ -107,7 +97,7 @@ fn preview_text_file_bounded() {
         other => panic!("expected PreviewKind::Text, got {:?}", other),
     }
     assert_eq!(summary.name, "sample.txt");
-    assert_eq!(summary.size, content.len() as u64);
+    assert_eq!(summary.size, Some(content.len() as u64));
     assert!(!summary.is_image);
     assert!(!summary.is_binary);
 
@@ -124,7 +114,7 @@ fn preview_text_file_bounded() {
         }
         other => panic!("expected PreviewKind::Text, got {:?}", other),
     }
-    assert_eq!(large_summary.size, 100_000);
+    assert_eq!(large_summary.size, Some(100_000));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -149,7 +139,7 @@ fn preview_binary_file_shows_name_and_size_only() {
         other => panic!("expected PreviewKind::Binary, got {:?}", other),
     }
     assert_eq!(summary.name, "program.bin");
-    assert_eq!(summary.size, binary_bytes.len() as u64);
+    assert_eq!(summary.size, Some(binary_bytes.len() as u64));
     assert!(summary.is_binary);
     assert!(!summary.is_image);
 
