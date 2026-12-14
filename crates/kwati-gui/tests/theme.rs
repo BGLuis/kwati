@@ -4,6 +4,7 @@
 use gpui::{point, px, rgb, Rgba, TestAppContext, WindowAppearance};
 use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
 use kwati_gui::theme::Theme;
+use kwati_gui::views::sidebar_view::{usage_bar_color, usage_track_color};
 
 fn luminance(c: Rgba) -> f32 {
     let channel = |v: f32| {
@@ -47,6 +48,32 @@ fn text_and_state_colours_reach_4_5_on_every_surface() {
                 assert!(
                     ratio >= 4.5,
                     "{name}: {fg_name} on {bg_name} is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_usage_bar_of_a_drive_stands_out_on_every_row() {
+    for (name, t) in themes() {
+        let normal = contrast(usage_track_color(false, 0., &t).into(), t.surface_raised);
+        assert_eq!(usage_track_color(false, 0., &t), t.border.into());
+        for (row, bg, is_active, hover) in [
+            ("hovered", t.border, false, 1.),
+            ("active", t.selection, true, 0.),
+        ] {
+            let track = usage_track_color(is_active, hover, &t).into();
+            let ratio = contrast(track, bg);
+            assert!(
+                ratio >= normal,
+                "{name}: track on a {row} row is {ratio:.2}:1, {normal:.2}:1 on a normal one"
+            );
+            for used in [0.5, 0.95] {
+                let ratio = contrast(usage_bar_color(used, is_active, &t), track);
+                assert!(
+                    ratio >= 3.,
+                    "{name}: fill at {used} on a {row} row is {ratio:.2}:1"
                 );
             }
         }

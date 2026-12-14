@@ -560,7 +560,7 @@ fn test_sidebar_volume_capacity_indicators() {
     );
 
     assert_eq!(vol.used_bytes(), 16 * 1024 * 1024 * 1024); // 16 GB used
-    assert_eq!(vol.used_percentage(), 25); // 25% used
+    assert_eq!(vol.used_ratio(), Some(0.25));
     assert_eq!(vol.capacity_summary(), "48 GB livres de 64 GB");
 }
 
