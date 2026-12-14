@@ -62,7 +62,7 @@ enum TrashMotionKey {
 }
 
 const DATE_COLUMN: Pixels = px(140.);
-const SCROLLBAR_WIDTH: Pixels = px(10.);
+const SCROLLBAR_WIDTH: Pixels = size::ROW_INSET;
 const ACTION_BAR_HEIGHT: Pixels = px(32.);
 
 /// View rendering system trash items with Restore and Empty Trash controls.

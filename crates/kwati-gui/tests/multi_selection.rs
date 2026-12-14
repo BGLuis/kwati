@@ -254,13 +254,18 @@ fn the_gap_beside_the_rows_acts_as_empty_space(cx: &mut TestAppContext) {
             cx.simulate_mouse_move(start, None, Modifiers::none());
             cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
             cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
-            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
-            cx.run_until_parked();
             assert_eq!(
                 selected_names(&main, cx),
                 ["alpha.txt", "bravo.txt", "charlie.txt"],
                 "{view_mode:?}"
             );
+            // Pulled back into the gap, it crosses no row any more.
+            let back = point(gap, y3);
+            cx.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
+            assert!(selected_names(&main, cx).is_empty(), "{view_mode:?}");
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
             cx.simulate_mouse_move(point(row, y1), None, Modifiers::none());
             cx.simulate_mouse_down(point(gap, y1), MouseButton::Right, Modifiers::none());
             cx.run_until_parked();
@@ -272,6 +277,42 @@ fn the_gap_beside_the_rows_acts_as_empty_space(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
     }
+    let _ = fs::remove_dir_all(&root);
+}
+
+// The scrollbar shares the sheet's edge with the rows and must not take their clicks.
+#[gpui::test]
+fn the_whole_width_of_a_row_selects_it_when_the_list_scrolls(cx: &mut TestAppContext) {
+    let root = fixture("row_beside_scrollbar");
+    for ix in 0..60 {
+        fs::write(root.join(format!("extra_{ix:02}.txt")), "").unwrap();
+    }
+    let (main, cx) = open_window(cx, &root);
+    let bounds = list_bounds(&main, cx);
+    let y = row_center(&main, cx, 15).y;
+    click_at(cx, point(bounds.right() - px(7.), y), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(selected_names(&main, cx), ["extra_10.txt"]);
+    let offset = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |m, cx| {
+            m.list
+                .read(cx)
+                .scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y
+        })
+    };
+    assert_eq!(offset(cx), px(0.));
+
+    click_at(cx, point(bounds.right() - px(5.), y), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        offset(cx) < px(0.),
+        "a click beside the row is on the scrollbar"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -1288,11 +1288,13 @@ impl ListView {
                     let bottom_rel = (bottom - list_bounds.top() - scroll_offset.y).max(px(0.));
                     let r_start = ((top_rel / row_h).floor() as usize).min(entry_count - 1);
                     let r_end = ((bottom_rel / row_h).floor() as usize).min(entry_count - 1);
+                    let crosses_rows = right > list_bounds.left() + size::ROW_INSET
+                        && left < list_bounds.right() - size::ROW_INSET;
                     let mut range_opt: Option<(usize, usize)> = None;
                     for ix in r_start..=r_end {
                         let row_top = list_bounds.top() + row_h * (ix as f32) + scroll_offset.y;
                         let row_bottom = row_top + row_h;
-                        if row_bottom > top && row_top < bottom {
+                        if crosses_rows && row_bottom > top && row_top < bottom {
                             match &mut range_opt {
                                 Some((_, end)) => *end = ix,
                                 None => range_opt = Some((ix, ix)),
@@ -1608,7 +1610,8 @@ impl ListView {
 
 const SIZE_COLUMN: Pixels = px(72.);
 const DATE_COLUMN: Pixels = px(128.);
-const SCROLLBAR_WIDTH: Pixels = px(10.);
+/// Fills the gap beside the rows, so it takes no click from them.
+const SCROLLBAR_WIDTH: Pixels = size::ROW_INSET;
 /// Where a row's content starts inside the row: past its focus ring and its padding. The column
 /// header adds it too, so its titles sit over their columns.
 pub(crate) const ROW_CONTENT_INSET: Pixels = px(9.);

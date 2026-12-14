@@ -5,6 +5,7 @@ use gpui::{point, px, rgb, transparent_black, Rgba, TestAppContext, WindowAppear
 use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
 use kwati_gui::components::interactive::hover_bg;
 use kwati_gui::theme::Theme;
+use kwati_gui::tokens::size;
 
 fn luminance(c: Rgba) -> f32 {
     let channel = |v: f32| {
@@ -60,7 +61,7 @@ fn text_and_state_colours_reach_4_5_on_every_surface() {
 fn small_text_stays_legible_on_a_hovered_row() {
     for (name, t) in themes() {
         for under in [t.bg, t.surface] {
-            let row = Rgba::from(under).blend(hover_bg(transparent_black(), 1., &t).into());
+            let row = under.blend(hover_bg(transparent_black(), 1., &t).into());
             for (fg_name, fg) in [("text_muted", t.text_muted), ("warning", t.warning)] {
                 let ratio = contrast(fg, row);
                 assert!(
@@ -188,6 +189,26 @@ fn each_system_appearance_maps_to_its_theme() {
         Theme::for_appearance(WindowAppearance::VibrantDark),
         Theme::dark()
     );
+}
+
+#[test]
+fn the_sheet_shadow_and_frame_sizes_match_the_design() {
+    for (name, theme, opacity) in [
+        ("light", Theme::light(), 0.07),
+        ("dark", Theme::dark(), 0.2),
+    ] {
+        let shadow = theme.sheet_shadow();
+        assert_eq!(shadow.len(), 1, "{name}");
+        assert_eq!(shadow[0].color.a, opacity, "{name}");
+        assert_eq!(shadow[0].offset, point(px(0.), px(2.)), "{name}");
+        assert_eq!(shadow[0].blur_radius, px(4.), "{name}");
+        assert_eq!(shadow[0].spread_radius, px(0.), "{name}");
+    }
+    assert_eq!(size::TOOLBAR, px(48.));
+    assert_eq!(size::SIDEBAR_ROW, px(28.));
+    assert_eq!(size::STATUS_BAR, px(28.));
+    assert_eq!(size::CONTROL, px(28.));
+    assert_eq!(size::ROW_INSET, px(6.));
 }
 
 // The test platform reports a light system, while the fallback theme is dark: views must

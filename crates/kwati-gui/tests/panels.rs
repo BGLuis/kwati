@@ -10,8 +10,9 @@ use gpui::{
 };
 use kwati_core::Location;
 use kwati_gui::layout::{
-    PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT, PREVIEW_MIN,
-    SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN, WINDOW_MIN_WIDTH,
+    sheet_left_margin, PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT,
+    PREVIEW_MIN, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN,
+    WINDOW_MIN_WIDTH,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::views::MainView;
@@ -267,6 +268,14 @@ fn the_sheet_touches_the_sidebar_and_keeps_its_margin_elsewhere(cx: &mut TestApp
     let sheet = cx.debug_bounds("sheet").unwrap();
     assert_eq!(sheet.left(), SHEET_MARGIN);
     assert_eq!(sheet.right(), px(1024.) - SHEET_MARGIN);
+}
+
+#[test]
+fn the_sheets_left_margin_never_exceeds_itself_while_the_sidebar_slides() {
+    assert_eq!(sheet_left_margin(SIDEBAR_DEFAULT), px(0.));
+    assert_eq!(sheet_left_margin(px(3.)), SHEET_MARGIN - px(3.));
+    // The spring overshoots: the sidebar is briefly "narrower" than nothing.
+    assert_eq!(sheet_left_margin(px(-20.)), SHEET_MARGIN);
 }
 
 // `resolve` only promises a width: this is the width the list gets on screen, at the narrowest

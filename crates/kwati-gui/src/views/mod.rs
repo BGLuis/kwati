@@ -51,7 +51,9 @@ use crate::actions::{
     ToggleSidebar,
 };
 use crate::components::Ellipsize;
-use crate::layout::{PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT};
+use crate::layout::{
+    sheet_left_margin, PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT,
+};
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     ScalarTransition, SETTLE, STATUS_POP_START_SCALE,
@@ -1150,7 +1152,7 @@ impl Render for MainView {
                             .flex_row()
                             .flex_1()
                             .h_full()
-                            .ml((SHEET_MARGIN - px(display_sidebar)).max(px(0.)))
+                            .ml(sheet_left_margin(px(display_sidebar)))
                             .mr(SHEET_MARGIN)
                             .overflow_hidden()
                             .rounded(radius::PANEL)

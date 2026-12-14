@@ -18,6 +18,12 @@ pub const WINDOW_MIN_HEIGHT: Pixels = px(360.);
 /// Frame between the sheet (list and preview) and a window edge. The sheet touches the sidebar,
 /// so it has this margin on the left only while the sidebar is hidden.
 pub const SHEET_MARGIN: Pixels = px(8.);
+/// Space left of the sheet while the sidebar shows this wide. It fills in over the last pixels of
+/// the sidebar sliding shut, whose spring swings past zero.
+pub fn sheet_left_margin(shown_sidebar: Pixels) -> Pixels {
+    (SHEET_MARGIN - shown_sidebar).clamp(px(0.), SHEET_MARGIN)
+}
+
 /// The outline the sheet draws on each side of its content.
 pub const SHEET_BORDER: Pixels = px(1.);
 
