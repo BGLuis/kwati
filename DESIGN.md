@@ -58,6 +58,12 @@ Rules:
   icon or a word.
 - `accent` (rust) is the coati's coat and `secondary` (forest green) is its
   habitat. The only other hues are the file-type families listed in "Icons".
+- **Frame background image:** optional, off by default. When enabled, the frame
+  draws the blurred image beneath a `bg` overlay while `surface` (the sheet)
+  remains opaque. The overlay opacity defaults to the minimum that keeps `text`,
+  `text-muted`, `secondary`, `danger`, and `warning` at least 4.5:1 and
+  `accent` at least 3:1 against every pixel of the blurred image in both
+  themes; the user may raise it above that floor, never lower it.
 
 ## Typography
 

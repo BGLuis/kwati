@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ use kwati_core::{
 use crate::components::{
     animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
     resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, IconMotion, IconName,
+    ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, Ellipsize, IconMotion, IconName,
     ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
@@ -340,6 +340,11 @@ enum SettingsFocusKey {
     BaseBuiltIn,
     BaseTheme(usize),
     BaseThemeDir,
+    BackgroundImagePick,
+    BackgroundImageRemove,
+    BackgroundImageOpacityDec,
+    BackgroundImageOpacityInc,
+    BackgroundImageOpacityMin,
     GroupInherit(usize),
     GroupBuiltIn(usize),
     GroupTheme(usize),
@@ -422,6 +427,7 @@ pub struct SettingsView {
     last_input_texts: HashMap<SettingKey, String>,
     errors: HashMap<SettingKey, String>,
     icon_error: Option<String>,
+    frame_bg_error: Option<String>,
     installed_themes: Vec<String>,
     preset_name_input: Entity<TextInput>,
     preset_rename_input: Entity<TextInput>,
@@ -475,6 +481,7 @@ impl SettingsView {
                 let now = Instant::now();
                 this.errors.clear();
                 this.icon_error = None;
+                this.frame_bg_error = None;
                 this.renaming_preset = None;
                 this.installed_themes = list_installed_themes();
                 this.sync_inputs_from_state(cx);
@@ -505,6 +512,7 @@ impl SettingsView {
             last_input_texts,
             errors: HashMap::new(),
             icon_error: None,
+            frame_bg_error: None,
             installed_themes: list_installed_themes(),
             preset_name_input,
             preset_rename_input,
@@ -531,6 +539,11 @@ impl SettingsView {
         }
     }
 
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
     pub fn is_open(&self, cx: &gpui::App) -> bool {
         self.app_state.read(cx).settings_open
     }
@@ -539,6 +552,7 @@ impl SettingsView {
         let now = Instant::now();
         self.errors.clear();
         self.icon_error = None;
+        self.frame_bg_error = None;
         self.renaming_preset = None;
         self.installed_themes = list_installed_themes();
         self.app_state.update(cx, |state, _| state.open_settings());
@@ -561,6 +575,7 @@ impl SettingsView {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.errors.clear();
         self.icon_error = None;
+        self.frame_bg_error = None;
         self.renaming_preset = None;
         self.sync_inputs_from_state(cx);
         self.app_state.update(cx, |state, _| state.close_settings());
@@ -578,6 +593,15 @@ impl SettingsView {
 
     pub fn icon_error(&self) -> Option<&str> {
         self.icon_error.as_deref()
+    }
+
+    pub fn frame_background_warning(&self, cx: &gpui::App) -> Option<String> {
+        self.frame_bg_error.clone().or_else(|| {
+            self.app_state
+                .read(cx)
+                .frame_background_warning()
+                .map(|w| w.message.clone())
+        })
     }
 
     pub fn installed_themes(&self) -> &[String] {
@@ -939,10 +963,93 @@ impl SettingsView {
         res
     }
 
-    pub fn reset_to_defaults(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn set_background_image(
+        &mut self,
+        path: Option<PathBuf>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.frame_bg_error = None;
+        let res = self
+            .app_state
+            .update(cx, |state, cx| state.set_background_image(path, window, cx));
+        if let Err(err) = &res {
+            self.frame_bg_error = Some(err.clone());
+        }
+        cx.notify();
+        res
+    }
+
+    pub fn set_background_image_opacity(
+        &mut self,
+        opacity: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let theme = Theme::get(cx);
+        let res = self.app_state.update(cx, |state, cx| {
+            state.set_background_image_opacity(opacity, &theme, cx)
+        });
+        cx.notify();
+        res
+    }
+
+    pub fn step_background_image_opacity(
+        &mut self,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let theme = Theme::get(cx);
+        let (min_safe, current) = {
+            let state = self.app_state.read(cx);
+            (
+                state.min_frame_overlay_opacity(&theme),
+                state.effective_frame_overlay_opacity(&theme),
+            )
+        };
+        let next = (current + delta).clamp(min_safe, 1.0);
+        let target = if delta < 0.0 && (next - min_safe).abs() < 1e-4 {
+            None
+        } else {
+            Some(next)
+        };
+        self.set_background_image_opacity(target, cx)
+    }
+
+    fn open_background_image_picker(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Selecionar imagem de fundo da moldura".into()),
+        };
+        let rx = cx.prompt_for_paths(options);
+        self.picker_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |view, cx| match outcome {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(chosen) = paths.into_iter().next() {
+                        let _ = view.set_background_image(Some(chosen), None, cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    view.frame_bg_error =
+                        Some("Não foi possível abrir o seletor de arquivos do sistema.".into());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub fn reset_to_defaults(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let res = self.app_state.update(cx, |state, cx| {
             state.reset_settings()?;
             state.reset_icon_preferences()?;
+            state.sync_frame_background(window, cx);
             let defaults = state.settings.clone();
             state.set_show_hidden(defaults.show_hidden);
             state.set_sort(
@@ -956,6 +1063,7 @@ impl SettingsView {
         if res.is_ok() {
             self.errors.clear();
             self.icon_error = None;
+            self.frame_bg_error = None;
             self.renaming_preset = None;
             self.sync_inputs_from_state(cx);
         }
@@ -2358,7 +2466,8 @@ impl SettingsView {
                                 .text_color(theme.accent)
                                 .child("Visualização e comportamento"),
                         )
-                        .children(view_rows),
+                        .children(view_rows)
+                        .child(self.render_frame_background_controls(window, cx)),
                 )
                 .into_any_element()
         } else {
@@ -2384,6 +2493,276 @@ impl SettingsView {
             .gap(space::S12)
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_frame_background_controls(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
+        let warning_msg = self.frame_background_warning(cx);
+        let (configured_path, has_loaded_bg, is_loading, min_safe, effective_opacity) = {
+            let state = self.app_state.read(cx);
+            (
+                state.settings.background_image.clone(),
+                state.frame_background.is_some(),
+                state.is_frame_background_loading(),
+                state.min_frame_overlay_opacity(&theme),
+                state.effective_frame_overlay_opacity(&theme),
+            )
+        };
+
+        let pick_label = if configured_path.is_some() {
+            "Trocar imagem…"
+        } else {
+            "Escolher imagem…"
+        };
+        let pick_handle = self.ensure_focus_handle(SettingsFocusKey::BackgroundImagePick, cx);
+        self.register_focus(&pick_handle);
+        let pick_focused = pick_handle.is_focused(window);
+        let entity_pick = cx.entity();
+        let pick_btn = ui_option_pill(
+            "settings-frame-bg-pick",
+            pick_label,
+            false,
+            pick_focused,
+            &pick_handle,
+            &theme,
+            move |_, cx| {
+                entity_pick.update(cx, |this, cx| this.open_background_image_picker(cx));
+            },
+        )
+        .debug_selector(|| "settings-frame-bg-pick".into());
+
+        let remove_btn = configured_path.as_ref().map(|_| {
+            let remove_handle =
+                self.ensure_focus_handle(SettingsFocusKey::BackgroundImageRemove, cx);
+            self.register_focus(&remove_handle);
+            let remove_focused = remove_handle.is_focused(window);
+            let entity_remove = cx.entity();
+            ui_option_pill(
+                "settings-frame-bg-remove",
+                "Remover",
+                false,
+                remove_focused,
+                &remove_handle,
+                &theme,
+                move |window, cx| {
+                    entity_remove.update(cx, |this, cx| {
+                        let _ = this.set_background_image(None, Some(window), cx);
+                    });
+                },
+            )
+            .debug_selector(|| "settings-frame-bg-remove".into())
+        });
+
+        let summary_text = match &configured_path {
+            None => "Nenhuma imagem selecionada".to_string(),
+            Some(path) => {
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                if is_loading {
+                    format!("Carregando: {file_name}…")
+                } else {
+                    format!("Atual: {file_name}")
+                }
+            }
+        };
+
+        let image_row = div()
+            .flex()
+            .flex_col()
+            .gap(space::S4)
+            .py(space::S8)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S12)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(space::S2)
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(theme.text)
+                                    .child("Imagem de fundo da moldura"),
+                            )
+                            .child(div().text_label().text_color(theme.text_muted).child(
+                                "Exibe uma imagem desfocada atrás da barra lateral, topo e rodapé.",
+                            ))
+                            .child(
+                                div()
+                                    .debug_selector(|| "settings-frame-bg-current".into())
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .ellipsize()
+                                    .child(summary_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .flex_shrink_0()
+                            .child(pick_btn)
+                            .children(remove_btn),
+                    ),
+            )
+            .when_some(warning_msg, |el, msg| {
+                el.child(
+                    div()
+                        .debug_selector(|| "settings-frame-bg-warning".into())
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .child(icon(IconName::Alert).text_color(theme.warning))
+                        .child(div().text_label().text_color(theme.warning).child(msg)),
+                )
+            });
+
+        let opacity_row = if has_loaded_bg {
+            let min_pct = (min_safe * 100.0).ceil().clamp(0.0, 100.0) as u32;
+            let effective_pct = (effective_opacity * 100.0).ceil().clamp(0.0, 100.0) as u32;
+            let at_min = effective_opacity <= min_safe + 1e-4;
+            let at_max = effective_opacity >= 1.0 - 1e-4;
+
+            let dec_handle =
+                self.ensure_focus_handle(SettingsFocusKey::BackgroundImageOpacityDec, cx);
+            self.register_focus(&dec_handle);
+            let dec_focused = dec_handle.is_focused(window);
+            let entity_dec = cx.entity();
+            let dec_btn = ui_option_pill(
+                "settings-frame-bg-opacity-dec",
+                "−",
+                false,
+                dec_focused,
+                &dec_handle,
+                &theme,
+                move |_, cx| {
+                    entity_dec.update(cx, |this, cx| {
+                        let _ = this.step_background_image_opacity(-0.02, cx);
+                    });
+                },
+            )
+            .debug_selector(|| "settings-frame-bg-opacity-dec".into())
+            .when(at_min, |el| el.opacity(0.45));
+
+            let inc_handle =
+                self.ensure_focus_handle(SettingsFocusKey::BackgroundImageOpacityInc, cx);
+            self.register_focus(&inc_handle);
+            let inc_focused = inc_handle.is_focused(window);
+            let entity_inc = cx.entity();
+            let inc_btn = ui_option_pill(
+                "settings-frame-bg-opacity-inc",
+                "+",
+                false,
+                inc_focused,
+                &inc_handle,
+                &theme,
+                move |_, cx| {
+                    entity_inc.update(cx, |this, cx| {
+                        let _ = this.step_background_image_opacity(0.02, cx);
+                    });
+                },
+            )
+            .debug_selector(|| "settings-frame-bg-opacity-inc".into())
+            .when(at_max, |el| el.opacity(0.45));
+
+            let min_handle =
+                self.ensure_focus_handle(SettingsFocusKey::BackgroundImageOpacityMin, cx);
+            self.register_focus(&min_handle);
+            let min_focused = min_handle.is_focused(window);
+            let entity_min = cx.entity();
+            let min_btn = ui_option_pill(
+                "settings-frame-bg-opacity-min",
+                "Mínimo",
+                at_min,
+                min_focused,
+                &min_handle,
+                &theme,
+                move |_, cx| {
+                    entity_min.update(cx, |this, cx| {
+                        let _ = this.set_background_image_opacity(None, cx);
+                    });
+                },
+            )
+            .debug_selector(|| "settings-frame-bg-opacity-min".into());
+
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S12)
+                    .py(space::S8)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(space::S2)
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(theme.text)
+                                    .child("Opacidade sobre a imagem"),
+                            )
+                            .child(
+                                div()
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child(format!(
+                                        "Cobertura da cor de fundo sobre a imagem (mínimo seguro: {min_pct}%)."
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .flex_shrink_0()
+                            .child(dec_btn)
+                            .child(
+                                div()
+                                    .debug_selector(|| "settings-frame-bg-opacity-value".into())
+                                    .w(px(44.))
+                                    .flex()
+                                    .justify_center()
+                                    .text_data(&fonts)
+                                    .text_color(theme.text)
+                                    .child(format!("{effective_pct}%")),
+                            )
+                            .child(inc_btn)
+                            .child(min_btn),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .child(image_row)
+            .children(opacity_row)
             .into_any_element()
     }
 }
@@ -2552,19 +2931,22 @@ impl Render for SettingsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(ui_button(
-                        "settings-reset",
-                        "Restaurar padrões",
-                        UiButtonTone::Ghost,
-                        &reset_handle,
-                        reset_focused,
-                        &theme,
-                        move |_, cx| {
-                            entity_reset.update(cx, |this, cx| {
-                                let _ = this.reset_to_defaults(cx);
-                            });
-                        },
-                    ))
+                    .child(
+                        ui_button(
+                            "settings-reset",
+                            "Restaurar padrões",
+                            UiButtonTone::Ghost,
+                            &reset_handle,
+                            reset_focused,
+                            &theme,
+                            move |window, cx| {
+                                entity_reset.update(cx, |this, cx| {
+                                    let _ = this.reset_to_defaults(Some(window), cx);
+                                });
+                            },
+                        )
+                        .debug_selector(|| "settings-reset".into()),
+                    )
                     .child(ui_button(
                         "settings-close",
                         "Fechar",

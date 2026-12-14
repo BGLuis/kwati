@@ -238,7 +238,7 @@ fn settings_view_mode_persists_and_loads(cx: &mut TestAppContext) {
     assert_eq!(restored.view_mode, ViewMode::Grid);
 
     settings_view.update(cx, |view, cx| {
-        view.reset_to_defaults(cx).unwrap();
+        view.reset_to_defaults(None, cx).unwrap();
     });
     state.read_with(cx, |s, _| {
         assert_eq!(s.view_mode, ViewMode::Details);

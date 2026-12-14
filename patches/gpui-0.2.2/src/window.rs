@@ -752,6 +752,9 @@ impl Frame {
         self.tab_stops.clear();
         self.focus = None;
 
+        #[cfg(any(test, feature = "test-support"))]
+        self.debug_bounds.clear();
+
         #[cfg(any(feature = "inspector", debug_assertions))]
         {
             self.next_inspector_instance_ids.clear();
@@ -3206,6 +3209,18 @@ impl Window {
         }
 
         Ok(())
+    }
+
+    /// Returns whether any frame of the given image is cached in this window's sprite atlas.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_image_in_atlas(&self, data: &RenderImage) -> bool {
+        (0..data.frame_count()).any(|frame_index| {
+            let params = RenderImageParams {
+                image_id: data.id,
+                frame_index,
+            };
+            self.sprite_atlas.contains(&params.into())
+        })
     }
 
     /// Add a node to the layout tree for the current frame. Takes the `Style` of the element for which

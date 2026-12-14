@@ -293,3 +293,106 @@ fn default_icon_colours_reach_4_5_on_every_surface() {
         }
     }
 }
+
+#[test]
+fn frame_overlay_min_opacity_preserves_contrast_for_white_black_and_saturated_images() {
+    let white = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 255]));
+    let black = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 255]));
+    let saturated_red = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+    let saturated_green = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255]));
+    let saturated_blue = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]));
+
+    // A mixed image whose darkest pixel by luminance is gray (0.295) while also containing
+    // saturated blue (slightly higher luminance, but requires higher overlay opacity in light theme).
+    let mut mixed = image::RgbaImage::from_pixel(16, 16, image::Rgba([75, 75, 75, 255]));
+    for y in 0..8 {
+        for x in 0..16 {
+            mixed.put_pixel(x, y, image::Rgba([0, 0, 255, 255]));
+        }
+    }
+
+    for (theme_name, t) in themes() {
+        for (img_name, img) in [
+            ("white", &white),
+            ("black", &black),
+            ("saturated_red", &saturated_red),
+            ("saturated_green", &saturated_green),
+            ("saturated_blue", &saturated_blue),
+            ("mixed_gray_and_blue", &mixed),
+        ] {
+            let min_alpha = t.min_frame_overlay_opacity_for_image(img);
+            assert!(
+                (0.0..=1.0).contains(&min_alpha),
+                "{theme_name} {img_name}: invalid min_alpha {min_alpha}"
+            );
+
+            for px in img.pixels() {
+                let under = Rgba {
+                    r: f32::from(px.0[0]) / 255.0,
+                    g: f32::from(px.0[1]) / 255.0,
+                    b: f32::from(px.0[2]) / 255.0,
+                    a: f32::from(px.0[3]) / 255.0,
+                };
+                let blended = under.blend(Rgba {
+                    a: min_alpha,
+                    ..t.bg
+                });
+                for (fg_name, fg) in [
+                    ("text", t.text),
+                    ("text_muted", t.text_muted),
+                    ("secondary", t.secondary),
+                    ("danger", t.danger),
+                    ("warning", t.warning),
+                ] {
+                    let ratio = contrast(fg, blended);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme_name} {img_name}: {fg_name} fell to {ratio:.3}:1 at alpha={min_alpha:.4}"
+                    );
+                }
+                let accent_ratio = contrast(t.accent, blended);
+                assert!(
+                    accent_ratio >= 3.0,
+                    "{theme_name} {img_name}: accent fell to {accent_ratio:.3}:1 at alpha={min_alpha:.4}"
+                );
+            }
+
+            if min_alpha > 0.02 {
+                let too_low = (min_alpha - 0.02).max(0.0);
+                let any_failed = img.pixels().any(|px| {
+                    let under = Rgba {
+                        r: f32::from(px.0[0]) / 255.0,
+                        g: f32::from(px.0[1]) / 255.0,
+                        b: f32::from(px.0[2]) / 255.0,
+                        a: f32::from(px.0[3]) / 255.0,
+                    };
+                    let blended = under.blend(Rgba { a: too_low, ..t.bg });
+                    !t.frame_contrast_passes(blended)
+                });
+                assert!(
+                    any_failed,
+                    "{theme_name} {img_name}: lowering below {min_alpha:.4} should break contrast"
+                );
+            }
+        }
+    }
+
+    // Pure black in light theme requires ~94% overlay opacity; pure white in dark theme ~88%.
+    assert!(
+        Theme::light().min_frame_overlay_opacity_for_image(&black) >= 0.93,
+        "black in light theme needs ~94%+ overlay"
+    );
+    assert!(
+        Theme::dark().min_frame_overlay_opacity_for_image(&white) >= 0.87,
+        "white in dark theme needs ~87%+ overlay"
+    );
+    // Pure white in light theme and pure black in dark theme need 0% extra overlay.
+    assert_eq!(
+        Theme::light().min_frame_overlay_opacity_for_image(&white),
+        0.0
+    );
+    assert_eq!(
+        Theme::dark().min_frame_overlay_opacity_for_image(&black),
+        0.0
+    );
+}

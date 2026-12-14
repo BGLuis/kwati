@@ -22,12 +22,9 @@ pub const MAX_QUEUED_THUMBNAILS: usize = 128;
 /// Thumbnails built at the same time in the dedicated worker pool.
 pub const MAX_THUMBNAIL_JOBS: usize = 2;
 
-type PoolWork = Box<dyn FnOnce() -> Option<Arc<RenderImage>> + Send>;
-
 struct PoolTask {
     generation: Option<(Arc<AtomicU64>, u64)>,
-    work: PoolWork,
-    reply: oneshot::Sender<Option<Arc<RenderImage>>>,
+    run: Box<dyn FnOnce(bool) + Send>,
 }
 
 /// Dedicated bounded OS thread pool for CPU-heavy image/SVG/PDF decoding so GPUI's shared
@@ -60,11 +57,21 @@ impl ThumbnailWorkerPool {
                         .generation
                         .as_ref()
                         .is_some_and(|(gen, expected)| gen.load(Ordering::Relaxed) != *expected);
-                    let result = if stale { None } else { (task.work)() };
-                    let _ = task.reply.send(result);
+                    (task.run)(stale);
                 });
         }
         Self { state }
+    }
+
+    fn enqueue(&self, task: PoolTask) {
+        let (lock, cvar) = &*self.state;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_QUEUED_THUMBNAILS {
+            let dropped = queue.remove(0);
+            (dropped.run)(true);
+        }
+        queue.push(task);
+        cvar.notify_one();
     }
 
     /// Submits a decode job to the dedicated pool. If `generation` mismatches when picked up, the
@@ -75,18 +82,31 @@ impl ThumbnailWorkerPool {
         work: impl FnOnce() -> Option<Arc<RenderImage>> + Send + 'static,
     ) -> oneshot::Receiver<Option<Arc<RenderImage>>> {
         let (tx, rx) = oneshot::channel();
-        let (lock, cvar) = &*self.state;
-        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= MAX_QUEUED_THUMBNAILS {
-            let dropped = queue.remove(0);
-            let _ = dropped.reply.send(None);
-        }
-        queue.push(PoolTask {
+        self.enqueue(PoolTask {
             generation,
-            work: Box::new(work),
-            reply: tx,
+            run: Box::new(move |stale| {
+                let result = if stale { None } else { work() };
+                let _ = tx.send(result);
+            }),
         });
-        cvar.notify_one();
+        rx
+    }
+
+    /// Submits a typed job to the dedicated pool, returning `None` if skipped as stale or
+    /// evicted before execution.
+    pub fn submit_value<T: Send + 'static>(
+        &self,
+        generation: Option<(Arc<AtomicU64>, u64)>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> oneshot::Receiver<Option<T>> {
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(PoolTask {
+            generation,
+            run: Box::new(move |stale| {
+                let result = if stale { None } else { Some(work()) };
+                let _ = tx.send(result);
+            }),
+        });
         rx
     }
 }
