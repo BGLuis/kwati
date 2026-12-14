@@ -314,32 +314,37 @@ impl HeaderView {
         cx.notify();
     }
 
-    fn on_up_click(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn leave_address(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sync_address_input(cx);
+        if self.address_input.read(cx).focus_handle.is_focused(window) {
+            cx.emit(HeaderViewEvent::AddressClosed);
+        }
+        cx.notify();
+    }
+
+    fn on_up_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_up());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
 
-    fn on_back_click(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_back_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_back());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
 
     fn on_forward_click(
         &mut self,
         _: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_forward());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
     fn control_factors(
@@ -534,6 +539,7 @@ impl HeaderView {
 
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .w(size::CONTROL)
             .h(size::CONTROL)
             .flex()

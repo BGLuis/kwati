@@ -120,23 +120,8 @@ impl PathBar {
         }
     }
 
-    fn measure(&self, window: &Window) -> MeasuredWidths {
-        let text_width = |label: &SharedString, weight: FontWeight| {
-            let mut font = window.text_style().font();
-            font.weight = weight;
-            let run = TextRun {
-                len: label.len(),
-                font,
-                color: Default::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .layout_line(label, BODY_SIZE, &[run], None);
-            line.width.ceil() + space::S4 * 2.
-        };
+    fn measure(&self, text_width: impl Fn(&SharedString, FontWeight) -> Pixels) -> MeasuredWidths {
+        let item_width = |label: &SharedString, weight| text_width(label, weight) + space::S4 * 2.;
         let last = self.segments.len().saturating_sub(1);
         MeasuredWidths {
             segments: self
@@ -144,7 +129,7 @@ impl PathBar {
                 .iter()
                 .enumerate()
                 .map(|(ix, segment)| {
-                    let mut width = text_width(&segment.label, segment_weight(ix == last));
+                    let mut width = item_width(&segment.label, segment_weight(ix == last));
                     if ix > 0 {
                         width += SEPARATOR_SLOT;
                     }
@@ -154,9 +139,26 @@ impl PathBar {
                     width
                 })
                 .collect(),
-            overflow: text_width(&OVERFLOW_LABEL.into(), FontWeight::NORMAL) + SEPARATOR_SLOT,
+            overflow: item_width(&OVERFLOW_LABEL.into(), FontWeight::NORMAL) + SEPARATOR_SLOT,
         }
     }
+}
+
+fn text_width(label: &SharedString, weight: FontWeight, window: &Window) -> Pixels {
+    let mut font = window.text_style().font();
+    font.weight = weight;
+    let run = TextRun {
+        len: label.len(),
+        font,
+        color: Default::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .layout_line(label, BODY_SIZE, &[run], None);
+    line.width.ceil()
 }
 
 fn segment_weight(is_current: bool) -> FontWeight {
@@ -212,7 +214,10 @@ impl HeaderView {
     ) -> AnyElement {
         let theme = Theme::get(cx);
         if self.path_bar.widths.is_none() {
-            self.path_bar.widths = Some(self.path_bar.measure(window));
+            let widths = self
+                .path_bar
+                .measure(|label, weight| text_width(label, weight, window));
+            self.path_bar.widths = Some(widths);
         }
         let PathBar {
             segments,
@@ -366,4 +371,28 @@ fn hidden_segments_button(
             });
         }))
         .child(OVERFLOW_LABEL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The test platform of GPUI gives every weight the same width, so a window test cannot
+    // tell which one was measured.
+    #[test]
+    fn the_current_folder_is_measured_in_the_weight_it_is_painted_with() {
+        let segment = |label: &str| PathSegment {
+            label: SharedString::from(label.to_owned()),
+            target: None,
+            is_home: false,
+        };
+        let widths = PathBar::new(vec![segment("a"), segment("b"), segment("c")])
+            .measure(|_, weight| px(weight.0));
+
+        let (normal, semibold) = (FontWeight::NORMAL.0, FontWeight::SEMIBOLD.0);
+        assert_eq!(
+            widths.segments[2] - widths.segments[1],
+            px(semibold - normal)
+        );
+    }
 }

@@ -25,7 +25,7 @@ use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 use crate::views::path_bar::PathSegment;
 
-/// Actions offered by the file list or sidebar Places context menu.
+/// Actions offered by the context menu of the file list, the sidebar Places or the path bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Open,

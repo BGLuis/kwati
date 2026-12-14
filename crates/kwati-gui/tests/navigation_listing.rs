@@ -967,6 +967,85 @@ fn a_narrow_bar_lists_its_middle_segments_in_one_item(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_segments_fit_the_bar_at_every_width(cx: &mut TestAppContext) {
+    // Nothing is read from the home folder: the path only has to be under it.
+    let home = kwati_gui::views::sidebar_view::system_home_dir().expect("a home folder");
+    let here = home.join("kwati_test_no_such_folder/alfa/bravo/charlie/delta/echo");
+    let (_main, cx) = open_window(cx, Location::Local(here), |_| {});
+    let last = "path-segment-6";
+    assert!(cx.debug_bounds("path-segment-more").is_none());
+
+    // Smaller than the narrowest part of a segment, so a part left out of the sum shows.
+    for width in (540..=1300).rev().step_by(8) {
+        cx.simulate_resize(size(px(width as f32), px(600.)));
+        cx.run_until_parked();
+
+        let free = bounds_of(cx, "path-bar").right() - bounds_of(cx, last).right();
+        assert!(free >= px(20.), "only {free} left at {width} px");
+    }
+    assert!(cx.debug_bounds("path-segment-more").is_some());
+}
+
+#[gpui::test]
+fn back_forward_and_up_close_the_field_they_make_outdated(cx: &mut TestAppContext) {
+    let root = fixture("buttons", "a/b");
+    let (main, cx) = open_window(cx, Location::Local(root.join("a/b")), |_| {});
+    let segment = segment_to(&main, cx, &root.join("a"));
+    click_on(cx, segment);
+
+    for (button, target) in [
+        ("header-back", root.join("a/b")),
+        ("header-forward", root.join("a")),
+        ("header-up", root.clone()),
+    ] {
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_input("xyz");
+        click_on(cx, button);
+
+        assert_eq!(location(&main, cx), Location::Local(target), "{button}");
+        assert!(!address_has_focus(&main, cx), "{button}");
+        assert!(list_has_focus(&main, cx), "{button}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn back_forward_and_up_keep_the_typed_text_when_there_is_nowhere_to_go(cx: &mut TestAppContext) {
+    let (main, cx) = open_window(cx, Location::Local(PathBuf::from("/")), |_| {});
+    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_input("xyz");
+
+    for button in ["header-back", "header-forward", "header-up"] {
+        click_on(cx, button);
+
+        assert!(address_has_focus(&main, cx), "{button}");
+        assert_eq!(address_text(&main, cx), "xyz", "{button}");
+    }
+}
+
+#[gpui::test]
+fn back_to_a_missing_folder_leaves_the_keyboard_in_the_search(cx: &mut TestAppContext) {
+    let root = fixture("search", "a/b");
+    let (main, cx) = open_window(cx, Location::Local(root.join("a/b")), |_| {});
+    let segment = segment_to(&main, cx, &root.join("a"));
+    click_on(cx, segment);
+    std::fs::remove_dir(root.join("a/b")).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-f");
+
+    click_on(cx, "header-back");
+    cx.simulate_input("note");
+
+    assert_eq!(location(&main, cx), Location::Local(root.join("a")));
+    main.read_with(cx, |main, cx| {
+        let search = main.search.read(cx);
+        assert!(search.is_active());
+        assert_eq!(search.search_input.read(cx).text(), "note");
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
 fn a_long_path_menu_opens_at_its_first_row_every_time(cx: &mut TestAppContext) {
     let long_name = "a-name-much-wider-than-the-menu-".repeat(4);
     let mut names = vec![long_name.as_str()];
