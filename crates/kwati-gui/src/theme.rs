@@ -153,4 +153,83 @@ impl Theme {
             }
         }
     }
+
+    /// Returns `true` when every frame text/state token reaches 4.5:1 and `accent` reaches 3.0:1
+    /// against `frame_color`.
+    pub fn frame_contrast_passes(&self, frame_color: Rgba) -> bool {
+        contrast_ratio(self.text, frame_color) >= 4.5
+            && contrast_ratio(self.text_muted, frame_color) >= 4.5
+            && contrast_ratio(self.secondary, frame_color) >= 4.5
+            && contrast_ratio(self.danger, frame_color) >= 4.5
+            && contrast_ratio(self.warning, frame_color) >= 4.5
+            && contrast_ratio(self.accent, frame_color) >= 3.0
+    }
+
+    /// Minimum opacity (`0.0..=1.0`) for the `bg` overlay above `pixel` so all frame tokens keep
+    /// their required contrast.
+    pub fn min_frame_overlay_opacity_for_pixel(&self, pixel: Rgba) -> f32 {
+        let under = self.bg.blend(pixel);
+        if self.frame_contrast_passes(under) {
+            return 0.0;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..24 {
+            let mid = 0.5 * (lo + hi);
+            let blended = under.blend(Rgba { a: mid, ..self.bg });
+            if self.frame_contrast_passes(blended) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+
+    /// Minimum `bg` overlay opacity from a pair of extreme pixels (`darkest` and `lightest`).
+    pub fn min_frame_overlay_opacity_for_pixels(&self, darkest: Rgba, lightest: Rgba) -> f32 {
+        self.min_frame_overlay_opacity_for_pixel(darkest)
+            .max(self.min_frame_overlay_opacity_for_pixel(lightest))
+    }
+
+    /// Minimum `bg` overlay opacity so every pixel of `rgba` (including saturated hues) passes
+    /// the frame contrast rules when overlaid with `self.bg` at that opacity.
+    pub fn min_frame_overlay_opacity_for_image(&self, rgba: &image::RgbaImage) -> f32 {
+        let mut min_alpha = 0.0_f32;
+        for px in rgba.pixels() {
+            let pixel = Rgba {
+                r: f32::from(px.0[0]) / 255.0,
+                g: f32::from(px.0[1]) / 255.0,
+                b: f32::from(px.0[2]) / 255.0,
+                a: f32::from(px.0[3]) / 255.0,
+            };
+            let under = self.bg.blend(pixel);
+            let blended = under.blend(Rgba {
+                a: min_alpha,
+                ..self.bg
+            });
+            if !self.frame_contrast_passes(blended) {
+                min_alpha = min_alpha.max(self.min_frame_overlay_opacity_for_pixel(under));
+            }
+        }
+        min_alpha
+    }
+}
+
+/// WCAG relative luminance of an sRGB color.
+pub fn relative_luminance(c: Rgba) -> f32 {
+    let channel = |v: f32| {
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+/// WCAG contrast ratio between two opaque colors (`1.0..=21.0`).
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }

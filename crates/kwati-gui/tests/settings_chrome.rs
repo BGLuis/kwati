@@ -974,3 +974,337 @@ fn settings_view_section_navigation_and_keyboard_toggle(cx: &mut TestAppContext)
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn wait_frame_background_idle(state: &gpui::Entity<AppState>, cx: &mut gpui::VisualTestContext) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let loading = state.read_with(cx, |s, _| s.is_frame_background_loading());
+        if !loading {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for frame background worker"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn frame_background_off_by_default_decodes_nothing_and_renders_solid_bg(cx: &mut TestAppContext) {
+    let dir = temp_dir("frame_bg_default_off");
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert!(state.settings.background_image.is_none());
+        assert!(state.frame_background.is_none());
+        assert!(!state.is_frame_background_loading());
+        assert!(state.settings_warnings.is_empty());
+        assert_eq!(state.frame_background_drops, 0);
+    });
+    assert!(cx.debug_bounds("frame-background-image").is_none());
+    assert!(cx.debug_bounds("frame-background-overlay").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_invalid_missing_and_oversized_fall_back_to_solid_with_one_warning(
+    cx: &mut TestAppContext,
+) {
+    let dir = temp_dir("frame_bg_warnings");
+    let settings_file = dir.join("settings.toml");
+    let missing_path = dir.join("missing.png");
+    let invalid_path = dir.join("not_an_image.txt");
+    let oversized_path = dir.join("oversized.png");
+    std::fs::write(&invalid_path, b"plain text, not an image").unwrap();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .save(&oversized_path)
+        .unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized_path)
+        .unwrap();
+    f.set_len(kwati_core::thumbnail::MAX_FRAME_IMAGE_BYTES + 1)
+        .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()))
+                .with_settings_path(Some(settings_file.clone()));
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    settings_view.update(cx, |view, cx| view.open(cx));
+    cx.run_until_parked();
+
+    for bad_path in [&missing_path, &invalid_path, &oversized_path] {
+        settings_view.update(cx, |view, cx| {
+            view.set_background_image(Some(bad_path.clone()), cx)
+                .unwrap();
+        });
+        wait_frame_background_idle(&state, cx);
+        cx.run_until_parked();
+
+        state.read_with(cx, |s, _| {
+            assert!(
+                s.frame_background.is_none(),
+                "bad path {} must fall back to solid bg",
+                bad_path.display()
+            );
+            assert_eq!(s.settings_warnings.len(), 1);
+            assert_eq!(s.settings_warnings[0].key, "background_image");
+            assert_eq!(
+                s.status_message.as_deref(),
+                Some(s.settings_warnings[0].message.as_str())
+            );
+        });
+        settings_view.read_with(cx, |view, cx| {
+            assert!(view.frame_background_warning(cx).is_some());
+        });
+        assert!(cx.debug_bounds("frame-background-image").is_none());
+        assert!(cx.debug_bounds("frame-background-overlay").is_none());
+        assert!(cx.debug_bounds("settings-frame-bg-warning").is_some());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_replace_remove_and_stale_generation_drop_old_images(cx: &mut TestAppContext) {
+    let dir = temp_dir("frame_bg_replace_drop");
+    let settings_file = dir.join("settings.toml");
+    let img_a = dir.join("a.png");
+    let img_b = dir.join("b.png");
+    let img_c = dir.join("c.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([20, 40, 60, 255]))
+        .save(&img_a)
+        .unwrap();
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([220, 200, 180, 255]))
+        .save(&img_b)
+        .unwrap();
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([100, 180, 100, 255]))
+        .save(&img_c)
+        .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()))
+                .with_settings_path(Some(settings_file.clone()));
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+
+    // 1. Load image A.
+    settings_view.update(cx, |view, cx| {
+        view.set_background_image(Some(img_a.clone()), cx).unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let id_a = state.read_with(cx, |s, _| {
+        let bg = s.frame_background.as_ref().expect("image A loaded");
+        assert_eq!(bg.path, img_a);
+        assert!(s.settings_warnings.is_empty());
+        bg.image.id
+    });
+    assert!(cx.debug_bounds("frame-background-image").is_some());
+    assert!(cx.debug_bounds("frame-background-overlay").is_some());
+    assert!(cx.debug_bounds("sheet").is_some());
+
+    // 2. Replace with image B: old texture A must be dropped via cx.drop_image.
+    settings_view.update(cx, |view, cx| {
+        view.set_background_image(Some(img_b.clone()), cx).unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    state.read_with(cx, |s, _| {
+        let bg = s.frame_background.as_ref().expect("image B loaded");
+        assert_eq!(bg.path, img_b);
+        assert_ne!(bg.image.id, id_a);
+        assert_eq!(s.frame_background_drops, 1);
+    });
+
+    // 3. Rapidly replace C then immediately remove: stale C must never appear and B is dropped.
+    settings_view.update(cx, |view, cx| {
+        view.set_background_image(Some(img_c.clone()), cx).unwrap();
+        view.set_background_image(None, cx).unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    state.read_with(cx, |s, _| {
+        assert!(s.frame_background.is_none());
+        assert!(s.settings.background_image.is_none());
+        assert!(s.settings.background_image_opacity.is_none());
+        assert!(s.frame_background_drops >= 2);
+    });
+    assert!(cx.debug_bounds("frame-background-image").is_none());
+    assert!(cx.debug_bounds("frame-background-overlay").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
+    cx: &mut TestAppContext,
+) {
+    let dir = temp_dir("frame_bg_opacity");
+    let settings_file = dir.join("settings.toml");
+    let black_img = dir.join("black.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 255]))
+        .save(&black_img)
+        .unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()))
+                .with_settings_path(Some(settings_file.clone()));
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+
+    settings_view.update(cx, |view, cx| {
+        view.open(cx);
+        view.set_background_image(Some(black_img.clone()), cx)
+            .unwrap();
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+
+    let theme = cx.read(kwati_gui::theme::Theme::get);
+    let min_safe = state.read_with(cx, |s, _| s.min_frame_overlay_opacity(&theme));
+    assert!(
+        min_safe > 0.90,
+        "black image in test light theme needs >90%, got {min_safe}"
+    );
+
+    // Trying to lower below the contrast floor clamps to `min_safe`.
+    settings_view.update(cx, |view, cx| {
+        view.set_background_image_opacity(Some(0.25), cx).unwrap();
+    });
+    state.read_with(cx, |s, _| {
+        assert!(s.effective_frame_overlay_opacity(&theme) >= min_safe - 1e-5);
+    });
+
+    // Stepping up raises above the floor; stepping down stops at the floor.
+    settings_view.update(cx, |view, cx| {
+        view.step_background_image_opacity(0.03, cx).unwrap();
+    });
+    cx.run_until_parked();
+    let raised = state.read_with(cx, |s, _| s.effective_frame_overlay_opacity(&theme));
+    assert!(raised > min_safe + 0.01);
+
+    // Reloading settings from disk preserves the raised opacity and background image.
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk.background_image.as_ref(), Some(&black_img));
+    assert!(
+        (disk.effective_background_image_opacity(min_safe) - raised).abs() < 1e-3,
+        "reloaded opacity should match raised value"
+    );
+
+    // Clicking `-` below minimum returns to floor and cannot go lower.
+    settings_view.update(cx, |view, cx| {
+        view.step_background_image_opacity(-0.50, cx).unwrap();
+    });
+    state.read_with(cx, |s, _| {
+        assert!((s.effective_frame_overlay_opacity(&theme) - min_safe).abs() < 1e-4);
+    });
+
+    // Clicking `+`, `−`, and `Mínimo` in Settings UI exercises the rendered buttons.
+    settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    cx.run_until_parked();
+    let inc_center = cx
+        .debug_bounds("settings-frame-bg-opacity-inc")
+        .expect("opacity + button bounds")
+        .center();
+    cx.simulate_mouse_move(inc_center, None, Modifiers::none());
+    cx.simulate_mouse_down(inc_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(inc_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let after_inc = state.read_with(cx, |s, _| s.effective_frame_overlay_opacity(&theme));
+    assert!(after_inc > min_safe + 0.01);
+
+    let min_center = cx
+        .debug_bounds("settings-frame-bg-opacity-min")
+        .expect("opacity minimum pill bounds")
+        .center();
+    cx.simulate_mouse_move(min_center, None, Modifiers::none());
+    cx.simulate_mouse_down(min_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(min_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!((s.effective_frame_overlay_opacity(&theme) - min_safe).abs() < 1e-4);
+        assert!(s.settings.background_image_opacity.is_none());
+    });
+
+    // Clicking `Remover` clears the image and drops the texture.
+    let remove_center = cx
+        .debug_bounds("settings-frame-bg-remove")
+        .expect("remove background image button bounds")
+        .center();
+    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.settings.background_image.is_none());
+        assert!(s.frame_background.is_none());
+        assert_eq!(s.frame_background_drops, 1);
+    });
+
+    // Corrupted opacity in settings.toml on reload emits ONE warning and falls back to default.
+    std::fs::write(
+        &settings_file,
+        format!(
+            "background_image = {:?}\nbackground_image_opacity = 5.0\n",
+            black_img.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let mut reloaded = AppState::new(Location::Local(dir.clone()));
+    let reload_warnings = reloaded.load_settings_from(&settings_file).unwrap();
+    assert_eq!(reload_warnings.len(), 1);
+    assert_eq!(reload_warnings[0].key, "background_image_opacity");
+    assert_eq!(
+        reloaded.settings.background_image.as_ref(),
+        Some(&black_img)
+    );
+    assert_eq!(reloaded.settings.background_image_opacity, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

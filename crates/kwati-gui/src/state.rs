@@ -2,12 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::StreamExt;
-use gpui::{AsyncApp, Context, Task, WeakEntity};
+use gpui::{App, AsyncApp, Context, RenderImage, Task, WeakEntity};
+use kwati_core::thumbnail::{
+    generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
+};
 use kwati_core::{
     default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
     volume_kind, Backend, BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry,
@@ -22,9 +26,11 @@ use crate::actions::navigation::{open_with_system, LocalOpener};
 use crate::actions::remote_files::{
     default_remote_opener, sync_remote_edit, RemoteExternalOpener, StreamLauncherResolver,
 };
+use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::layout::PanelLayout;
 use crate::motion::{set_active_motion_preference, JOB_COMPLETE_HOLD, QUICK};
 use crate::remote::{start_location, RemoteSessions};
+use crate::theme::Theme;
 
 /// A question the user must answer before a connection can go on.
 #[derive(Debug, Clone)]
@@ -185,6 +191,25 @@ struct Foreground {
     this: WeakEntity<AppState>,
 }
 
+/// Decoded and blurred frame background image with its precomputed theme contrast floors.
+#[derive(Clone)]
+pub struct LoadedFrameBackground {
+    pub path: PathBuf,
+    pub image: Arc<RenderImage>,
+    pub min_opacity_light: f32,
+    pub min_opacity_dark: f32,
+}
+
+impl LoadedFrameBackground {
+    pub fn min_opacity_for(&self, theme: &Theme) -> f32 {
+        if theme.is_dark() {
+            self.min_opacity_dark
+        } else {
+            self.min_opacity_light
+        }
+    }
+}
+
 /// Sort columns supported by the trash browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TrashSortColumn {
@@ -212,6 +237,8 @@ pub struct AppState {
     pub settings: Settings,
     pub settings_open: bool,
     pub settings_warnings: Vec<SettingsWarning>,
+    pub frame_background: Option<LoadedFrameBackground>,
+    pub frame_background_drops: usize,
     pub icon_config: IconConfig,
     pub icon_resolver: Arc<IconResolver>,
     pub active_jobs: Vec<JobStatus>, // Owned by guiops-worker
@@ -277,6 +304,9 @@ pub struct AppState {
     pending_icons_save: Arc<Mutex<Option<(PathBuf, IconConfig)>>>,
     settings_save_task: Option<Task<()>>,
     icons_save_task: Option<Task<()>>,
+    frame_bg_generation: Arc<AtomicU64>,
+    frame_bg_requested_path: Option<PathBuf>,
+    frame_bg_task: Option<Task<()>>,
 }
 
 impl AppState {
@@ -303,6 +333,8 @@ impl AppState {
             settings,
             settings_open: false,
             settings_warnings: Vec::new(),
+            frame_background: None,
+            frame_background_drops: 0,
             icon_config: IconConfig::default(),
             icon_resolver: Arc::new(IconResolver::new()),
             active_jobs: Vec::new(),
@@ -362,6 +394,9 @@ impl AppState {
             pending_icons_save: Arc::new(Mutex::new(None)),
             settings_save_task: None,
             icons_save_task: None,
+            frame_bg_generation: Arc::new(AtomicU64::new(0)),
+            frame_bg_requested_path: None,
+            frame_bg_task: None,
         }
     }
 
@@ -412,6 +447,15 @@ impl AppState {
         set_active_motion_preference(settings.motion_preference);
         self.settings = settings;
         self.settings_warnings = warnings;
+        if let Some(fg) = &self.foreground {
+            let this = fg.this.clone();
+            let async_cx = fg.cx.clone();
+            async_cx
+                .spawn(async move |cx| {
+                    let _ = this.update(cx, |state, cx| state.sync_frame_background(cx));
+                })
+                .detach();
+        }
     }
 
     /// Associates a settings file path without touching disk (for tests or deferred saves).
@@ -542,6 +586,16 @@ impl AppState {
         }
         self.panels.sidebar_open = self.settings.show_sidebar;
         self.settings_warnings.clear();
+        self.frame_bg_requested_path = None;
+        if let Some(fg) = &self.foreground {
+            let this = fg.this.clone();
+            let async_cx = fg.cx.clone();
+            async_cx
+                .spawn(async move |cx| {
+                    let _ = this.update(cx, |state, cx| state.sync_frame_background(cx));
+                })
+                .detach();
+        }
         Ok(())
     }
 
@@ -838,6 +892,191 @@ impl AppState {
         self.settings_open = !self.settings_open;
     }
 
+    /// Returns `true` while a frame background decode/blur job is running on the thumbnail pool.
+    pub fn is_frame_background_loading(&self) -> bool {
+        self.frame_bg_task.is_some()
+    }
+
+    /// Minimum `bg` overlay opacity required to keep frame contrast compliant in `theme`.
+    pub fn min_frame_overlay_opacity(&self, theme: &Theme) -> f32 {
+        self.frame_background
+            .as_ref()
+            .map_or(1.0, |bg| bg.min_opacity_for(theme))
+    }
+
+    /// Effective `bg` overlay opacity for `theme`, never below the computed contrast floor.
+    pub fn effective_frame_overlay_opacity(&self, theme: &Theme) -> f32 {
+        self.settings
+            .effective_background_image_opacity(self.min_frame_overlay_opacity(theme))
+    }
+
+    /// Active warning for the frame background image or opacity option, if any.
+    pub fn frame_background_warning(&self) -> Option<&SettingsWarning> {
+        self.settings_warnings
+            .iter()
+            .find(|w| w.key == "background_image" || w.key == "background_image_opacity")
+    }
+
+    fn clear_frame_background_image(&mut self, cx: &mut App) {
+        if let Some(old) = self.frame_background.take() {
+            cx.drop_image(old.image, None);
+            self.frame_background_drops = self.frame_background_drops.saturating_add(1);
+        }
+    }
+
+    fn clear_frame_background_warnings(&mut self) {
+        let mut cleared_messages = Vec::new();
+        self.settings_warnings.retain(|w| {
+            let is_bg = w.key == "background_image";
+            if is_bg {
+                cleared_messages.push(w.message.clone());
+            }
+            !is_bg
+        });
+        if let Some(active) = &self.status_message {
+            if cleared_messages.iter().any(|m| m == active) {
+                self.clear_status();
+            }
+        }
+    }
+
+    fn record_frame_background_warning(&mut self, message: String) {
+        self.settings_warnings
+            .retain(|w| w.key != "background_image");
+        self.settings_warnings.push(SettingsWarning {
+            key: "background_image",
+            message: message.clone(),
+        });
+        self.set_status(message);
+    }
+
+    /// Synchronizes the decoded/blurred frame background texture with `settings.background_image`.
+    /// Heavy decoding and blurring run exclusively on `global_thumbnail_pool()`.
+    pub fn sync_frame_background(&mut self, cx: &mut Context<Self>) {
+        let Some(target_path) = self.settings.background_image.clone() else {
+            if self.frame_bg_task.is_some()
+                || self.frame_background.is_some()
+                || self.frame_bg_requested_path.is_some()
+            {
+                self.frame_bg_generation.fetch_add(1, Ordering::Relaxed);
+                self.frame_bg_task = None;
+                self.frame_bg_requested_path = None;
+                self.clear_frame_background_image(cx);
+                cx.notify();
+            }
+            return;
+        };
+
+        if self.frame_bg_requested_path.as_ref() == Some(&target_path) {
+            return;
+        }
+
+        self.frame_bg_requested_path = Some(target_path.clone());
+        self.clear_frame_background_image(cx);
+        self.clear_frame_background_warnings();
+
+        let generation = self.frame_bg_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_counter = Arc::clone(&self.frame_bg_generation);
+        let decode_path = target_path.clone();
+
+        self.frame_bg_task = Some(cx.spawn(async move |this, cx| {
+            let rx =
+                global_thumbnail_pool().submit_value(Some((gen_counter, generation)), move || {
+                    match generate_frame_background(
+                        &decode_path,
+                        FRAME_IMAGE_MAX_PX,
+                        FRAME_IMAGE_BLUR_SIGMA,
+                    ) {
+                        Ok(rgba) => {
+                            let min_opacity_light =
+                                Theme::light().min_frame_overlay_opacity_for_image(&rgba);
+                            let min_opacity_dark =
+                                Theme::dark().min_frame_overlay_opacity_for_image(&rgba);
+                            let image = render_image_from_rgba(rgba);
+                            Ok(LoadedFrameBackground {
+                                path: decode_path,
+                                image,
+                                min_opacity_light,
+                                min_opacity_dark,
+                            })
+                        }
+                        Err(err) => Err(format_frame_image_error(&decode_path, &err)),
+                    }
+                });
+            let received = rx.await;
+
+            let _ = this.update(cx, |state, cx| {
+                if state.frame_bg_generation.load(Ordering::Relaxed) != generation {
+                    if let Ok(Some(Ok(stale))) = received {
+                        cx.drop_image(stale.image, None);
+                        state.frame_background_drops =
+                            state.frame_background_drops.saturating_add(1);
+                    }
+                    return;
+                }
+                state.frame_bg_task = None;
+                match received {
+                    Ok(Some(Ok(loaded))) => {
+                        state.clear_frame_background_image(cx);
+                        state.frame_background = Some(loaded);
+                        state.clear_frame_background_warnings();
+                    }
+                    Ok(Some(Err(warning))) => {
+                        state.clear_frame_background_image(cx);
+                        state.record_frame_background_warning(warning);
+                    }
+                    Ok(None) | Err(_) => {
+                        state.clear_frame_background_image(cx);
+                        state.record_frame_background_warning(format_frame_image_unavailable(
+                            &target_path,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Updates and persists `settings.background_image`, reloading or dropping the texture.
+    pub fn set_background_image(
+        &mut self,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let clear_opacity = path.is_none();
+        self.update_settings(|s| {
+            s.set_background_image(path);
+            if clear_opacity {
+                s.background_image_opacity = None;
+            }
+            Ok(())
+        })?;
+        self.frame_bg_requested_path = None;
+        self.clear_frame_background_warnings();
+        self.sync_frame_background(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Updates and persists `settings.background_image_opacity`, clamped above the contrast floor.
+    pub fn set_background_image_opacity(
+        &mut self,
+        opacity: Option<f32>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let min_safe = self.min_frame_overlay_opacity(theme);
+        self.update_settings(|s| {
+            s.set_background_image_opacity(opacity, min_safe)
+                .map_err(str::to_owned)
+        })?;
+        self.settings_warnings
+            .retain(|w| w.key != "background_image_opacity");
+        cx.notify();
+        Ok(())
+    }
+
     /// Moves directory reads to the background executor and refreshes the listing when the
     /// current directory changes on disk. Without this call every read runs inline, which is
     /// what headless tests rely on.
@@ -860,6 +1099,7 @@ impl AppState {
                 }
             }));
         }
+        self.sync_frame_background(cx);
     }
 
     pub(crate) fn stream_server_cell(&self) -> Arc<OnceLock<Result<RemoteStreamServer, String>>> {
@@ -2800,6 +3040,30 @@ pub fn sort_trash_items(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+fn format_frame_image_error(path: &Path, err: &io::Error) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy());
+    if err.kind() == io::ErrorKind::NotFound {
+        format!("Imagem de fundo não encontrada ({name}); usando fundo sólido")
+    } else if err.kind() == io::ErrorKind::InvalidInput {
+        format!("Imagem de fundo inválida ({name}): não é um arquivo; usando fundo sólido")
+    } else if err.to_string().contains("50 MB") {
+        format!("Imagem de fundo grande demais ({name}, máx. 50 MB); usando fundo sólido")
+    } else {
+        format!("Não foi possível usar a imagem de fundo ({name}); usando fundo sólido")
+    }
+}
+
+fn format_frame_image_unavailable(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy());
+    format!("Não foi possível carregar a imagem de fundo ({name}); usando fundo sólido")
 }
 
 /// The reason without the `I/O error:` prefix `BackendError` adds.

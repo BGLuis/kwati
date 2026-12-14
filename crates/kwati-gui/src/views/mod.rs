@@ -32,8 +32,8 @@ pub use trash_view::{TrashView, TrashViewEvent};
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity, Pixels,
-    SharedString, Window,
+    div, img, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity,
+    ObjectFit, Pixels, Rgba, SharedString, Window,
 };
 use kwati_core::{Location, SortColumn, SortDirection, ViewMode};
 
@@ -294,6 +294,7 @@ impl MainView {
         .detach();
 
         let initial_status_rev = app_state.read(cx).status_revision;
+        app_state.update(cx, |state, cx| state.sync_frame_background(cx));
         Self {
             app_state,
             header,
@@ -923,6 +924,8 @@ impl Render for MainView {
             reduced,
             panel_preview_setting,
             shown_sidebar_width,
+            frame_bg,
+            frame_overlay_opacity,
         ) = {
             let state = self.app_state.read(cx);
             let summary_key = StatusSummaryKey {
@@ -958,6 +961,12 @@ impl Render for MainView {
             } else {
                 (state.entries.len(), state.selection.len())
             };
+            let status_msg = state
+                .status_message
+                .clone()
+                .or_else(|| state.settings_warnings.first().map(|w| w.message.clone()));
+            let frame_bg = state.frame_background.as_ref().map(|bg| bg.image.clone());
+            let frame_overlay_opacity = state.effective_frame_overlay_opacity(&theme);
             (
                 state.panels.resolve(window_width),
                 state.trash_active,
@@ -965,12 +974,14 @@ impl Render for MainView {
                 sel_count,
                 sel_bytes,
                 view_metadata,
-                state.status_message.clone(),
+                status_msg,
                 state.status_revision,
                 state.status_is_completion,
                 is_reduced_motion(state.settings.motion_preference),
                 state.panels.preview,
                 state.panels.shown_sidebar(window_width).sidebar,
+                frame_bg,
+                frame_overlay_opacity,
             )
         };
 
@@ -1060,6 +1071,29 @@ impl Render for MainView {
             .text_body()
             .text_color(theme.text)
             .relative()
+            .when_some(frame_bg, |root, bg_image| {
+                let overlay = Rgba {
+                    a: frame_overlay_opacity,
+                    ..theme.bg
+                };
+                root.child(
+                    div()
+                        .debug_selector(|| "frame-background-image".into())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(img(bg_image).size_full().object_fit(ObjectFit::Cover)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "frame-background-overlay".into())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .bg(overlay),
+                )
+            })
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
