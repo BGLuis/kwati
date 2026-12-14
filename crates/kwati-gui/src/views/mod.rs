@@ -28,13 +28,16 @@ pub use settings_view::SettingsView;
 pub use sidebar_view::{SidebarView, SidebarViewEvent};
 pub use trash_view::{TrashView, TrashViewEvent};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity, Pixels,
-    SharedString, Window,
+    SharedString, Task, Window,
 };
-use kwati_core::{Location, SortColumn, SortDirection, ViewMode};
+use kwati_core::{
+    format_date_long, format_size, time_until_next_day, Local, Location, SortColumn, SortDirection,
+    TimeZone, ViewMode,
+};
 
 use crate::actions::navigation::{
     FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
@@ -58,7 +61,6 @@ use crate::motion::{
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{size, space, Fonts, TextRole};
-use crate::views::list_view::{format_modified, format_size};
 use crate::views::search_view::ToggleSearch;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,6 +73,9 @@ struct StatusSummaryKey {
     sort_direction: SortDirection,
     show_hidden: bool,
 }
+
+/// A timer of zero is ready at once, so waiting on it in a loop would never yield the UI thread.
+const MIN_MIDNIGHT_WAIT: Duration = Duration::from_secs(1);
 
 /// The root shell view of kwati-gui.
 pub struct MainView {
@@ -98,6 +103,7 @@ pub struct MainView {
     undo_in_flight: bool,
     cached_status_summary: Option<(StatusSummaryKey, u64, String)>,
     moved_while_inactive: Vec<Location>,
+    _midnight_refresh: Task<()>,
 }
 
 impl MainView {
@@ -290,6 +296,16 @@ impl MainView {
         })
         .detach();
 
+        // An idle window is not rendered, so without this "Hoje" would outlive the day.
+        let midnight_refresh = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(time_until_next_day(Local::now()).max(MIN_MIDNIGHT_WAIT))
+                .await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+
         let initial_status_rev = app_state.read(cx).status_revision;
         Self {
             app_state,
@@ -322,6 +338,7 @@ impl MainView {
             undo_in_flight: false,
             cached_status_summary: None,
             moved_while_inactive: Vec::new(),
+            _midnight_refresh: midnight_refresh,
         }
     }
 }
@@ -944,7 +961,7 @@ impl Render for MainView {
                     let meta = if state.trash_active {
                         String::new()
                     } else {
-                        format_status_selection_metadata(state)
+                        format_status_selection_metadata(state, &Local)
                     };
                     self.cached_status_summary = Some((summary_key, bytes, meta.clone()));
                     (bytes, meta)
@@ -1249,13 +1266,13 @@ pub fn format_selection_summary(count: usize, total_bytes: u64) -> String {
         } else {
             "selecionados"
         };
-        format!("{count} {word} ({})", format_size(Some(total_bytes), false))
+        format!("{count} {word} ({})", format_size(Some(total_bytes)))
     }
 }
 
 /// Formats selection/sort metadata shown in the status bar when Size and Modified columns
 /// are hidden (`CompactList` and `Grid`).
-pub fn format_status_selection_metadata(state: &AppState) -> String {
+pub fn format_status_selection_metadata<Tz: TimeZone>(state: &AppState, tz: &Tz) -> String {
     if state.view_mode == ViewMode::Details {
         return String::new();
     }
@@ -1265,12 +1282,12 @@ pub fn format_status_selection_metadata(state: &AppState) -> String {
             let size_or_kind = if entry.is_dir() {
                 "Pasta".to_string()
             } else {
-                format_size(entry.size, false)
+                format_size(entry.size)
             };
             return match entry.modified {
                 Some(modified) => format!(
                     "{name} · {size_or_kind} · {}",
-                    format_modified(Some(modified))
+                    format_date_long(Some(modified), tz)
                 ),
                 None => format!("{name} · {size_or_kind}"),
             };
