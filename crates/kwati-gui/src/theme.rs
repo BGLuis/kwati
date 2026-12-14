@@ -1,5 +1,5 @@
 use gpui::{black, point, px, rgb, rgba, App, BoxShadow, Global, Rgba, WindowAppearance};
-use kwati_core::IconColor;
+use kwati_core::{IconColor, ThemePreference};
 
 /// Colour tokens from the Kwatí design standard (`DESIGN.md`, "Colour").
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,14 +41,23 @@ impl Theme {
         }
     }
 
+    /// The theme for the user's choice, which only `System` leaves to the system's `appearance`.
+    pub fn resolve(preference: ThemePreference, appearance: WindowAppearance) -> Self {
+        match preference {
+            ThemePreference::System => Self::for_appearance(appearance),
+            ThemePreference::Light => Self::light(),
+            ThemePreference::Dark => Self::dark(),
+        }
+    }
+
     /// The active theme. Views built without a running app (as in tests) get the default.
     pub fn get(cx: &App) -> Self {
         cx.try_global::<Self>().copied().unwrap_or_default()
     }
 
-    /// Switches to the theme for the system's light or dark setting.
-    pub fn apply_appearance(appearance: WindowAppearance, cx: &mut App) {
-        let theme = Self::for_appearance(appearance);
+    /// Switches every window to the theme [`Self::resolve`] picks.
+    pub fn apply(preference: ThemePreference, appearance: WindowAppearance, cx: &mut App) {
+        let theme = Self::resolve(preference, appearance);
         if cx.try_global::<Self>() != Some(&theme) {
             cx.set_global(theme);
             cx.refresh_windows();

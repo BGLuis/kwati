@@ -21,7 +21,7 @@ pub use interactive::{
     ui_icon_button, ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, UiButtonTone,
 };
 pub use scrollbar::{
-    scroll_handle_scrollbar, scroll_list_to_px, uniform_list_scroll_metrics,
+    rescale_scroll_y, scroll_handle_scrollbar, scroll_list_to_px, uniform_list_scroll_metrics,
     uniform_list_scrollbar, variable_list_scroll_metrics, variable_list_scrollbar, Scrollbar,
     ScrollbarDrag, ScrollbarState, UniformListScrollMetrics,
 };

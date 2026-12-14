@@ -206,6 +206,12 @@ pub fn uniform_list_scroll_metrics(
     }
 }
 
+/// Keeps the same row at the top when every row goes from `from` to `to` pixels tall.
+pub fn rescale_scroll_y(scroll_handle: &ScrollHandle, from: Pixels, to: Pixels) {
+    let offset = scroll_handle.offset();
+    scroll_handle.set_offset(point(offset.x, to * (offset.y / from)));
+}
+
 fn set_uniform_list_scroll_y(scroll_handle: &UniformListScrollHandle, offset_y: Pixels) {
     let mut state = scroll_handle.0.borrow_mut();
     state.deferred_scroll_to_item = None;

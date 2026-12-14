@@ -137,6 +137,18 @@ fn menu_submenu_labels(main: &Entity<MainView>, cx: &mut VisualTestContext) -> V
     })
 }
 
+fn menu_submenu_icons(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<&'static str> {
+    main.read_with(cx, |main, cx| {
+        let entries = main.context_menu.read(cx).entries().iter();
+        entries
+            .filter_map(|entry| match entry {
+                ContextMenuEntry::Submenu { icon, .. } => Some(icon.path()),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
 fn submenu_entries_for(
     main: &Entity<MainView>,
     cx: &mut VisualTestContext,
@@ -269,6 +281,10 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
     });
     assert_eq!(undo_item, Some(("Desfazer".to_string(), false)));
     assert_eq!(menu_submenu_labels(&main, cx), ["Exibir", "Ordenar por"]);
+    assert_eq!(
+        menu_submenu_icons(&main, cx),
+        ["icons/view-grid.svg", "icons/sort.svg"]
+    );
 
     let view_items = submenu_entries_for(&main, cx, "Exibir");
     assert!(view_items.contains(&ContextMenuEntry::Item {
@@ -686,6 +702,16 @@ fn a_menu_taller_than_the_window_scrolls_to_the_focused_row(cx: &mut TestAppCont
     open_menu_at(&main, cx, 1023., 199.);
     assert_in_card(cx, "context-menu-card", "context-menu-item-0");
 
+    // Entry 3 is a separator, which must not be squeezed to make the rows fit.
+    let gap_around_separator = |cx: &mut VisualTestContext| {
+        let above = element_bounds(cx, "context-menu-item-2");
+        element_bounds(cx, "context-menu-item-4").top() - above.bottom()
+    };
+    let overflowing = gap_around_separator(cx);
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    assert_eq!(overflowing, gap_around_separator(cx));
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -914,6 +940,40 @@ fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppCo
     cx.run_until_parked();
     assert!(!is_menu_open(&main, cx));
 
+    // The same holds for a row of the submenu.
+    cx.simulate_keystrokes("escape");
+    open_menu_at(&main, cx, 1023., 149.);
+    cx.simulate_keystrokes("down right");
+    cx.run_until_parked();
+    let over_submenu = element_bounds(cx, "context-submenu-card").center();
+    scroll_wheel(cx, over_submenu, -500.);
+    let card = element_bounds(cx, "context-submenu-card");
+    let row = element_bounds(cx, "context-menu-subitem-0");
+    assert!(!contains(card, row), "the submenu was meant to scroll");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(is_menu_open(&main, cx));
+    assert_in_card(cx, "context-submenu-card", "context-menu-subitem-0");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!is_menu_open(&main, cx));
+
+    // A submenu that closes because its parent row left gives the keyboard back to that row.
+    open_menu_at(&main, cx, 1023., 149.);
+    cx.simulate_keystrokes("down right");
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), Some(ix));
+    let over_menu = element_bounds(cx, "context-menu-card").center();
+    scroll_wheel(cx, over_menu, -500.);
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_in_card(cx, "context-menu-card", &format!("context-menu-item-{ix}"));
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), Some(ix));
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -938,6 +998,17 @@ fn the_pointer_leaves_no_hover_or_submenu_behind(cx: &mut TestAppContext) {
     assert_eq!(open_submenu(&main, cx), None);
     hover(cx, outside);
     assert_eq!(hovered_rows(&main, cx), (None, None));
+
+    // The keyboard was in the submenu that the pointer closes.
+    cx.simulate_keystrokes("down right");
+    cx.run_until_parked();
+    let opened = open_submenu(&main, cx);
+    assert!(opened.is_some());
+    hover(cx, plain_row);
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(open_submenu(&main, cx), opened);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1086,6 +1157,25 @@ fn every_action_has_an_icon_unless_it_is_a_checked_option() {
             ContextMenuAction::TogglePreview,
         ]
     );
+}
+
+#[test]
+fn each_action_shows_its_own_icon() {
+    use ContextMenuAction::*;
+    for (action, file) in [
+        (Rename, "icons/rename.svg"),
+        (SidebarRename(0), "icons/rename.svg"),
+        (Cut, "icons/cut.svg"),
+        (Copy, "icons/copy.svg"),
+        (Paste, "icons/paste.svg"),
+        (Undo, "icons/undo.svg"),
+        (Bookmark, "icons/bookmark.svg"),
+        (OpenWithApp(0), "icons/open-with.svg"),
+        (OpenWithOther, "icons/open-with.svg"),
+    ] {
+        let icon = menu_action_icon(action).map(|icon| icon.path());
+        assert_eq!(icon, Some(file), "{action:?}");
+    }
 }
 
 #[cfg(windows)]
@@ -1532,6 +1622,7 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
     let note_pos = row_center(&main, cx, note_ix);
     right_click(cx, note_pos);
     assert_eq!(menu_submenu_labels(&main, cx), ["Abrir com"]);
+    assert_eq!(menu_submenu_icons(&main, cx), ["icons/open-with.svg"]);
     assert_eq!(
         submenu_entries_for(&main, cx, "Abrir com"),
         vec![
