@@ -1,8 +1,8 @@
 //! Contrast rules from DESIGN.md ("Colour"). A palette change that breaks
 //! legibility in either theme must fail here, not in a screenshot review.
 
-use gpui::{Rgba, TestAppContext, WindowAppearance};
-use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
+use gpui::{point, px, rgb, Rgba, TestAppContext, WindowAppearance};
+use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
 use kwati_gui::theme::Theme;
 
 fn luminance(c: Rgba) -> f32 {
@@ -64,6 +64,80 @@ fn text_stays_legible_on_selection_and_accent_fills() {
 }
 
 #[test]
+fn menus_and_the_view_switcher_stay_legible() {
+    for (name, t) in themes() {
+        // text_muted is left out of menu_hover: it is 4.44:1 there in the dark theme, so a
+        // highlighted row shows its shortcut in text.
+        for (pair, fg, bg) in [
+            ("text on menu", t.text, t.menu),
+            ("text_muted on menu", t.text_muted, t.menu),
+            ("danger on menu", t.danger, t.menu),
+            ("text on menu_hover", t.text, t.menu_hover),
+            ("danger on menu_hover", t.danger, t.menu_hover),
+            ("text on segment", t.text, t.segment),
+        ] {
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{name}: {pair} is {ratio:.2}:1");
+        }
+        assert_ne!(
+            t.segment, t.surface_raised,
+            "{name}: the active segment is invisible on its track"
+        );
+    }
+}
+
+#[test]
+fn menu_and_segment_colours_match_the_design_document() {
+    let design = include_str!("../../../DESIGN.md");
+    for (token, light, dark) in [
+        ("menu", Theme::light().menu, Theme::dark().menu),
+        (
+            "menu-hover",
+            Theme::light().menu_hover,
+            Theme::dark().menu_hover,
+        ),
+        ("segment", Theme::light().segment, Theme::dark().segment),
+    ] {
+        let row = design
+            .lines()
+            .find(|line| line.starts_with(&format!("| `{token}` |")))
+            .unwrap_or_else(|| panic!("DESIGN.md has no row for {token}"));
+        let documented: Vec<Rgba> = row
+            .split('`')
+            .filter_map(|cell| cell.strip_prefix('#'))
+            .map(|hex| rgb(u32::from_str_radix(hex, 16).unwrap()))
+            .collect();
+        assert_eq!(documented, [light, dark], "{token}");
+    }
+}
+
+// A dark theme hides a light shadow, so each layer is stronger there.
+#[test]
+fn the_floating_shadow_is_wide_below_and_tight_at_the_edge() {
+    for (name, theme, opacities) in [
+        ("light", Theme::light(), [0.14, 0.1]),
+        ("dark", Theme::dark(), [0.5, 0.3]),
+    ] {
+        let shadow = theme.floating_shadow();
+        let alphas: Vec<f32> = shadow.iter().map(|layer| layer.color.a).collect();
+        assert_eq!(alphas, opacities, "{name}");
+        let shape: Vec<_> = shadow
+            .iter()
+            .map(|layer| (layer.offset, layer.blur_radius, layer.spread_radius))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (point(px(0.), px(12.)), px(14.), px(0.)),
+                (point(px(0.), px(1.)), px(3.), px(0.)),
+            ],
+            "{name}"
+        );
+        assert!(shadow.iter().all(|layer| layer.color.l == 0.), "{name}");
+    }
+}
+
+#[test]
 fn border_strong_reaches_3_on_every_surface() {
     for (name, t) in themes() {
         for (bg_name, bg) in [
@@ -97,13 +171,36 @@ fn each_system_appearance_maps_to_its_theme() {
     );
 }
 
+#[test]
+fn a_chosen_theme_ignores_the_system_appearance() {
+    for appearance in [
+        WindowAppearance::Light,
+        WindowAppearance::VibrantLight,
+        WindowAppearance::Dark,
+        WindowAppearance::VibrantDark,
+    ] {
+        assert_eq!(
+            Theme::resolve(ThemePreference::Light, appearance),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::Dark, appearance),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::System, appearance),
+            Theme::for_appearance(appearance)
+        );
+    }
+}
+
 // The test platform reports a light system, while the fallback theme is dark: views must
 // pick up the system theme, not the fallback.
 #[gpui::test]
 fn views_read_the_theme_of_the_system(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(Theme::get(cx), Theme::default());
-        Theme::apply_appearance(cx.window_appearance(), cx);
+        Theme::apply(ThemePreference::System, cx.window_appearance(), cx);
         assert_eq!(Theme::get(cx), Theme::light());
     });
 }

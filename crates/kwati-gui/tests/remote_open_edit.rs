@@ -731,6 +731,22 @@ fn preview_of_a_remote_folder_shows_no_size() {
 }
 
 #[test]
+fn preview_of_a_remote_file_with_unknown_size_reads_a_dash() {
+    let backend = RemoteMemBackend::new(true);
+    let file = Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from("/share/gone.bin"),
+    };
+    let listed = Entry::new("gone.bin".into(), file.path().to_path_buf(), false);
+
+    for listed in [Some(&listed), None] {
+        let (_, summary) =
+            generate_remote_preview_for(&backend, &file, &RemoteFileCache::new(), listed);
+        assert_eq!(summary.size_text(), "—");
+    }
+}
+
+#[test]
 fn stream_launcher_resolves_url_capable_players_and_skips_browsers_for_mkv() {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(

@@ -443,7 +443,7 @@ impl Render for DragPlacePreview {
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.accent)
-            .shadow_sm()
+            .shadow(theme.floating_shadow())
             .opacity(0.92)
             .flex()
             .items_center()
@@ -1438,7 +1438,7 @@ impl SidebarView {
                         .id(("drive-eject", ix))
                         .debug_selector(move || format!("drive-eject-{ix}"))
                         .p(space::S2)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(color_lerp(
                             transparent_black(),
                             theme.surface_raised,
@@ -1593,7 +1593,7 @@ impl SidebarView {
             .child(if is_mounting { "Montando…" } else { "Montar" })
     }
 
-    fn unmounted_drive_subtitle(drive: &UnmountedDrive) -> String {
+    pub fn unmounted_drive_subtitle(drive: &UnmountedDrive) -> String {
         match (drive.total_space > 0, drive.file_system.is_empty()) {
             (true, false) => format!(
                 "{} · {}",
@@ -2291,7 +2291,7 @@ impl SidebarView {
                     .id("compact-places-pin-drop")
                     .w_full()
                     .h(px(6.))
-                    .rounded(radius::CONTROL)
+                    .rounded(radius::PART)
                     .drag_over::<DragEntries>(move |style, dragged, _, cx| {
                         let theme = Theme::get(cx);
                         style_drag_over_pin(style, dragged, &compact_pin_paths, &theme, true)
@@ -2801,7 +2801,7 @@ impl Render for SidebarView {
                     .child(
                         div()
                             .px(space::S4)
-                            .rounded(radius::CONTROL)
+                            .rounded(radius::PART)
                             .bg(theme.surface)
                             .text_label()
                             .text_color(theme.text_muted)
@@ -2956,7 +2956,7 @@ impl Render for SidebarView {
                                     div()
                                         .id(("drive-card-eject", ix))
                                         .p(space::S2)
-                                        .rounded(radius::CONTROL)
+                                        .rounded(radius::PART)
                                         .bg(color_lerp(
                                             transparent_black(),
                                             theme.surface_raised,
@@ -3001,7 +3001,7 @@ impl Render for SidebarView {
                         div()
                             .w_full()
                             .h(px(4.))
-                            .rounded_sm()
+                            .rounded(radius::PART)
                             .bg(theme.border)
                             .child(
                                 div()
@@ -3009,7 +3009,7 @@ impl Render for SidebarView {
                                         (used_pct as f32 / 100.0).min(1.0),
                                     ))
                                     .h_full()
-                                    .rounded_sm()
+                                    .rounded(radius::PART)
                                     .bg(if used_pct > 90 {
                                         theme.danger
                                     } else {
@@ -3294,7 +3294,7 @@ impl Render for SidebarView {
                                                 .id("sidebar-add-place")
                                                 .debug_selector(|| "sidebar-add-place".into())
                                                 .p(space::S2)
-                                                .rounded(radius::CONTROL)
+                                                .rounded(radius::PART)
                                                 .cursor_pointer()
                                                 .bg(color_lerp(
                                                     transparent_black(),
@@ -3359,7 +3359,7 @@ impl Render for SidebarView {
                                     .debug_selector(|| "sidebar-places-pin-drop".into())
                                     .w_full()
                                     .h(px(6.))
-                                    .rounded(radius::CONTROL)
+                                    .rounded(radius::PART)
                                     .drag_over::<DragEntries>(move |style, dragged, _, cx| {
                                         let theme = Theme::get(cx);
                                         style_drag_over_pin(
@@ -3398,7 +3398,7 @@ impl Render for SidebarView {
                                         div()
                                             .id("sidebar-manage-servers")
                                             .p(space::S2)
-                                            .rounded(radius::CONTROL)
+                                            .rounded(radius::PART)
                                             .cursor_pointer()
                                             .bg(color_lerp(
                                                 transparent_black(),
@@ -3542,7 +3542,7 @@ impl Render for SidebarView {
                                                 div()
                                                     .id("sidebar-refresh-drives")
                                                     .p(space::S2)
-                                                    .rounded(radius::CONTROL)
+                                                    .rounded(radius::PART)
                                                     .cursor_pointer()
                                                     .bg(color_lerp(
                                                         transparent_black(),

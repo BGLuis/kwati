@@ -102,7 +102,7 @@ fn naive_in<Tz: TimeZone>(time: SystemTime, tz: &Tz) -> Option<NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, MappedLocalTime};
+    use chrono::{FixedOffset, MappedLocalTime, Utc};
 
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_file_saved_at_night_keeps_its_local_day() {
-        let saved = Some(at(chrono::Utc, day(2026, 12, 13), 0, 30).into());
+        let saved = Some(at(Utc, day(2026, 12, 13), 0, 30).into());
         let tz = brasilia();
 
         assert_eq!(format_date_long(saved, &tz), "12 dez 2026 21:30");
@@ -153,17 +153,39 @@ mod tests {
     }
 
     #[test]
-    fn times_chrono_cannot_represent_do_not_panic() {
-        let tz = brasilia();
+    fn months_are_abbreviated_in_portuguese() {
+        let months = (1..=12).map(|month| {
+            let time = at(brasilia(), day(2026, month, 1), 12, 0).into();
+            format_date_long(Some(time), &brasilia())
+        });
+        let names = "jan fev mar abr mai jun jul ago set out nov dez".split(' ');
+        let expected = names.map(|name| format!("01 {name} 2026 12:00"));
+        assert!(months.eq(expected));
+    }
+
+    #[test]
+    fn times_chrono_cannot_represent_read_as_unknown() {
         let today = day(2026, 12, 12);
-        for seconds in [8_210_266_876_799, 9_000_000_000_000_000_000] {
-            let far = UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
-            format_date(far, today, &tz);
-            let past = UNIX_EPOCH.checked_sub(Duration::from_secs(seconds));
-            format_date_long(past, &tz);
+        // The last and the first instants of chrono, which a time zone can push out of its range,
+        // and one far beyond them.
+        let (max, min) = (DateTime::<Utc>::MAX_UTC, DateTime::<Utc>::MIN_UTC);
+        let (east, west) = (FixedOffset::east_opt(3600).unwrap(), brasilia());
+        let far = Duration::from_secs(9_000_000_000_000_000_000);
+        let (last, first) = (
+            Duration::from_secs(max.timestamp().unsigned_abs()),
+            Duration::from_secs(min.timestamp().unsigned_abs()),
+        );
+        for (time, tz) in [
+            (UNIX_EPOCH.checked_add(last), east),
+            (UNIX_EPOCH.checked_add(far), east),
+            (UNIX_EPOCH.checked_sub(first), west),
+            (UNIX_EPOCH.checked_sub(far), west),
+        ] {
+            assert_eq!(format_date(time, today, &tz), "—");
+            assert_eq!(format_date_long(time, &tz), "—");
         }
         let before_epoch = UNIX_EPOCH.checked_sub(Duration::from_secs(60));
-        assert_eq!(format_date_long(before_epoch, &tz), "31 dez 1969 20:59");
+        assert_eq!(format_date_long(before_epoch, &west), "31 dez 1969 20:59");
     }
 
     #[test]

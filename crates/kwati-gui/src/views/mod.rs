@@ -5,6 +5,7 @@ pub mod header_view;
 pub mod jobs_view;
 pub mod list_view;
 pub mod network_view;
+pub mod path_bar;
 pub mod preview_info;
 pub mod preview_view;
 pub mod remote_dialogs;
@@ -14,11 +15,12 @@ pub mod sidebar_view;
 pub mod trash_view;
 
 pub use context_menu::{
-    ContextMenuAction, ContextMenuEntry, ContextMenuEvent, ContextMenuView, FolderMenuState,
+    menu_action_icon, ContextMenuAction, ContextMenuEntry, ContextMenuEvent, ContextMenuView,
+    FolderMenuState,
 };
 pub use dialogs::{DialogKind, DialogsView};
 pub use drag_drop::{DropOperation, DropRejection};
-pub use header_view::HeaderView;
+pub use header_view::{HeaderView, HeaderViewEvent};
 pub use jobs_view::JobsView;
 pub use list_view::{ListView, ListViewEvent};
 pub use network_view::NetworkView;
@@ -125,6 +127,8 @@ impl MainView {
 
         let mut was_trash_active = app_state.read(cx).trash_active;
         cx.observe_in(&app_state, window, move |this, app_state, window, cx| {
+            let preference = app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx);
             let now_trash_active = app_state.read(cx).trash_active;
             if now_trash_active != was_trash_active {
                 was_trash_active = now_trash_active;
@@ -192,8 +196,9 @@ impl MainView {
         }
         // Read the appearance from the window: asking the platform (`cx.window_appearance()`)
         // from inside this callback re-borrows gpui's Wayland client and panics.
-        cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::apply_appearance(window.appearance(), cx)
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let preference = this.app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx)
         })
         .detach();
 
@@ -205,6 +210,21 @@ impl MainView {
                 clear_moved_cut_from_os_clipboard(&moved, cx);
             }
             remote_sync_for_window.update(cx, |host, cx| host.on_window_activation(focused, cx));
+        })
+        .detach();
+
+        cx.subscribe_in(&header, window, |this, _, event, window, cx| {
+            match event {
+                HeaderViewEvent::AddressClosed => this.focus_active_content(window, cx),
+                HeaderViewEvent::ListHiddenSegments { segments, position } => {
+                    if !this.any_blocking_modal_open(cx) {
+                        this.context_menu.update(cx, |menu, cx| {
+                            menu.open_for_path_segments_at(segments.clone(), *position, window, cx);
+                        });
+                    }
+                }
+            }
+            cx.notify();
         })
         .detach();
 
@@ -757,6 +777,21 @@ impl MainView {
                     self.set_status(err, cx);
                 }
                 self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::OpenPathSegment(index) => {
+                let target = self
+                    .context_menu
+                    .read(cx)
+                    .path_targets()
+                    .get(index)
+                    .cloned();
+                self.focus_active_content(window, cx);
+                if let Some(target) = target {
+                    self.app_state.update(cx, |state, cx| {
+                        state.navigate_to(target);
+                        cx.notify();
+                    });
+                }
             }
             ContextMenuAction::SetViewMode(mode) => {
                 self.set_view_mode(mode, cx);

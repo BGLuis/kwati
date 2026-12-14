@@ -1,5 +1,5 @@
-use gpui::{rgb, rgba, App, Global, Rgba, WindowAppearance};
-use kwati_core::IconColor;
+use gpui::{black, point, px, rgb, rgba, App, BoxShadow, Global, Rgba, WindowAppearance};
+use kwati_core::{IconColor, ThemePreference};
 
 /// Colour tokens from the Kwatí design standard (`DESIGN.md`, "Colour").
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7,6 +7,9 @@ pub struct Theme {
     pub bg: Rgba,
     pub surface: Rgba,
     pub surface_raised: Rgba,
+    pub menu: Rgba,
+    pub menu_hover: Rgba,
+    pub segment: Rgba,
     pub border: Rgba,
     pub border_strong: Rgba,
     pub text: Rgba,
@@ -38,14 +41,23 @@ impl Theme {
         }
     }
 
+    /// The theme for the user's choice, which only `System` leaves to the system's `appearance`.
+    pub fn resolve(preference: ThemePreference, appearance: WindowAppearance) -> Self {
+        match preference {
+            ThemePreference::System => Self::for_appearance(appearance),
+            ThemePreference::Light => Self::light(),
+            ThemePreference::Dark => Self::dark(),
+        }
+    }
+
     /// The active theme. Views built without a running app (as in tests) get the default.
     pub fn get(cx: &App) -> Self {
         cx.try_global::<Self>().copied().unwrap_or_default()
     }
 
-    /// Switches to the theme for the system's light or dark setting.
-    pub fn apply_appearance(appearance: WindowAppearance, cx: &mut App) {
-        let theme = Self::for_appearance(appearance);
+    /// Switches every window to the theme [`Self::resolve`] picks.
+    pub fn apply(preference: ThemePreference, appearance: WindowAppearance, cx: &mut App) {
+        let theme = Self::resolve(preference, appearance);
         if cx.try_global::<Self>() != Some(&theme) {
             cx.set_global(theme);
             cx.refresh_windows();
@@ -56,6 +68,9 @@ impl Theme {
             bg: rgb(0xF4EEE4),
             surface: rgb(0xFBF7F0),
             surface_raised: rgb(0xECE3D5),
+            menu: rgb(0xFBF7F0),
+            menu_hover: rgb(0xECE3D5),
+            segment: rgb(0xFBF7F0),
             border: rgb(0xD9CCB8),
             border_strong: rgb(0x8C7B69),
             text: rgb(0x2B211A),
@@ -75,6 +90,9 @@ impl Theme {
             bg: rgb(0x1C1714),
             surface: rgb(0x231D19),
             surface_raised: rgb(0x2C2420),
+            menu: rgb(0x2C2420),
+            menu_hover: rgb(0x3D332C),
+            segment: rgb(0x3D332C),
             border: rgb(0x3D332C),
             border_strong: rgb(0x8A7A6B),
             text: rgb(0xEDE4D8),
@@ -91,6 +109,31 @@ impl Theme {
 
     pub fn is_dark(&self) -> bool {
         (0.2126 * self.bg.r + 0.7152 * self.bg.g + 0.0722 * self.bg.b) < 0.5
+    }
+
+    /// The one shadow of every floating layer: menus, dialogs, tooltips, and drag previews.
+    pub fn floating_shadow(&self) -> Vec<BoxShadow> {
+        let (ambient, contact) = if self.is_dark() {
+            (0.5, 0.3)
+        } else {
+            (0.14, 0.1)
+        };
+        // gpui takes the blur radius as the Gaussian's standard deviation, so 14 px here
+        // spreads as far as a 28 px blur in Figma or CSS.
+        vec![
+            BoxShadow {
+                color: black().opacity(ambient),
+                offset: point(px(0.), px(12.)),
+                blur_radius: px(14.),
+                spread_radius: px(0.),
+            },
+            BoxShadow {
+                color: black().opacity(contact),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(3.),
+                spread_radius: px(0.),
+            },
+        ]
     }
 
     /// Resolves an [`IconColor`] token or hex/adaptive color against this theme.

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, transparent_black, Context, CursorStyle, Entity, KeyDownEvent, MouseButton,
-    MouseDownEvent, SharedString, Stateful, Window,
+    div, prelude::*, transparent_black, Context, CursorStyle, Entity, EventEmitter, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Window,
 };
 
 use kwati_core::{ConnectionState, Location, ViewMode};
@@ -27,7 +27,9 @@ use crate::remote::protocol_label;
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::views::path_bar::{path_segments, PathBar, PathSegment};
 use crate::views::search_view::ToggleSearch;
+use crate::views::sidebar_view::system_home_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HeaderControl {
@@ -124,6 +126,20 @@ pub fn is_network_mount_badge_visible(state: &AppState) -> bool {
     !state.is_remote() && state.is_current_network_location()
 }
 
+/// Events emitted by [`HeaderView`] to [`super::MainView`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeaderViewEvent {
+    /// The typed path was accepted or dropped, so the keyboard goes back to the content.
+    AddressClosed,
+    /// The `…` item of the path bar was clicked.
+    ListHiddenSegments {
+        segments: Vec<PathSegment>,
+        position: Point<Pixels>,
+    },
+}
+
+impl EventEmitter<HeaderViewEvent> for HeaderView {}
+
 pub struct HeaderView {
     pub app_state: Entity<AppState>,
     pub address_input: Entity<TextInput>,
@@ -131,6 +147,8 @@ pub struct HeaderView {
     // directory does not erase a path being typed.
     shown_location: Location,
     shown_trash_active: bool,
+    home: Option<PathBuf>,
+    pub(super) path_bar: PathBar,
     hovered: HashSet<HeaderControl>,
     pressed: HashSet<HeaderControl>,
     last_remote_state: Option<RemoteBadgeState>,
@@ -164,14 +182,28 @@ impl HeaderView {
                 this.shown_location = location;
                 this.shown_trash_active = trash_active;
                 this.sync_address_input(cx);
+                this.path_bar = PathBar::new(path_segments(
+                    &this.shown_location,
+                    trash_active,
+                    this.home.as_deref(),
+                ));
+                cx.notify();
             }
         })
         .detach();
+        let home = system_home_dir();
+        let path_bar = PathBar::new(path_segments(
+            &shown_location,
+            shown_trash_active,
+            home.as_deref(),
+        ));
         Self {
             app_state,
             address_input,
             shown_location,
             shown_trash_active,
+            home,
+            path_bar,
             hovered: HashSet::new(),
             pressed: HashSet::new(),
             last_remote_state: None,
@@ -187,8 +219,12 @@ impl HeaderView {
         });
     }
 
-    /// Focuses the address input and selects its current text.
+    /// Shows the address input with the full path selected, or selects the text already being
+    /// typed in it.
     pub fn focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.address_input.read(cx).focus_handle.is_focused(window) {
+            self.sync_address_input(cx);
+        }
         self.address_input.update(cx, |input, cx| {
             input.focus_handle.focus(window);
             input.select_all_text(cx);
@@ -245,6 +281,7 @@ impl HeaderView {
                 state.clear_status();
             });
             self.sync_address_input(cx);
+            cx.emit(HeaderViewEvent::AddressClosed);
         } else {
             let target_path = resolve_typed_path(Path::new(&typed));
             if target_path.exists() && target_path.is_dir() {
@@ -253,6 +290,7 @@ impl HeaderView {
                     state.clear_status();
                 });
                 self.sync_address_input(cx);
+                cx.emit(HeaderViewEvent::AddressClosed);
             } else {
                 let err_msg = format!("Pasta não encontrada: {}", typed);
                 self.address_input.update(cx, |input, cx| {
@@ -272,35 +310,41 @@ impl HeaderView {
         self.app_state.update(cx, |state, _cx| {
             state.clear_status();
         });
+        cx.emit(HeaderViewEvent::AddressClosed);
         cx.notify();
     }
 
-    fn on_up_click(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn leave_address(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sync_address_input(cx);
+        if self.address_input.read(cx).focus_handle.is_focused(window) {
+            cx.emit(HeaderViewEvent::AddressClosed);
+        }
+        cx.notify();
+    }
+
+    fn on_up_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_up());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
 
-    fn on_back_click(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_back_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_back());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
 
     fn on_forward_click(
         &mut self,
         _: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let moved = self.app_state.update(cx, |state, _cx| state.go_forward());
         if moved {
-            self.sync_address_input(cx);
-            cx.notify();
+            self.leave_address(window, cx);
         }
     }
     fn control_factors(
@@ -391,10 +435,11 @@ impl HeaderView {
     ) -> impl IntoElement {
         let (id, ctrl, mode, icon_name, tooltip_label) = spec;
         let (hover_t, press_t) = motion;
+        let segment = gpui::Hsla::from(theme.segment);
         let bg = if active {
-            theme.selection.into()
+            segment
         } else {
-            hover_bg(transparent_black(), hover_t, theme)
+            segment.opacity(0.5 * hover_t)
         };
         let color = if active {
             theme.text
@@ -416,7 +461,7 @@ impl HeaderView {
             .items_center()
             .justify_center()
             .flex_none()
-            .rounded(radius::CONTROL)
+            .rounded(radius::PART)
             .bg(bg)
             .cursor(CursorStyle::PointingHand)
             .tooltip(Tooltip::text(tooltip_label))
@@ -494,6 +539,7 @@ impl HeaderView {
 
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .w(size::CONTROL)
             .h(size::CONTROL)
             .flex()
@@ -544,6 +590,9 @@ impl Render for HeaderView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
+        // Read from the focus, not from a blur listener: gpui also reports a blur when the window
+        // loses activation, which must not drop a path being typed.
+        let editing_address = self.address_input.read(cx).focus_handle.is_focused(window);
         let (
             can_go_back,
             can_go_forward,
@@ -749,9 +798,7 @@ impl Render for HeaderView {
             .p(space::S2)
             .gap(space::S2)
             .rounded(radius::CONTROL)
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
             .child(self.view_switcher_segment(
                 (
                     "view-mode-details",
@@ -932,7 +979,7 @@ impl Render for HeaderView {
                         .gap(space::S8)
                         .px(space::S8)
                         .py(space::S2)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(theme.surface_raised)
                         .border_1()
                         .border_color(theme.border)
@@ -1107,7 +1154,7 @@ impl Render for HeaderView {
                         .gap(space::S4)
                         .px(space::S8)
                         .py(space::S2)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(theme.surface_raised)
                         .border_1()
                         .border_color(theme.border)
@@ -1123,12 +1170,11 @@ impl Render for HeaderView {
                         .child("Montagem de rede"),
                 )
             })
-            // Address bar with Enter and Escape key listeners
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_data(&fonts)
+            .child(div().flex_1().min_w_0().map(|el| {
+                if !editing_address {
+                    return el.child(self.render_path_bar(&theme, cx));
+                }
+                el.text_data(&fonts)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "enter" {
                             this.commit_address(window, cx);
@@ -1136,8 +1182,8 @@ impl Render for HeaderView {
                             this.revert_address(window, cx);
                         }
                     }))
-                    .child(self.address_input.clone()),
-            )
+                    .child(self.address_input.clone())
+            }))
             .child(view_switcher)
             .when_some(group_btn, |el, btn| el.child(btn))
             .child(search_btn)

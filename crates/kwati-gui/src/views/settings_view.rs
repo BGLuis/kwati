@@ -12,8 +12,9 @@ use gpui::{
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
-    list_installed_themes, FolderSettingsScope, IconGroup, IconSource, MotionPreference, Settings,
-    SortColumn, SortDirection, ViewMode, ICON_TYPE_SPECS,
+    list_installed_themes, FolderSettingsScope, IconGroup, IconSource, ListDensity,
+    MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
+    ICON_TYPE_SPECS,
 };
 
 use crate::components::{
@@ -51,7 +52,9 @@ pub enum SettingKey {
     HiddenLast,
     GroupItems,
     ViewMode,
+    ListDensity,
     FolderSettingsScope,
+    Theme,
     MotionPreference,
     ListTimeoutSecs,
     RefreshIntervalSecs,
@@ -72,7 +75,9 @@ pub enum SettingControlKind {
     SortColumn,
     SortDirection,
     ViewMode,
+    ListDensity,
     FolderSettingsScope,
+    Theme,
     MotionPreference,
     Number {
         min: u32,
@@ -151,6 +156,13 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
         kind: SettingControlKind::ViewMode,
     },
     SettingRowSpec {
+        key: SettingKey::ListDensity,
+        section: SettingsSectionId::General,
+        label: "Densidade da lista",
+        description: "Altura das linhas no modo Detalhes, na lixeira e na busca: 24 px na padrão, 28 px na confortável.",
+        kind: SettingControlKind::ListDensity,
+    },
+    SettingRowSpec {
         key: SettingKey::GroupItems,
         section: SettingsSectionId::General,
         label: "Agrupar itens na grade (padrão)",
@@ -163,6 +175,13 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
         label: "Escopo das alterações de pasta",
         description: "Define se mudanças de visualização, ordenação e ocultos valem só na pasta atual ou em todas.",
         kind: SettingControlKind::FolderSettingsScope,
+    },
+    SettingRowSpec {
+        key: SettingKey::Theme,
+        section: SettingsSectionId::General,
+        label: "Tema",
+        description: "Segue o tema claro ou escuro do sistema, ou mantém sempre o mesmo.",
+        kind: SettingControlKind::Theme,
     },
     SettingRowSpec {
         key: SettingKey::MotionPreference,
@@ -869,6 +888,40 @@ impl SettingsView {
         res
     }
 
+    pub fn set_list_density(
+        &mut self,
+        density: ListDensity,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.update_settings(|s| {
+                s.list_density = density;
+                Ok(())
+            })?;
+            cx.notify();
+            Ok(())
+        });
+        cx.notify();
+        res
+    }
+
+    pub fn set_theme(
+        &mut self,
+        theme: ThemePreference,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.update_settings(|s| {
+                s.theme = theme;
+                Ok(())
+            })?;
+            cx.notify();
+            Ok(())
+        });
+        cx.notify();
+        res
+    }
+
     pub fn set_motion_preference(
         &mut self,
         pref: MotionPreference,
@@ -1362,6 +1415,20 @@ impl SettingsView {
                     let _ = this.set_view_mode(mode, cx);
                 },
             ),
+            SettingControlKind::ListDensity => self.render_choice_group(
+                spec.key,
+                settings.list_density,
+                vec![
+                    (ListDensity::Compact, "Padrão"),
+                    (ListDensity::Comfortable, "Confortável"),
+                ],
+                false,
+                window,
+                cx,
+                |this, density, cx| {
+                    let _ = this.set_list_density(density, cx);
+                },
+            ),
             SettingControlKind::FolderSettingsScope => self.render_choice_group(
                 spec.key,
                 settings.folder_settings_scope,
@@ -1374,6 +1441,21 @@ impl SettingsView {
                 cx,
                 |this, scope, cx| {
                     let _ = this.set_folder_settings_scope(scope, cx);
+                },
+            ),
+            SettingControlKind::Theme => self.render_choice_group(
+                spec.key,
+                settings.theme,
+                vec![
+                    (ThemePreference::System, "Sistema"),
+                    (ThemePreference::Light, "Claro"),
+                    (ThemePreference::Dark, "Escuro"),
+                ],
+                false,
+                window,
+                cx,
+                |this, theme, cx| {
+                    let _ = this.set_theme(theme, cx);
                 },
             ),
             SettingControlKind::MotionPreference => self.render_choice_group(
@@ -1865,7 +1947,7 @@ impl SettingsView {
                                 div()
                                     .px(space::S4)
                                     .py(px(1.))
-                                    .rounded(radius::CONTROL)
+                                    .rounded(radius::PART)
                                     .bg(theme.surface_raised)
                                     .text_label()
                                     .text_color(theme.text_muted)
