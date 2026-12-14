@@ -1164,6 +1164,26 @@ fn information_rows_leave_out_what_is_unknown() {
     }
 }
 
+#[test]
+fn apply_listing_keeps_folder_without_size_and_preserves_fetched_dates() {
+    let folder_path = PathBuf::from("/share/docs");
+    let folder = Entry::new("docs".into(), folder_path.clone(), true);
+    let mut folder_summary = MetadataSummary::from_listing(&folder);
+    let reloaded_folder = Entry::new("docs".into(), folder_path, true).with_size(4096);
+    assert!(!folder_summary.apply_listing(&reloaded_folder));
+    assert_eq!(folder_summary.size, None);
+
+    let file_path = PathBuf::from("/share/notes.txt");
+    let file = Entry::new("notes.txt".into(), file_path.clone(), false).with_size(5);
+    let mut file_summary = MetadataSummary::from_listing(&file);
+    let fetched = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    file_summary.modified = Some(fetched);
+
+    let reloaded_without_date = Entry::new("notes.txt".into(), file_path, false).with_size(5);
+    assert!(!file_summary.apply_listing(&reloaded_without_date));
+    assert_eq!(file_summary.modified, Some(fetched));
+}
+
 #[gpui::test]
 fn the_listing_fills_the_information_before_the_file_is_read(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("kwati_preview_info_{}", std::process::id()));
@@ -1431,6 +1451,36 @@ fn several_selected_items_show_their_count_and_total_size(cx: &mut TestAppContex
     };
 
     assert_eq!(totals(cx, &["c", "d"]), (2, Some("2,1 KB".into())));
+    state.update(cx, |state, cx| {
+        state.trash_active = true;
+        state.preview_state = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.preview.read(cx).selection_totals, None);
+    });
+    state.read_with(cx, |state, _| {
+        let mut counted = None;
+        assert!(!SelectionTotals::refresh(&mut counted, state));
+        assert_eq!(counted, None);
+    });
+    state.update(cx, |state, cx| {
+        state.trash_active = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        assert_eq!(
+            main.preview
+                .read(cx)
+                .selection_totals
+                .as_ref()
+                .map(|t| (t.count, t.size.as_ref().map(|size| size.to_string()))),
+            Some((2, Some("2,1 KB".into())))
+        );
+    });
+
     assert_eq!(totals(cx, &["a", "c", "d"]), (3, Some("2,1 KB".into())));
     assert_eq!(totals(cx, &["a", "b"]), (2, None));
     assert_eq!(totals(cx, &["c", "z"]), (2, None));

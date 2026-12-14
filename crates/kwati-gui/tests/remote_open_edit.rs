@@ -29,6 +29,7 @@ struct RemoteMemBackend {
 struct RemoteMemState {
     dirs: BTreeSet<PathBuf>,
     files: BTreeMap<PathBuf, Vec<u8>>,
+    links: BTreeSet<PathBuf>,
     seekable: bool,
     modified: BTreeMap<PathBuf, SystemTime>,
     calls: Vec<&'static str>,
@@ -42,6 +43,7 @@ impl RemoteMemBackend {
             state: Arc::new(Mutex::new(RemoteMemState {
                 dirs,
                 files: BTreeMap::new(),
+                links: BTreeSet::new(),
                 seekable,
                 modified: BTreeMap::new(),
                 calls: Vec::new(),
@@ -64,6 +66,14 @@ impl RemoteMemBackend {
             self.insert_dir(parent);
         }
         self.state.lock().unwrap().files.insert(p, data);
+    }
+
+    fn insert_link(&self, path: impl AsRef<Path>) {
+        let p = path.as_ref().to_path_buf();
+        if let Some(parent) = p.parent() {
+            self.insert_dir(parent);
+        }
+        self.state.lock().unwrap().links.insert(p);
     }
 
     /// The date `stat_modified` reports; the listing never carries it, as over SFTP and FTP.
@@ -143,6 +153,15 @@ impl Backend for RemoteMemBackend {
                 );
             }
         }
+        for l in &st.links {
+            if l.parent() == Some(dir) {
+                entries.push(Entry::new(
+                    l.file_name().unwrap().to_os_string(),
+                    l.clone(),
+                    false,
+                ));
+            }
+        }
         Ok(Listing::new(entries))
     }
 
@@ -152,6 +171,12 @@ impl Backend for RemoteMemBackend {
             return Ok(EntryMeta {
                 kind: EntryKind::File,
                 len: data.len() as u64,
+            });
+        }
+        if st.links.contains(location.path()) {
+            return Ok(EntryMeta {
+                kind: EntryKind::Symlink,
+                len: 0,
             });
         }
         if st.dirs.contains(location.path()) {
@@ -594,6 +619,47 @@ fn preview_of_a_remote_file_asks_the_server_for_its_date(cx: &mut TestAppContext
         !opened.lock().unwrap().is_empty()
     });
     assert_eq!(opened.lock().unwrap().len(), 1);
+}
+
+#[gpui::test]
+fn preview_of_a_remote_link_does_not_ask_the_server_for_its_date(cx: &mut TestAppContext) {
+    let backend = RemoteMemBackend::new(true);
+    let link = PathBuf::from("/share/current.log");
+    backend.insert_link(&link);
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from(path),
+    };
+    let (_main, state, _opened, vcx) =
+        open_remote_harness(cx, at("/share"), "srv", backend.clone());
+
+    vcx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    state.update(vcx, |st, cx| {
+        st.select_location(at("/share/current.log"));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+
+    vcx.executor().advance_clock(Duration::from_millis(60));
+    wait_until(vcx, Duration::from_secs(3), |vcx| {
+        state.read_with(vcx, |st, _| {
+            matches!(
+                st.preview_state.as_ref().map(|p| &p.kind),
+                Some(PreviewKind::Unavailable(_))
+            )
+        })
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        !backend
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .contains(&"stat_modified"),
+        "a remote link with unknown size must not trigger stat_modified"
+    );
 }
 
 #[test]

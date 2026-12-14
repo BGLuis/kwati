@@ -74,7 +74,8 @@ pub struct SelectionTotals {
 }
 
 impl SelectionTotals {
-    /// Recounts only when the selection or the listing changed. Returns whether it did.
+    /// Recounts only when the selection, listing, or panel visibility changed. Returns whether it
+    /// did.
     pub fn refresh(totals: &mut Option<Self>, state: &AppState) -> bool {
         let revisions =
             (state.panels.preview_open && !state.trash_active && state.selection.len() > 1)
