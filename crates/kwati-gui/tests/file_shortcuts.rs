@@ -396,11 +396,7 @@ fn file_shortcuts_are_ignored_while_typing_in_the_address_bar(cx: &mut TestAppCo
     select(&main, cx, "notes.txt");
     main.update_in(cx, |main, window, cx| {
         main.header
-            .read(cx)
-            .address_input
-            .read(cx)
-            .focus_handle
-            .focus(window)
+            .update(cx, |header, cx| header.focus_address(window, cx))
     });
 
     cx.simulate_keystrokes("f2");

@@ -5,6 +5,8 @@ pub mod header_view;
 pub mod jobs_view;
 pub mod list_view;
 pub mod network_view;
+pub mod path_bar;
+pub mod preview_info;
 pub mod preview_view;
 pub mod remote_dialogs;
 pub mod search_view;
@@ -18,24 +20,27 @@ pub use context_menu::{
 };
 pub use dialogs::{DialogKind, DialogsView};
 pub use drag_drop::{DropOperation, DropRejection};
-pub use header_view::HeaderView;
+pub use header_view::{HeaderView, HeaderViewEvent};
 pub use jobs_view::JobsView;
 pub use list_view::{ListView, ListViewEvent};
 pub use network_view::NetworkView;
-pub use preview_view::PreviewView;
+pub use preview_view::{PreviewView, PreviewViewEvent};
 pub use remote_dialogs::{RemoteDialogKind, RemoteDialogsView};
 pub use search_view::SearchView;
 pub use settings_view::SettingsView;
 pub use sidebar_view::{SidebarView, SidebarViewEvent};
 pub use trash_view::{TrashView, TrashViewEvent};
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity, Pixels,
-    SharedString, Window,
+    SharedString, Task, Window,
 };
-use kwati_core::{Location, SortColumn, SortDirection, ViewMode};
+use kwati_core::{
+    format_date_long, format_size, time_until_next_day, Local, Location, SortColumn, SortDirection,
+    TimeZone, ViewMode,
+};
 
 use crate::actions::navigation::{
     FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
@@ -61,7 +66,6 @@ use crate::motion::{
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
-use crate::views::list_view::{format_modified, format_size};
 use crate::views::search_view::ToggleSearch;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -74,6 +78,9 @@ struct StatusSummaryKey {
     sort_direction: SortDirection,
     show_hidden: bool,
 }
+
+/// A timer of zero is ready at once, so waiting on it in a loop would never yield the UI thread.
+const MIN_MIDNIGHT_WAIT: Duration = Duration::from_secs(1);
 
 /// The root shell view of kwati-gui.
 pub struct MainView {
@@ -101,6 +108,7 @@ pub struct MainView {
     undo_in_flight: bool,
     cached_status_summary: Option<(StatusSummaryKey, u64, String)>,
     moved_while_inactive: Vec<Location>,
+    _midnight_refresh: Task<()>,
 }
 
 impl MainView {
@@ -121,6 +129,8 @@ impl MainView {
 
         let mut was_trash_active = app_state.read(cx).trash_active;
         cx.observe_in(&app_state, window, move |this, app_state, window, cx| {
+            let preference = app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx);
             let now_trash_active = app_state.read(cx).trash_active;
             if now_trash_active != was_trash_active {
                 was_trash_active = now_trash_active;
@@ -188,8 +198,9 @@ impl MainView {
         }
         // Read the appearance from the window: asking the platform (`cx.window_appearance()`)
         // from inside this callback re-borrows gpui's Wayland client and panics.
-        cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::apply_appearance(window.appearance(), cx)
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let preference = this.app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx)
         })
         .detach();
 
@@ -201,6 +212,21 @@ impl MainView {
                 clear_moved_cut_from_os_clipboard(&moved, cx);
             }
             remote_sync_for_window.update(cx, |host, cx| host.on_window_activation(focused, cx));
+        })
+        .detach();
+
+        cx.subscribe_in(&header, window, |this, _, event, window, cx| {
+            match event {
+                HeaderViewEvent::AddressClosed => this.focus_active_content(window, cx),
+                HeaderViewEvent::ListHiddenSegments { segments, position } => {
+                    if !this.any_blocking_modal_open(cx) {
+                        this.context_menu.update(cx, |menu, cx| {
+                            menu.open_for_path_segments_at(segments.clone(), *position, window, cx);
+                        });
+                    }
+                }
+            }
+            cx.notify();
         })
         .detach();
 
@@ -255,6 +281,14 @@ impl MainView {
         })
         .detach();
 
+        cx.subscribe_in(&preview, window, |this, _, event, window, cx| match event {
+            PreviewViewEvent::Open => {
+                this.execute_context_menu_action(ContextMenuAction::Open, window, cx)
+            }
+            PreviewViewEvent::OpenWith => this.open_with_for_selection(window, cx),
+        })
+        .detach();
+
         cx.subscribe_in(&trash, window, |this, _, event, window, cx| {
             match event {
                 TrashViewEvent::ConfirmEmptyTrash { items } => {
@@ -293,6 +327,16 @@ impl MainView {
         })
         .detach();
 
+        // An idle window is not rendered, so without this "Hoje" would outlive the day.
+        let midnight_refresh = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(time_until_next_day(Local::now()).max(MIN_MIDNIGHT_WAIT))
+                .await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        });
+
         let initial_status_rev = app_state.read(cx).status_revision;
         Self {
             app_state,
@@ -325,6 +369,7 @@ impl MainView {
             undo_in_flight: false,
             cached_status_summary: None,
             moved_while_inactive: Vec::new(),
+            _midnight_refresh: midnight_refresh,
         }
     }
 }
@@ -575,13 +620,15 @@ impl MainView {
         if !self.list_has_keyboard(window, cx) {
             return;
         }
+        self.open_with_for_selection(window, cx);
+    }
+
+    fn open_with_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = {
             let state = self.app_state.read(cx);
             let selected = state.selected_locations();
             match (state.selected_entries().as_slice(), selected.as_slice()) {
-                ([entry], [Location::Local(path)]) if !entry.is_dir() && !path.is_dir() => {
-                    Some(path.clone())
-                }
+                ([entry], [Location::Local(path)]) if !entry.is_dir() => Some(path.clone()),
                 _ => None,
             }
         };
@@ -732,6 +779,21 @@ impl MainView {
                     self.set_status(err, cx);
                 }
                 self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::OpenPathSegment(index) => {
+                let target = self
+                    .context_menu
+                    .read(cx)
+                    .path_targets()
+                    .get(index)
+                    .cloned();
+                self.focus_active_content(window, cx);
+                if let Some(target) = target {
+                    self.app_state.update(cx, |state, cx| {
+                        state.navigate_to(target);
+                        cx.notify();
+                    });
+                }
             }
             ContextMenuAction::SetViewMode(mode) => {
                 self.set_view_mode(mode, cx);
@@ -947,7 +1009,7 @@ impl Render for MainView {
                     let meta = if state.trash_active {
                         String::new()
                     } else {
-                        format_status_selection_metadata(state)
+                        format_status_selection_metadata(state, &Local)
                     };
                     self.cached_status_summary = Some((summary_key, bytes, meta.clone()));
                     (bytes, meta)
@@ -1265,13 +1327,13 @@ pub fn format_selection_summary(count: usize, total_bytes: u64) -> String {
         } else {
             "selecionados"
         };
-        format!("{count} {word} ({})", format_size(Some(total_bytes), false))
+        format!("{count} {word} ({})", format_size(Some(total_bytes)))
     }
 }
 
 /// Formats selection/sort metadata shown in the status bar when Size and Modified columns
 /// are hidden (`CompactList` and `Grid`).
-pub fn format_status_selection_metadata(state: &AppState) -> String {
+pub fn format_status_selection_metadata<Tz: TimeZone>(state: &AppState, tz: &Tz) -> String {
     if state.view_mode == ViewMode::Details {
         return String::new();
     }
@@ -1281,12 +1343,12 @@ pub fn format_status_selection_metadata(state: &AppState) -> String {
             let size_or_kind = if entry.is_dir() {
                 "Pasta".to_string()
             } else {
-                format_size(entry.size, false)
+                format_size(entry.size)
             };
             return match entry.modified {
                 Some(modified) => format!(
                     "{name} · {size_or_kind} · {}",
-                    format_modified(Some(modified))
+                    format_date_long(Some(modified), tz)
                 ),
                 None => format!("{name} · {size_or_kind}"),
             };

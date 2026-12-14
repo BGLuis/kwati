@@ -2,10 +2,11 @@
 //! legibility in either theme must fail here, not in a screenshot review.
 
 use gpui::{point, px, rgb, transparent_black, Rgba, TestAppContext, WindowAppearance};
-use kwati_core::{default_icon_color, ICON_TYPE_SPECS};
+use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
 use kwati_gui::components::interactive::hover_bg;
 use kwati_gui::theme::Theme;
 use kwati_gui::tokens::size;
+use kwati_gui::views::sidebar_view::{usage_bar_color, usage_track_color};
 
 fn luminance(c: Rgba) -> f32 {
     let channel = |v: f32| {
@@ -67,6 +68,32 @@ fn small_text_stays_legible_on_a_hovered_row() {
                 assert!(
                     ratio >= 4.5,
                     "{name}: {fg_name} on a hovered row is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_usage_bar_of_a_drive_stands_out_on_every_row() {
+    for (name, t) in themes() {
+        let normal = contrast(usage_track_color(false, 0., &t).into(), t.bg);
+        assert_eq!(usage_track_color(false, 0., &t), t.border.into());
+        for (row, bg, is_active, hover) in [
+            ("hovered", t.surface_raised, false, 1.),
+            ("active", t.selection, true, 0.),
+        ] {
+            let track = usage_track_color(is_active, hover, &t).into();
+            let ratio = contrast(track, bg);
+            assert!(
+                ratio >= normal,
+                "{name}: track on a {row} row is {ratio:.2}:1, {normal:.2}:1 on a normal one"
+            );
+            for used in [0.5, 0.95] {
+                let ratio = contrast(usage_bar_color(used, is_active, &t), track);
+                assert!(
+                    ratio >= 3.,
+                    "{name}: fill at {used} on a {row} row is {ratio:.2}:1"
                 );
             }
         }
@@ -211,13 +238,36 @@ fn the_sheet_shadow_and_frame_sizes_match_the_design() {
     assert_eq!(size::ROW_INSET, px(6.));
 }
 
+#[test]
+fn a_chosen_theme_ignores_the_system_appearance() {
+    for appearance in [
+        WindowAppearance::Light,
+        WindowAppearance::VibrantLight,
+        WindowAppearance::Dark,
+        WindowAppearance::VibrantDark,
+    ] {
+        assert_eq!(
+            Theme::resolve(ThemePreference::Light, appearance),
+            Theme::light()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::Dark, appearance),
+            Theme::dark()
+        );
+        assert_eq!(
+            Theme::resolve(ThemePreference::System, appearance),
+            Theme::for_appearance(appearance)
+        );
+    }
+}
+
 // The test platform reports a light system, while the fallback theme is dark: views must
 // pick up the system theme, not the fallback.
 #[gpui::test]
 fn views_read_the_theme_of_the_system(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(Theme::get(cx), Theme::default());
-        Theme::apply_appearance(cx.window_appearance(), cx);
+        Theme::apply(ThemePreference::System, cx.window_appearance(), cx);
         assert_eq!(Theme::get(cx), Theme::light());
     });
 }

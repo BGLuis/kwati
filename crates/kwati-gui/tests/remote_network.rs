@@ -547,13 +547,8 @@ fn test_sidebar_bookmarks_add_remove_reorder_and_missing_target() {
 
 #[test]
 fn test_sidebar_volume_capacity_indicators() {
-    use kwati_gui::views::sidebar_view::{format_bytes, SidebarVolume};
+    use kwati_gui::views::sidebar_view::SidebarVolume;
     use std::path::PathBuf;
-
-    assert_eq!(format_bytes(500), "500 B");
-    assert_eq!(format_bytes(1024), "1.0 KB");
-    assert_eq!(format_bytes(1024 * 1024 * 50), "50.0 MB");
-    assert_eq!(format_bytes(1024 * 1024 * 1024 * 64), "64.0 GB");
 
     let vol = SidebarVolume::new(
         "usb-1",
@@ -565,8 +560,8 @@ fn test_sidebar_volume_capacity_indicators() {
     );
 
     assert_eq!(vol.used_bytes(), 16 * 1024 * 1024 * 1024); // 16 GB used
-    assert_eq!(vol.used_percentage(), 25); // 25% used
-    assert_eq!(vol.capacity_summary(), "48.0 GB livres de 64.0 GB");
+    assert_eq!(vol.used_ratio(), Some(0.25));
+    assert_eq!(vol.capacity_summary(), "48 GB livres de 64 GB");
 }
 
 #[test]
@@ -701,7 +696,7 @@ fn test_sidebar_mount_unmounted_drive() {
     assert!(unmounted_volume.is_mounted);
     assert_eq!(
         unmounted_volume.capacity_summary(),
-        "200.0 GB livres de 256.0 GB"
+        "200 GB livres de 256 GB"
     );
 }
 
