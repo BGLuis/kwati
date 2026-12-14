@@ -185,7 +185,7 @@ fn refreshing_drives_lists_a_newly_mounted_drive_with_its_free_space(cx: &mut Te
         assert_eq!(sidebar.volumes[0].name, "USB");
         assert_eq!(
             sidebar.volumes[0].capacity_summary(),
-            "3.0 GB livres de 16.0 GB"
+            "3,0 GB livres de 16 GB"
         );
     });
 }
@@ -415,7 +415,7 @@ fn mounting_unmounted_drive_refreshes_free_space_and_navigates_to_contents(
         assert_eq!(sidebar.volumes[0].name, "TRAVEL_USB");
         assert_eq!(
             sidebar.volumes[0].capacity_summary(),
-            "20.0 GB livres de 32.0 GB"
+            "20 GB livres de 32 GB"
         );
     });
     state.read_with(cx, |state, _| {

@@ -4,6 +4,7 @@ mod connection;
 mod copy;
 mod delete;
 pub mod drives;
+mod format;
 mod ftp;
 pub mod grouping;
 pub mod icons;
@@ -30,6 +31,8 @@ pub mod volume;
 pub mod volumes;
 mod watcher;
 
+pub use chrono::{FixedOffset, Local, NaiveDate, TimeZone};
+
 pub use bounded::{
     list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, DEFAULT_MAX_ABANDONED,
 };
@@ -39,8 +42,9 @@ pub use copy::{
 };
 pub use delete::{delete_permanently, Confirmed};
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
+pub use format::{format_date, format_date_long, format_size, time_until_next_day};
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
-pub use grouping::{build_entry_groups, sort_entries_grouped, EntryGroup};
+pub use grouping::{sort_entries_grouped, EntryGroup};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
     is_symbolic_icon_path, list_installed_themes, normalize_type_key, IconColor, IconConfig,

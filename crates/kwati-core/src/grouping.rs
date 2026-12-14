@@ -345,12 +345,8 @@ pub fn sort_entries_grouped_with_date<F>(
     });
 }
 
-/// Partitions an already grouped-sorted slice of `entries` into contiguous [`EntryGroup`] ranges.
-pub fn build_entry_groups(entries: &[Entry], column: SortColumn) -> Vec<EntryGroup> {
-    build_entry_groups_with_date(entries, column, local_today(), system_time_to_local_date)
-}
-
-/// Deterministic variant of [`build_entry_groups`] using an explicit reference date and converter.
+/// Partitions an already grouped-sorted slice of `entries` into contiguous [`EntryGroup`] ranges,
+/// using an explicit reference date and timestamp-to-date converter.
 pub fn build_entry_groups_with_date<F>(
     entries: &[Entry],
     column: SortColumn,

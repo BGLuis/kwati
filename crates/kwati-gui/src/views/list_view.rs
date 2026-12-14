@@ -18,10 +18,11 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
     RenderImage, ScrollStrategy, SharedString, Stateful, Task, UniformListScrollHandle, Window,
 };
+use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
 use kwati_core::thumbnail::{generate_thumbnail, wants_thumbnail};
 use kwati_core::{
-    build_entry_groups, Backend, Entry, IconPreferences, IconResolver, ListDensity, Location,
-    RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
+    format_date, format_size, Backend, Entry, IconPreferences, IconResolver, ListDensity, Local,
+    Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
 };
 
 use crate::actions::navigation::{
@@ -54,59 +55,8 @@ use crate::views::drag_drop::{
 };
 use crate::views::preview_view::fetch_remote_preview_copy;
 
-/// Formats a file size in human-readable units (B, KB, MB, GB, TB).
-pub fn format_size(bytes: Option<u64>, is_dir: bool) -> String {
-    if is_dir {
-        return "--".to_string();
-    }
-    let Some(b) = bytes else {
-        return "--".to_string();
-    };
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    const TB: u64 = 1024 * GB;
-
-    if b < KB {
-        format!("{} B", b)
-    } else if b < MB {
-        format!("{:.1} KB", b as f64 / KB as f64)
-    } else if b < GB {
-        format!("{:.1} MB", b as f64 / MB as f64)
-    } else if b < TB {
-        format!("{:.1} GB", b as f64 / GB as f64)
-    } else {
-        format!("{:.1} TB", b as f64 / TB as f64)
-    }
-}
-
-/// Formats a `SystemTime` timestamp into UTC `YYYY-MM-DD HH:MM`.
-pub fn format_modified(time: Option<std::time::SystemTime>) -> String {
-    let Some(time) = time else {
-        return "--".to_string();
-    };
-    let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) else {
-        return "--".to_string();
-    };
-    let secs = duration.as_secs();
-    let days = secs / 86400;
-    let rem_secs = secs % 86400;
-    let hours = rem_secs / 3600;
-    let minutes = (rem_secs % 3600) / 60;
-
-    // Civil calendar algorithm
-    let z = days as i64 + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hours, minutes)
+fn size_text(entry: &Entry) -> String {
+    format_size(entry.size.filter(|_| !entry.is_dir()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,9 +138,16 @@ struct GroupedGridLayout {
 }
 
 impl GroupedGridLayout {
-    fn build(entries: &[Entry], sort_column: SortColumn, revision: u64, cols: usize) -> Self {
+    fn build(
+        entries: &[Entry],
+        sort_column: SortColumn,
+        revision: u64,
+        cols: usize,
+        today: NaiveDate,
+    ) -> Self {
         let cols = cols.max(1);
-        let groups = build_entry_groups(entries, sort_column);
+        let groups =
+            build_entry_groups_with_date(entries, sort_column, today, system_time_to_local_date);
         let mut rows = Vec::new();
         let mut tops = Vec::new();
         let mut entry_pos = vec![(0, 0); entries.len()];
@@ -334,6 +291,9 @@ pub enum ListViewEvent {
 /// View rendering directory entries in Details, Compact List, or Grid mode with a draggable scrollbar.
 pub struct ListView {
     pub app_state: Entity<AppState>,
+    /// Source of the current local date, read once per render.
+    pub clock: Box<dyn Fn() -> NaiveDate>,
+    today: NaiveDate,
     pub focus_handle: FocusHandle,
     pub scroll_handle: UniformListScrollHandle,
     pub grouped_list_state: ListState,
@@ -418,6 +378,8 @@ impl ListView {
         };
         Self {
             app_state,
+            clock: Box::new(local_today),
+            today: local_today(),
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
             grouped_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
@@ -486,6 +448,12 @@ impl ListView {
         self.thumbnails.ready_count()
     }
 
+    /// Size and date text held for the row at `ix`, or `None` until that row is rendered.
+    pub fn cached_row_details(&self, ix: usize) -> Option<(SharedString, SharedString)> {
+        let (_, size, date) = self.row_text_cache.get(ix)?.as_ref()?;
+        Some((size.clone(), date.clone()))
+    }
+
     pub fn animation_frame_requests(&self) -> usize {
         self.animation_frame_requests
     }
@@ -512,6 +480,69 @@ impl ListView {
         self.app_state.read(cx).is_grouped_grid()
     }
 
+    fn sync_today(&mut self, cx: &mut Context<Self>) {
+        let today = (self.clock)();
+        if today == self.today {
+            return;
+        }
+        self.today = today;
+        self.row_text_cache.clear();
+        let anchor = self.first_file_on_screen(cx);
+        self.app_state
+            .update(cx, |state, _| state.regroup_by_date(today));
+        let Some((path, y)) = anchor else {
+            return;
+        };
+        let cols = self.active_grid_columns(true);
+        let state = self.app_state.read(cx);
+        self.sync_grouped_layout(state, cols, false);
+        let layout = &self.grouped_layout;
+        let position = state
+            .entry_index_of(&path)
+            .and_then(|ix| layout.entry_pos.get(ix));
+        if let Some(&(row_ix, _)) = position {
+            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
+                .max_scroll_px;
+            let target = (px(layout.row_tops[row_ix]) - y).min(max);
+            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
+        }
+    }
+
+    /// The first file in the first row of files that is on screen, and where that row starts (see
+    /// [`Self::grouped_row_y`]). Scrolling the row back there after a rebuild keeps the file at
+    /// the same height, unless it is now too close to either end of the list. `None` when the
+    /// list is at its start, which is where it then stays.
+    fn first_file_on_screen(&self, cx: &gpui::App) -> Option<(PathBuf, Pixels)> {
+        let state = self.app_state.read(cx);
+        let layout = &self.grouped_layout;
+        if !self.last_grouped_grid || layout.revision != state.listing_revision {
+            return None;
+        }
+        let top = self.grouped_list_state.logical_scroll_top();
+        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
+            return None;
+        }
+        let ix = layout
+            .rows
+            .get(top.item_ix..)?
+            .iter()
+            .find_map(|row| match row {
+                GroupedGridRow::Tiles { start, .. } => Some(*start),
+                GroupedGridRow::Header { .. } => None,
+            })?;
+        Some((state.entries.get(ix)?.path.clone(), self.grouped_row_y(ix)?))
+    }
+
+    /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
+    /// of the visible area; negative when the row starts above it.
+    pub fn grouped_row_y(&self, ix: usize) -> Option<Pixels> {
+        let layout = &self.grouped_layout;
+        let &(row_ix, _) = layout.entry_pos.get(ix)?;
+        let top = self.grouped_list_state.logical_scroll_top();
+        let scrolled = px(*layout.row_tops.get(top.item_ix)?) + top.offset_in_item;
+        Some(px(*layout.row_tops.get(row_ix)?) - scrolled)
+    }
+
     fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
         let cols = cols.max(1);
         let needs_rebuild = force_reset
@@ -525,6 +556,7 @@ impl ListView {
                 state.sort_column,
                 state.listing_revision,
                 cols,
+                self.today,
             );
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
@@ -2141,8 +2173,8 @@ impl ListView {
             return cached.clone();
         }
         let name: SharedString = entry.display_name().into();
-        let size_str: SharedString = format_size(entry.size, entry.is_dir()).into();
-        let date_str: SharedString = format_modified(entry.modified).into();
+        let size_str: SharedString = size_text(entry).into();
+        let date_str: SharedString = format_date(entry.modified, self.today, &Local).into();
         let tuple = (name, size_str, date_str);
         self.row_text_cache[ix] = Some(tuple.clone());
         tuple
@@ -2992,8 +3024,8 @@ impl ListView {
                             icon,
                             is_dir: entry.is_dir(),
                             is_hidden: entry.is_hidden,
-                            size_str: format_size(entry.size, entry.is_dir()),
-                            date_str: format_modified(entry.modified),
+                            size_str: size_text(entry),
+                            date_str: format_date(entry.modified, self.today, &Local),
                             top_px: (old_ix as isize - scroll_top as isize) as f32 * row_h_px,
                             started_at: now,
                         });
@@ -3076,6 +3108,7 @@ impl Render for ListView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
+        self.sync_today(cx);
 
         let (view_mode, is_grouped_grid, row_height) = {
             let state = self.app_state.read(cx);

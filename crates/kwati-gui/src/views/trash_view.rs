@@ -16,7 +16,8 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     ScrollStrategy, UniformListScrollHandle, Window,
 };
-use kwati_core::{SortDirection, TrashItem};
+use kwati_core::grouping::local_today;
+use kwati_core::{format_date, Local, NaiveDate, SortDirection, TimeZone, TrashItem};
 
 use crate::actions::navigation::{
     ClearSelection, GoBack, PageDown, PageUp, Refresh, SelectAll, SelectFirst, SelectLast,
@@ -38,7 +39,6 @@ use crate::motion::{
 use crate::state::{AppState, TrashSortColumn};
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
-use crate::views::list_view::format_modified;
 
 /// Events emitted by [`TrashView`] to [`super::MainView`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +63,11 @@ enum TrashMotionKey {
 
 const DATE_COLUMN: Pixels = px(140.);
 const SCROLLBAR_WIDTH: Pixels = px(10.);
+
+/// Text of the deletion date column, as seen in `tz` on the day `today`.
+pub fn deleted_text<Tz: TimeZone>(item: &TrashItem, today: NaiveDate, tz: &Tz) -> String {
+    format_date(item.deleted_at(), today, tz)
+}
 
 /// View rendering system trash items with Restore and Empty Trash controls.
 pub struct TrashView {
@@ -314,6 +319,7 @@ impl Render for TrashView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
+        let today = local_today();
 
         let (
             items,
@@ -490,7 +496,7 @@ impl Render for TrashView {
                                             let name = item.display_name();
                                             let origin =
                                                 item.original_parent.to_string_lossy().into_owned();
-                                            let deleted_str = format_modified(item.deleted_at());
+                                            let deleted_str = deleted_text(item, today, &Local);
 
                                             let has_scalars = this.motion.has_scalars();
                                             let hover_t = if is_hovered || has_scalars {
