@@ -13,7 +13,8 @@ pub mod sidebar_view;
 pub mod trash_view;
 
 pub use context_menu::{
-    ContextMenuAction, ContextMenuEntry, ContextMenuEvent, ContextMenuView, FolderMenuState,
+    menu_action_icon, ContextMenuAction, ContextMenuEntry, ContextMenuEvent, ContextMenuView,
+    FolderMenuState,
 };
 pub use dialogs::{DialogKind, DialogsView};
 pub use drag_drop::{DropOperation, DropRejection};

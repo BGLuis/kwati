@@ -75,3 +75,72 @@ fn text_input_word_navigation_and_deletion(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("ctrl-left ctrl-shift-right backspace");
     input.read_with(cx, |input, _| assert_eq!(input.text(), "  "));
 }
+
+#[test]
+fn the_shape_scale_matches_the_design_document() {
+    use gpui::px;
+    use kwati_gui::tokens::radius;
+
+    assert_eq!(
+        [radius::PART, radius::CONTROL, radius::PANEL],
+        [px(4.), px(8.), px(12.)]
+    );
+}
+
+#[test]
+fn a_dialog_card_has_the_panel_radius_and_the_floating_shadow() {
+    use gpui::{px, Styled};
+    use kwati_gui::components::interactive::modal_card_shell;
+    use kwati_gui::theme::Theme;
+    use kwati_gui::tokens::radius;
+
+    for theme in [Theme::light(), Theme::dark()] {
+        let mut card = modal_card_shell("card", px(420.), theme.border, &theme);
+        let style = card.style();
+        assert_eq!(style.corner_radii.top_left, Some(radius::PANEL.into()));
+        assert_eq!(style.corner_radii.bottom_right, Some(radius::PANEL.into()));
+        assert_eq!(style.box_shadow, Some(theme.floating_shadow()));
+    }
+}
+
+#[gpui::test]
+fn a_tooltip_is_drawn_as_a_small_menu(cx: &mut gpui::TestAppContext) {
+    use gpui::{
+        div, Animation, AnimationElement, AnimationExt, Div, InteractiveElement, IntoElement,
+        Render, Stateful, Styled, WindowAppearance,
+    };
+    use kwati_core::ThemePreference;
+    use kwati_gui::components::Tooltip;
+    use kwati_gui::theme::Theme;
+    use kwati_gui::tokens::radius;
+    use std::time::Duration;
+
+    let cx = cx.add_empty_window();
+    for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+        cx.update(|window, cx| {
+            Theme::apply(ThemePreference::System, appearance, cx);
+            let theme = Theme::get(cx);
+            let tooltip = Tooltip::text("Copiar")(window, cx)
+                .downcast::<Tooltip>()
+                .unwrap();
+            tooltip.update(cx, |tooltip, cx| {
+                let mut element = tooltip.render(window, cx).into_any_element();
+                let animated = element
+                    .downcast_mut::<AnimationElement<Stateful<Div>>>()
+                    .unwrap();
+                let blank = div().id("blank").with_animation(
+                    "blank",
+                    Animation::new(Duration::ZERO),
+                    |element, _| element,
+                );
+                std::mem::replace(animated, blank).map_element(|mut chrome| {
+                    let style = chrome.style();
+                    assert_eq!(style.background, Some(theme.menu.into()));
+                    assert_eq!(style.corner_radii.top_left, Some(radius::CONTROL.into()));
+                    assert_eq!(style.box_shadow, Some(theme.floating_shadow()));
+                    chrome
+                });
+            });
+        });
+    }
+}

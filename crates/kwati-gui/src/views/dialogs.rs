@@ -1118,7 +1118,7 @@ impl Render for DialogsView {
                                 div()
                                     .px(space::S4)
                                     .py(space::S2)
-                                    .rounded(radius::CONTROL)
+                                    .rounded(radius::PART)
                                     .bg(theme.surface)
                                     .text_label()
                                     .text_color(theme.text_muted)

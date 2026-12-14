@@ -734,7 +734,7 @@ impl Render for SearchView {
                 .id("remote-search-depth-badge")
                 .px(space::S8)
                 .py(space::S4)
-                .rounded(radius::CONTROL)
+                .rounded(radius::PART)
                 .bg(theme.surface)
                 .border_1()
                 .border_color(theme.border)

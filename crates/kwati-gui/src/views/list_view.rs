@@ -1976,7 +1976,7 @@ impl Render for DragEntriesPreview {
             .bg(theme.surface_raised)
             .border_1()
             .border_color(theme.accent)
-            .shadow_sm()
+            .shadow(theme.floating_shadow())
             .opacity(0.92)
             .flex()
             .items_center()
@@ -1995,7 +1995,7 @@ impl Render for DragEntriesPreview {
                 preview.child(
                     div()
                         .px(space::S4)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(theme.accent)
                         .text_label()
                         .text_color(theme.on_accent)
@@ -3562,7 +3562,7 @@ impl Render for ListView {
                                         .id("col-toggle-hidden")
                                         .px(space::S4)
                                         .flex_none()
-                                        .rounded(radius::CONTROL)
+                                        .rounded(radius::PART)
                                         .cursor(CursorStyle::PointingHand)
                                         .bg(if show_hidden {
                                             theme.selection.into()

@@ -391,10 +391,11 @@ impl HeaderView {
     ) -> impl IntoElement {
         let (id, ctrl, mode, icon_name, tooltip_label) = spec;
         let (hover_t, press_t) = motion;
+        let segment = gpui::Hsla::from(theme.segment);
         let bg = if active {
-            theme.selection.into()
+            segment
         } else {
-            hover_bg(transparent_black(), hover_t, theme)
+            segment.opacity(0.5 * hover_t)
         };
         let color = if active {
             theme.text
@@ -416,7 +417,7 @@ impl HeaderView {
             .items_center()
             .justify_center()
             .flex_none()
-            .rounded(radius::CONTROL)
+            .rounded(radius::PART)
             .bg(bg)
             .cursor(CursorStyle::PointingHand)
             .tooltip(Tooltip::text(tooltip_label))
@@ -749,9 +750,7 @@ impl Render for HeaderView {
             .p(space::S2)
             .gap(space::S2)
             .rounded(radius::CONTROL)
-            .bg(theme.surface)
-            .border_1()
-            .border_color(theme.border_strong)
+            .bg(theme.surface_raised)
             .child(self.view_switcher_segment(
                 (
                     "view-mode-details",
@@ -932,7 +931,7 @@ impl Render for HeaderView {
                         .gap(space::S8)
                         .px(space::S8)
                         .py(space::S2)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(theme.surface_raised)
                         .border_1()
                         .border_color(theme.border)
@@ -1107,7 +1106,7 @@ impl Render for HeaderView {
                         .gap(space::S4)
                         .px(space::S8)
                         .py(space::S2)
-                        .rounded(radius::CONTROL)
+                        .rounded(radius::PART)
                         .bg(theme.surface_raised)
                         .border_1()
                         .border_color(theme.border)
