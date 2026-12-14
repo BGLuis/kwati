@@ -124,6 +124,8 @@ impl MainView {
 
         let mut was_trash_active = app_state.read(cx).trash_active;
         cx.observe_in(&app_state, window, move |this, app_state, window, cx| {
+            let preference = app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx);
             let now_trash_active = app_state.read(cx).trash_active;
             if now_trash_active != was_trash_active {
                 was_trash_active = now_trash_active;
@@ -191,8 +193,9 @@ impl MainView {
         }
         // Read the appearance from the window: asking the platform (`cx.window_appearance()`)
         // from inside this callback re-borrows gpui's Wayland client and panics.
-        cx.observe_window_appearance(window, |_, window, cx| {
-            Theme::apply_appearance(window.appearance(), cx)
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let preference = this.app_state.read(cx).settings.theme;
+            Theme::apply(preference, window.appearance(), cx)
         })
         .detach();
 

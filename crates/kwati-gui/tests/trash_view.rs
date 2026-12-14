@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{px, size, AppContext as _, Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext,
+};
 use kwati_core::{
     is_trash_browsing_supported, list_trash, purge_trash_items, trash, Confirmed, FixedOffset,
-    Location, NaiveDate, SortDirection, TrashItem,
+    ListDensity, Location, NaiveDate, SortDirection, TrashItem,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
@@ -508,6 +511,69 @@ fn trash_view_selection_animates_uniform_list_and_enter_restores(cx: &mut TestAp
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(fs::read(&file).unwrap(), b"keyboard restore");
+}
+
+#[gpui::test]
+fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("density");
+    let (main, cx) = open_window(cx, &fixture.root);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.trash_active = true;
+            state.set_trash_items(
+                (0..60)
+                    .map(|i| TrashItem {
+                        id: format!("{i:02}").into(),
+                        name: format!("item_{i:02}.txt").into(),
+                        original_parent: PathBuf::from("/a"),
+                        time_deleted: i,
+                    })
+                    .collect(),
+            );
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let trash_view = main.read_with(cx, |main, _| main.trash.clone());
+    trash_view.update(cx, |view, cx| {
+        let handle = view.scroll_handle.0.borrow().base_handle.clone();
+        handle.set_offset(point(px(0.), px(-24. * 10.)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    main.update(cx, |main, cx| {
+        main.settings
+            .update(cx, |view, cx| {
+                view.set_list_density(ListDensity::Comfortable, cx)
+            })
+            .unwrap()
+    });
+    cx.run_until_parked();
+
+    trash_view.read_with(cx, |view, _| {
+        let handle = view.scroll_handle.0.borrow();
+        assert_eq!(
+            handle.last_item_size.unwrap().contents.height,
+            px(28. * 60.)
+        );
+        assert_eq!(handle.base_handle.offset().y, px(-28. * 10.));
+        assert_eq!(view.scrollbar_state.current_offset, 10);
+    });
+
+    let track = trash_view.read_with(cx, |view, _| view.scrollbar_drag.borrow().track_bounds);
+    let track_end = point(track.center().x, track.bottom() - px(1.));
+    cx.simulate_mouse_move(track_end, None, Modifiers::none());
+    cx.simulate_mouse_down(track_end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(track_end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    trash_view.read_with(cx, |view, _| {
+        let handle = view.scroll_handle.0.borrow().base_handle.clone();
+        assert_eq!(
+            handle.offset().y,
+            handle.bounds().size.height - px(28. * 60.)
+        );
+    });
 }
 
 #[test]
