@@ -1,9 +1,11 @@
 //! Contrast rules from DESIGN.md ("Colour"). A palette change that breaks
 //! legibility in either theme must fail here, not in a screenshot review.
 
-use gpui::{point, px, rgb, Rgba, TestAppContext, WindowAppearance};
+use gpui::{point, px, rgb, transparent_black, Rgba, TestAppContext, WindowAppearance};
 use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
+use kwati_gui::components::interactive::hover_bg;
 use kwati_gui::theme::Theme;
+use kwati_gui::tokens::size;
 use kwati_gui::views::sidebar_view::{usage_bar_color, usage_track_color};
 
 fn luminance(c: Rgba) -> f32 {
@@ -54,13 +56,31 @@ fn text_and_state_colours_reach_4_5_on_every_surface() {
     }
 }
 
+// A drive's free space is muted and a reconnecting server is a warning, and both are small text
+// on sidebar rows, which sit on the frame.
+#[test]
+fn small_text_stays_legible_on_a_hovered_row() {
+    for (name, t) in themes() {
+        for under in [t.bg, t.surface] {
+            let row = under.blend(hover_bg(transparent_black(), 1., &t).into());
+            for (fg_name, fg) in [("text_muted", t.text_muted), ("warning", t.warning)] {
+                let ratio = contrast(fg, row);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: {fg_name} on a hovered row is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn the_usage_bar_of_a_drive_stands_out_on_every_row() {
     for (name, t) in themes() {
-        let normal = contrast(usage_track_color(false, 0., &t).into(), t.surface_raised);
+        let normal = contrast(usage_track_color(false, 0., &t).into(), t.bg);
         assert_eq!(usage_track_color(false, 0., &t), t.border.into());
         for (row, bg, is_active, hover) in [
-            ("hovered", t.border, false, 1.),
+            ("hovered", t.surface_raised, false, 1.),
             ("active", t.selection, true, 0.),
         ] {
             let track = usage_track_color(is_active, hover, &t).into();
@@ -196,6 +216,26 @@ fn each_system_appearance_maps_to_its_theme() {
         Theme::for_appearance(WindowAppearance::VibrantDark),
         Theme::dark()
     );
+}
+
+#[test]
+fn the_sheet_shadow_and_frame_sizes_match_the_design() {
+    for (name, theme, opacity) in [
+        ("light", Theme::light(), 0.07),
+        ("dark", Theme::dark(), 0.2),
+    ] {
+        let shadow = theme.sheet_shadow();
+        assert_eq!(shadow.len(), 1, "{name}");
+        assert_eq!(shadow[0].color.a, opacity, "{name}");
+        assert_eq!(shadow[0].offset, point(px(0.), px(2.)), "{name}");
+        assert_eq!(shadow[0].blur_radius, px(4.), "{name}");
+        assert_eq!(shadow[0].spread_radius, px(0.), "{name}");
+    }
+    assert_eq!(size::TOOLBAR, px(48.));
+    assert_eq!(size::SIDEBAR_ROW, px(28.));
+    assert_eq!(size::STATUS_BAR, px(28.));
+    assert_eq!(size::CONTROL, px(28.));
+    assert_eq!(size::ROW_INSET, px(6.));
 }
 
 #[test]

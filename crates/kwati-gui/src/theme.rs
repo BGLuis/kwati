@@ -136,6 +136,17 @@ impl Theme {
         ]
     }
 
+    /// The shadow that lifts the sheet off the window frame, meant to be barely visible.
+    pub fn sheet_shadow(&self) -> Vec<BoxShadow> {
+        let opacity = if self.is_dark() { 0.2 } else { 0.07 };
+        vec![BoxShadow {
+            color: black().opacity(opacity),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(4.),
+            spread_radius: px(0.),
+        }]
+    }
+
     /// Resolves an [`IconColor`] token or hex/adaptive color against this theme.
     pub fn resolve_icon_color(&self, color: IconColor) -> Rgba {
         match color {

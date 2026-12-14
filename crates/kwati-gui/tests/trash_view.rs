@@ -513,6 +513,60 @@ fn trash_view_selection_animates_uniform_list_and_enter_restores(cx: &mut TestAp
     assert_eq!(fs::read(&file).unwrap(), b"keyboard restore");
 }
 
+// The trash scrollbar stays in the 6 px gutter so rows answer across their whole width.
+#[gpui::test]
+fn the_whole_width_of_a_trash_row_selects_it_when_trash_scrolls(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("row_beside_scrollbar");
+    let (main, cx) = open_window(cx, &fixture.root);
+    let items: Vec<TrashItem> = (0..60)
+        .map(|ix| TrashItem {
+            id: format!("item-{ix:02}").into(),
+            name: format!("trashed_{ix:02}.txt").into(),
+            original_parent: fixture.root.clone(),
+            time_deleted: 1_700_000_000 + ix,
+        })
+        .collect();
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.trash_active = true;
+            state.set_trash_items(items);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let (bounds, offset_fn) = main.read_with(cx, |m, cx| {
+        let handle = m.trash.read(cx).scroll_handle.clone();
+        let bounds = handle.0.borrow().base_handle.bounds();
+        (bounds, handle)
+    });
+    let y = bounds.top() + px(12.);
+    let click = |cx: &mut VisualTestContext, pos| {
+        cx.simulate_mouse_move(pos, None, Modifiers::none());
+        cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    click(cx, point(bounds.right() - px(7.), y));
+    let selected: Vec<String> = main.read_with(cx, |m, cx| {
+        m.app_state
+            .read(cx)
+            .trash_selection
+            .iter()
+            .map(|id| id.to_string_lossy().into_owned())
+            .collect()
+    });
+    assert_eq!(selected, ["item-00"]);
+    assert_eq!(offset_fn.0.borrow().base_handle.offset().y, px(0.));
+
+    click(cx, point(bounds.right() - px(5.), bounds.center().y));
+    assert!(
+        offset_fn.0.borrow().base_handle.offset().y < px(0.),
+        "a click beside the trash row is on the scrollbar"
+    );
+}
+
 #[gpui::test]
 fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppContext) {
     let fixture = TrashFixture::new("density");

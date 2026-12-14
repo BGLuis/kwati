@@ -24,7 +24,7 @@ use kwati_core::{
 
 use crate::actions::{open_system_trash, ManageServers};
 use crate::components::{
-    animated_icon_sized, icon_for_with, render_resolved_icon, resolve_icon_color,
+    animated_icon_sized, hover_bg, icon_for_with, render_resolved_icon, resolve_icon_color,
     scroll_handle_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag, SpecialFolders,
     TextInput, Tooltip,
 };
@@ -257,14 +257,15 @@ pub fn usage_bar_color(used: f32, is_active: bool, theme: &Theme) -> gpui::Rgba 
     }
 }
 
-/// The track of a drive's usage bar. `border` is the hover background and nearly matches
-/// `selection`, so on those rows the track is the row's own background mixed with `text`.
+/// The track of a drive's usage bar. `border` nearly matches `surface_raised` (the hover
+/// background) and `selection`, so on those rows the track is mixed toward `text`.
 pub fn usage_track_color(is_active: bool, hover: f32, theme: &Theme) -> gpui::Hsla {
-    const TEXT_MIX: f32 = 0.13;
+    const ACTIVE_TEXT_MIX: f32 = 0.18;
+    const HOVER_TEXT_MIX: f32 = 0.13;
     if is_active {
-        color_lerp(theme.selection, theme.text, TEXT_MIX)
+        color_lerp(theme.selection, theme.text, ACTIVE_TEXT_MIX)
     } else {
-        color_lerp(theme.border, theme.text, TEXT_MIX * hover)
+        color_lerp(theme.border, theme.text, HOVER_TEXT_MIX * hover)
     }
 }
 
@@ -1355,7 +1356,7 @@ impl SidebarView {
         let row_bg = if is_active {
             theme.selection.into()
         } else {
-            color_lerp(transparent_black(), theme.border, hover_t)
+            hover_bg(transparent_black(), hover_t, &theme)
         };
         let drive_scale = if reduced {
             1.0
@@ -1498,11 +1499,7 @@ impl SidebarView {
                                 .debug_selector(move || format!("drive-eject-{ix}"))
                                 .p(space::S2)
                                 .rounded(radius::PART)
-                                .bg(color_lerp(
-                                    transparent_black(),
-                                    theme.surface_raised,
-                                    eject_hover,
-                                ))
+                                .bg(color_lerp(transparent_black(), theme.border, eject_hover))
                                 .tooltip(Tooltip::text(if is_ejecting {
                                     "Ejetando…"
                                 } else {
@@ -1714,7 +1711,7 @@ impl SidebarView {
             .py(space::S2)
             .px(space::S8)
             .rounded(radius::CONTROL)
-            .bg(color_lerp(transparent_black(), theme.border, hover_t))
+            .bg(hover_bg(transparent_black(), hover_t, &theme))
             .border_1()
             .border_color(if is_kb_focused {
                 theme.accent
@@ -1813,7 +1810,7 @@ impl SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2025,7 +2022,7 @@ impl SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2138,7 +2135,7 @@ impl SidebarView {
                     .justify_center()
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
-                    .bg(color_lerp(transparent_black(), theme.border, hover_t))
+                    .bg(hover_bg(transparent_black(), hover_t, &theme))
                     .tooltip(Tooltip::text(label))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover(key, *hovered, cx);
@@ -2184,7 +2181,7 @@ impl SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2278,7 +2275,7 @@ impl SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2360,12 +2357,9 @@ impl SidebarView {
             .id("compact-sidebar")
             .size_full()
             .p(space::S8)
-            .bg(theme.surface_raised)
-            .border_r_1()
-            .border_color(theme.border)
             .flex()
             .flex_col()
-            .gap(space::S4)
+            .gap(space::S2)
             .overflow_y_scroll()
             .children(place_rows)
             .child(
@@ -2401,7 +2395,7 @@ impl SidebarView {
                     .justify_center()
                     .rounded(radius::CONTROL)
                     .cursor_pointer()
-                    .bg(color_lerp(transparent_black(), theme.border, manage_hover))
+                    .bg(hover_bg(transparent_black(), manage_hover, &theme))
                     .tooltip(Tooltip::text("Gerenciar servidores"))
                     .on_hover(cx.listener(|this, hovered, _, cx| {
                         this.set_hover(SidebarKey::ManageServers, *hovered, cx);
@@ -2531,7 +2525,7 @@ impl Render for SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2802,7 +2796,7 @@ impl Render for SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -2956,7 +2950,7 @@ impl Render for SidebarView {
                 let row_bg = if is_active {
                     theme.selection.into()
                 } else {
-                    color_lerp(transparent_black(), theme.border, hover_t)
+                    hover_bg(transparent_black(), hover_t, &theme)
                 };
                 let scale = if reduced {
                     1.0
@@ -3063,9 +3057,6 @@ impl Render for SidebarView {
         div()
             .relative()
             .size_full()
-            .bg(theme.surface_raised)
-            .border_r_1()
-            .border_color(theme.border)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
@@ -3084,7 +3075,7 @@ impl Render for SidebarView {
                             .id("sidebar-places-section")
                             .flex()
                             .flex_col()
-                            .gap(space::S4)
+                            .gap(space::S2)
                             .on_drop(cx.listener(|this, dragged: &DragEntries, _, cx| {
                                 this.handle_pin_drop(dragged, cx);
                             }))
@@ -3125,10 +3116,10 @@ impl Render for SidebarView {
                                                 .p(space::S2)
                                                 .rounded(radius::PART)
                                                 .cursor_pointer()
-                                                .bg(color_lerp(
+                                                .bg(hover_bg(
                                                     transparent_black(),
-                                                    theme.border,
                                                     add_place_hover,
+                                                    &theme,
                                                 ))
                                                 .tooltip(Tooltip::text(
                                                     "Adicionar pasta atual aos locais",
@@ -3209,7 +3200,7 @@ impl Render for SidebarView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(space::S2)
                             .child(
                                 div()
                                     .px(space::S8)
@@ -3229,11 +3220,7 @@ impl Render for SidebarView {
                                             .p(space::S2)
                                             .rounded(radius::PART)
                                             .cursor_pointer()
-                                            .bg(color_lerp(
-                                                transparent_black(),
-                                                theme.border,
-                                                manage_hover,
-                                            ))
+                                            .bg(hover_bg(transparent_black(), manage_hover, &theme))
                                             .flex()
                                             .items_center()
                                             .text_label()
@@ -3295,11 +3282,7 @@ impl Render for SidebarView {
                                         .px(space::S8)
                                         .rounded(radius::CONTROL)
                                         .cursor_pointer()
-                                        .bg(color_lerp(
-                                            transparent_black(),
-                                            theme.border,
-                                            add_srv_hover,
-                                        ))
+                                        .bg(hover_bg(transparent_black(), add_srv_hover, &theme))
                                         .flex()
                                         .items_center()
                                         .gap(space::S8)
@@ -3348,7 +3331,7 @@ impl Render for SidebarView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(space::S2)
                                     .child(
                                         div()
                                             .px(space::S8)
@@ -3371,10 +3354,10 @@ impl Render for SidebarView {
                                                     .p(space::S2)
                                                     .rounded(radius::PART)
                                                     .cursor_pointer()
-                                                    .bg(color_lerp(
+                                                    .bg(hover_bg(
                                                         transparent_black(),
-                                                        theme.border,
                                                         refresh_drives_hover,
+                                                        &theme,
                                                     ))
                                                     .tooltip(Tooltip::text("Atualizar unidades"))
                                                     .on_hover(cx.listener(
@@ -3444,7 +3427,7 @@ impl Render for SidebarView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap(space::S2)
                                 .child(
                                     div()
                                         .px(space::S8)

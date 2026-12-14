@@ -10,11 +10,22 @@ use gpui::{
 };
 use kwati_core::Location;
 use kwati_gui::layout::{
-    PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT, PREVIEW_MIN,
-    SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN, WINDOW_MIN_WIDTH,
+    sheet_left_margin, PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT,
+    PREVIEW_MIN, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN,
+    WINDOW_MIN_WIDTH,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::views::MainView;
+
+/// What the sheet takes from the width beside the sidebar: its right margin and its outline.
+fn sheet_edges() -> Pixels {
+    SHEET_MARGIN + SHEET_BORDER * 2.
+}
+
+/// The preview's left edge, with the window 1024 px wide and the preview this wide.
+fn preview_edge(preview: Pixels) -> Pixels {
+    px(1024.) - SHEET_MARGIN - SHEET_BORDER - preview
+}
 
 fn expanded(sidebar: Pixels, preview: Pixels) -> ResolvedLayout {
     ResolvedLayout {
@@ -37,7 +48,7 @@ fn a_wide_window_shows_the_widths_the_user_chose() {
 fn the_preview_narrows_before_the_sidebar_does() {
     let layout = PanelLayout::default();
     // 40 px short of the chosen widths: all of it comes out of the preview.
-    let width = LIST_MIN + SIDEBAR_DEFAULT + PREVIEW_DEFAULT - px(40.);
+    let width = LIST_MIN + SIDEBAR_DEFAULT + PREVIEW_DEFAULT + sheet_edges() - px(40.);
     assert_eq!(
         layout.resolve(width),
         expanded(SIDEBAR_DEFAULT, PREVIEW_DEFAULT - px(40.))
@@ -47,7 +58,7 @@ fn the_preview_narrows_before_the_sidebar_does() {
 #[test]
 fn the_sidebar_narrows_once_the_preview_is_at_its_minimum() {
     let layout = PanelLayout::default();
-    let width = LIST_MIN + SIDEBAR_MIN + PREVIEW_MIN + px(10.);
+    let width = LIST_MIN + SIDEBAR_MIN + PREVIEW_MIN + sheet_edges() + px(10.);
     assert_eq!(
         layout.resolve(width),
         expanded(SIDEBAR_MIN + px(10.), PREVIEW_MIN)
@@ -57,7 +68,7 @@ fn the_sidebar_narrows_once_the_preview_is_at_its_minimum() {
 #[test]
 fn the_sidebar_drops_to_icons_before_the_preview_hides() {
     let layout = PanelLayout::default();
-    let width = LIST_MIN + SIDEBAR_MIN + PREVIEW_MIN - px(1.);
+    let width = LIST_MIN + SIDEBAR_MIN + PREVIEW_MIN + sheet_edges() - px(1.);
     let resolved = layout.resolve(width);
     assert!(resolved.sidebar_compact);
     assert_eq!(resolved.sidebar, SIDEBAR_COMPACT);
@@ -69,7 +80,7 @@ fn the_narrowest_window_keeps_the_list_and_icon_sidebar_only() {
     let resolved = PanelLayout::default().resolve(WINDOW_MIN_WIDTH);
     assert!(resolved.sidebar_compact);
     assert_eq!(resolved.preview, None);
-    assert!(WINDOW_MIN_WIDTH - resolved.sidebar >= LIST_MIN);
+    assert!(WINDOW_MIN_WIDTH - sheet_edges() - resolved.sidebar >= LIST_MIN);
 }
 
 #[test]
@@ -84,7 +95,10 @@ fn the_list_never_gets_less_than_its_minimum_while_both_panes_show() {
         let width = px(width as f32);
         let resolved = layout.resolve(width);
         let panes = resolved.sidebar + resolved.preview.unwrap_or(px(0.));
-        assert!(width - panes >= LIST_MIN, "list squeezed at {width:?}");
+        assert!(
+            width - sheet_edges() - panes >= LIST_MIN,
+            "list squeezed at {width:?}"
+        );
     }
 }
 
@@ -115,7 +129,7 @@ fn a_drag_cannot_squeeze_the_list_below_its_minimum() {
     layout.drag_preview(px(900.), window);
     let resolved = layout.resolve(window);
     let panes = resolved.sidebar + resolved.preview.unwrap();
-    assert!(window - panes >= LIST_MIN);
+    assert!(window - sheet_edges() - panes >= LIST_MIN);
 }
 
 fn open_window(cx: &mut TestAppContext) -> (Entity<MainView>, &mut VisualTestContext) {
@@ -166,16 +180,16 @@ fn dragging_the_sidebar_edge_resizes_and_collapses_it(cx: &mut TestAppContext) {
 #[gpui::test]
 fn dragging_the_preview_edge_resizes_it(cx: &mut TestAppContext) {
     let (main, cx) = open_window(cx);
-    let edge = px(1024.) - PREVIEW_DEFAULT + px(2.);
+    let edge = preview_edge(PREVIEW_DEFAULT) + px(2.);
 
-    drag(cx, edge, px(1024. - 320.));
+    drag(cx, edge, preview_edge(px(320.)));
     assert_eq!(panels(&main, cx).preview, px(320.));
 
     // Past the point where the list would drop below its minimum, the edge stops.
-    drag(cx, px(1024. - 318.), px(100.));
+    drag(cx, preview_edge(px(320.)) + px(2.), px(100.));
     assert_eq!(
         panels(&main, cx).preview,
-        px(1024.) - LIST_MIN - SIDEBAR_DEFAULT
+        px(1024.) - LIST_MIN - SIDEBAR_DEFAULT - sheet_edges()
     );
 }
 
@@ -197,7 +211,7 @@ fn a_closed_preview_gives_its_room_to_the_list_and_keeps_its_width() {
 #[test]
 fn with_the_preview_closed_the_sidebar_stays_full_in_a_narrower_window() {
     let mut layout = PanelLayout::default();
-    let width = LIST_MIN + SIDEBAR_DEFAULT;
+    let width = LIST_MIN + SIDEBAR_DEFAULT + sheet_edges();
     assert!(layout.resolve(width).sidebar_compact);
     layout.toggle_preview();
     assert_eq!(
@@ -213,12 +227,92 @@ fn with_the_preview_closed_the_sidebar_stays_full_in_a_narrower_window() {
 #[gpui::test]
 fn dragging_the_preview_edge_to_the_window_edge_closes_it(cx: &mut TestAppContext) {
     let (main, cx) = open_window(cx);
-    let edge = px(1024.) - PREVIEW_DEFAULT + px(2.);
+    let edge = preview_edge(PREVIEW_DEFAULT) + px(2.);
 
-    drag(cx, edge, px(1000.));
+    // It closes less than 100 px from the window's edge, not from the sheet's.
+    drag(cx, edge, px(1024. - 100.));
+    assert!(panels(&main, cx).preview_open);
+    let edge = preview_edge(PREVIEW_MIN) + px(2.);
+    drag(cx, edge, px(1024. - 99.));
     let layout = panels(&main, cx);
     assert!(!layout.preview_open);
-    assert_eq!(layout.preview, PREVIEW_DEFAULT);
+    assert_eq!(layout.preview, PREVIEW_MIN);
+}
+
+#[gpui::test]
+fn grabbing_the_preview_edge_does_not_make_it_jump(cx: &mut TestAppContext) {
+    let (main, cx) = open_window(cx);
+    let edge = preview_edge(PREVIEW_DEFAULT);
+
+    drag(cx, edge + px(2.), edge);
+    assert_eq!(panels(&main, cx).preview, PREVIEW_DEFAULT);
+}
+
+#[gpui::test]
+fn the_sheet_touches_the_sidebar_and_keeps_its_margin_elsewhere(cx: &mut TestAppContext) {
+    let (main, cx) = open_window(cx);
+    let sheet = cx.debug_bounds("sheet").unwrap();
+    assert_eq!(sheet.left(), SIDEBAR_DEFAULT);
+    assert_eq!(sheet.right(), px(1024.) - SHEET_MARGIN);
+    assert_eq!(sheet.top(), px(48.));
+    assert_eq!(sheet.bottom(), px(720. - 28.));
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.settings.motion_preference = kwati_core::MotionPreference::Reduced;
+            state.panels.sidebar_open = false;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let sheet = cx.debug_bounds("sheet").unwrap();
+    assert_eq!(sheet.left(), SHEET_MARGIN);
+    assert_eq!(sheet.right(), px(1024.) - SHEET_MARGIN);
+}
+
+#[test]
+fn the_sheets_left_margin_never_exceeds_itself_while_the_sidebar_slides() {
+    assert_eq!(sheet_left_margin(SIDEBAR_DEFAULT), px(0.));
+    assert_eq!(sheet_left_margin(px(3.)), SHEET_MARGIN - px(3.));
+    // The spring overshoots: the sidebar is briefly "narrower" than nothing.
+    assert_eq!(sheet_left_margin(px(-20.)), SHEET_MARGIN);
+}
+
+// `resolve` only promises a width: this is the width the list gets on screen, at the narrowest
+// window of each arrangement of the panes.
+#[gpui::test]
+fn the_list_on_screen_keeps_its_minimum_width(cx: &mut TestAppContext) {
+    let (main, cx) = open_window(cx);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.settings.motion_preference = kwati_core::MotionPreference::Reduced;
+        })
+    });
+    let both_panes = LIST_MIN + SIDEBAR_MIN + PREVIEW_MIN + sheet_edges();
+    let preview_only = LIST_MIN + PREVIEW_MIN + sheet_edges() + SHEET_MARGIN;
+    for (sidebar_open, width) in [
+        (true, both_panes),
+        (true, WINDOW_MIN_WIDTH),
+        (false, preview_only),
+    ] {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.panels.sidebar_open = sidebar_open;
+                cx.notify();
+            })
+        });
+        cx.simulate_resize(size(width, px(720.)));
+        cx.run_until_parked();
+        let list = cx.debug_bounds("list-drop-zone").unwrap();
+        assert!(
+            list.size.width >= LIST_MIN,
+            "list is {:?} wide in a window of {width:?}",
+            list.size.width
+        );
+        if width != WINDOW_MIN_WIDTH {
+            assert_eq!(list.size.width, LIST_MIN, "the preview hid at {width:?}");
+        }
+    }
 }
 
 #[test]
@@ -233,8 +327,9 @@ fn a_hidden_sidebar_leaves_its_room_to_the_other_panes_and_returns_at_its_width(
     assert_eq!(hidden.preview, Some(PREVIEW_DEFAULT));
 
     // Without the sidebar, a window too narrow for both panes still fits the preview.
-    let narrow = LIST_MIN + PREVIEW_MIN;
+    let narrow = LIST_MIN + PREVIEW_MIN + sheet_edges() + SHEET_MARGIN;
     assert_eq!(layout.resolve(narrow).preview, Some(PREVIEW_MIN));
+    assert_eq!(layout.resolve(narrow - px(1.)).preview, None);
 
     layout.sidebar_open = true;
     assert_eq!(layout.resolve(px(1400.)).sidebar, px(240.));
