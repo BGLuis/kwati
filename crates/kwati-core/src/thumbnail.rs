@@ -32,6 +32,12 @@ const MAX_SVG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SVG_NODES: usize = 10_000;
 /// Maximum SVG filter primitives/chains tolerated before aborting CPU rasterization.
 const MAX_SVG_FILTERS: usize = 32;
+/// Hard safety cap on frame background image file bytes read into memory.
+pub const MAX_FRAME_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Maximum width or height (in pixels) for the decoded frame background texture.
+pub const FRAME_IMAGE_MAX_PX: u32 = 1024;
+/// Gaussian blur sigma applied to the downscaled frame background image.
+pub const FRAME_IMAGE_BLUR_SIGMA: f32 = 24.0;
 /// Hard safety cap on PDF file bytes read into memory for page-1 thumbnailing.
 const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum PDF page-1 content stream size tolerated by the unoptimized CPU rasterizer.
@@ -125,17 +131,79 @@ pub fn generate_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
 /// Decodes and downscales a local image or SVG for the preview pane inside `max_px` × `max_px`,
 /// enforcing strict allocation/complexity bounds and without upscaling small raster images.
 pub fn generate_preview_image(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
+    panic::catch_unwind(AssertUnwindSafe(|| decode_image_bounded(path, max_px)))
+        .unwrap_or_else(|_| Err(invalid_data("preview image decoder panicked")))
+}
+
+/// Decodes, downscales to at most `max_px` × `max_px`, and blurs a local image or SVG for the
+/// window frame background under strict byte, dimension, and allocation limits.
+pub fn generate_frame_background(
+    path: &Path,
+    max_px: u32,
+    blur_sigma: f32,
+) -> io::Result<RgbaImage> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "background image path is not a file",
+        ));
+    }
+    if meta.len() > MAX_FRAME_IMAGE_BYTES {
+        return Err(invalid_data("background image exceeds 50 MB limit"));
+    }
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let rgba = decode_image_bounded(path, max_px)?;
+        if !(blur_sigma.is_finite() && blur_sigma > 0.0) {
+            return Ok(rgba);
+        }
+        Ok(blur_rgba(&rgba, blur_sigma))
+    }))
+    .unwrap_or_else(|_| Err(invalid_data("frame background decoder panicked")))
+}
+
+fn decode_image_bounded(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
     let max_px = max_px.max(1);
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    panic::catch_unwind(AssertUnwindSafe(|| match ext.as_str() {
+    match ext.as_str() {
         "svg" => svg_thumbnail(path, max_px),
         _ => raster_image_bounded(path, max_px, false),
-    }))
-    .unwrap_or_else(|_| Err(invalid_data("preview image decoder panicked")))
+    }
+}
+
+fn blur_rgba(rgba: &RgbaImage, sigma: f32) -> RgbaImage {
+    let has_transparency = rgba.pixels().any(|p| p.0[3] < 255);
+    if !has_transparency {
+        return image::imageops::fast_blur(rgba, sigma);
+    }
+    // `fast_blur` requires premultiplied alpha when alpha varies so transparent borders
+    // do not bleed black/arbitrary RGB values into opaque regions.
+    let mut premul = rgba.clone();
+    for pixel in premul.pixels_mut() {
+        let a = f32::from(pixel.0[3]) / 255.0;
+        pixel.0[0] = (f32::from(pixel.0[0]) * a).round() as u8;
+        pixel.0[1] = (f32::from(pixel.0[1]) * a).round() as u8;
+        pixel.0[2] = (f32::from(pixel.0[2]) * a).round() as u8;
+    }
+    let mut blurred = image::imageops::fast_blur(&premul, sigma);
+    for pixel in blurred.pixels_mut() {
+        let a = pixel.0[3];
+        if a == 0 {
+            pixel.0[0] = 0;
+            pixel.0[1] = 0;
+            pixel.0[2] = 0;
+        } else if a < 255 {
+            let inv = 255.0 / f32::from(a);
+            pixel.0[0] = (f32::from(pixel.0[0]) * inv).round().clamp(0.0, 255.0) as u8;
+            pixel.0[1] = (f32::from(pixel.0[1]) * inv).round().clamp(0.0, 255.0) as u8;
+            pixel.0[2] = (f32::from(pixel.0[2]) * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    blurred
 }
 
 fn raster_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {

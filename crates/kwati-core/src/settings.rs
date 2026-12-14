@@ -139,6 +139,11 @@ pub struct Settings {
     pub thumbnail_max_file_size_mb: u32,
     /// Remote files are downloaded to the preview cache to build their thumbnail.
     pub thumbnail_remote_enabled: bool,
+    /// Optional image drawn blurred behind the window frame under the `bg` overlay.
+    pub background_image: Option<PathBuf>,
+    /// Optional opacity (`0.0..=1.0`) for the `bg` overlay above the frame background image.
+    /// Clamped at render/apply time so it can only raise opacity above the contrast floor.
+    pub background_image_opacity: Option<f32>,
     pub bookmarks: Vec<Bookmark>,
     pub places: Option<Vec<PlaceEntry>>,
     /// Keys this version does not know, kept so a newer version's file survives a save.
@@ -169,6 +174,8 @@ impl Default for Settings {
             thumbnail_extensions: default_thumbnail_extensions(),
             thumbnail_max_file_size_mb: DEFAULT_THUMBNAIL_MAX_FILE_SIZE_MB,
             thumbnail_remote_enabled: false,
+            background_image: None,
+            background_image_opacity: None,
             bookmarks: Vec::new(),
             places: None,
             unknown: Table::new(),
@@ -600,6 +607,61 @@ fn take_folder_preferences(
     map
 }
 
+fn take_optional_path_or_default(
+    table: &mut Table,
+    key: &'static str,
+    warnings: &mut Vec<SettingsWarning>,
+) -> Option<PathBuf> {
+    let value = table.remove(key)?;
+    match value {
+        Value::String(raw) => {
+            if raw.trim().is_empty() {
+                warnings.push(SettingsWarning {
+                    key,
+                    message: format!("{key} cannot be empty"),
+                });
+                None
+            } else {
+                Some(PathBuf::from(raw))
+            }
+        }
+        _ => {
+            warnings.push(SettingsWarning {
+                key,
+                message: format!("{key} must be a string"),
+            });
+            None
+        }
+    }
+}
+
+fn take_optional_unit_f32_or_default(
+    table: &mut Table,
+    key: &'static str,
+    warnings: &mut Vec<SettingsWarning>,
+) -> Option<f32> {
+    let value = table.remove(key)?;
+    let parsed = match value {
+        Value::Float(v) => v,
+        Value::Integer(v) => v as f64,
+        _ => {
+            warnings.push(SettingsWarning {
+                key,
+                message: format!("{key} must be a number between 0.0 and 1.0"),
+            });
+            return None;
+        }
+    };
+    if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+        warnings.push(SettingsWarning {
+            key,
+            message: format!("{key} ({parsed}) must be between 0.0 and 1.0"),
+        });
+        return None;
+    }
+    Some(parsed as f32)
+}
+
 fn take_view_mode_or_default(
     table: &mut Table,
     default: ViewMode,
@@ -813,6 +875,45 @@ impl Settings {
         Ok(())
     }
 
+    /// Sets or clears the optional frame background image path.
+    pub fn set_background_image(&mut self, path: Option<PathBuf>) {
+        self.background_image = path;
+    }
+
+    /// Sets or clears the frame overlay opacity (`0.0..=1.0`), clamped so it can never fall
+    /// below `min_safe`.
+    pub fn set_background_image_opacity(
+        &mut self,
+        opacity: Option<f32>,
+        min_safe: f32,
+    ) -> Result<(), &'static str> {
+        let floor = min_safe.clamp(0.0, 1.0);
+        match opacity {
+            None => {
+                self.background_image_opacity = None;
+                Ok(())
+            }
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
+                self.background_image_opacity = Some(v.clamp(floor, 1.0));
+                Ok(())
+            }
+            Some(_) => Err("background image opacity must be between 0.0 and 1.0"),
+        }
+    }
+
+    /// Returns the effective `bg` overlay opacity, guaranteed `>= min_safe.clamp(0.0, 1.0)`.
+    pub fn effective_background_image_opacity(&self, min_safe: f32) -> f32 {
+        let floor = if min_safe.is_finite() {
+            min_safe.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match self.background_image_opacity {
+            Some(v) if v.is_finite() => v.clamp(floor, 1.0),
+            _ => floor,
+        }
+    }
+
     /// Validates all numeric bounds in `self`.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(MIN_REFRESH_INTERVAL_SECS..=MAX_REFRESH_INTERVAL_SECS)
@@ -841,6 +942,11 @@ impl Settings {
             .contains(&self.thumbnail_max_file_size_mb)
         {
             return Err("thumbnail size limit must be between 1 and 1024 MB");
+        }
+        if let Some(opacity) = self.background_image_opacity {
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err("background image opacity must be between 0.0 and 1.0");
+            }
         }
         Ok(())
     }
@@ -979,6 +1085,13 @@ impl Settings {
             defaults.thumbnail_remote_enabled,
             &mut warnings,
         );
+        let background_image =
+            take_optional_path_or_default(&mut table, "background_image", &mut warnings);
+        let background_image_opacity = take_optional_unit_f32_or_default(
+            &mut table,
+            "background_image_opacity",
+            &mut warnings,
+        );
 
         let mut bookmarks = Vec::new();
         if let Some(val) = table.remove("bookmarks") {
@@ -1110,6 +1223,8 @@ impl Settings {
             thumbnail_extensions,
             thumbnail_max_file_size_mb,
             thumbnail_remote_enabled,
+            background_image,
+            background_image_opacity,
             bookmarks,
             places,
             unknown: table,
@@ -1533,6 +1648,16 @@ impl Settings {
             "thumbnail_remote_enabled".into(),
             Value::Boolean(self.thumbnail_remote_enabled),
         );
+        if let Some(path) = &self.background_image {
+            table.insert(
+                "background_image".into(),
+                Value::String(path.to_string_lossy().to_string()),
+            );
+        }
+        if let Some(opacity) = self.background_image_opacity {
+            let rounded = (f64::from(opacity.clamp(0.0, 1.0)) * 10_000.0).round() / 10_000.0;
+            table.insert("background_image_opacity".into(), Value::Float(rounded));
+        }
         let bookmark_tables: Vec<Value> = self
             .bookmarks
             .iter()
@@ -2056,5 +2181,53 @@ mod tests {
         assert!(applied.hidden_last);
         assert!(applied.group_items);
         assert!(applied.folder_preferences.is_empty());
+    }
+
+    #[test]
+    fn settings_background_image_and_opacity_roundtrip_and_invalid_warnings() {
+        let dir = TestDir::new("settings_bg_image");
+        let path = dir.path.join("settings.toml");
+
+        let mut s = Settings::default();
+        assert_eq!(s.background_image, None);
+        assert_eq!(s.background_image_opacity, None);
+        s.save_to(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("background_image"));
+
+        let img_path = dir.path.join("wallpaper.png");
+        s.set_background_image(Some(img_path.clone()));
+        assert!(s.set_background_image_opacity(Some(1.5), 0.86).is_err());
+        assert!(s
+            .set_background_image_opacity(Some(f32::NAN), 0.86)
+            .is_err());
+        // Setting below the contrast floor clamps up to `min_safe`.
+        s.set_background_image_opacity(Some(0.40), 0.86).unwrap();
+        assert_eq!(s.background_image_opacity, Some(0.86));
+        s.set_background_image_opacity(Some(0.95), 0.86).unwrap();
+        assert_eq!(s.background_image_opacity, Some(0.95));
+        assert_eq!(s.effective_background_image_opacity(0.98), 0.98);
+        assert_eq!(s.effective_background_image_opacity(0.86), 0.95);
+        s.save_to(&path).unwrap();
+
+        let (loaded, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.background_image, Some(img_path));
+        assert_eq!(loaded.background_image_opacity, Some(0.95));
+
+        for bad in [
+            "background_image = \"\"\n",
+            "background_image = 123\n",
+            "background_image_opacity = -0.1\n",
+            "background_image_opacity = 1.2\n",
+            "background_image_opacity = \"high\"\n",
+            "background_image_opacity = 2\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert_eq!(fallback.background_image, None, "input: {bad}");
+            assert_eq!(fallback.background_image_opacity, None, "input: {bad}");
+            assert_eq!(warnings.len(), 1, "input: {bad}");
+        }
     }
 }

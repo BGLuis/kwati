@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use image::{Rgba, RgbaImage};
 use kwati_core::thumbnail::{
-    generate_preview_image, generate_thumbnail, parse_thumbnail_extensions, wants_thumbnail,
+    generate_frame_background, generate_preview_image, generate_thumbnail,
+    parse_thumbnail_extensions, wants_thumbnail, MAX_FRAME_IMAGE_BYTES,
     SUPPORTED_THUMBNAIL_EXTENSIONS,
 };
 use kwati_core::Settings;
@@ -248,4 +249,75 @@ fn preview_image_downscales_large_images_without_upscaling_small_ones() {
         .unwrap();
     let large_preview = generate_preview_image(&large_path, 1024).unwrap();
     assert_eq!(large_preview.dimensions(), (1024, 512));
+}
+
+#[test]
+fn frame_background_downscales_to_max_px_and_blurs() {
+    let dir = TestDir::new("frame_bg_blur");
+    let mut source = RgbaImage::from_pixel(2048, 1024, Rgba([255, 255, 255, 255]));
+    for (x, _, pixel) in source.enumerate_pixels_mut() {
+        if x < 1024 {
+            *pixel = Rgba([0, 0, 0, 255]);
+        }
+    }
+    let path = dir.file("split.png");
+    source.save(&path).unwrap();
+
+    let blurred = generate_frame_background(&path, 1024, 24.0).unwrap();
+    assert_eq!(blurred.dimensions(), (1024, 512));
+    // A blurred edge at the center seam blends black and white into mid-gray rather than a hard jump.
+    let center = blurred.get_pixel(512, 256).0;
+    assert!(
+        center[0] > 40 && center[0] < 215,
+        "expected blurred seam pixel, got {center:?}"
+    );
+}
+
+#[test]
+fn frame_background_rejects_missing_oversized_directory_and_non_image() {
+    let dir = TestDir::new("frame_bg_reject");
+
+    assert!(generate_frame_background(&dir.file("missing.png"), 1024, 24.0).is_err());
+    assert!(generate_frame_background(&dir.path, 1024, 24.0).is_err());
+
+    let text_file = dir.file("notes.txt");
+    std::fs::write(&text_file, b"not an image").unwrap();
+    assert!(generate_frame_background(&text_file, 1024, 24.0).is_err());
+
+    let oversized = dir.file("huge.png");
+    RgbaImage::from_pixel(1, 1, RED).save(&oversized).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&oversized)
+        .unwrap();
+    f.set_len(MAX_FRAME_IMAGE_BYTES + 1).unwrap();
+    let err = generate_frame_background(&oversized, 1024, 24.0).unwrap_err();
+    assert!(
+        err.to_string().contains("50 MB"),
+        "expected size limit error, got: {err}"
+    );
+}
+
+#[test]
+fn frame_background_handles_transparent_and_tiny_images() {
+    let dir = TestDir::new("frame_bg_alpha");
+
+    let tiny = dir.file("tiny.png");
+    RgbaImage::from_pixel(1, 1, RED).save(&tiny).unwrap();
+    let out_tiny = generate_frame_background(&tiny, 1024, 24.0).unwrap();
+    assert_eq!(out_tiny.dimensions(), (1, 1));
+    assert_close(out_tiny.get_pixel(0, 0), RED);
+
+    let mut alpha_img = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 0]));
+    for y in 8..24 {
+        for x in 8..24 {
+            alpha_img.put_pixel(x, y, Rgba([200, 50, 50, 255]));
+        }
+    }
+    let alpha_path = dir.file("alpha.png");
+    alpha_img.save(&alpha_path).unwrap();
+    let out_alpha = generate_frame_background(&alpha_path, 1024, 4.0).unwrap();
+    assert_eq!(out_alpha.dimensions(), (32, 32));
+    // Transparent border stays clean without opaque dark artifacts where alpha is 0.
+    assert_eq!(out_alpha.get_pixel(0, 0).0[3], 0);
 }
