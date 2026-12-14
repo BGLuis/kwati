@@ -6,6 +6,7 @@ pub mod jobs_view;
 pub mod list_view;
 pub mod network_view;
 pub mod path_bar;
+pub mod preview_info;
 pub mod preview_view;
 pub mod remote_dialogs;
 pub mod search_view;
@@ -23,7 +24,7 @@ pub use header_view::{HeaderView, HeaderViewEvent};
 pub use jobs_view::JobsView;
 pub use list_view::{ListView, ListViewEvent};
 pub use network_view::NetworkView;
-pub use preview_view::PreviewView;
+pub use preview_view::{PreviewView, PreviewViewEvent};
 pub use remote_dialogs::{RemoteDialogKind, RemoteDialogsView};
 pub use search_view::SearchView;
 pub use settings_view::SettingsView;
@@ -275,6 +276,14 @@ impl MainView {
                 }
             }
             cx.notify();
+        })
+        .detach();
+
+        cx.subscribe_in(&preview, window, |this, _, event, window, cx| match event {
+            PreviewViewEvent::Open => {
+                this.execute_context_menu_action(ContextMenuAction::Open, window, cx)
+            }
+            PreviewViewEvent::OpenWith => this.open_with_for_selection(window, cx),
         })
         .detach();
 
@@ -609,13 +618,15 @@ impl MainView {
         if !self.list_has_keyboard(window, cx) {
             return;
         }
+        self.open_with_for_selection(window, cx);
+    }
+
+    fn open_with_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = {
             let state = self.app_state.read(cx);
             let selected = state.selected_locations();
             match (state.selected_entries().as_slice(), selected.as_slice()) {
-                ([entry], [Location::Local(path)]) if !entry.is_dir() && !path.is_dir() => {
-                    Some(path.clone())
-                }
+                ([entry], [Location::Local(path)]) if !entry.is_dir() => Some(path.clone()),
                 _ => None,
             }
         };
