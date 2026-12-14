@@ -129,11 +129,7 @@ fn ctrl_a_selects_all_and_escape_clears_selection(cx: &mut TestAppContext) {
     // Ctrl-A inside the address bar selects text, not files.
     main.update_in(cx, |main, window, cx| {
         main.header
-            .read(cx)
-            .address_input
-            .read(cx)
-            .focus_handle
-            .focus(window);
+            .update(cx, |header, cx| header.focus_address(window, cx))
     });
     cx.simulate_keystrokes("ctrl-a");
     assert!(selected_names(&main, cx).is_empty());

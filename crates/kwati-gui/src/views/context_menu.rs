@@ -23,8 +23,9 @@ use crate::motion::{
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::views::path_bar::PathSegment;
 
-/// Actions offered by the file list or sidebar Places context menu.
+/// Actions offered by the context menu of the file list, the sidebar Places or the path bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Open,
@@ -42,6 +43,7 @@ pub enum ContextMenuAction {
     SidebarOpen(usize),
     SidebarRename(usize),
     SidebarRemove(usize),
+    OpenPathSegment(usize),
     SetViewMode(ViewMode),
     SetSortColumn(SortColumn),
     SetSortDirection(SortDirection),
@@ -696,6 +698,7 @@ pub struct ContextMenuView {
     entries: Vec<ContextMenuEntry>,
     open_with_target: Option<PathBuf>,
     open_with_apps: Vec<AppInfo>,
+    path_targets: Vec<Location>,
     focused_index: Option<usize>,
     hovered_index: Option<usize>,
     open_submenu: Option<usize>,
@@ -727,6 +730,7 @@ impl ContextMenuView {
             entries: Vec::new(),
             open_with_target: None,
             open_with_apps: Vec::new(),
+            path_targets: Vec::new(),
             focused_index: None,
             hovered_index: None,
             open_submenu: None,
@@ -786,6 +790,10 @@ impl ContextMenuView {
 
     pub fn open_with_apps(&self) -> &[AppInfo] {
         &self.open_with_apps
+    }
+
+    pub fn path_targets(&self) -> &[Location] {
+        &self.path_targets
     }
 
     pub fn position(&self) -> Point<Pixels> {
@@ -983,10 +991,54 @@ impl ContextMenuView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_entries(
+            build_sidebar_place_menu_entries(index, is_trash),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` with the path bar's collapsed `segments`.
+    pub fn open_for_path_segments_at(
+        &mut self,
+        segments: Vec<PathSegment>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (labels, targets): (Vec<_>, Vec<_>) = segments
+            .into_iter()
+            .filter_map(|segment| Some((segment.label, segment.target?)))
+            .unzip();
+        let entries = labels
+            .into_iter()
+            .enumerate()
+            .map(|(ix, label)| {
+                menu_item(
+                    ContextMenuAction::OpenPathSegment(ix),
+                    label.to_string(),
+                    None,
+                    true,
+                    false,
+                )
+            })
+            .collect();
+        self.path_targets = targets;
+        self.open_entries(entries, position, window, cx);
+    }
+
+    fn open_entries(
+        &mut self,
+        entries: Vec<ContextMenuEntry>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_pending_load();
         self.open_with_target = None;
         self.open_with_apps.clear();
-        self.entries = build_sidebar_place_menu_entries(index, is_trash);
+        self.entries = entries;
         self.position = position;
         self.focused_index = first_enabled_index_in(&self.entries);
         self.hovered_index = None;
@@ -1200,7 +1252,7 @@ impl ContextMenuView {
 /// The leading icon of `action`, or `None` for an option that shows a check mark in its place.
 pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
-        ContextMenuAction::Open => Some(IconName::Folder),
+        ContextMenuAction::Open | ContextMenuAction::OpenPathSegment(_) => Some(IconName::Folder),
         ContextMenuAction::Copy => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
@@ -1548,10 +1600,18 @@ impl Render for ContextMenuView {
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(space::S8)
                                 .children(icon_el)
-                                .child(SharedString::from(label.clone())),
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("context-menu-label-{ix}"))
+                                        .flex_1()
+                                        .ellipsize()
+                                        .child(SharedString::from(label.clone())),
+                                ),
                         )
                         .when_some(*shortcut, |el, key| {
                             el.child(
