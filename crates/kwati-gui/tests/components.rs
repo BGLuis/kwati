@@ -109,6 +109,7 @@ fn a_tooltip_is_drawn_as_a_small_menu(cx: &mut gpui::TestAppContext) {
         div, Animation, AnimationElement, AnimationExt, Div, InteractiveElement, IntoElement,
         Render, Stateful, Styled, WindowAppearance,
     };
+    use kwati_core::ThemePreference;
     use kwati_gui::components::Tooltip;
     use kwati_gui::theme::Theme;
     use kwati_gui::tokens::radius;
@@ -117,7 +118,7 @@ fn a_tooltip_is_drawn_as_a_small_menu(cx: &mut gpui::TestAppContext) {
     let cx = cx.add_empty_window();
     for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
         cx.update(|window, cx| {
-            Theme::apply_appearance(appearance, cx);
+            Theme::apply(ThemePreference::System, appearance, cx);
             let theme = Theme::get(cx);
             let tooltip = Tooltip::text("Copiar")(window, cx)
                 .downcast::<Tooltip>()

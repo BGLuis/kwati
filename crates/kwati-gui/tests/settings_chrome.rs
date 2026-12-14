@@ -1,12 +1,16 @@
 use std::path::PathBuf;
 
-use gpui::{point, px, size, AppContext as _, Modifiers, MouseButton, TestAppContext};
+use gpui::{
+    point, px, size, AppContext as _, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent,
+    TestAppContext,
+};
 use kwati_core::{
     group_for_type_key, AuthMethod, ConnectionProfile, FolderSettingsScope, IconConfig, IconGroup,
-    IconSource, Location, PlaceEntry, Protocol, Settings, SortColumn, SortDirection, SortOrder,
-    ICON_TYPE_SPECS,
+    IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit, Settings, SortColumn,
+    SortDirection, SortOrder, ThemePreference, ICON_TYPE_SPECS,
 };
 use kwati_gui::state::AppState;
+use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
     is_network_mount_badge_visible, remote_header_info, HeaderView, RemoteBadgeState,
 };
@@ -282,6 +286,207 @@ fn settings_show_sidebar_toggle_hides_it_and_persists(cx: &mut TestAppContext) {
     state.read_with(cx, |state, _| assert!(!state.panels.sidebar_open));
     let (disk, _) = Settings::load_from(&settings_file).unwrap();
     assert!(!disk.show_sidebar);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn open_main_with_settings<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &std::path::Path,
+    settings_file: &std::path::Path,
+) -> (gpui::Entity<MainView>, &'a mut gpui::VisualTestContext) {
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir.to_path_buf()));
+            state.load_settings_from(settings_file).unwrap();
+            state.attach(cx);
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    (main, cx)
+}
+
+fn painted_row_height(
+    main: &gpui::Entity<MainView>,
+    cx: &mut gpui::VisualTestContext,
+) -> gpui::Pixels {
+    main.read_with(cx, |main, cx| {
+        let count = main.app_state.read(cx).entries.len() as f32;
+        let list = main.list.read(cx);
+        let handle = list.scroll_handle.0.borrow();
+        handle.last_item_size.unwrap().contents.height / count
+    })
+}
+
+#[gpui::test]
+fn list_density_changes_open_rows_and_survives_a_restart(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_list_density");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("file_{i}.txt")), "x").unwrap();
+    }
+
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(painted_row_height(&main, window), px(24.));
+    main.update(window, |main, cx| {
+        main.settings
+            .update(cx, |view, cx| {
+                view.set_list_density(ListDensity::Comfortable, cx)
+            })
+            .unwrap()
+    });
+    window.run_until_parked();
+    assert_eq!(painted_row_height(&main, window), px(28.));
+
+    let (restarted, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(painted_row_height(&restarted, window), px(28.));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The test window reports a light system, so only a forced dark theme differs from it.
+#[gpui::test]
+fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_theme");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    let choose = |cx: &mut gpui::VisualTestContext, theme| {
+        settings.update(cx, |view, cx| view.set_theme(theme, cx).unwrap());
+        cx.run_until_parked();
+        cx.update(|_, cx| Theme::get(cx))
+    };
+
+    assert_eq!(choose(cx, ThemePreference::Light), Theme::light());
+    assert_eq!(choose(cx, ThemePreference::Dark), Theme::dark());
+    assert_eq!(choose(cx, ThemePreference::System), Theme::light());
+
+    assert_eq!(choose(cx, ThemePreference::Dark), Theme::dark());
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk.theme, ThemePreference::Dark);
+
+    settings.update(cx, |view, cx| view.reset_to_defaults(None, cx).unwrap());
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| Theme::get(cx)), Theme::light());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Opening a window always reports the system appearance (light here) to its observers. The folder
+// is not listed: a finished listing notifies `AppState`, which would apply the theme once more and
+// hide a wrong one.
+#[gpui::test]
+fn a_saved_dark_theme_survives_a_restart_on_a_light_system(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_theme_restart");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "theme = \"dark\"\n").unwrap();
+
+    let (_main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.load_settings_from(&settings_file).unwrap();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+    // `Theme::get` falls back to dark, so only the global proves that a theme was applied.
+    assert_eq!(
+        cx.update(|_, cx| cx.try_global::<Theme>().copied()),
+        Some(Theme::dark())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn show_search_hits(
+    main: &gpui::Entity<MainView>,
+    cx: &mut gpui::VisualTestContext,
+    dir: &std::path::Path,
+) {
+    main.update(cx, |main, cx| {
+        main.search.update(cx, |search, cx| {
+            search.is_active = true;
+            search.results = (0..40)
+                .map(|i| SearchHit {
+                    path: dir.join(format!("hit_{i:02}.txt")),
+                    score: 1,
+                })
+                .collect();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn switching_density_keeps_the_first_visible_search_result(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_density_search_scroll");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "motion_preference = \"reduced\"\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    show_search_hits(&main, cx, &dir);
+
+    let first = cx.debug_bounds("search-result-0").unwrap();
+    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+    cx.simulate_event(ScrollWheelEvent {
+        position: first.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-24. * 10.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.debug_bounds("search-result-10").unwrap().top(),
+        first.top()
+    );
+
+    for density in [ListDensity::Comfortable, ListDensity::Compact] {
+        main.update(cx, |main, cx| {
+            main.settings
+                .update(cx, |view, cx| view.set_list_density(density, cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("search-result-10").unwrap().top(),
+            first.top(),
+            "{density:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_density_search");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "version = 1\n").unwrap();
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    show_search_hits(&main, cx, &dir);
+
+    for (density, height) in [
+        (ListDensity::Compact, px(24.)),
+        (ListDensity::Comfortable, px(28.)),
+    ] {
+        main.update(cx, |main, cx| {
+            main.settings
+                .update(cx, |view, cx| view.set_list_density(density, cx))
+                .unwrap()
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("search-result-0").unwrap();
+        let second = cx.debug_bounds("search-result-1").unwrap();
+        assert_eq!(first.size.height, height);
+        assert_eq!(second.top() - first.top(), height);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{App, AsyncApp, Context, RenderImage, Task, WeakEntity, Window};
+use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
 use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
@@ -16,7 +17,7 @@ use kwati_core::{
     default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
     volume_kind, Backend, BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry,
     FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver,
-    IconSource, ListOptions, LocalBackend, Location, PlaceEntry, ReconnectingBackend,
+    IconSource, ListOptions, LocalBackend, Location, NaiveDate, PlaceEntry, ReconnectingBackend,
     RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection,
     Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack,
     ViewMode, VolumeKind,
@@ -1822,6 +1823,29 @@ impl AppState {
                 self.hidden_last,
             );
         }
+        self.set_entries(entries);
+    }
+
+    /// Re-sorts a grid grouped by date, whose groups depend on the current date. Call it when the
+    /// local date becomes `today`.
+    pub fn regroup_by_date(&mut self, today: NaiveDate) {
+        let grouped_by_date = matches!(
+            self.sort_column,
+            SortColumn::Date | SortColumn::Created | SortColumn::Accessed
+        );
+        if !self.is_grouped_grid() || !grouped_by_date {
+            return;
+        }
+        let mut entries = (*self.entries).clone();
+        sort_entries_grouped_with_date(
+            &mut entries,
+            self.sort_column,
+            self.sort_direction,
+            self.folders_first,
+            self.hidden_last,
+            today,
+            system_time_to_local_date,
+        );
         self.set_entries(entries);
     }
 

@@ -15,11 +15,13 @@ pub mod space {
 
 pub mod size {
     use gpui::{px, Pixels};
+    use kwati_core::ListDensity;
 
     pub const ROW: Pixels = px(24.);
     /// Space between a row and the edge of the sheet, which keeps the row's background out of
     /// the sheet's rounded corners.
     pub const ROW_INSET: Pixels = px(6.);
+    pub const ROW_COMFORTABLE: Pixels = px(28.);
     pub const SIDEBAR_ROW: Pixels = px(28.);
     pub const MENU_ROW: Pixels = px(28.);
     pub const TOOLBAR: Pixels = px(48.);
@@ -27,6 +29,14 @@ pub mod size {
     /// Path bar, search field, and other controls that sit inside the toolbar.
     pub const CONTROL: Pixels = px(28.);
     pub const ICON: Pixels = px(16.);
+
+    /// Height of an entry row in the details list, the trash, and the search results.
+    pub fn list_row(density: ListDensity) -> Pixels {
+        match density {
+            ListDensity::Compact => ROW,
+            ListDensity::Comfortable => ROW_COMFORTABLE,
+        }
+    }
 }
 
 pub mod radius {

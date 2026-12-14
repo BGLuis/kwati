@@ -8,7 +8,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{Entry, Location, ViewMode};
+use kwati_core::{Entry, ListDensity, Location, ViewMode};
 use kwati_gui::actions::operations::{
     clear_clipboard, copy_locations_to_clipboard, cut_location_set, cut_locations_to_clipboard,
     get_location_clipboard,
@@ -129,11 +129,7 @@ fn ctrl_a_selects_all_and_escape_clears_selection(cx: &mut TestAppContext) {
     // Ctrl-A inside the address bar selects text, not files.
     main.update_in(cx, |main, window, cx| {
         main.header
-            .read(cx)
-            .address_input
-            .read(cx)
-            .focus_handle
-            .focus(window);
+            .update(cx, |header, cx| header.focus_address(window, cx))
     });
     cx.simulate_keystrokes("ctrl-a");
     assert!(selected_names(&main, cx).is_empty());
@@ -313,6 +309,43 @@ fn the_whole_width_of_a_row_selects_it_when_the_list_scrolls(cx: &mut TestAppCon
         offset(cx) < px(0.),
         "a click beside the row is on the scrollbar"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn rubber_band_drag_selects_exact_touched_rows_in_comfortable_density(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_comfortable");
+    let (main, cx) = open_window(cx, &root);
+    main.update(cx, |main, cx| {
+        main.settings
+            .update(cx, |view, cx| {
+                view.set_list_density(ListDensity::Comfortable, cx)
+            })
+            .unwrap()
+    });
+    cx.run_until_parked();
+
+    let bounds = list_bounds(&main, cx);
+    let start = point(bounds.left() + px(40.), bounds.top() + px(28. * 5. + 20.));
+    // Inside row 2 at 28 px, but inside row 3 if the rows were still hit at 24 px.
+    let end = point(bounds.left() + px(220.), bounds.top() + px(28. * 2. + 22.));
+
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(start.x + px(6.), start.y - px(30.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(
+        selected_names(&main, cx),
+        ["bravo.txt", "charlie.txt", "delta.txt"]
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
 
