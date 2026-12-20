@@ -357,6 +357,8 @@ pub struct ListView {
     pub row_height: Pixels,
     grid_metrics: GridMetrics,
     grid_columns: usize,
+    pending_list_width: Option<Pixels>,
+    last_expected_list_width: Option<Pixels>,
     last_view_mode: ViewMode,
     last_grouped_grid: bool,
     ctrl_scroll_accum_y: f32,
@@ -462,6 +464,8 @@ impl ListView {
             row_height: initial_row_height,
             grid_metrics: initial_grid_metrics,
             grid_columns: DEFAULT_GRID_COLUMNS,
+            pending_list_width: None,
+            last_expected_list_width: None,
             last_view_mode: initial_mode,
             last_grouped_grid: initial_grouped,
             ctrl_scroll_accum_y: 0.0,
@@ -508,6 +512,16 @@ impl ListView {
     /// Active column count when rendering in [`ViewMode::Grid`].
     pub fn grid_columns(&self) -> usize {
         self.grid_columns
+    }
+
+    /// Records the list viewport width derived from the shell layout so grid columns reflow
+    /// in the same frame as a window or pane resize instead of lagging behind painted bounds.
+    pub(crate) fn set_expected_list_width(&mut self, width: Pixels) {
+        let width = width.max(px(0.));
+        if self.last_expected_list_width != Some(width) {
+            self.last_expected_list_width = Some(width);
+            self.pending_list_width = Some(width);
+        }
     }
 
     /// Group section headings currently built for grouped grid mode.
@@ -4225,7 +4239,13 @@ impl Render for ListView {
             self.grid_label_cache.clear();
         }
         self.grid_metrics = grid_metrics;
-        let cols = self.active_grid_columns(is_grouped_grid);
+        let pending_width = self.pending_list_width.take();
+        let cols = match pending_width {
+            Some(width) if width > px(0.) => {
+                grid_columns_for_width_with_tile(width, self.grid_metrics.tile_width)
+            }
+            _ => self.active_grid_columns(is_grouped_grid),
+        };
         self.grid_columns = cols;
 
         let mode_changed =
@@ -4546,8 +4566,25 @@ impl Render for ListView {
 
         let show_empty_state = entries_clone.is_empty() && exiting_elements.is_empty();
         let scroll_zoom_entity = cx.entity();
+        let resize_sync_entity = cx.entity_id();
+        let is_grid = view_mode == ViewMode::Grid;
+        let rendered_cols = cols;
+        let rendered_tile_width = grid_metrics.tile_width;
         let scroll_zoom_capture = canvas(
-            |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, window, _cx| {
+                // Re-render on the next frame if actual painted bounds yield a different column
+                // count (for example, when ListView is resized outside MainView).
+                if is_grid && bounds.size.width > px(0.) {
+                    let actual_cols =
+                        grid_columns_for_width_with_tile(bounds.size.width, rendered_tile_width);
+                    if actual_cols != rendered_cols {
+                        window.on_next_frame(move |_, cx| {
+                            cx.notify(resize_sync_entity);
+                        });
+                    }
+                }
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
             move |_bounds, hitbox, window, _cx| {
                 let entity = scroll_zoom_entity.clone();
                 // Capture phase runs before `list`/`uniform_list` bubble handlers so Ctrl+Scroll

@@ -1360,6 +1360,21 @@ impl Render for MainView {
             theme.surface
         };
         let left_margin = sheet_left_margin(px(display_sidebar));
+        let preview_occupied = if display_preview > 1.0 {
+            px(display_preview)
+        } else {
+            px(0.)
+        };
+        let expected_list_width = (window_width
+            - px(display_sidebar.max(0.0))
+            - preview_occupied
+            - left_margin
+            - SHEET_MARGIN
+            - SHEET_BORDER * 2.0)
+            .max(px(0.));
+        self.list.update(cx, |list, _| {
+            list.set_expected_list_width(expected_list_width)
+        });
         let sheet_el = div()
             .debug_selector(|| "sheet".into())
             .flex()

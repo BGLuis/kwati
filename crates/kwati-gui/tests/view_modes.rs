@@ -1634,3 +1634,72 @@ fn ctrl_scroll_zooms_details_and_compact_icons_without_scrolling(cx: &mut TestAp
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn grid_columns_reflow_immediately_on_window_resize(cx: &mut TestAppContext) {
+    let dir = fixture("grid_resize_reflow", 40);
+    let (main, cx) = open_window(cx, &dir);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let expected_cols = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let width = list
+                .scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .bounds()
+                .size
+                .width;
+            (list.grid_columns(), grid_columns_for_width(width))
+        })
+    };
+
+    let (cols_1024, painted_1024) = expected_cols(&main, cx);
+    assert_eq!(cols_1024, painted_1024);
+
+    // Resize wide (e.g. closing a tiled executable window beside Kwatí) without any extra event.
+    cx.simulate_resize(size(px(1600.), px(900.)));
+    let (cols_1600, painted_1600) = expected_cols(&main, cx);
+    assert_eq!(cols_1600, painted_1600);
+    assert!(cols_1600 > cols_1024);
+
+    // Resize narrow (e.g. a tiled executable window opening beside Kwatí) without any extra event.
+    cx.simulate_resize(size(px(720.), px(720.)));
+    let (cols_720, painted_720) = expected_cols(&main, cx);
+    assert_eq!(cols_720, painted_720);
+    assert!(cols_720 < cols_1600);
+
+    // Same invariant holds for grouped grid mode.
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let entries = (0..40).map(|i| saved_on(&format!("g_{i:02}.txt"), today));
+    show_grouped(&main, SortColumn::Date, entries.collect(), today, cx);
+
+    cx.simulate_resize(size(px(1700.), px(900.)));
+    let (grouped_cols_1700, grouped_painted_1700) = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let width = list.grouped_list_state.viewport_bounds().size.width;
+        (list.grid_columns(), grid_columns_for_width(width))
+    });
+    assert_eq!(grouped_cols_1700, grouped_painted_1700);
+
+    cx.simulate_resize(size(px(800.), px(720.)));
+    let (grouped_cols_800, grouped_painted_800) = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let width = list.grouped_list_state.viewport_bounds().size.width;
+        (list.grid_columns(), grid_columns_for_width(width))
+    });
+    assert_eq!(grouped_cols_800, grouped_painted_800);
+    assert!(grouped_cols_800 < grouped_cols_1700);
+
+    let _ = fs::remove_dir_all(&dir);
+}
