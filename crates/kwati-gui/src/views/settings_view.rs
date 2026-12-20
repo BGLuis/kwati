@@ -1,7 +1,7 @@
 //! Grouped, data-driven Settings modal view (#29, #34, #50, #52).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -12,9 +12,15 @@ use gpui::{
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
-    list_installed_themes, FolderSettingsScope, IconGroup, IconSource, ListDensity,
-    MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
+    list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconSource,
+    ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
     DEFAULT_WINDOW_TRANSPARENCY_OPACITY, ICON_TYPE_SPECS,
+};
+
+use crate::actions::open_with::{
+    all_applications_for_picker, applications_for_mime_id, clear_default_application,
+    disambiguate_app_label, list_default_associations, set_default_application, AppInfo,
+    MimeDefaultEntry,
 };
 
 use crate::components::{
@@ -39,6 +45,7 @@ pub enum SettingsSectionId {
     Thumbnails,
     NetworkMounts,
     Remote,
+    DefaultApps,
 }
 
 /// Stable identifier for every setting row rendered by [`SettingsView`].
@@ -66,6 +73,7 @@ pub enum SettingKey {
     ThumbnailExtensions,
     ThumbnailMaxFileSizeMb,
     ThumbnailRemoteEnabled,
+    ExecutableOpenPolicy,
 }
 
 /// Control variant rendered for a [`SettingRowSpec`].
@@ -79,6 +87,7 @@ pub enum SettingControlKind {
     FolderSettingsScope,
     Theme,
     MotionPreference,
+    ExecutableOpenPolicy,
     Number {
         min: u32,
         max: u32,
@@ -103,6 +112,7 @@ pub const SETTINGS_SECTIONS: &[(SettingsSectionId, &str)] = &[
     (SettingsSectionId::Thumbnails, "Miniaturas"),
     (SettingsSectionId::NetworkMounts, "Montagens de rede"),
     (SettingsSectionId::Remote, "Remoto"),
+    (SettingsSectionId::DefaultApps, "Aplicativos padrão"),
 ];
 
 pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
@@ -284,6 +294,13 @@ pub const SETTINGS_ROWS: &[SettingRowSpec] = &[
             unit: "req",
         },
     },
+    SettingRowSpec {
+        key: SettingKey::ExecutableOpenPolicy,
+        section: SettingsSectionId::DefaultApps,
+        label: "Ao abrir arquivos executáveis",
+        description: "Define o comportamento padrão ao abrir binários, scripts e AppImages.",
+        kind: SettingControlKind::ExecutableOpenPolicy,
+    },
 ];
 
 const SECTION_ROW_HEIGHT: gpui::Pixels = px(26.);
@@ -328,6 +345,7 @@ enum SettingsMotionKey {
     ModalOpen,
     Toggle(SettingKey),
     HeaderSettingsIcon,
+    MimeRefreshIcon,
     Button(usize),
 }
 
@@ -363,6 +381,14 @@ enum SettingsFocusKey {
     PresetRenameConfirm(usize),
     PresetRenameCancel(usize),
     PresetDelete(usize),
+    MimeRefresh,
+    MimeClearFilter,
+    MimeChange(usize),
+    MimeRemove(usize),
+    MimePickerToggleAll,
+    MimePickerClose,
+    MimePickerApp(usize),
+    MimePickerOtherApp(usize),
     ResetDefaults,
     FooterClose,
 }
@@ -389,6 +415,10 @@ fn section_metadata(section: SettingsSectionId) -> (IconName, &'static str) {
             IconName::Network,
             "Atualização automática e limites de busca em servidores SFTP/FTP/SMB.",
         ),
+        SettingsSectionId::DefaultApps => (
+            IconName::OpenWith,
+            "Política de executáveis e associações padrão de tipos de arquivo (MIME).",
+        ),
     }
 }
 
@@ -408,6 +438,19 @@ enum IconPickerTarget {
     Group(IconGroup),
     Type(String),
     ThemeDir,
+}
+
+struct MimePickerState {
+    mime: String,
+    loading: bool,
+    loading_all: bool,
+    show_all: bool,
+    apps_for_mime: Vec<AppInfo>,
+    all_apps: Option<Vec<AppInfo>>,
+    error: Option<String>,
+    generation: u64,
+    apps_task: Option<Task<()>>,
+    all_apps_task: Option<Task<()>>,
 }
 
 const SAMPLE_PREVIEW_ICONS: &[(IconName, &str)] = &[
@@ -439,6 +482,16 @@ pub struct SettingsView {
     focus_handles: HashMap<SettingsFocusKey, FocusHandle>,
     focus_order: Vec<FocusHandle>,
     picker_task: Option<Task<()>>,
+    mime_associations: Vec<MimeDefaultEntry>,
+    mime_associations_loaded: bool,
+    mime_associations_loading: bool,
+    mime_associations_error: Option<String>,
+    mime_associations_notice: Option<String>,
+    mime_filter_input: Entity<TextInput>,
+    mime_generation: u64,
+    mime_task: Option<Task<()>>,
+    mime_picker: Option<MimePickerState>,
+    mime_picker_generation: u64,
     motion: MotionTracker<SettingsMotionKey>,
     last_open: bool,
     is_syncing: bool,
@@ -478,6 +531,12 @@ impl SettingsView {
 
         let preset_name_input = cx.new(|cx| TextInput::with_placeholder("Nome do preset", cx));
         let preset_rename_input = cx.new(|cx| TextInput::with_placeholder("Novo nome", cx));
+        let mime_filter_input =
+            cx.new(|cx| TextInput::with_placeholder("Filtrar por MIME ou aplicativo…", cx));
+        let mime_filter_sub = cx.observe(&mime_filter_input, |_, _, cx| {
+            cx.notify();
+        });
+        subscriptions.push(mime_filter_sub);
 
         let state_sub = cx.observe(&app_state, |this, app_state, cx| {
             let open = app_state.read(cx).settings_open;
@@ -487,8 +546,13 @@ impl SettingsView {
                 this.icon_error = None;
                 this.frame_bg_error = None;
                 this.renaming_preset = None;
+                this.mime_associations_error = None;
+                this.mime_associations_notice = None;
                 this.installed_themes = list_installed_themes();
                 this.sync_inputs_from_state(cx);
+                if this.active_section == SettingsSectionId::DefaultApps {
+                    this.ensure_mime_associations_loaded(cx);
+                }
                 this.motion.set_immediate(
                     SettingsMotionKey::ModalOpen,
                     0.0,
@@ -500,6 +564,8 @@ impl SettingsView {
                     MotionKind::MovementOrScale,
                     now,
                 );
+            } else if !open && this.last_open {
+                this.cancel_mime_tasks();
             }
             this.last_open = open;
             cx.notify();
@@ -524,6 +590,16 @@ impl SettingsView {
             focus_handles: HashMap::new(),
             focus_order: Vec::new(),
             picker_task: None,
+            mime_associations: Vec::new(),
+            mime_associations_loaded: false,
+            mime_associations_loading: false,
+            mime_associations_error: None,
+            mime_associations_notice: None,
+            mime_filter_input,
+            mime_generation: 0,
+            mime_task: None,
+            mime_picker: None,
+            mime_picker_generation: 0,
             motion: MotionTracker::new(),
             last_open,
             is_syncing: false,
@@ -539,6 +615,9 @@ impl SettingsView {
         if self.active_section != section {
             self.active_section = section;
             self.scroll_handle.set_offset(point(px(0.), px(0.)));
+            if section == SettingsSectionId::DefaultApps {
+                self.ensure_mime_associations_loaded(cx);
+            }
             cx.notify();
         }
     }
@@ -558,9 +637,14 @@ impl SettingsView {
         self.icon_error = None;
         self.frame_bg_error = None;
         self.renaming_preset = None;
+        self.mime_associations_error = None;
+        self.mime_associations_notice = None;
         self.installed_themes = list_installed_themes();
         self.app_state.update(cx, |state, _| state.open_settings());
         self.sync_inputs_from_state(cx);
+        if self.active_section == SettingsSectionId::DefaultApps {
+            self.ensure_mime_associations_loaded(cx);
+        }
         self.motion.set_immediate(
             SettingsMotionKey::ModalOpen,
             0.0,
@@ -581,6 +665,7 @@ impl SettingsView {
         self.icon_error = None;
         self.frame_bg_error = None;
         self.renaming_preset = None;
+        self.cancel_mime_tasks();
         self.sync_inputs_from_state(cx);
         self.app_state.update(cx, |state, _| state.close_settings());
         self.last_open = false;
@@ -965,6 +1050,278 @@ impl SettingsView {
         });
         cx.notify();
         res
+    }
+
+    pub fn set_executable_open_policy(
+        &mut self,
+        policy: ExecutableOpenPolicy,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self
+            .app_state
+            .update(cx, |state, _| state.set_executable_open_policy(policy));
+        match &res {
+            Ok(()) => {
+                self.errors.remove(&SettingKey::ExecutableOpenPolicy);
+            }
+            Err(err) => {
+                self.errors
+                    .insert(SettingKey::ExecutableOpenPolicy, err.clone());
+            }
+        }
+        cx.notify();
+        res
+    }
+
+    pub fn mime_associations(&self) -> &[MimeDefaultEntry] {
+        &self.mime_associations
+    }
+
+    pub fn is_mime_associations_loading(&self) -> bool {
+        self.mime_associations_loading
+    }
+
+    pub fn mime_associations_error(&self) -> Option<&str> {
+        self.mime_associations_error.as_deref()
+    }
+
+    pub fn mime_filter_input(&self) -> &Entity<TextInput> {
+        &self.mime_filter_input
+    }
+
+    fn cancel_mime_tasks(&mut self) {
+        self.mime_generation = self.mime_generation.wrapping_add(1);
+        self.mime_task = None;
+        self.mime_associations_loading = false;
+        self.close_mime_picker_internal();
+    }
+
+    fn close_mime_picker_internal(&mut self) {
+        self.mime_picker_generation = self.mime_picker_generation.wrapping_add(1);
+        self.mime_picker = None;
+    }
+
+    fn ensure_mime_associations_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.mime_associations_loaded && !self.mime_associations_loading {
+            self.reload_mime_associations(cx);
+        }
+    }
+
+    pub fn reload_mime_associations(&mut self, cx: &mut Context<Self>) {
+        self.mime_generation = self.mime_generation.wrapping_add(1);
+        let generation = self.mime_generation;
+        self.mime_associations_loading = true;
+        self.mime_associations_error = None;
+        self.motion.trigger_pulse(
+            SettingsMotionKey::MimeRefreshIcon,
+            QUICK,
+            MotionKind::MovementOrScale,
+            Instant::now(),
+        );
+        self.mime_task = Some(cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_executor()
+                .spawn(async move { list_default_associations() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.mime_generation != generation {
+                    return;
+                }
+                view.mime_task = None;
+                view.mime_associations_loading = false;
+                view.mime_associations_loaded = true;
+                view.mime_associations = entries;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn open_mime_picker(&mut self, mime: String, cx: &mut Context<Self>) {
+        if self.mime_picker.as_ref().is_some_and(|p| p.mime == mime) {
+            self.close_mime_picker(cx);
+            return;
+        }
+        self.mime_picker_generation = self.mime_picker_generation.wrapping_add(1);
+        let generation = self.mime_picker_generation;
+        let query_mime = mime.clone();
+        let apps_task = cx.spawn(async move |this, cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move { applications_for_mime_id(&query_mime, true) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(picker) = view.mime_picker.as_mut() else {
+                    return;
+                };
+                if picker.generation != generation {
+                    return;
+                }
+                picker.apps_task = None;
+                picker.loading = false;
+                picker.apps_for_mime = apps;
+                cx.notify();
+            });
+        });
+        self.mime_picker = Some(MimePickerState {
+            mime,
+            loading: true,
+            loading_all: false,
+            show_all: false,
+            apps_for_mime: Vec::new(),
+            all_apps: None,
+            error: None,
+            generation,
+            apps_task: Some(apps_task),
+            all_apps_task: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_mime_picker(&mut self, cx: &mut Context<Self>) {
+        self.close_mime_picker_internal();
+        cx.notify();
+    }
+
+    pub fn toggle_mime_picker_show_all(&mut self, cx: &mut Context<Self>) {
+        let Some(picker) = self.mime_picker.as_mut() else {
+            return;
+        };
+        picker.show_all = !picker.show_all;
+        if picker.show_all && picker.all_apps.is_none() && !picker.loading_all {
+            let generation = picker.generation;
+            picker.loading_all = true;
+            let task = cx.spawn(async move |this, cx| {
+                let apps = cx
+                    .background_executor()
+                    .spawn(async move { all_applications_for_picker(false) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(picker) = view.mime_picker.as_mut() else {
+                        return;
+                    };
+                    if picker.generation != generation {
+                        return;
+                    }
+                    picker.all_apps_task = None;
+                    picker.loading_all = false;
+                    picker.all_apps = Some(apps);
+                    cx.notify();
+                });
+            });
+            picker.all_apps_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    pub fn assign_mime_default(
+        &mut self,
+        mime: String,
+        desktop_id: String,
+        app_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mime_generation = self.mime_generation.wrapping_add(1);
+        let generation = self.mime_generation;
+        self.mime_associations_loading = true;
+        self.mime_associations_error = None;
+        self.mime_associations_notice = None;
+        if let Some(picker) = self.mime_picker.as_mut() {
+            if picker.mime == mime {
+                picker.error = None;
+            }
+        }
+        let mime_bg = mime.clone();
+        let desktop_bg = desktop_id.clone();
+        let display_name = app_name.unwrap_or_else(|| desktop_id.clone());
+        self.mime_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    set_default_application(&mime_bg, &desktop_bg)?;
+                    Ok::<_, std::io::Error>(list_default_associations())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.mime_generation != generation {
+                    return;
+                }
+                view.mime_task = None;
+                view.mime_associations_loading = false;
+                match outcome {
+                    Ok(entries) => {
+                        view.mime_associations = entries;
+                        view.mime_associations_loaded = true;
+                        view.mime_associations_error = None;
+                        if view.mime_picker.as_ref().is_some_and(|p| p.mime == mime) {
+                            view.close_mime_picker_internal();
+                        }
+                        let msg = format!("Padrão de {mime} definido como {display_name}.");
+                        view.mime_associations_notice = Some(msg.clone());
+                        view.app_state
+                            .update(cx, |state, _| state.set_completion_status(msg));
+                    }
+                    Err(err) => {
+                        let msg = format!("Não foi possível alterar o padrão de {mime}: {err}");
+                        if let Some(picker) = view.mime_picker.as_mut() {
+                            if picker.mime == mime {
+                                picker.error = Some(msg.clone());
+                            }
+                        }
+                        view.mime_associations_error = Some(msg.clone());
+                        view.app_state.update(cx, |state, _| state.set_status(msg));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    pub fn clear_mime_default(&mut self, mime: String, cx: &mut Context<Self>) {
+        self.mime_generation = self.mime_generation.wrapping_add(1);
+        let generation = self.mime_generation;
+        self.mime_associations_loading = true;
+        self.mime_associations_error = None;
+        self.mime_associations_notice = None;
+        let mime_bg = mime.clone();
+        self.mime_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    clear_default_application(&mime_bg)?;
+                    Ok::<_, std::io::Error>(list_default_associations())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.mime_generation != generation {
+                    return;
+                }
+                view.mime_task = None;
+                view.mime_associations_loading = false;
+                match outcome {
+                    Ok(entries) => {
+                        view.mime_associations = entries;
+                        view.mime_associations_loaded = true;
+                        view.mime_associations_error = None;
+                        if view.mime_picker.as_ref().is_some_and(|p| p.mime == mime) {
+                            view.close_mime_picker_internal();
+                        }
+                        let msg = format!("Associação padrão removida para {mime}.");
+                        view.mime_associations_notice = Some(msg.clone());
+                        view.app_state
+                            .update(cx, |state, _| state.set_completion_status(msg));
+                    }
+                    Err(err) => {
+                        let msg = format!("Não foi possível remover o padrão de {mime}: {err}");
+                        view.mime_associations_error = Some(msg.clone());
+                        view.app_state.update(cx, |state, _| state.set_status(msg));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub fn set_window_transparency(
@@ -1382,6 +1739,10 @@ impl SettingsView {
                 cx.stop_propagation();
                 if self.renaming_preset.is_some() {
                     self.cancel_rename_preset(cx);
+                } else if self.active_section == SettingsSectionId::DefaultApps
+                    && self.mime_picker.is_some()
+                {
+                    self.close_mime_picker(cx);
                 } else {
                     self.close(cx);
                 }
@@ -1624,6 +1985,21 @@ impl SettingsView {
                 cx,
                 |this, pref, cx| {
                     let _ = this.set_motion_preference(pref, cx);
+                },
+            ),
+            SettingControlKind::ExecutableOpenPolicy => self.render_choice_group(
+                spec.key,
+                self.app_state.read(cx).executable_open_policy(),
+                vec![
+                    (ExecutableOpenPolicy::Ask, "Perguntar"),
+                    (ExecutableOpenPolicy::Run, "Executar"),
+                    (ExecutableOpenPolicy::OpenWithDefault, "Abrir com padrão"),
+                ],
+                true,
+                window,
+                cx,
+                |this, policy, cx| {
+                    let _ = this.set_executable_open_policy(policy, cx);
                 },
             ),
             SettingControlKind::Number { unit, .. } => {
@@ -2336,6 +2712,834 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_default_apps_section(
+        &mut self,
+        now: Instant,
+        reduced: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
+
+        let policy_row = spec_for(SettingKey::ExecutableOpenPolicy)
+            .map(|spec| self.render_row(spec, now, reduced, window, cx));
+
+        let filter_raw = self.mime_filter_input.read(cx).text().to_string();
+        let filter_query = filter_raw.trim().to_lowercase();
+        let has_filter = !filter_query.is_empty();
+
+        let total_count = self.mime_associations.len();
+        let missing_count = self.mime_associations.iter().filter(|e| e.missing).count();
+        let conflict_count = self
+            .mime_associations
+            .iter()
+            .filter(|e| e.candidate_count > 1)
+            .count();
+
+        let filtered_entries: Vec<MimeDefaultEntry> = self
+            .mime_associations
+            .iter()
+            .filter(|entry| {
+                if !has_filter {
+                    return true;
+                }
+                entry.mime.to_lowercase().contains(&filter_query)
+                    || entry.desktop_id.to_lowercase().contains(&filter_query)
+                    || entry
+                        .app_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&filter_query))
+                    || entry
+                        .executable
+                        .as_deref()
+                        .is_some_and(|e| e.to_lowercase().contains(&filter_query))
+            })
+            .cloned()
+            .collect();
+
+        let refresh_handle = self.ensure_focus_handle(SettingsFocusKey::MimeRefresh, cx);
+        self.register_focus(&refresh_handle);
+        let refresh_focused = refresh_handle.is_focused(window);
+        let refresh_motion = self
+            .motion
+            .pulse_progress(&SettingsMotionKey::MimeRefreshIcon, now, reduced)
+            .map_or(IconMotion::Rest, IconMotion::Pulse);
+        let entity_refresh = cx.entity();
+        let entity_refresh_key = entity_refresh.clone();
+        let is_loading = self.mime_associations_loading;
+
+        let refresh_btn = div()
+            .id("settings-mime-refresh")
+            .debug_selector(|| "settings-mime-refresh".into())
+            .track_focus(&refresh_handle)
+            .px(space::S8)
+            .py(space::S4)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(if refresh_focused {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .bg(theme.surface_raised)
+            .flex()
+            .items_center()
+            .gap(space::S4)
+            .text_label()
+            .text_color(theme.text)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.border))
+            .when(is_loading, |el| el.opacity(0.65))
+            .child(animated_icon(
+                IconName::Refresh,
+                refresh_motion,
+                theme.text_muted,
+            ))
+            .child(if is_loading {
+                "Atualizando…"
+            } else {
+                "Atualizar"
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                entity_refresh.update(cx, |this, cx| this.reload_mime_associations(cx));
+            })
+            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    entity_refresh_key.update(cx, |this, cx| this.reload_mime_associations(cx));
+                }
+            });
+
+        let filter_handle = self.mime_filter_input.read(cx).focus_handle.clone();
+        self.register_focus(&filter_handle);
+
+        let show_clear_in_bar = has_filter && !filtered_entries.is_empty();
+        let clear_filter_btn = has_filter.then(|| {
+            self.render_action_pill(
+                "settings-mime-clear-filter",
+                SettingsFocusKey::MimeClearFilter,
+                "Limpar filtro",
+                false,
+                false,
+                window,
+                cx,
+                |this, _, cx| {
+                    this.mime_filter_input
+                        .update(cx, |input, cx| input.clear(cx));
+                    cx.notify();
+                },
+            )
+        });
+        let (bar_clear_btn, empty_clear_btn) = if show_clear_in_bar {
+            (clear_filter_btn, None)
+        } else {
+            (None, clear_filter_btn)
+        };
+
+        let mut summary_parts = Vec::new();
+        if self.mime_associations_loaded {
+            summary_parts.push(if total_count == 1 {
+                "1 associação".to_string()
+            } else {
+                format!("{total_count} associações")
+            });
+            if missing_count > 0 {
+                summary_parts.push(if missing_count == 1 {
+                    "1 ausente".to_string()
+                } else {
+                    format!("{missing_count} ausentes")
+                });
+            }
+            if conflict_count > 0 {
+                summary_parts.push(if conflict_count == 1 {
+                    "1 com várias opções".to_string()
+                } else {
+                    format!("{conflict_count} com várias opções")
+                });
+            }
+        }
+        let summary_text = summary_parts.join(" · ");
+
+        let list_content: AnyElement = if !self.mime_associations_loaded && is_loading {
+            div()
+                .py(space::S16)
+                .text_body()
+                .text_color(theme.text_muted)
+                .child("Carregando associações de tipos de arquivo…")
+                .into_any_element()
+        } else if total_count == 0 {
+            div()
+                .py(space::S16)
+                .flex()
+                .flex_col()
+                .gap(space::S4)
+                .child(
+                    div()
+                        .text_body()
+                        .text_color(theme.text)
+                        .child("Nenhuma associação padrão configurada."),
+                )
+                .child(
+                    div()
+                        .text_label()
+                        .text_color(theme.text_muted)
+                        .child(
+                            "As associações definidas via \"Abrir com\" aparecem aqui para ajuste ou remoção.",
+                        ),
+                )
+                .into_any_element()
+        } else if filtered_entries.is_empty() {
+            div()
+                .py(space::S16)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(space::S12)
+                .child(
+                    div()
+                        .text_body()
+                        .text_color(theme.text_muted)
+                        .child("Nenhuma associação corresponde ao filtro informado."),
+                )
+                .children(empty_clear_btn)
+                .into_any_element()
+        } else {
+            let mut rows = Vec::with_capacity(filtered_entries.len());
+            for (ix, entry) in filtered_entries.iter().enumerate() {
+                rows.push(self.render_mime_association_row(ix, entry, &fonts, window, cx));
+            }
+            div().flex().flex_col().children(rows).into_any_element()
+        };
+
+        let notice = self.mime_associations_notice.clone();
+        let error = self.mime_associations_error.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S12)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(theme.accent)
+                            .child("Arquivos executáveis"),
+                    )
+                    .children(policy_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(space::S12)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(space::S2)
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .text_color(theme.accent)
+                                            .child("Associações de tipos de arquivo (MIME)"),
+                                    )
+                                    .child(div().text_label().text_color(theme.text_muted).child(
+                                        if summary_text.is_empty() {
+                                            "Aplicativos padrão definidos em mimeapps.list."
+                                                .to_string()
+                                        } else {
+                                            summary_text
+                                        },
+                                    )),
+                            )
+                            .child(refresh_btn),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S8)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .debug_selector(|| "settings-mime-filter".into())
+                                    .child(self.mime_filter_input.clone()),
+                            )
+                            .children(bar_clear_btn),
+                    )
+                    .when_some(notice, |el, msg| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "settings-mime-notice".into())
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .px(space::S8)
+                                .py(space::S4)
+                                .rounded(radius::CONTROL)
+                                .bg(theme.surface_raised)
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(icon(IconName::Check).text_color(theme.secondary))
+                                .child(div().text_label().text_color(theme.secondary).child(msg)),
+                        )
+                    })
+                    .when_some(error, |el, msg| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "settings-mime-error".into())
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .px(space::S8)
+                                .py(space::S4)
+                                .rounded(radius::CONTROL)
+                                .bg(theme.surface_raised)
+                                .border_1()
+                                .border_color(theme.danger)
+                                .child(icon(IconName::Alert).text_color(theme.danger))
+                                .child(div().text_label().text_color(theme.danger).child(msg)),
+                        )
+                    })
+                    .child(list_content),
+            )
+            .into_any_element()
+    }
+
+    fn render_mime_association_row(
+        &mut self,
+        ix: usize,
+        entry: &MimeDefaultEntry,
+        fonts: &Fonts,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let is_expanded = self
+            .mime_picker
+            .as_ref()
+            .is_some_and(|p| p.mime == entry.mime);
+        let app_label = entry
+            .app_name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&entry.desktop_id)
+            .to_string();
+        let show_desktop_id = entry
+            .app_name
+            .as_deref()
+            .is_some_and(|n| !n.trim().is_empty() && n != entry.desktop_id);
+
+        let mime_for_change = entry.mime.clone();
+        let change_btn = self.render_action_pill(
+            ("settings-mime-change", ix),
+            SettingsFocusKey::MimeChange(ix),
+            if is_expanded { "Fechar" } else { "Alterar" },
+            is_expanded,
+            false,
+            window,
+            cx,
+            move |this, _, cx| {
+                this.open_mime_picker(mime_for_change.clone(), cx);
+            },
+        );
+
+        let mime_for_remove = entry.mime.clone();
+        let remove_btn = self.render_action_pill(
+            ("settings-mime-remove", ix),
+            SettingsFocusKey::MimeRemove(ix),
+            "Remover",
+            false,
+            false,
+            window,
+            cx,
+            move |this, _, cx| {
+                this.clear_mime_default(mime_for_remove.clone(), cx);
+            },
+        );
+
+        let missing_badge = entry.missing.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .px(space::S4)
+                .py(px(1.))
+                .rounded(radius::PART)
+                .bg(theme.surface_raised)
+                .border_1()
+                .border_color(theme.danger)
+                .child(icon(IconName::Alert).text_color(theme.danger))
+                .child(
+                    div()
+                        .text_label()
+                        .text_color(theme.danger)
+                        .child("Padrão ausente"),
+                )
+        });
+
+        let conflict_badge = (entry.candidate_count > 1).then(|| {
+            div()
+                .px(space::S4)
+                .py(px(1.))
+                .rounded(radius::PART)
+                .bg(theme.surface_raised)
+                .border_1()
+                .border_color(theme.warning)
+                .text_label()
+                .text_color(theme.warning)
+                .child(format!("{} opções", entry.candidate_count))
+        });
+
+        let picker_panel = is_expanded.then(|| self.render_mime_picker(entry, window, cx));
+
+        div()
+            .id(("settings-mime-row", ix))
+            .flex()
+            .flex_col()
+            .gap(space::S8)
+            .py(space::S8)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S12)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(space::S2)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(space::S8)
+                                    .child(
+                                        div()
+                                            .text_data(fonts)
+                                            .text_color(theme.text)
+                                            .ellipsize()
+                                            .child(entry.mime.clone()),
+                                    )
+                                    .children(missing_badge)
+                                    .children(conflict_badge),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(space::S8)
+                                    .child(
+                                        div()
+                                            .text_body()
+                                            .text_color(if entry.missing {
+                                                theme.text_muted
+                                            } else {
+                                                theme.text
+                                            })
+                                            .child(app_label),
+                                    )
+                                    .when(show_desktop_id, |el| {
+                                        el.child(
+                                            div()
+                                                .text_label()
+                                                .text_color(theme.text_muted)
+                                                .ellipsize()
+                                                .child(entry.desktop_id.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .flex_shrink_0()
+                            .child(change_btn)
+                            .child(remove_btn),
+                    ),
+            )
+            .children(picker_panel)
+            .into_any_element()
+    }
+
+    fn render_mime_picker(
+        &mut self,
+        entry: &MimeDefaultEntry,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let (loading, loading_all, show_all, apps_for_mime, all_apps, picker_error) = {
+            let Some(picker) = self.mime_picker.as_ref() else {
+                return div().into_any_element();
+            };
+            (
+                picker.loading,
+                picker.loading_all,
+                picker.show_all,
+                picker.apps_for_mime.clone(),
+                picker.all_apps.clone(),
+                picker.error.clone(),
+            )
+        };
+
+        let mime_ids: HashSet<String> = apps_for_mime.iter().map(|a| a.id.clone()).collect();
+        let other_apps: Vec<AppInfo> = all_apps
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| !mime_ids.contains(&a.id))
+            .collect();
+
+        let mut combined = Vec::with_capacity(apps_for_mime.len() + other_apps.len());
+        combined.extend(apps_for_mime.iter().cloned());
+        if show_all {
+            combined.extend(other_apps.iter().cloned());
+        }
+
+        let toggle_all_btn = self.render_action_pill(
+            "settings-mime-picker-toggle-all",
+            SettingsFocusKey::MimePickerToggleAll,
+            if show_all {
+                "Ocultar outros aplicativos"
+            } else {
+                "Outros aplicativos"
+            },
+            show_all,
+            false,
+            window,
+            cx,
+            |this, _, cx| {
+                this.toggle_mime_picker_show_all(cx);
+            },
+        );
+        let close_btn = self.render_action_pill(
+            "settings-mime-picker-close",
+            SettingsFocusKey::MimePickerClose,
+            "Fechar",
+            false,
+            false,
+            window,
+            cx,
+            |this, _, cx| {
+                this.close_mime_picker(cx);
+            },
+        );
+
+        let recommended_block: AnyElement = if loading {
+            div()
+                .py(space::S4)
+                .text_label()
+                .text_color(theme.text_muted)
+                .child("Carregando aplicativos compatíveis…")
+                .into_any_element()
+        } else if apps_for_mime.is_empty() {
+            div()
+                .py(space::S4)
+                .text_label()
+                .text_color(theme.text_muted)
+                .child("Nenhum aplicativo declarado para este tipo MIME.")
+                .into_any_element()
+        } else {
+            let mut items = Vec::with_capacity(apps_for_mime.len());
+            for (ix, app) in apps_for_mime.iter().enumerate() {
+                items.push(self.render_mime_picker_app_row(
+                    ("settings-mime-picker-app", ix),
+                    SettingsFocusKey::MimePickerApp(ix),
+                    &entry.mime,
+                    &entry.desktop_id,
+                    app,
+                    &combined,
+                    window,
+                    cx,
+                ));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+                .children(items)
+                .into_any_element()
+        };
+
+        let other_block = show_all.then(|| {
+            let body: AnyElement = if loading_all {
+                div()
+                    .py(space::S4)
+                    .text_label()
+                    .text_color(theme.text_muted)
+                    .child("Carregando todos os aplicativos…")
+                    .into_any_element()
+            } else if other_apps.is_empty() {
+                div()
+                    .py(space::S4)
+                    .text_label()
+                    .text_color(theme.text_muted)
+                    .child("Nenhum outro aplicativo disponível.")
+                    .into_any_element()
+            } else {
+                let mut items = Vec::with_capacity(other_apps.len());
+                for (ix, app) in other_apps.iter().enumerate() {
+                    items.push(self.render_mime_picker_app_row(
+                        ("settings-mime-picker-other", ix),
+                        SettingsFocusKey::MimePickerOtherApp(ix),
+                        &entry.mime,
+                        &entry.desktop_id,
+                        app,
+                        &combined,
+                        window,
+                        cx,
+                    ));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .children(items)
+                    .into_any_element()
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(space::S4)
+                .pt(space::S8)
+                .border_t_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_label()
+                        .text_color(theme.text_muted)
+                        .child("Outros aplicativos"),
+                )
+                .child(body)
+        });
+
+        div()
+            .p(space::S8)
+            .rounded(radius::CONTROL)
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_col()
+            .gap(space::S8)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child("Selecionar aplicativo padrão"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .child(toggle_all_btn)
+                            .child(close_btn),
+                    ),
+            )
+            .when_some(picker_error, |el, msg| {
+                el.child(div().text_label().text_color(theme.danger).child(msg))
+            })
+            .child(recommended_block)
+            .children(other_block)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_mime_picker_app_row(
+        &mut self,
+        id: impl Into<gpui::ElementId>,
+        focus_key: SettingsFocusKey,
+        mime: &str,
+        current_desktop_id: &str,
+        app: &AppInfo,
+        all_shown: &[AppInfo],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let handle = self.ensure_focus_handle(focus_key, cx);
+        self.register_focus(&handle);
+        let focused = handle.is_focused(window);
+        let is_current = app.id == current_desktop_id;
+        let disambig = disambiguate_app_label(app, all_shown);
+        let subtitle = match disambig {
+            Some(extra) if extra != app.id => format!("{extra} · {}", app.id),
+            Some(extra) => extra,
+            None => app.id.clone(),
+        };
+
+        let entity = cx.entity();
+        let entity_key = entity.clone();
+        let mime_owned = mime.to_string();
+        let mime_key = mime_owned.clone();
+        let app_id = app.id.clone();
+        let app_id_key = app_id.clone();
+        let app_name = Some(app.name.clone());
+        let app_name_key = app_name.clone();
+
+        div()
+            .id(id)
+            .track_focus(&handle)
+            .px(space::S8)
+            .py(space::S4)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(if focused {
+                if is_current {
+                    theme.text
+                } else {
+                    theme.accent
+                }
+            } else if is_current {
+                theme.accent
+            } else {
+                gpui::transparent_black().into()
+            })
+            .bg(if is_current {
+                theme.selection
+            } else {
+                theme.surface
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(space::S8)
+            .cursor_pointer()
+            .hover(|s| {
+                s.bg(if is_current {
+                    theme.selection
+                } else {
+                    theme.border
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S8)
+                            .child(
+                                div()
+                                    .text_body()
+                                    .text_color(theme.text)
+                                    .child(app.name.clone()),
+                            )
+                            .when(is_current, |el| {
+                                el.child(
+                                    div()
+                                        .px(space::S4)
+                                        .py(px(1.))
+                                        .rounded(radius::PART)
+                                        .bg(theme.surface)
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                        .text_label()
+                                        .text_color(theme.text)
+                                        .child("Atual"),
+                                )
+                            })
+                            .when(app.terminal, |el| {
+                                el.child(
+                                    div()
+                                        .px(space::S4)
+                                        .py(px(1.))
+                                        .rounded(radius::PART)
+                                        .bg(theme.surface_raised)
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child("Terminal"),
+                                )
+                            })
+                            .when(app.no_display, |el| {
+                                el.child(
+                                    div()
+                                        .px(space::S4)
+                                        .py(px(1.))
+                                        .rounded(radius::PART)
+                                        .bg(theme.surface_raised)
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child("Oculto"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(if is_current {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .ellipsize()
+                            .child(subtitle),
+                    ),
+            )
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                entity.update(cx, |this, cx| {
+                    this.assign_mime_default(
+                        mime_owned.clone(),
+                        app_id.clone(),
+                        app_name.clone(),
+                        cx,
+                    );
+                });
+            })
+            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    entity_key.update(cx, |this, cx| {
+                        this.assign_mime_default(
+                            mime_key.clone(),
+                            app_id_key.clone(),
+                            app_name_key.clone(),
+                            cx,
+                        );
+                    });
+                }
+            })
+            .into_any_element()
+    }
+
     fn render_section_sidebar(
         &mut self,
         sidebar_width: gpui::Pixels,
@@ -2462,6 +3666,8 @@ impl SettingsView {
 
         let body = if section_id == SettingsSectionId::Icons {
             self.render_icons_section(window, cx)
+        } else if section_id == SettingsSectionId::DefaultApps {
+            self.render_default_apps_section(now, reduced, window, cx)
         } else if section_id == SettingsSectionId::General {
             let listing_specs: Vec<&SettingRowSpec> = SETTINGS_ROWS
                 .iter()
