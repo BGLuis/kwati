@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use futures::StreamExt;
 use gpui::{
     anchored, deferred, div, point, prelude::*, px, AnyElement, Context, CursorStyle, Entity,
     EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -17,6 +18,7 @@ use crate::actions::open_with::{
     disambiguate_app_label, executable_kind, menu_applications_for, AppInfo, ExecutableKind,
 };
 use crate::actions::operations::can_paste;
+use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{animated_icon, popup_entrance_metrics, Ellipsize, IconMotion, IconName};
 use crate::motion::{
     color_lerp, is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
@@ -765,6 +767,9 @@ pub struct ContextMenuView {
     motion: MotionTracker<usize>,
     load_generation: u64,
     load_task: Option<Task<()>>,
+    app_icons: AppIconCache,
+    app_icon_inflight: Vec<String>,
+    app_icon_task: Option<Task<()>>,
 }
 
 impl EventEmitter<ContextMenuEvent> for ContextMenuView {}
@@ -797,7 +802,42 @@ impl ContextMenuView {
             motion: MotionTracker::new(),
             load_generation: 0,
             load_task: None,
+            app_icons: AppIconCache::default(),
+            app_icon_inflight: Vec::new(),
+            app_icon_task: None,
         }
+    }
+
+    fn schedule_app_icons(&mut self, refs: Vec<Option<String>>, cx: &mut Context<Self>) {
+        if !self.app_icon_inflight.is_empty() {
+            let old = std::mem::take(&mut self.app_icon_inflight);
+            self.app_icons.release_loading(&old);
+        }
+        let missing = self.app_icons.take_missing(refs);
+        if missing.is_empty() {
+            return;
+        }
+        self.app_icon_inflight = missing.clone();
+        let gen = self.app_icons.next_generation();
+        let mut rx = AppIconCache::decode_batched(missing, gen);
+        self.app_icon_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.next().await {
+                let updated = this
+                    .update(cx, |menu, cx| {
+                        menu.app_icons.insert_batch(batch, cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !updated {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |menu, _| {
+                let remaining = std::mem::take(&mut menu.app_icon_inflight);
+                menu.app_icons.release_loading(&remaining);
+                menu.app_icon_task = None;
+            });
+        }));
     }
 
     fn cancel_pending_load(&mut self) {
@@ -985,6 +1025,7 @@ impl ContextMenuView {
                                 return;
                             }
                             menu.load_task = None;
+                            let icon_refs = apps.iter().map(|app| app.icon_name.clone()).collect();
                             menu.open_with_apps = apps;
                             menu.entries = build_context_menu_entries_with_executable(
                                 std::slice::from_ref(&loc),
@@ -996,6 +1037,7 @@ impl ContextMenuView {
                                 undo_label,
                             );
                             menu.clamp_focus_indices();
+                            menu.schedule_app_icons(icon_refs, cx);
                             cx.notify();
                         });
                     }));
@@ -1743,8 +1785,26 @@ impl Render for ContextMenuView {
                                 theme.text
                             };
                             let row_bg = color_lerp(theme.menu, theme.menu_hover, active_t);
-                            let icon_el =
-                                render_leading_icon(action, checked, true, 0.0, label_color.into());
+                            let icon_el = match action {
+                                ContextMenuAction::OpenWithApp(app_ix) => {
+                                    Some(render_app_icon_slot(
+                                        self.app_icons.get(
+                                            self.open_with_apps
+                                                .get(app_ix)
+                                                .and_then(|app| app.icon_name.as_deref()),
+                                        ),
+                                        size::ICON,
+                                        &theme,
+                                    ))
+                                }
+                                _ => render_leading_icon(
+                                    action,
+                                    checked,
+                                    true,
+                                    0.0,
+                                    label_color.into(),
+                                ),
+                            };
 
                             let row = div()
                                 .id(("context-menu-subitem", sub_ix))
