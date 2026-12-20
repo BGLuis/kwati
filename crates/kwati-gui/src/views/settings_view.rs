@@ -970,11 +970,12 @@ impl SettingsView {
     pub fn set_window_transparency(
         &mut self,
         enabled: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self
-            .app_state
-            .update(cx, |state, cx| state.set_window_transparency(enabled, cx));
+        let res = self.app_state.update(cx, |state, cx| {
+            state.set_window_transparency(enabled, window, cx)
+        });
         cx.notify();
         res
     }
@@ -2854,9 +2855,9 @@ impl SettingsView {
                     focused,
                     &handle,
                     &theme,
-                    move |_, cx| {
+                    move |window, cx| {
                         entity.update(cx, |this, cx| {
-                            let _ = this.set_window_transparency(target_enabled, cx);
+                            let _ = this.set_window_transparency(target_enabled, Some(window), cx);
                         });
                     },
                 )
@@ -2889,7 +2890,7 @@ impl SettingsView {
                         div()
                             .text_body()
                             .text_color(theme.text)
-                            .child("Transparência da janela (protótipo)"),
+                            .child("Transparência da janela"),
                     )
                     .child(
                         div()

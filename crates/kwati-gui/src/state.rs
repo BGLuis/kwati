@@ -956,7 +956,10 @@ impl AppState {
     /// Synchronizes the decoded/blurred frame background texture with `settings.background_image`.
     /// Heavy decoding and blurring run exclusively on `global_thumbnail_pool()`.
     pub fn sync_frame_background(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(target_path) = self.settings.background_image.clone() else {
+        let Some(target_path) = (!self.settings.window_transparency)
+            .then(|| self.settings.background_image.clone())
+            .flatten()
+        else {
             if self.frame_bg_task.is_some()
                 || self.frame_background.is_some()
                 || self.frame_bg_requested_path.is_some()
@@ -1085,6 +1088,7 @@ impl AppState {
     pub fn set_window_transparency(
         &mut self,
         enabled: bool,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.update_settings(|s| {
@@ -1093,6 +1097,7 @@ impl AppState {
         })?;
         self.settings_warnings
             .retain(|w| w.key != "window_transparency");
+        self.sync_frame_background(window, cx);
         cx.notify();
         Ok(())
     }

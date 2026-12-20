@@ -1819,6 +1819,15 @@ fn frame_background_reloads_same_path_on_apply_loaded_settings(cx: &mut TestAppC
 fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut TestAppContext) {
     let dir = temp_dir("window_transparency_controls");
     let settings_file = dir.join("settings.toml");
+    let img_path = dir.join("wall.png");
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 200, 200, 255]))
+        .save(&img_path)
+        .unwrap();
+    std::fs::write(
+        &settings_file,
+        format!("background_image = {:?}\n", img_path.to_string_lossy()),
+    )
+    .unwrap();
 
     let (main, cx) = cx.add_window_view(|window, cx| {
         let state = cx.new(|cx| {
@@ -1835,6 +1844,11 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
 
     let (state, settings_view) = main.read_with(cx, |main, _| {
         (main.app_state.clone(), main.settings.clone())
+    });
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.frame_background.is_some());
     });
 
     settings_view.update(cx, |view, cx| {
@@ -1868,6 +1882,12 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     click(cx, "settings-window-transparency-on");
     state.read_with(cx, |s, _| {
         assert!(s.settings.window_transparency);
+        assert!(
+            s.frame_background.is_none(),
+            "frame background texture must be dropped while real window transparency is active"
+        );
+        assert_eq!(s.frame_background_drops, 1);
+        assert!(s.settings.background_image.is_some());
     });
     assert!(cx
         .debug_bounds("settings-window-transparency-opacity-dec")
@@ -1894,8 +1914,14 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     });
 
     click(cx, "settings-window-transparency-off");
+    wait_frame_background_idle(&state, cx);
+    cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert!(!s.settings.window_transparency);
+        assert!(
+            s.frame_background.is_some(),
+            "frame background texture must reload after disabling real window transparency"
+        );
     });
     assert!(cx
         .debug_bounds("settings-window-transparency-opacity-dec")
