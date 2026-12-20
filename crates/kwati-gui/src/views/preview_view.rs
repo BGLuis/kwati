@@ -14,6 +14,10 @@ use gpui::{
     ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString,
     Subscription, Task, UniformListScrollHandle, Window,
 };
+use kwati_core::folder_preview::{
+    inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
+    FolderPreviewPalette, FolderPreviewSummary,
+};
 use kwati_core::preview::{preview_from_reader, read_preview, Preview};
 use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
@@ -21,6 +25,7 @@ use kwati_core::{
     IconConfig, Local, Location, RemoteFileCache,
 };
 
+use crate::components::icon::render_duotone_folder_icon;
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::components::{
     fast_icon_for_entry, icon, resolve_icon_color, resolved_icon, ui_button, Ellipsize, IconMotion,
@@ -35,11 +40,51 @@ use crate::views::sidebar_view::system_home_dir;
 const MAX_IMAGE_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PREVIEW_IMAGE_PX: u32 = 1024;
 const MAX_PREVIEW_ICON_PX: u32 = 256;
+const FOLDER_PILE_WIDTH: u32 = 220;
+const FOLDER_PILE_HEIGHT: u32 = 152;
+const FOLDER_PILE_THUMB_PX: u32 = 128;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
 /// In a short panel the content keeps this height and the information below it scrolls.
 const CONTENT_MIN_HEIGHT: Pixels = px(96.);
+
+/// Formats a concise Portuguese count label for a folder preview summary.
+pub fn format_folder_preview_count(summary: &FolderPreviewSummary) -> String {
+    if summary.total_items == 0 && !summary.truncated {
+        return "Pasta vazia".into();
+    }
+    if summary.truncated {
+        return format!("{}+ itens", summary.total_items);
+    }
+    match (summary.subfolder_count, summary.file_count) {
+        (0, files) => {
+            if files == 1 {
+                "1 arquivo".into()
+            } else {
+                format!("{files} arquivos")
+            }
+        }
+        (dirs, 0) => {
+            if dirs == 1 {
+                "1 subpasta".into()
+            } else {
+                format!("{dirs} subpastas")
+            }
+        }
+        (dirs, files) => {
+            let sub_label = if dirs == 1 { "subpasta" } else { "subpastas" };
+            let file_label = if files == 1 { "arquivo" } else { "arquivos" };
+            format!("{dirs} {sub_label}, {files} {file_label}")
+        }
+    }
+}
+
+fn with_alpha(color: gpui::Rgba, alpha: f32) -> gpui::Hsla {
+    let mut hsla: gpui::Hsla = color.into();
+    hsla.a = alpha.clamp(0.0, 1.0);
+    hsla
+}
 
 /// Checks if a file path is a supported image extension for `img` rendering.
 pub fn is_image_path(path: &Path) -> bool {
@@ -231,6 +276,15 @@ pub fn prepare_preview_lines(text: &str) -> Vec<SharedString> {
 
 /// Computes the preview data and metadata summary for a given path.
 pub fn generate_preview_for(path: &Path) -> (PreviewData, MetadataSummary) {
+    generate_preview_for_with_options(path, false)
+}
+
+/// Computes the preview data and metadata summary for a given path, honoring `show_hidden`
+/// when inspecting local folders.
+pub fn generate_preview_for_with_options(
+    path: &Path,
+    show_hidden: bool,
+) -> (PreviewData, MetadataSummary) {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -241,10 +295,14 @@ pub fn generate_preview_for(path: &Path) -> (PreviewData, MetadataSummary) {
 
     if is_dir {
         let summary = MetadataSummary::from_metadata(path, meta.as_ref(), false);
+        let folder_summary = inspect_folder_preview(path, show_hidden).ok();
         return (
             PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::Binary { name, size },
+                kind: PreviewKind::Folder {
+                    name,
+                    summary: folder_summary,
+                },
             },
             summary,
         );
@@ -377,7 +435,10 @@ pub fn generate_remote_preview_for(
         return (
             PreviewData {
                 path: path.to_path_buf(),
-                kind: PreviewKind::Binary { name, size: 0 },
+                kind: PreviewKind::Folder {
+                    name,
+                    summary: None,
+                },
             },
             summary,
         );
@@ -523,13 +584,17 @@ pub struct PreviewView {
     request_generation: u64,
     preview_generation: Arc<AtomicU64>,
     last_icon_config: IconConfig,
+    last_show_hidden: bool,
     special_folders: SpecialFolders,
     _subscription: Subscription,
 }
 
 impl PreviewView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        let last_icon_config = app_state.read(cx).icon_config.clone();
+        let (last_icon_config, last_show_hidden) = {
+            let state = app_state.read(cx);
+            (state.icon_config.clone(), state.show_hidden)
+        };
         let subscription = cx.observe(&app_state, |this, app_state, cx| {
             this.sync_with_selection(app_state, cx);
         });
@@ -554,6 +619,7 @@ impl PreviewView {
             request_generation: 0,
             preview_generation: Arc::new(AtomicU64::new(0)),
             last_icon_config,
+            last_show_hidden,
             special_folders: SpecialFolders::from_system(),
             _subscription: subscription,
         }
@@ -611,6 +677,7 @@ impl PreviewView {
         let generation = self.request_generation;
         let preview_gen = Arc::clone(&self.preview_generation);
         let listed_before = self.listed.clone();
+        let is_dark = Theme::get(cx).is_dark();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
             let still_current = this
@@ -632,26 +699,69 @@ impl PreviewView {
                 })
                 .await;
 
+            enum DecodeTarget {
+                Image(PathBuf),
+                PeIcon(PathBuf),
+                FolderPile {
+                    dir_key: String,
+                    summary: FolderPreviewSummary,
+                    palette: FolderPreviewPalette,
+                },
+            }
+
             let decode_target = match &preview_data.kind {
-                PreviewKind::Image(img_path) => Some((img_path.clone(), false)),
+                PreviewKind::Image(img_path) => Some(DecodeTarget::Image(img_path.clone())),
                 PreviewKind::Binary { .. }
                     if allow_local_pe_icon
                         && !summary.is_dir
                         && is_pe_icon_path(&preview_data.path) =>
                 {
-                    Some((preview_data.path.clone(), true))
+                    Some(DecodeTarget::PeIcon(preview_data.path.clone()))
                 }
+                PreviewKind::Folder {
+                    summary: Some(folder_summary),
+                    ..
+                } if !folder_summary.items.is_empty() => Some(DecodeTarget::FolderPile {
+                    dir_key: preview_data.path.to_string_lossy().into_owned(),
+                    summary: folder_summary.clone(),
+                    palette: if is_dark {
+                        FolderPreviewPalette::dark()
+                    } else {
+                        FolderPreviewPalette::light()
+                    },
+                }),
                 _ => None,
             };
-            let decoded_image = if let Some((decode_path, is_pe_icon)) = decode_target {
+            let decoded_image = if let Some(target) = decode_target {
                 global_thumbnail_pool()
-                    .submit(Some((preview_gen, generation)), move || {
-                        let rgba = if is_pe_icon {
-                            generate_thumbnail(&decode_path, MAX_PREVIEW_ICON_PX)
-                        } else {
+                    .submit(Some((preview_gen, generation)), move || match target {
+                        DecodeTarget::Image(decode_path) => {
                             generate_preview_image(&decode_path, MAX_PREVIEW_IMAGE_PX)
-                        };
-                        rgba.ok().map(render_image_from_rgba)
+                                .ok()
+                                .map(render_image_from_rgba)
+                        }
+                        DecodeTarget::PeIcon(decode_path) => {
+                            generate_thumbnail(&decode_path, MAX_PREVIEW_ICON_PX)
+                                .ok()
+                                .map(render_image_from_rgba)
+                        }
+                        DecodeTarget::FolderPile {
+                            dir_key,
+                            summary,
+                            palette,
+                        } => {
+                            let thumbs =
+                                load_folder_preview_thumbnails(&summary, FOLDER_PILE_THUMB_PX);
+                            let pile = render_folder_pile_preview(
+                                &dir_key,
+                                &summary,
+                                FOLDER_PILE_WIDTH,
+                                FOLDER_PILE_HEIGHT,
+                                palette,
+                                &thumbs,
+                            );
+                            Some(render_image_from_rgba(pile))
+                        }
                     })
                     .await
                     .ok()
@@ -689,7 +799,7 @@ impl PreviewView {
                             view.decoded_image_failed_path = Some(img_path.clone());
                         }
                     },
-                    PreviewKind::Binary { .. } => {
+                    PreviewKind::Binary { .. } | PreviewKind::Folder { .. } => {
                         if let Some(img) = decoded_image {
                             view.decoded_image = Some((preview_data.path.clone(), img));
                         }
@@ -734,7 +844,7 @@ impl PreviewView {
 
     /// Synchronizes preview with the currently selected entry in AppState.
     pub fn sync_with_selection(&mut self, app_state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (preview_open, selected_location, icons_changed, totals_changed) = {
+        let (preview_open, selected_location, icons_changed, totals_changed, show_hidden) = {
             let state = app_state.read(cx);
             let selected = if state.selection.len() == 1 && !state.trash_active {
                 state.selection.iter().next().cloned()
@@ -746,8 +856,16 @@ impl PreviewView {
                 self.last_icon_config = state.icon_config.clone();
             }
             let totals_changed = SelectionTotals::refresh(&mut self.selection_totals, state);
-            (state.panels.preview_open, selected, changed, totals_changed)
+            (
+                state.panels.preview_open,
+                selected,
+                changed,
+                totals_changed,
+                state.show_hidden,
+            )
         };
+        let show_hidden_changed = show_hidden != self.last_show_hidden;
+        self.last_show_hidden = show_hidden;
 
         if !preview_open {
             self.cancel_pending_load();
@@ -789,7 +907,10 @@ impl PreviewView {
         };
 
         let path = location.path().to_path_buf();
-        if self.current_location.as_ref() == Some(&location) {
+        let reload_folder_for_hidden = show_hidden_changed
+            && matches!(location, Location::Local(_))
+            && self.metadata.as_ref().is_some_and(|m| m.is_dir);
+        if self.current_location.as_ref() == Some(&location) && !reload_folder_for_hidden {
             let listed = app_state.read(cx).entry_by_path(&path);
             let mut information_changed = false;
             if listed != self.listed.as_ref() {
@@ -841,7 +962,10 @@ impl PreviewView {
                     app_state.update(cx, |state, _cx| {
                         state.set_preview(Some(PreviewData {
                             path,
-                            kind: PreviewKind::Binary { name, size: 0 },
+                            kind: PreviewKind::Folder {
+                                name,
+                                summary: None,
+                            },
                         }));
                     });
                     cx.notify();
@@ -900,7 +1024,7 @@ impl PreviewView {
                     path,
                     true,
                     cx,
-                    move || generate_preview_for(&path_for_bg),
+                    move || generate_preview_for_with_options(&path_for_bg, show_hidden),
                     || None,
                 );
             }
@@ -912,6 +1036,10 @@ enum RenderPreviewBody {
     Text(Arc<Vec<SharedString>>),
     Image(Arc<RenderImage>),
     Binary(Option<Arc<RenderImage>>),
+    Folder {
+        summary: Option<FolderPreviewSummary>,
+        pile_image: Option<Arc<RenderImage>>,
+    },
     Unavailable(String),
     Loading,
 }
@@ -955,6 +1083,17 @@ impl Render for PreviewView {
                             .filter(|(cached_path, _)| cached_path == &path)
                             .map(|(_, image)| Arc::clone(image));
                         Ok(RenderPreviewBody::Binary(icon_image))
+                    }
+                    PreviewKind::Folder { summary, .. } => {
+                        let pile_image = self
+                            .decoded_image
+                            .as_ref()
+                            .filter(|(cached_path, _)| cached_path == &path)
+                            .map(|(_, image)| Arc::clone(image));
+                        Ok(RenderPreviewBody::Folder {
+                            summary: summary.clone(),
+                            pile_image,
+                        })
                     }
                     PreviewKind::Unavailable(reason) => {
                         Ok(RenderPreviewBody::Unavailable(reason.clone()))
@@ -1153,7 +1292,7 @@ impl Render for PreviewView {
                         None => resolved_icon(
                             header_icon,
                             IconMotion::Rest,
-                            size::ICON,
+                            px(64.),
                             header_icon_color,
                             &icon_prefs,
                             &icon_resolver,
@@ -1162,6 +1301,224 @@ impl Render for PreviewView {
                     .when(!is_dir, |content| {
                         content.child("Arquivo binário — pré-visualização indisponível")
                     }),
+                RenderPreviewBody::Folder {
+                    summary,
+                    pile_image,
+                } => match summary {
+                    Some(folder_summary) if !folder_summary.items.is_empty() => {
+                        let is_dark = theme.is_dark();
+                        let count_label = format_folder_preview_count(&folder_summary);
+                        let visual_card = match pile_image {
+                            Some(image) => div()
+                                .debug_selector(|| "preview-folder-card".into())
+                                .relative()
+                                .w(px(FOLDER_PILE_WIDTH as f32))
+                                .h(px(FOLDER_PILE_HEIGHT as f32))
+                                .max_w_full()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(10.))
+                                        .right(px(10.))
+                                        .top(px(16.))
+                                        .bottom(px(10.))
+                                        .rounded(radius::CONTROL)
+                                        .bg(with_alpha(
+                                            theme.accent,
+                                            if is_dark { 0.20 } else { 0.13 },
+                                        ))
+                                        .border_1()
+                                        .border_color(with_alpha(
+                                            theme.accent,
+                                            if is_dark { 0.34 } else { 0.25 },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(18.))
+                                        .top(px(8.))
+                                        .w(px(58.))
+                                        .h(px(10.))
+                                        .rounded_t(radius::PART)
+                                        .bg(with_alpha(
+                                            theme.accent,
+                                            if is_dark { 0.28 } else { 0.20 },
+                                        ))
+                                        .border_t_1()
+                                        .border_l_1()
+                                        .border_r_1()
+                                        .border_color(with_alpha(
+                                            theme.accent,
+                                            if is_dark { 0.38 } else { 0.28 },
+                                        )),
+                                )
+                                .child(
+                                    img(image)
+                                        .relative()
+                                        .w(px(FOLDER_PILE_WIDTH as f32))
+                                        .h(px(FOLDER_PILE_HEIGHT as f32))
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(14.))
+                                        .right(px(14.))
+                                        .bottom(px(6.))
+                                        .px(space::S8)
+                                        .py(space::S4)
+                                        .rounded(radius::CONTROL)
+                                        .bg(with_alpha(
+                                            theme.surface,
+                                            if is_dark { 0.86 } else { 0.90 },
+                                        ))
+                                        .border_1()
+                                        .border_color(with_alpha(theme.border, 0.85))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(space::S8)
+                                        .child(render_duotone_folder_icon(
+                                            header_icon,
+                                            size::ICON,
+                                            0.18,
+                                            &theme,
+                                        ))
+                                        .child(
+                                            div()
+                                                .ellipsize()
+                                                .text_label()
+                                                .text_color(theme.text)
+                                                .child(count_label),
+                                        ),
+                                )
+                                .into_any_element(),
+                            None => div()
+                                .debug_selector(|| "preview-folder-card".into())
+                                .w_full()
+                                .flex_none()
+                                .py(space::S8)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(space::S8)
+                                .child(render_duotone_folder_icon(
+                                    header_icon,
+                                    px(64.),
+                                    0.25,
+                                    &theme,
+                                ))
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child(count_label),
+                                )
+                                .into_any_element(),
+                        };
+
+                        let mini_rows = folder_summary.items.iter().map(|item| {
+                            let item_icon = fast_icon_for_entry(
+                                &item.path,
+                                item.is_dir,
+                                false,
+                                &self.special_folders,
+                            )
+                            .0;
+                            let item_color =
+                                resolve_icon_color(item_icon.key_name(), &icon_prefs, &theme);
+                            let meta_label: SharedString = if item.is_dir {
+                                "Pasta".into()
+                            } else {
+                                format_size(item.size).into()
+                            };
+                            div()
+                                .w_full()
+                                .h(px(22.))
+                                .flex_none()
+                                .px(space::S4)
+                                .rounded(radius::PART)
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .child(resolved_icon(
+                                    item_icon,
+                                    IconMotion::Rest,
+                                    size::ICON,
+                                    item_color,
+                                    &icon_prefs,
+                                    &icon_resolver,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .ellipsize()
+                                        .text_size(DATA_SIZE)
+                                        .text_color(theme.text)
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_data(&fonts)
+                                        .text_color(theme.text_muted)
+                                        .child(meta_label),
+                                )
+                        });
+
+                        content
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(space::S8)
+                            .child(visual_card)
+                            .child(
+                                div()
+                                    .debug_selector(|| "preview-folder-list".into())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .pt(space::S4)
+                                    .border_t_1()
+                                    .border_color(with_alpha(theme.border, 0.75))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(space::S2)
+                                    .overflow_hidden()
+                                    .children(mini_rows),
+                            )
+                    }
+                    Some(_) => centered(content)
+                        .child(render_duotone_folder_icon(
+                            header_icon,
+                            px(64.),
+                            0.0,
+                            &theme,
+                        ))
+                        .child("Pasta vazia"),
+                    None => centered(content)
+                        .child(render_duotone_folder_icon(
+                            header_icon,
+                            px(64.),
+                            0.0,
+                            &theme,
+                        ))
+                        .child(if is_remote {
+                            "Prévia indisponível em pastas remotas"
+                        } else {
+                            "Não foi possível ler o conteúdo da pasta"
+                        }),
+                },
                 RenderPreviewBody::Unavailable(reason) => centered(content).child(reason),
                 RenderPreviewBody::Loading => {
                     centered(content).child("Carregando pré-visualização...")
