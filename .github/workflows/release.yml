@@ -3,7 +3,14 @@ name: release
 on:
   push:
     tags: ["v*.*.*"]
+  # Creates the tag itself: bump the version in crates/kwati-gui/Cargo.toml, merge to main, then
+  # `gh workflow run release.yml --ref main -f publish=true`. Without publish it only builds.
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Tag this commit as v<kwati-gui version> and publish the release (main only)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -16,8 +23,59 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    cache-mode: none # release: never restore or save a cache
+    permissions:
+      contents: read # checkout; look up existing tags
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tag always comes from Cargo.toml, so the binary reports the version it is released as.
+      - name: Resolve the release tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "kwati-gui") | .version')
+          tag="v$version"
+          publish=false
+          if [ "$EVENT" = push ]; then
+            if [ "$REF_NAME" != "$tag" ]; then
+              echo "::error::tag $REF_NAME does not match the kwati-gui version $version"
+              exit 1
+            fi
+            publish=true
+          elif [ "$PUBLISH" = true ]; then
+            if [ "$REF" != refs/heads/main ]; then
+              echo "::error::releases are only tagged from main, not $REF"
+              exit 1
+            fi
+            # Fails here in seconds instead of after the builds; github-release checks again atomically.
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+              echo "::error::tag $tag already exists: bump the version in crates/kwati-gui/Cargo.toml"
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     # Full LTO with codegen-units = 1 (profile `dist`) is slow on 4-vCPU hosted runners.
     timeout-minutes: 60
@@ -39,14 +97,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Tag must match the crate version
-        if: github.ref_type == 'tag'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "kwati-gui") | .version')
-          test "v$version" = "$TAG"
-
       - name: Install GPUI system libraries
         if: runner.os == 'Linux'
         run: |
@@ -64,7 +114,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.tag }}
         run: |
           mkdir -p dist
           out="$PWD/dist/kwati-$VERSION-$TARGET"
@@ -87,9 +137,9 @@ jobs:
   # and they must not be able to mint the OIDC token that signs the provenance.
   attest:
     name: attest
-    needs: build
-    # A dispatch from a branch builds, but is neither attested nor published.
-    if: github.ref_type == 'tag'
+    needs: [prepare, build]
+    # A dispatch without publish builds, but is neither attested nor published.
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     cache-mode: none # holds signing rights: no cache at all
@@ -108,8 +158,8 @@ jobs:
 
   github-release:
     name: github-release
-    needs: attest
-    if: github.ref_type == 'tag'
+    needs: [prepare, attest]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     cache-mode: none # holds publishing rights: no cache at all
@@ -124,5 +174,14 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --verify-tag --generate-notes
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        # A tag created with GITHUB_TOKEN starts no workflow, so the tag-push trigger does not
+        # build this release a second time. Creating the ref fails (422) if the tag already exists,
+        # which keeps these binaries from being attached to a tag on another commit.
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" --silent
+          fi
+          gh release create "$TAG" dist/* --verify-tag --generate-notes
