@@ -16,7 +16,8 @@ use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
 use kwati_gui::views::preview_info::{information_rows, SelectionTotals};
 use kwati_gui::views::preview_view::{
-    file_kind_label, generate_preview_for, is_image_path, prepare_preview_lines, MetadataSummary,
+    file_kind_label, format_folder_preview_count, generate_preview_for,
+    generate_preview_for_with_options, is_image_path, prepare_preview_lines, MetadataSummary,
 };
 use kwati_gui::views::MainView;
 
@@ -79,6 +80,237 @@ fn preview_png_image_shows_image() {
     assert_eq!(summary.size, Some(minimal_png.len() as u64));
     assert!(summary.is_image);
     assert!(!summary.is_binary);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn preview_local_folder_inspects_shallow_summary_and_counts() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("kwati_preview_test_folder_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let target_dir = temp_dir.join("projects");
+    fs::create_dir_all(target_dir.join("sub")).unwrap();
+    fs::write(target_dir.join("notes.txt"), b"hello").unwrap();
+    fs::write(target_dir.join("nested.rs"), b"fn main() {}").unwrap();
+    fs::write(target_dir.join(".hidden"), b"secret").unwrap();
+    // Nested file inside sub/ must NOT be counted (shallow inspection only).
+    fs::write(target_dir.join("sub/deep.txt"), b"deep").unwrap();
+
+    let (preview_data, meta) = generate_preview_for(&target_dir);
+    match preview_data.kind {
+        PreviewKind::Folder {
+            ref name,
+            summary: Some(ref summary),
+        } => {
+            assert_eq!(name, "projects");
+            assert_eq!(summary.subfolder_count, 1);
+            assert_eq!(summary.file_count, 2);
+            assert_eq!(summary.total_items, 3);
+            assert!(!summary.truncated);
+            assert_eq!(summary.items.len(), 3);
+            assert!(!summary.items.iter().any(|i| i.name == ".hidden"));
+            assert_eq!(
+                format_folder_preview_count(summary),
+                "1 subpasta, 2 arquivos"
+            );
+        }
+        other => panic!("expected PreviewKind::Folder with summary, got {:?}", other),
+    }
+    assert!(meta.is_dir);
+    assert_eq!(meta.size, None);
+
+    let (hidden_preview, _) = generate_preview_for_with_options(&target_dir, true);
+    match hidden_preview.kind {
+        PreviewKind::Folder {
+            summary: Some(ref summary),
+            ..
+        } => {
+            assert_eq!(summary.subfolder_count, 1);
+            assert_eq!(summary.file_count, 3);
+            assert_eq!(summary.total_items, 4);
+            assert!(summary.items.iter().any(|i| i.name == ".hidden"));
+        }
+        other => panic!(
+            "expected PreviewKind::Folder with hidden item, got {:?}",
+            other
+        ),
+    }
+
+    let truncated_summary = kwati_core::FolderPreviewSummary {
+        items: Vec::new(),
+        subfolder_count: 10,
+        file_count: 246,
+        total_items: 256,
+        truncated: true,
+    };
+    assert_eq!(
+        format_folder_preview_count(&truncated_summary),
+        "256+ itens"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn preview_empty_folder_reports_zero_items() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kwati_preview_test_empty_folder_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let empty_dir = temp_dir.join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    let (preview_data, meta) = generate_preview_for(&empty_dir);
+    match preview_data.kind {
+        PreviewKind::Folder {
+            ref name,
+            summary: Some(ref summary),
+        } => {
+            assert_eq!(name, "empty");
+            assert_eq!(summary.total_items, 0);
+            assert_eq!(summary.subfolder_count, 0);
+            assert_eq!(summary.file_count, 0);
+            assert!(summary.items.is_empty());
+            assert!(!summary.truncated);
+            assert_eq!(format_folder_preview_count(summary), "Pasta vazia");
+        }
+        other => panic!("expected empty PreviewKind::Folder, got {:?}", other),
+    }
+    assert!(meta.is_dir);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn folder_preview_builds_pile_image_off_thread_and_clears_on_close(cx: &mut TestAppContext) {
+    let temp_dir =
+        std::env::temp_dir().join(format!("kwati_preview_folder_async_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let docs_dir = temp_dir.join("docs");
+    let empty_dir = temp_dir.join("empty");
+    fs::create_dir_all(&docs_dir).unwrap();
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::write(docs_dir.join("notes.txt"), b"hello folder preview").unwrap();
+    image::RgbaImage::from_pixel(64, 64, image::Rgba([180, 90, 50, 255]))
+        .save(docs_dir.join("cover.png"))
+        .unwrap();
+
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+
+    let location = Location::Local(temp_dir.clone());
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(location);
+            state.attach(cx);
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+
+    // Select `docs` (first sorted entry).
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.select_next(cx);
+        });
+    });
+    cx.executor().advance_clock(Duration::from_millis(60));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let ready = main.read_with(cx, |main, cx| main.preview.read(cx).has_decoded_image());
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for folder pile preview image"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let (dims, folder_total) = main.read_with(cx, |main, cx| {
+        let dims = main.preview.read(cx).decoded_image_dimensions();
+        let total = main
+            .app_state
+            .read(cx)
+            .preview_state
+            .as_ref()
+            .and_then(|p| match &p.kind {
+                PreviewKind::Folder {
+                    summary: Some(s), ..
+                } => Some(s.total_items),
+                _ => None,
+            });
+        (dims, total)
+    });
+    assert_eq!(dims, Some((220, 152)));
+    assert_eq!(folder_total, Some(2));
+
+    // Switch to `empty` folder: pile image must be released and summary reports 0 items.
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.select_next(cx);
+        });
+    });
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    let (empty_has_img, empty_total) = main.read_with(cx, |main, cx| {
+        let has_img = main.preview.read(cx).has_decoded_image();
+        let total = main
+            .app_state
+            .read(cx)
+            .preview_state
+            .as_ref()
+            .and_then(|p| match &p.kind {
+                PreviewKind::Folder {
+                    summary: Some(s), ..
+                } => Some(s.total_items),
+                _ => None,
+            });
+        (has_img, total)
+    });
+    assert!(
+        !empty_has_img,
+        "empty folder must not retain a pile RenderImage"
+    );
+    assert_eq!(empty_total, Some(0));
+
+    // Switch back to `docs` and close preview: pile image must be released.
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.select_previous(cx);
+        });
+    });
+    cx.executor().advance_clock(Duration::from_millis(60));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if main.read_with(cx, |main, cx| main.preview.read(cx).has_decoded_image()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for folder pile preview image after switching back"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    cx.simulate_keystrokes("alt-p");
+    cx.run_until_parked();
+    let cleared = main.read_with(cx, |main, cx| !main.preview.read(cx).has_decoded_image());
+    assert!(
+        cleared,
+        "closing preview must release folder pile RenderImage"
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

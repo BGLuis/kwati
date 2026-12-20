@@ -153,6 +153,10 @@ pub enum PreviewKind {
         name: String,
         size: u64,
     },
+    Folder {
+        name: String,
+        summary: Option<kwati_core::FolderPreviewSummary>,
+    },
     Loading,
     /// The file cannot be read here, with the reason to show.
     Unavailable(String),
