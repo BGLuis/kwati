@@ -36,6 +36,14 @@ pub const DEFAULT_THUMBNAILS_ENABLED: bool = true;
 pub const DEFAULT_THUMBNAIL_MAX_FILE_SIZE_MB: u32 = 20;
 pub const MIN_THUMBNAIL_MAX_FILE_SIZE_MB: u32 = 1;
 pub const MAX_THUMBNAIL_MAX_FILE_SIZE_MB: u32 = 1024;
+pub const DEFAULT_GRID_ICON_SIZE: u32 = 40;
+pub const MIN_GRID_ICON_SIZE: u32 = 24;
+pub const MAX_GRID_ICON_SIZE: u32 = 128;
+pub const GRID_ICON_SIZE_STEP: u32 = 8;
+pub const DEFAULT_LIST_ICON_SIZE: u32 = 16;
+pub const MIN_LIST_ICON_SIZE: u32 = 12;
+pub const MAX_LIST_ICON_SIZE: u32 = 48;
+pub const LIST_ICON_SIZE_STEP: u32 = 4;
 
 /// A value in the settings file that was ignored in favour of its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +145,10 @@ pub struct Settings {
     pub group_items: bool,
     pub view_mode: ViewMode,
     pub list_density: ListDensity,
+    /// Icon and thumbnail edge length in pixels for [`ViewMode::Grid`].
+    pub grid_icon_size: u32,
+    /// Icon edge length in pixels for [`ViewMode::Details`] and [`ViewMode::CompactList`].
+    pub list_icon_size: u32,
     pub folder_settings_scope: FolderSettingsScope,
     pub folder_preferences: BTreeMap<Location, FolderPreferences>,
     pub refresh_interval_secs: u32,
@@ -181,6 +193,8 @@ impl Default for Settings {
             group_items: DEFAULT_GROUP_ITEMS,
             view_mode: ViewMode::default(),
             list_density: ListDensity::default(),
+            grid_icon_size: DEFAULT_GRID_ICON_SIZE,
+            list_icon_size: DEFAULT_LIST_ICON_SIZE,
             folder_settings_scope: FolderSettingsScope::default(),
             folder_preferences: BTreeMap::new(),
             refresh_interval_secs: DEFAULT_REFRESH_INTERVAL_SECS,
@@ -1054,6 +1068,12 @@ impl Settings {
         {
             return Err("thumbnail size limit must be between 1 and 1024 MB");
         }
+        if !(MIN_GRID_ICON_SIZE..=MAX_GRID_ICON_SIZE).contains(&self.grid_icon_size) {
+            return Err("grid icon size must be between 24 and 128 px");
+        }
+        if !(MIN_LIST_ICON_SIZE..=MAX_LIST_ICON_SIZE).contains(&self.list_icon_size) {
+            return Err("list icon size must be between 12 and 48 px");
+        }
         if let Some(opacity) = self.background_image_opacity {
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
                 return Err("background image opacity must be between 0.0 and 1.0");
@@ -1115,6 +1135,22 @@ impl Settings {
         let view_mode = take_view_mode_or_default(&mut table, defaults.view_mode, &mut warnings);
         let list_density =
             take_list_density_or_default(&mut table, defaults.list_density, &mut warnings);
+        let grid_icon_size = take_bounded_u32_or_default(
+            &mut table,
+            "grid_icon_size",
+            MIN_GRID_ICON_SIZE,
+            MAX_GRID_ICON_SIZE,
+            defaults.grid_icon_size,
+            &mut warnings,
+        );
+        let list_icon_size = take_bounded_u32_or_default(
+            &mut table,
+            "list_icon_size",
+            MIN_LIST_ICON_SIZE,
+            MAX_LIST_ICON_SIZE,
+            defaults.list_icon_size,
+            &mut warnings,
+        );
         let folder_settings_scope = take_folder_settings_scope_or_default(
             &mut table,
             defaults.folder_settings_scope,
@@ -1325,6 +1361,8 @@ impl Settings {
             group_items,
             view_mode,
             list_density,
+            grid_icon_size,
+            list_icon_size,
             folder_settings_scope,
             folder_preferences,
             refresh_interval_secs,
@@ -1653,6 +1691,14 @@ impl Settings {
         table.insert(
             "list_density".into(),
             Value::String(list_density_str(self.list_density).into()),
+        );
+        table.insert(
+            "grid_icon_size".into(),
+            Value::Integer(self.grid_icon_size.into()),
+        );
+        table.insert(
+            "list_icon_size".into(),
+            Value::Integer(self.list_icon_size.into()),
         );
         table.insert(
             "folder_settings_scope".into(),
@@ -2409,5 +2455,53 @@ mod tests {
             assert_eq!(fallback.background_image_opacity, None, "input: {bad}");
             assert_eq!(warnings.len(), 1, "input: {bad}");
         }
+    }
+
+    #[test]
+    fn settings_icon_sizes_roundtrip_and_invalid_warnings() {
+        let dir = TestDir::new("settings_icon_sizes");
+        let path = dir.path.join("settings.toml");
+
+        let mut s = Settings::default();
+        assert_eq!(s.grid_icon_size, DEFAULT_GRID_ICON_SIZE);
+        assert_eq!(s.list_icon_size, DEFAULT_LIST_ICON_SIZE);
+
+        s.grid_icon_size = 72;
+        s.list_icon_size = 24;
+        s.save_to(&path).unwrap();
+
+        let (loaded, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(loaded.grid_icon_size, 72);
+        assert_eq!(loaded.list_icon_size, 24);
+
+        for bad in [
+            "grid_icon_size = 8\nlist_icon_size = 4\n",
+            "grid_icon_size = 256\nlist_icon_size = 96\n",
+            "grid_icon_size = \"large\"\nlist_icon_size = true\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert_eq!(
+                fallback.grid_icon_size, DEFAULT_GRID_ICON_SIZE,
+                "input: {bad}"
+            );
+            assert_eq!(
+                fallback.list_icon_size, DEFAULT_LIST_ICON_SIZE,
+                "input: {bad}"
+            );
+            assert_eq!(warnings.len(), 2, "input: {bad}");
+        }
+
+        let invalid = Settings {
+            grid_icon_size: 16,
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+        let invalid = Settings {
+            list_icon_size: 64,
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 }

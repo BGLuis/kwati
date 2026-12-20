@@ -12,17 +12,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, font, img, list, point, prelude::*, px, transparent_black, uniform_list, ClickEvent,
-    Context, CursorStyle, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Font,
-    Hsla, KeyDownEvent, LineFragment, LineWrapper, ListAlignment, ListOffset, ListState, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    RenderImage, ScrollStrategy, SharedString, Stateful, Task, UniformListScrollHandle, Window,
+    canvas, div, font, img, list, point, prelude::*, px, transparent_black, uniform_list,
+    ClickEvent, Context, CursorStyle, DispatchPhase, Div, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Font, HitboxBehavior, Hsla, KeyDownEvent, LineFragment, LineWrapper,
+    ListAlignment, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy,
+    ScrollWheelEvent, SharedString, Stateful, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
 use kwati_core::thumbnail::{generate_thumbnail, wants_thumbnail};
 use kwati_core::{
     format_date, format_size, Backend, Entry, IconPreferences, IconResolver, ListDensity, Local,
     Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
+    DEFAULT_GRID_ICON_SIZE, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE,
+    MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 
 use crate::actions::navigation::{
@@ -131,6 +134,7 @@ struct GroupedGridLayout {
     revision: u64,
     sort_column: SortColumn,
     cols: usize,
+    tile_row_height: f32,
     rows: Vec<GroupedGridRow>,
     row_tops: Arc<Vec<f32>>,
     entry_pos: Vec<(usize, usize)>,
@@ -144,6 +148,7 @@ impl GroupedGridLayout {
         sort_column: SortColumn,
         revision: u64,
         cols: usize,
+        grid_row_h: f32,
         today: NaiveDate,
     ) -> Self {
         let cols = cols.max(1);
@@ -157,7 +162,6 @@ impl GroupedGridLayout {
         let mut y = 0.0f32;
         let first_hdr_h = GROUP_HEADER_FIRST_HEIGHT / px(1.);
         let hdr_h = GROUP_HEADER_HEIGHT / px(1.);
-        let grid_row_h = GRID_ROW_HEIGHT / px(1.);
 
         for (group_ix, group) in groups.into_iter().enumerate() {
             let is_first = group_ix == 0;
@@ -191,6 +195,7 @@ impl GroupedGridLayout {
             revision,
             sort_column,
             cols,
+            tile_row_height: grid_row_h,
             rows,
             row_tops: Arc::new(tops),
             entry_pos,
@@ -246,7 +251,7 @@ impl GroupedGridLayout {
         };
         let (row_ix, col) = *self.entry_pos.get(ix)?;
         let cur_y = self.row_tops.get(row_ix).copied().unwrap_or(0.0);
-        let span = viewport_h.max(GRID_ROW_HEIGHT / px(1.));
+        let span = viewport_h.max(self.tile_row_height.max(1.0));
         let max_y = (*self.row_tops.last().unwrap_or(&0.0) - 1.0).max(0.0);
         let target_y = if down {
             (cur_y + span).min(max_y)
@@ -302,9 +307,11 @@ pub struct ListView {
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub row_height: Pixels,
+    grid_metrics: GridMetrics,
     grid_columns: usize,
     last_view_mode: ViewMode,
     last_grouped_grid: bool,
+    ctrl_scroll_accum_y: f32,
     rubber_band: Option<RubberBand>,
     dragging_locations: Arc<HashSet<Location>>,
     hovered_location: Option<Location>,
@@ -331,6 +338,7 @@ pub struct ListView {
     base_icon_color_cache: HashMap<IconName, Hsla>,
     cached_icon_prefs: IconPreferences,
     thumbnails: ThumbnailCache,
+    thumbnail_bucket_px: u32,
     thumbnail_generation: Arc<AtomicU64>,
     thumbnail_notify_task: Option<Task<()>>,
     cached_theme: Option<Theme>,
@@ -358,6 +366,8 @@ impl ListView {
             initial_mode,
             initial_grouped,
             initial_icon_prefs,
+            initial_grid_metrics,
+            initial_thumbnail_bucket_px,
             initial_row_height,
         ) = {
             let state = app_state.read(cx);
@@ -367,6 +377,8 @@ impl ListView {
                 .iter()
                 .map(|e| (entry_location(&cur, e), e.clone()))
                 .collect();
+            let grid_icon_px = state.settings.grid_icon_size;
+            let list_icon_px = state.settings.list_icon_size;
             (
                 state.listing_revision,
                 cur,
@@ -374,7 +386,14 @@ impl ListView {
                 state.view_mode,
                 state.is_grouped_grid(),
                 state.icon_config.active.clone(),
-                base_row_height(state.view_mode, state.settings.list_density),
+                GridMetrics::for_icon_px(grid_icon_px),
+                thumbnail_bucket_px(grid_icon_px),
+                base_row_height(
+                    state.view_mode,
+                    state.settings.list_density,
+                    grid_icon_px,
+                    list_icon_px,
+                ),
             )
         };
         Self {
@@ -388,9 +407,11 @@ impl ListView {
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             row_height: initial_row_height,
+            grid_metrics: initial_grid_metrics,
             grid_columns: DEFAULT_GRID_COLUMNS,
             last_view_mode: initial_mode,
             last_grouped_grid: initial_grouped,
+            ctrl_scroll_accum_y: 0.0,
             rubber_band: None,
             dragging_locations: Arc::new(HashSet::new()),
             hovered_location: None,
@@ -417,6 +438,7 @@ impl ListView {
             base_icon_color_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
             thumbnails: ThumbnailCache::default(),
+            thumbnail_bucket_px: initial_thumbnail_bucket_px,
             thumbnail_generation: Arc::new(AtomicU64::new(0)),
             thumbnail_notify_task: None,
             cached_theme: None,
@@ -546,10 +568,12 @@ impl ListView {
 
     fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
         let cols = cols.max(1);
+        let grid_row_h = self.grid_metrics.row_height / px(1.);
         let needs_rebuild = force_reset
             || self.grouped_layout.revision != state.listing_revision
             || self.grouped_layout.sort_column != state.sort_column
             || self.grouped_layout.cols != cols
+            || (self.grouped_layout.tile_row_height - grid_row_h).abs() > f32::EPSILON
             || self.grouped_layout.entry_pos.len() != state.entries.len();
         if needs_rebuild {
             self.grouped_layout = GroupedGridLayout::build(
@@ -557,6 +581,7 @@ impl ListView {
                 state.sort_column,
                 state.listing_revision,
                 cols,
+                grid_row_h,
                 self.today,
             );
             self.grouped_list_state
@@ -590,7 +615,7 @@ impl ListView {
             self.grouped_list_state.viewport_bounds().size.width
         };
         if width > px(0.) {
-            grid_columns_for_width(width)
+            grid_columns_for_width_with_tile(width, self.grid_metrics.tile_width)
         } else {
             self.grid_columns
         }
@@ -917,11 +942,11 @@ impl ListView {
                         .unwrap_or(0.0));
                     let tile_x = list_bounds.left()
                         + GRID_PAD_X
-                        + (GRID_TILE_WIDTH + GRID_GAP) * (col as f32)
-                        + GRID_TILE_WIDTH / 2.0;
+                        + (self.grid_metrics.tile_width + GRID_GAP) * (col as f32)
+                        + self.grid_metrics.tile_width / 2.0;
                     let tile_y = list_bounds.top() + row_top - metrics.scroll_px
                         + GRID_GAP / 2.0
-                        + GRID_TILE_HEIGHT / 2.0;
+                        + self.grid_metrics.tile_height / 2.0;
                     point(
                         tile_x.clamp(list_bounds.left(), list_bounds.right()),
                         tile_y.clamp(list_bounds.top(), list_bounds.bottom()),
@@ -952,12 +977,12 @@ impl ListView {
                     let col = ix % cols;
                     let tile_x = list_bounds.left()
                         + GRID_PAD_X
-                        + (GRID_TILE_WIDTH + GRID_GAP) * (col as f32)
-                        + GRID_TILE_WIDTH / 2.0;
+                        + (self.grid_metrics.tile_width + GRID_GAP) * (col as f32)
+                        + self.grid_metrics.tile_width / 2.0;
                     let tile_y = list_bounds.top()
                         + row_h * (row as f32)
                         + GRID_GAP / 2.0
-                        + GRID_TILE_HEIGHT / 2.0
+                        + self.grid_metrics.tile_height / 2.0
                         + scroll_offset.y;
                     point(
                         tile_x.clamp(list_bounds.left(), list_bounds.right()),
@@ -1023,20 +1048,20 @@ impl ListView {
             };
             let in_row_y = px(rel_y - self.grouped_layout.row_tops[row_ix]);
             let tile_top_pad = GRID_GAP / 2.0;
-            if in_row_y < tile_top_pad || in_row_y > tile_top_pad + GRID_TILE_HEIGHT {
+            if in_row_y < tile_top_pad || in_row_y > tile_top_pad + self.grid_metrics.tile_height {
                 return None;
             }
             let rel_x = position.x - list_bounds.left() - GRID_PAD_X;
             if rel_x < px(0.) {
                 return None;
             }
-            let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+            let stride_x = self.grid_metrics.tile_width + GRID_GAP;
             let col = (rel_x / stride_x).floor() as usize;
             if col >= count {
                 return None;
             }
             let in_col_x = rel_x - stride_x * (col as f32);
-            if in_col_x > GRID_TILE_WIDTH {
+            if in_col_x > self.grid_metrics.tile_width {
                 return None;
             }
             let ix = start + col;
@@ -1067,20 +1092,20 @@ impl ListView {
             let row = (rel_y / row_h).floor() as usize;
             let in_row_y = rel_y - row_h * (row as f32);
             let tile_top_pad = GRID_GAP / 2.0;
-            if in_row_y < tile_top_pad || in_row_y > tile_top_pad + GRID_TILE_HEIGHT {
+            if in_row_y < tile_top_pad || in_row_y > tile_top_pad + self.grid_metrics.tile_height {
                 return None;
             }
             let rel_x = position.x - list_bounds.left() - GRID_PAD_X;
             if rel_x < px(0.) {
                 return None;
             }
-            let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+            let stride_x = self.grid_metrics.tile_width + GRID_GAP;
             let col = (rel_x / stride_x).floor() as usize;
             if col >= cols {
                 return None;
             }
             let in_col_x = rel_x - stride_x * (col as f32);
-            if in_col_x > GRID_TILE_WIDTH {
+            if in_col_x > self.grid_metrics.tile_width {
                 return None;
             }
             let ix = row * cols + col;
@@ -1208,7 +1233,7 @@ impl ListView {
                         .partition_point(|&t| t <= bottom_rel)
                         .saturating_sub(1)
                         .min(row_count - 1);
-                    let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+                    let stride_x = self.grid_metrics.tile_width + GRID_GAP;
                     let mut touched = Vec::new();
                     for r in r_start..=r_end {
                         let GroupedGridRow::Tiles { start, count } = self.grouped_layout.rows[r]
@@ -1219,7 +1244,7 @@ impl ListView {
                             + px(self.grouped_layout.row_tops[r])
                             + GRID_GAP / 2.0
                             + scroll_offset.y;
-                        let tile_bottom = tile_top + GRID_TILE_HEIGHT;
+                        let tile_bottom = tile_top + self.grid_metrics.tile_height;
                         if tile_bottom <= top || tile_top >= bottom {
                             continue;
                         }
@@ -1229,7 +1254,7 @@ impl ListView {
                                 break;
                             }
                             let tile_left = list_bounds.left() + GRID_PAD_X + stride_x * (c as f32);
-                            let tile_right = tile_left + GRID_TILE_WIDTH;
+                            let tile_right = tile_left + self.grid_metrics.tile_width;
                             if tile_right > left && tile_left < right {
                                 touched.push(ix);
                             }
@@ -1268,14 +1293,14 @@ impl ListView {
                     let bottom_rel = (bottom - list_bounds.top() - scroll_offset.y).max(px(0.));
                     let r_start = ((top_rel / row_h).floor() as usize).min(row_count - 1);
                     let r_end = ((bottom_rel / row_h).floor() as usize).min(row_count - 1);
-                    let stride_x = GRID_TILE_WIDTH + GRID_GAP;
+                    let stride_x = self.grid_metrics.tile_width + GRID_GAP;
                     let mut touched = Vec::new();
                     for r in r_start..=r_end {
                         let tile_top = list_bounds.top()
                             + row_h * (r as f32)
                             + GRID_GAP / 2.0
                             + scroll_offset.y;
-                        let tile_bottom = tile_top + GRID_TILE_HEIGHT;
+                        let tile_bottom = tile_top + self.grid_metrics.tile_height;
                         if tile_bottom <= top || tile_top >= bottom {
                             continue;
                         }
@@ -1285,7 +1310,7 @@ impl ListView {
                                 break;
                             }
                             let tile_left = list_bounds.left() + GRID_PAD_X + stride_x * (c as f32);
-                            let tile_right = tile_left + GRID_TILE_WIDTH;
+                            let tile_right = tile_left + self.grid_metrics.tile_width;
                             if tile_right > left && tile_left < right {
                                 touched.push(ix);
                             }
@@ -1508,7 +1533,7 @@ impl ListView {
                 let state = self.app_state.read(cx);
                 self.sync_grouped_layout(state, cols, false);
                 let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
-                let fallback_h = (GRID_ROW_HEIGHT / px(1.)) * 6.0;
+                let fallback_h = (self.grid_metrics.row_height / px(1.)) * 6.0;
                 self.grouped_layout.page_step(
                     state.selected_index(),
                     if vp_h > 0.0 { vp_h } else { fallback_h },
@@ -1549,7 +1574,7 @@ impl ListView {
                 let state = self.app_state.read(cx);
                 self.sync_grouped_layout(state, cols, false);
                 let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
-                let fallback_h = (GRID_ROW_HEIGHT / px(1.)) * 6.0;
+                let fallback_h = (self.grid_metrics.row_height / px(1.)) * 6.0;
                 self.grouped_layout.page_step(
                     state.selected_index(),
                     if vp_h > 0.0 { vp_h } else { fallback_h },
@@ -1640,7 +1665,90 @@ impl ListView {
         });
         cx.notify();
     }
+
+    fn handle_ctrl_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let steps = match event.delta {
+            ScrollDelta::Lines(delta) => {
+                self.ctrl_scroll_accum_y = 0.0;
+                if delta.y > 0.0 {
+                    1
+                } else if delta.y < 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            ScrollDelta::Pixels(delta) => {
+                let dy = delta.y / px(1.);
+                if dy == 0.0 {
+                    0
+                } else {
+                    if (dy > 0.0 && self.ctrl_scroll_accum_y < 0.0)
+                        || (dy < 0.0 && self.ctrl_scroll_accum_y > 0.0)
+                    {
+                        self.ctrl_scroll_accum_y = 0.0;
+                    }
+                    self.ctrl_scroll_accum_y += dy;
+                    let steps =
+                        (self.ctrl_scroll_accum_y / CTRL_SCROLL_THRESHOLD_PX).trunc() as i32;
+                    if steps != 0 {
+                        self.ctrl_scroll_accum_y -= steps as f32 * CTRL_SCROLL_THRESHOLD_PX;
+                    }
+                    steps
+                }
+            }
+        };
+        if steps != 0 {
+            self.step_icon_size(steps, cx);
+        }
+    }
+
+    fn step_icon_size(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let changed = self.app_state.update(cx, |state, cx| {
+            let changed = match state.view_mode {
+                ViewMode::Grid => {
+                    let cur = state.settings.grid_icon_size as i32;
+                    let next = (cur + steps.saturating_mul(GRID_ICON_SIZE_STEP as i32))
+                        .clamp(MIN_GRID_ICON_SIZE as i32, MAX_GRID_ICON_SIZE as i32)
+                        as u32;
+                    if next != state.settings.grid_icon_size {
+                        let _ = state.update_settings(|s| {
+                            s.grid_icon_size = next;
+                            Ok(())
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
+                ViewMode::Details | ViewMode::CompactList => {
+                    let cur = state.settings.list_icon_size as i32;
+                    let next = (cur + steps.saturating_mul(LIST_ICON_SIZE_STEP as i32))
+                        .clamp(MIN_LIST_ICON_SIZE as i32, MAX_LIST_ICON_SIZE as i32)
+                        as u32;
+                    if next != state.settings.list_icon_size {
+                        let _ = state.update_settings(|s| {
+                            s.list_icon_size = next;
+                            Ok(())
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            cx.notify();
+        }
+    }
 }
+
+const CTRL_SCROLL_THRESHOLD_PX: f32 = 20.0;
 
 const SIZE_COLUMN: Pixels = px(72.);
 const DATE_COLUMN: Pixels = px(128.);
@@ -1653,15 +1761,48 @@ pub(crate) const ROW_CONTENT_INSET: Pixels = px(9.);
 pub const COMPACT_ROW_HEIGHT: Pixels = px(22.);
 pub const GRID_TILE_WIDTH: Pixels = px(104.);
 pub const GRID_TILE_HEIGHT: Pixels = px(96.);
-pub const GRID_ICON_SIZE: Pixels = px(40.);
+pub const GRID_ICON_SIZE: Pixels = px(DEFAULT_GRID_ICON_SIZE as f32);
 pub const GRID_PAD_X: Pixels = space::S12;
 pub const GRID_GAP: Pixels = space::S8;
 pub const GRID_ROW_HEIGHT: Pixels = px(104.);
 pub const GROUP_HEADER_FIRST_HEIGHT: Pixels = px(28.);
 pub const GROUP_HEADER_HEIGHT: Pixels = px(36.);
 const DEFAULT_GRID_COLUMNS: usize = 4;
-// 104 px tile width - 8 px horizontal padding - 2 px border - 2 px subpixel safety margin.
-const GRID_LABEL_MAX_WIDTH: Pixels = px(92.);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridMetrics {
+    icon_size: Pixels,
+    tile_width: Pixels,
+    tile_height: Pixels,
+    row_height: Pixels,
+    label_max_width: Pixels,
+}
+
+impl GridMetrics {
+    fn for_icon_px(icon_px: u32) -> Self {
+        let icon_px = icon_px.clamp(MIN_GRID_ICON_SIZE, MAX_GRID_ICON_SIZE) as f32;
+        let tile_width = px(icon_px + 64.);
+        let tile_height = px(icon_px + 56.);
+        Self {
+            icon_size: px(icon_px),
+            tile_width,
+            tile_height,
+            row_height: tile_height + GRID_GAP,
+            // 8 px horizontal padding + 2 px border + 2 px subpixel safety margin.
+            label_max_width: (tile_width - px(12.)).max(px(40.)),
+        }
+    }
+}
+
+fn thumbnail_bucket_px(icon_px: u32) -> u32 {
+    if icon_px <= 48 {
+        48
+    } else if icon_px <= 96 {
+        96
+    } else {
+        128
+    }
+}
 
 /// Splits `name` into at most two lines that each fit inside `max_width` at `font_size`,
 /// truncating the second line with an ellipsis (`…`) when the full name does not fit.
@@ -1744,11 +1885,15 @@ fn truncate_line_with_wrapper(wrapper: &mut LineWrapper, text: &str, max_width: 
 /// Computes how many `104 px` tiles fit horizontally inside `width` with `12 px` outer
 /// padding and `8 px` tile spacing.
 pub fn grid_columns_for_width(width: Pixels) -> usize {
+    grid_columns_for_width_with_tile(width, GRID_TILE_WIDTH)
+}
+
+fn grid_columns_for_width_with_tile(width: Pixels, tile_width: Pixels) -> usize {
     if width <= px(0.) {
         return DEFAULT_GRID_COLUMNS;
     }
-    let usable = (width - GRID_PAD_X * 2.0).max(GRID_TILE_WIDTH);
-    (((usable + GRID_GAP) / (GRID_TILE_WIDTH + GRID_GAP)).floor() as usize).max(1)
+    let usable = (width - GRID_PAD_X * 2.0).max(tile_width);
+    (((usable + GRID_GAP) / (tile_width + GRID_GAP)).floor() as usize).max(1)
 }
 
 /// Reads the file (downloading a remote one to the preview cache first) and renders its picture.
@@ -1774,11 +1919,16 @@ pub(crate) fn sheet_scrollbar_lane() -> Div {
     div().absolute().top_0().right_0().bottom_0()
 }
 
-fn base_row_height(mode: ViewMode, density: ListDensity) -> Pixels {
+fn base_row_height(
+    mode: ViewMode,
+    density: ListDensity,
+    grid_icon_px: u32,
+    list_icon_px: u32,
+) -> Pixels {
     match mode {
-        ViewMode::Details => size::list_row(density),
-        ViewMode::CompactList => COMPACT_ROW_HEIGHT,
-        ViewMode::Grid => GRID_ROW_HEIGHT,
+        ViewMode::Details => size::list_row(density).max(px(list_icon_px as f32 + 8.)),
+        ViewMode::CompactList => COMPACT_ROW_HEIGHT.max(px(list_icon_px as f32 + 6.)),
+        ViewMode::Grid => GridMetrics::for_icon_px(grid_icon_px).row_height,
     }
 }
 
@@ -2242,7 +2392,13 @@ impl ListView {
         if let Some(cached) = &self.grid_label_cache[ix] {
             return cached.clone();
         }
-        let (l1, l2) = fit_two_line_label(name, GRID_LABEL_MAX_WIDTH, font, BODY_SIZE, window);
+        let (l1, l2) = fit_two_line_label(
+            name,
+            self.grid_metrics.label_max_width,
+            font,
+            BODY_SIZE,
+            window,
+        );
         let pair = (SharedString::from(l1), l2.map(SharedString::from));
         self.grid_label_cache[ix] = Some(pair.clone());
         pair
@@ -2717,6 +2873,7 @@ impl ListView {
         is_selected: bool,
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
+        base_icon_size: Pixels,
         theme: &Theme,
         fonts: &Fonts,
         cx: &mut Context<Self>,
@@ -2762,7 +2919,7 @@ impl ListView {
                         &vis.resolved_icon,
                         vis.glyph,
                         vis.icon_motion,
-                        size::ICON * vis.icon_scale,
+                        base_icon_size * vis.icon_scale,
                         vis.glyph_col,
                     ))
                     .child(div().flex_1().ellipsize().child(name)),
@@ -2794,6 +2951,7 @@ impl ListView {
         loc: Location,
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
+        base_icon_size: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (name, _, _) = self.cached_row_text(ix, entry);
@@ -2805,7 +2963,7 @@ impl ListView {
             .flex()
             .flex_row()
             .w_full()
-            .h(COMPACT_ROW_HEIGHT)
+            .h(self.row_height)
             .px(space::S8)
             .gap(space::S8)
             .rounded(radius::CONTROL)
@@ -2823,7 +2981,7 @@ impl ListView {
                 &vis.resolved_icon,
                 vis.glyph,
                 vis.icon_motion,
-                size::ICON * vis.icon_scale,
+                base_icon_size * vis.icon_scale,
                 vis.glyph_col,
             ))
             .child(div().flex_1().ellipsize().child(name))
@@ -2839,6 +2997,7 @@ impl ListView {
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
         thumbnail: Option<Arc<RenderImage>>,
+        grid_metrics: GridMetrics,
         fonts: &Fonts,
         window: &Window,
         cx: &mut Context<Self>,
@@ -2850,8 +3009,8 @@ impl ListView {
             .relative()
             .left(px(vis.x_offset))
             .top(px(vis.y_offset))
-            .w(GRID_TILE_WIDTH)
-            .h(GRID_TILE_HEIGHT)
+            .w(grid_metrics.tile_width)
+            .h(grid_metrics.tile_height)
             .flex_none()
             .flex()
             .flex_col()
@@ -2872,21 +3031,21 @@ impl ListView {
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(
                 div()
-                    .size(GRID_ICON_SIZE)
+                    .size(grid_metrics.icon_size)
                     .flex()
                     .items_center()
                     .justify_center()
                     .flex_none()
                     .child(match thumbnail {
                         Some(image) => img(image)
-                            .size(GRID_ICON_SIZE * vis.icon_scale)
+                            .size(grid_metrics.icon_size * vis.icon_scale)
                             .object_fit(ObjectFit::Contain)
                             .into_any_element(),
                         None => render_resolved_icon(
                             &vis.resolved_icon,
                             vis.glyph,
                             vis.icon_motion,
-                            GRID_ICON_SIZE * vis.icon_scale,
+                            grid_metrics.icon_size * vis.icon_scale,
                             vis.glyph_col,
                         ),
                     }),
@@ -3128,14 +3287,28 @@ impl Render for ListView {
         let now = Instant::now();
         self.sync_today(cx);
 
-        let (view_mode, is_grouped_grid, row_height) = {
+        let (view_mode, is_grouped_grid, grid_icon_px, list_icon_px, row_height) = {
             let state = self.app_state.read(cx);
+            let grid_icon_px = state.settings.grid_icon_size;
+            let list_icon_px = state.settings.list_icon_size;
             (
                 state.view_mode,
                 state.is_grouped_grid(),
-                base_row_height(state.view_mode, state.settings.list_density),
+                grid_icon_px,
+                list_icon_px,
+                base_row_height(
+                    state.view_mode,
+                    state.settings.list_density,
+                    grid_icon_px,
+                    list_icon_px,
+                ),
             )
         };
+        let grid_metrics = GridMetrics::for_icon_px(grid_icon_px);
+        if grid_metrics.label_max_width != self.grid_metrics.label_max_width {
+            self.grid_label_cache.clear();
+        }
+        self.grid_metrics = grid_metrics;
         let cols = self.active_grid_columns(is_grouped_grid);
         self.grid_columns = cols;
 
@@ -3216,7 +3389,15 @@ impl Render for ListView {
                 self.resolved_icon_cache.clear();
                 self.base_icon_color_cache.clear();
             }
-            let thumbnail_px = (GRID_ICON_SIZE / px(1.) * window.scale_factor()).round() as u32;
+            let desired_bucket = thumbnail_bucket_px(grid_icon_px);
+            let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
+            if mode_changed || dir_changed || view_mode != ViewMode::Grid {
+                self.thumbnail_bucket_px = desired_bucket;
+            } else {
+                self.thumbnail_bucket_px = self.thumbnail_bucket_px.max(desired_bucket);
+            }
+            let thumbnail_px =
+                (self.thumbnail_bucket_px as f32 * window.scale_factor()).round() as u32;
             self.thumbnails.sync_settings(&state.settings, thumbnail_px);
             self.sync_thumbnail_generation();
             (
@@ -3332,9 +3513,9 @@ impl Render for ListView {
         let row_fonts = fonts.clone();
         let icon_prefs_for_rows = self.cached_icon_prefs.clone();
         let base_icon_size = if view_mode == ViewMode::Grid {
-            GRID_ICON_SIZE
+            grid_metrics.icon_size
         } else {
-            size::ICON
+            px(list_icon_px as f32)
         };
 
         let sort_indicator = |col: SortColumn| -> &'static str {
@@ -3377,7 +3558,7 @@ impl Render for ListView {
                     let resolved_exiting_icon = icon_resolver.resolve(
                         &icon_prefs_for_rows,
                         glyph.key_name(),
-                        (size::ICON / px(1.0)).round().max(1.0) as u16,
+                        (base_icon_size / px(1.0)).round().max(1.0) as u16,
                     );
 
                     div()
@@ -3406,7 +3587,7 @@ impl Render for ListView {
                                     &resolved_exiting_icon,
                                     glyph,
                                     IconMotion::Rest,
-                                    size::ICON,
+                                    base_icon_size,
                                     glyph_col,
                                 ))
                                 .child(div().flex_1().ellipsize().child(ex.name.clone())),
@@ -3434,6 +3615,38 @@ impl Render for ListView {
         };
 
         let show_empty_state = entries_clone.is_empty() && exiting_elements.is_empty();
+        let scroll_zoom_entity = cx.entity();
+        let scroll_zoom_capture = canvas(
+            |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_bounds, hitbox, window, _cx| {
+                let entity = scroll_zoom_entity.clone();
+                // Capture phase runs before `list`/`uniform_list` bubble handlers so Ctrl+Scroll
+                // zooms icons instead of scrolling the listing.
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture
+                        || !event.modifiers.control
+                        || event.modifiers.alt
+                        || event.modifiers.platform
+                        || !hitbox.should_handle_scroll(window)
+                    {
+                        return;
+                    }
+                    let has_delta = match event.delta {
+                        ScrollDelta::Lines(d) => d.y != 0.0,
+                        ScrollDelta::Pixels(d) => d.y != px(0.),
+                    };
+                    if !has_delta {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    entity.update(cx, |this, cx| {
+                        this.handle_ctrl_scroll(event, cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
         let theme_for_rows = theme;
         let list_entity_drag = cx.entity();
         let list_entity_ext_drag = cx.entity();
@@ -3530,7 +3743,7 @@ impl Render for ListView {
                         .flex_row()
                         .h(size::ROW)
                         .mx(size::ROW_INSET)
-                        .pl(ROW_CONTENT_INSET + size::ICON + space::S8)
+                        .pl(ROW_CONTENT_INSET + base_icon_size + space::S8)
                         .pr(ROW_CONTENT_INSET)
                         .gap(space::S8)
                         .items_center()
@@ -3747,6 +3960,7 @@ impl Render for ListView {
                             .on_mouse_move(cx.listener(Self::on_list_mouse_move))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_list_mouse_up))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_list_mouse_up))
+                            .child(scroll_zoom_capture)
                             .child(if is_grouped_grid {
                                 let view_entity = cx.entity();
                                 list(
@@ -3900,6 +4114,7 @@ impl Render for ListView {
                                                                 drag_entries,
                                                                 vis,
                                                                 thumbnail,
+                                                                grid_metrics,
                                                                 &row_fonts,
                                                                 window,
                                                                 cx,
@@ -3924,7 +4139,7 @@ impl Render for ListView {
                                                         .flex_row()
                                                         .items_start()
                                                         .w_full()
-                                                        .h(GRID_ROW_HEIGHT)
+                                                        .h(grid_metrics.row_height)
                                                         .px(GRID_PAD_X)
                                                         .py(GRID_GAP / 2.0)
                                                         .gap(GRID_GAP)
@@ -4085,6 +4300,7 @@ impl Render for ListView {
                                                                         is_selected,
                                                                         drag_entries,
                                                                         vis,
+                                                                        base_icon_size,
                                                                         &theme_for_rows,
                                                                         &row_fonts,
                                                                         cx,
@@ -4098,6 +4314,7 @@ impl Render for ListView {
                                                                         loc,
                                                                         drag_entries,
                                                                         vis,
+                                                                        base_icon_size,
                                                                         cx,
                                                                     ),
                                                                 );
@@ -4186,6 +4403,7 @@ impl Render for ListView {
                                                                             drag_entries,
                                                                             vis,
                                                                             thumbnail,
+                                                                            grid_metrics,
                                                                             &row_fonts,
                                                                             window,
                                                                             cx,
@@ -4200,7 +4418,7 @@ impl Render for ListView {
                                                                 .flex_row()
                                                                 .items_start()
                                                                 .w_full()
-                                                                .h(GRID_ROW_HEIGHT)
+                                                                .h(grid_metrics.row_height)
                                                                 .px(GRID_PAD_X)
                                                                 .py(GRID_GAP / 2.0)
                                                                 .gap(GRID_GAP)

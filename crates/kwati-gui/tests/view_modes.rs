@@ -13,7 +13,9 @@ use gpui::{
 use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
 use kwati_core::{
     Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate, Settings,
-    SortColumn, SortDirection, ViewMode,
+    SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE,
+    MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
@@ -1381,6 +1383,253 @@ fn the_height_of_a_grouped_row_is_where_it_is_painted(cx: &mut TestAppContext) {
             .find(|y| *y != first_row);
         assert_eq!((first_row, painted(1)), (px(-20.), px(-20.)));
         assert_eq!(second_row, Some(painted(2)));
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn ctrl_scroll_zooms_grid_icons_without_scrolling(cx: &mut TestAppContext) {
+    let dir = fixture("ctrl_scroll_grid", 60);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let (list_center, initial_cols) = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            DEFAULT_GRID_ICON_SIZE
+        );
+        assert_eq!(list.row_height, GRID_ROW_HEIGHT);
+        (bounds.center(), list.grid_columns())
+    });
+
+    let ctrl_scroll = |cx: &mut VisualTestContext, delta: ScrollDelta| {
+        cx.simulate_event(ScrollWheelEvent {
+            position: list_center,
+            delta,
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+
+    // Ctrl+Scroll up increases icon size, tile height, and row height without scrolling.
+    ctrl_scroll(cx, ScrollDelta::Lines(point(0., 1.)));
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let state = main.app_state.read(cx);
+        assert_eq!(
+            state.settings.grid_icon_size,
+            DEFAULT_GRID_ICON_SIZE + GRID_ICON_SIZE_STEP
+        );
+        assert_eq!(
+            list.row_height,
+            GRID_ROW_HEIGHT + px(GRID_ICON_SIZE_STEP as f32)
+        );
+        assert_eq!(list.scroll_handle.0.borrow().base_handle.offset().y, px(0.));
+    });
+
+    // Sub-threshold touchpad deltas accumulate instead of jumping immediately.
+    ctrl_scroll(cx, ScrollDelta::Pixels(point(px(0.), px(10.))));
+    main.read_with(cx, |main, cx| {
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            DEFAULT_GRID_ICON_SIZE + GRID_ICON_SIZE_STEP
+        );
+    });
+    ctrl_scroll(cx, ScrollDelta::Pixels(point(px(0.), px(10.))));
+    main.read_with(cx, |main, cx| {
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            DEFAULT_GRID_ICON_SIZE + GRID_ICON_SIZE_STEP * 2
+        );
+    });
+
+    // Zooming down clamps at MIN_GRID_ICON_SIZE and fits at least as many columns.
+    for _ in 0..20 {
+        ctrl_scroll(cx, ScrollDelta::Lines(point(0., -1.)));
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            MIN_GRID_ICON_SIZE
+        );
+        assert!(list.grid_columns() >= initial_cols);
+        assert_eq!(list.scroll_handle.0.borrow().base_handle.offset().y, px(0.));
+    });
+
+    // Zooming up clamps at MAX_GRID_ICON_SIZE and reduces column count.
+    for _ in 0..20 {
+        ctrl_scroll(cx, ScrollDelta::Lines(point(0., 1.)));
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            MAX_GRID_ICON_SIZE
+        );
+        assert!(list.grid_columns() < initial_cols);
+        assert_eq!(list.scroll_handle.0.borrow().base_handle.offset().y, px(0.));
+    });
+
+    // Regular scroll without Ctrl moves the list and keeps icon size unchanged.
+    cx.simulate_event(ScrollWheelEvent {
+        position: list_center,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        modifiers: Modifiers::none(),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            MAX_GRID_ICON_SIZE
+        );
+        assert!(list.scroll_handle.0.borrow().base_handle.offset().y < px(0.));
+    });
+
+    // Grouped grid mode also updates tile row height on Ctrl+Scroll without scrolling.
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let entries = (0..40).map(|i| saved_on(&format!("g_{i:02}.txt"), today));
+    show_grouped(&main, SortColumn::Date, entries.collect(), today, cx);
+    let grouped_center = main.read_with(cx, |main, cx| {
+        main.list
+            .read(cx)
+            .grouped_list_state
+            .viewport_bounds()
+            .center()
+    });
+    cx.simulate_event(ScrollWheelEvent {
+        position: grouped_center,
+        delta: ScrollDelta::Lines(point(0., -1.)),
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.grid_icon_size,
+            MAX_GRID_ICON_SIZE - GRID_ICON_SIZE_STEP
+        );
+        assert_eq!(list.grouped_list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(
+            list.grouped_list_state.logical_scroll_top().offset_in_item,
+            px(0.)
+        );
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn ctrl_scroll_zooms_details_and_compact_icons_without_scrolling(cx: &mut TestAppContext) {
+    let dir = fixture("ctrl_scroll_list", 60);
+    let (main, cx) = open_window(cx, &dir);
+
+    let list_center = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.list_icon_size,
+            DEFAULT_LIST_ICON_SIZE
+        );
+        assert_eq!(list.row_height, token_size::ROW);
+        list.scroll_handle.0.borrow().base_handle.bounds().center()
+    });
+
+    let ctrl_scroll = |cx: &mut VisualTestContext, lines_y: f32| {
+        cx.simulate_event(ScrollWheelEvent {
+            position: list_center,
+            delta: ScrollDelta::Lines(point(0., lines_y)),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+
+    // Details mode grows both icon size and row height without scrolling.
+    ctrl_scroll(cx, 1.);
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.list_icon_size,
+            DEFAULT_LIST_ICON_SIZE + LIST_ICON_SIZE_STEP
+        );
+        assert_eq!(
+            list.row_height,
+            px((DEFAULT_LIST_ICON_SIZE + LIST_ICON_SIZE_STEP) as f32 + 8.)
+        );
+        assert_eq!(list.scroll_handle.0.borrow().base_handle.offset().y, px(0.));
+    });
+
+    // Clamps at MAX_LIST_ICON_SIZE.
+    for _ in 0..15 {
+        ctrl_scroll(cx, 1.);
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.list_icon_size,
+            MAX_LIST_ICON_SIZE
+        );
+        assert_eq!(list.row_height, px(MAX_LIST_ICON_SIZE as f32 + 8.));
+    });
+
+    // Clamps at MIN_LIST_ICON_SIZE while preserving minimum row height.
+    for _ in 0..15 {
+        ctrl_scroll(cx, -1.);
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(
+            main.app_state.read(cx).settings.list_icon_size,
+            MIN_LIST_ICON_SIZE
+        );
+        assert_eq!(list.row_height, token_size::ROW);
+    });
+
+    // Compact list mode scales row height once the icon exceeds the compact row floor.
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::CompactList);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.list.read(cx).row_height, COMPACT_ROW_HEIGHT);
+    });
+
+    // 12 -> 16 -> 20 -> 24 px.
+    for _ in 0..3 {
+        ctrl_scroll(cx, 1.);
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert_eq!(main.app_state.read(cx).settings.list_icon_size, 24);
+        assert_eq!(list.row_height, px(30.));
+        assert_eq!(list.scroll_handle.0.borrow().base_handle.offset().y, px(0.));
     });
 
     let _ = fs::remove_dir_all(&dir);
