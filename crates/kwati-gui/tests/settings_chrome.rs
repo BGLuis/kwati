@@ -5,9 +5,9 @@ use gpui::{
     TestAppContext,
 };
 use kwati_core::{
-    group_for_type_key, AuthMethod, ConnectionProfile, FolderSettingsScope, IconConfig, IconGroup,
-    IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit, Settings, SortColumn,
-    SortDirection, SortOrder, ThemePreference, ICON_TYPE_SPECS,
+    group_for_type_key, AuthMethod, ConnectionProfile, ExecutableOpenPolicy, FolderSettingsScope,
+    IconConfig, IconGroup, IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit,
+    Settings, SortColumn, SortDirection, SortOrder, ThemePreference, ICON_TYPE_SPECS,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
@@ -1170,8 +1170,8 @@ fn settings_view_section_navigation_and_keyboard_toggle(cx: &mut TestAppContext)
         assert_eq!(view.active_section(), SettingsSectionId::General);
     });
 
-    // Tab through the remaining 4 sidebar items lands on the first General toggle (ShowHidden).
-    cx.simulate_keystrokes("tab tab tab tab tab space");
+    // Tab through the remaining 5 sidebar items lands on the first General toggle (ShowHidden).
+    cx.simulate_keystrokes("tab tab tab tab tab tab space");
     cx.run_until_parked();
     state.read_with(cx, |state, _| {
         assert!(state.settings.show_hidden);
@@ -1927,6 +1927,174 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         .debug_bounds("settings-window-transparency-opacity-dec")
         .is_none());
     assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppContext) {
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, std::ffi::OsString)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                saved.push((*k, std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            Self { saved }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    let dir = temp_dir("settings_default_apps");
+    let config_home = dir.join("config");
+    let data_home = dir.join("data");
+    let apps_dir = data_home.join("applications");
+    std::fs::create_dir_all(&config_home).unwrap();
+    std::fs::create_dir_all(&apps_dir).unwrap();
+
+    std::fs::write(
+        apps_dir.join("editor-a.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Editor A\nExec=sh %f\nMimeType=text/plain;application/json;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        apps_dir.join("editor-b.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Editor B\nExec=sh %f\nMimeType=text/plain;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config_home.join("mimeapps.list"),
+        "[Default Applications]\napplication/json=code.desktop;\ntext/plain=editor-a.desktop;\n",
+    )
+    .unwrap();
+
+    let _env = EnvGuard::set(&[
+        ("XDG_CONFIG_HOME", config_home.clone().into_os_string()),
+        ("XDG_DATA_HOME", data_home.clone().into_os_string()),
+        ("XDG_DATA_DIRS", data_home.clone().into_os_string()),
+    ]);
+
+    let settings_file = dir.join("settings.toml");
+    let state = cx.new(|_| {
+        AppState::new(Location::Local(dir.clone())).with_settings_path(Some(settings_file.clone()))
+    });
+    let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state.clone(), cx));
+
+    let wait_mime_idle = |view: &gpui::Entity<SettingsView>, cx: &mut gpui::VisualTestContext| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let loading = view.read_with(cx, |v, _| v.is_mime_associations_loading());
+            if !loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mime associations task"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    view.update(cx, |view, cx| {
+        view.open(cx);
+        view.select_section(SettingsSectionId::DefaultApps, cx);
+        assert_eq!(view.active_section(), SettingsSectionId::DefaultApps);
+    });
+    wait_mime_idle(&view, cx);
+
+    // Executable policy persists cleanly.
+    view.update(cx, |view, cx| {
+        view.set_executable_open_policy(ExecutableOpenPolicy::Run, cx)
+            .unwrap();
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert_eq!(s.executable_open_policy(), ExecutableOpenPolicy::Run);
+    });
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk.executable_open_policy, ExecutableOpenPolicy::Run);
+
+    // Associations loaded asynchronously with missing default + conflict count.
+    view.read_with(cx, |view, _| {
+        let assocs = view.mime_associations();
+        let json = assocs
+            .iter()
+            .find(|e| e.mime == "application/json")
+            .expect("missing application/json entry");
+        assert!(json.missing);
+        assert_eq!(json.desktop_id, "code.desktop");
+
+        let plain = assocs
+            .iter()
+            .find(|e| e.mime == "text/plain")
+            .expect("missing text/plain entry");
+        assert!(!plain.missing);
+        assert!(plain.candidate_count >= 2);
+    });
+
+    // Assign valid replacement for application/json.
+    view.update(cx, |view, cx| {
+        view.open_mime_picker("application/json".to_string(), cx);
+        view.assign_mime_default(
+            "application/json".to_string(),
+            "editor-a.desktop".to_string(),
+            Some("Editor A".to_string()),
+            cx,
+        );
+    });
+    wait_mime_idle(&view, cx);
+    view.read_with(cx, |view, _| {
+        let json = view
+            .mime_associations()
+            .iter()
+            .find(|e| e.mime == "application/json")
+            .expect("application/json should remain present after assign");
+        assert!(!json.missing);
+        assert_eq!(json.desktop_id, "editor-a.desktop");
+    });
+
+    // Remove association for application/json.
+    view.update(cx, |view, cx| {
+        view.clear_mime_default("application/json".to_string(), cx);
+    });
+    wait_mime_idle(&view, cx);
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.mime_associations()
+                .iter()
+                .all(|e| e.mime != "application/json"),
+            "application/json should be gone after clear"
+        );
+    });
+
+    // Closing Settings drops in-flight tasks without panic.
+    view.update(cx, |view, cx| {
+        view.set_executable_open_policy(ExecutableOpenPolicy::OpenWithDefault, cx)
+            .unwrap();
+        view.close(cx);
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert_eq!(
+            s.executable_open_policy(),
+            ExecutableOpenPolicy::OpenWithDefault
+        );
+    });
 
     let _ = std::fs::remove_dir_all(&dir);
 }
