@@ -15,7 +15,7 @@ use gpui::{
     Subscription, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::preview::{preview_from_reader, read_preview, Preview};
-use kwati_core::thumbnail::generate_preview_image;
+use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
     file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
     IconConfig, Local, Location, RemoteFileCache,
@@ -34,6 +34,7 @@ use crate::views::sidebar_view::system_home_dir;
 
 const MAX_IMAGE_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_PREVIEW_IMAGE_PX: u32 = 1024;
+const MAX_PREVIEW_ICON_PX: u32 = 256;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
@@ -602,6 +603,7 @@ impl PreviewView {
     fn spawn_preview_load(
         &mut self,
         target_path: PathBuf,
+        allow_local_pe_icon: bool,
         cx: &mut Context<Self>,
         compute: impl FnOnce() -> (PreviewData, MetadataSummary) + Send + 'static,
         read_modified: impl FnOnce() -> Option<SystemTime> + Send + 'static,
@@ -630,13 +632,26 @@ impl PreviewView {
                 })
                 .await;
 
-            let decoded_image = if let PreviewKind::Image(ref img_path) = preview_data.kind {
-                let decode_path = img_path.clone();
+            let decode_target = match &preview_data.kind {
+                PreviewKind::Image(img_path) => Some((img_path.clone(), false)),
+                PreviewKind::Binary { .. }
+                    if allow_local_pe_icon
+                        && !summary.is_dir
+                        && is_pe_icon_path(&preview_data.path) =>
+                {
+                    Some((preview_data.path.clone(), true))
+                }
+                _ => None,
+            };
+            let decoded_image = if let Some((decode_path, is_pe_icon)) = decode_target {
                 global_thumbnail_pool()
                     .submit(Some((preview_gen, generation)), move || {
-                        generate_preview_image(&decode_path, MAX_PREVIEW_IMAGE_PX)
-                            .ok()
-                            .map(render_image_from_rgba)
+                        let rgba = if is_pe_icon {
+                            generate_thumbnail(&decode_path, MAX_PREVIEW_ICON_PX)
+                        } else {
+                            generate_preview_image(&decode_path, MAX_PREVIEW_IMAGE_PX)
+                        };
+                        rgba.ok().map(render_image_from_rgba)
                     })
                     .await
                     .ok()
@@ -665,15 +680,21 @@ impl PreviewView {
                 view.text_lines = Arc::new(lines);
                 view.text_lines_path = Some(target_path.clone());
                 view.clear_image_cache(cx);
-                if let PreviewKind::Image(ref img_path) = preview_data.kind {
-                    match decoded_image {
+                match &preview_data.kind {
+                    PreviewKind::Image(img_path) => match decoded_image {
                         Some(img) => {
                             view.decoded_image = Some((img_path.clone(), img));
                         }
                         None => {
                             view.decoded_image_failed_path = Some(img_path.clone());
                         }
+                    },
+                    PreviewKind::Binary { .. } => {
+                        if let Some(img) = decoded_image {
+                            view.decoded_image = Some((preview_data.path.clone(), img));
+                        }
                     }
+                    _ => {}
                 }
                 view.text_scroll_handle
                     .scroll_to_item(0, ScrollStrategy::Top);
@@ -850,6 +871,7 @@ impl PreviewView {
                 let dated_location = remote_loc.clone();
                 self.spawn_preview_load(
                     path,
+                    false,
                     cx,
                     move || {
                         generate_remote_preview_for(&*backend, &remote_loc, &cache, listed.as_ref())
@@ -876,6 +898,7 @@ impl PreviewView {
                 let path_for_bg = path.clone();
                 self.spawn_preview_load(
                     path,
+                    true,
                     cx,
                     move || generate_preview_for(&path_for_bg),
                     || None,
@@ -888,7 +911,7 @@ impl PreviewView {
 enum RenderPreviewBody {
     Text(Arc<Vec<SharedString>>),
     Image(Arc<RenderImage>),
-    Binary,
+    Binary(Option<Arc<RenderImage>>),
     Unavailable(String),
     Loading,
 }
@@ -925,7 +948,14 @@ impl Render for PreviewView {
                             Ok(RenderPreviewBody::Loading)
                         }
                     }
-                    PreviewKind::Binary { .. } => Ok(RenderPreviewBody::Binary),
+                    PreviewKind::Binary { .. } => {
+                        let icon_image = self
+                            .decoded_image
+                            .as_ref()
+                            .filter(|(cached_path, _)| cached_path == &path)
+                            .map(|(_, image)| Arc::clone(image));
+                        Ok(RenderPreviewBody::Binary(icon_image))
+                    }
                     PreviewKind::Unavailable(reason) => {
                         Ok(RenderPreviewBody::Unavailable(reason.clone()))
                     }
@@ -1112,15 +1142,23 @@ impl Render for PreviewView {
                         .max_h_full()
                         .object_fit(ObjectFit::Contain),
                 ),
-                RenderPreviewBody::Binary => centered(content)
-                    .child(resolved_icon(
-                        header_icon,
-                        IconMotion::Rest,
-                        size::ICON,
-                        header_icon_color,
-                        &icon_prefs,
-                        &icon_resolver,
-                    ))
+                RenderPreviewBody::Binary(icon_image) => centered(content)
+                    .child(match icon_image {
+                        Some(image) => img(image)
+                            .size(px(96.))
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        None => resolved_icon(
+                            header_icon,
+                            IconMotion::Rest,
+                            size::ICON,
+                            header_icon_color,
+                            &icon_prefs,
+                            &icon_resolver,
+                        ),
+                    })
                     .when(!is_dir, |content| {
                         content.child("Arquivo binário — pré-visualização indisponível")
                     }),

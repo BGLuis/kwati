@@ -297,6 +297,18 @@ fn take_bounded_u32_or_default(
     }
 }
 
+/// Exact default lists shipped before PE/desktop icon extraction was completed; preserved configs
+/// that still match either list gain the newly supported icon extensions automatically, while
+/// custom subsets are left untouched.
+const LEGACY_DEFAULT_THUMBNAIL_EXTENSIONS_V1: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "pnm", "svg",
+    "pdf",
+];
+const LEGACY_DEFAULT_THUMBNAIL_EXTENSIONS_V2: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "tga", "qoi", "pnm", "svg",
+    "pdf", "exe",
+];
+
 /// Keeps the supported extensions of a list and reports the rest, so one unknown entry does not
 /// discard the user's whole choice.
 fn take_thumbnail_extensions_or_default(
@@ -324,6 +336,15 @@ fn take_thumbnail_extensions_or_default(
             key: KEY,
             message: format!("unsupported extensions ignored: {}", unsupported.join(", ")),
         });
+        return supported;
+    }
+    let matches_legacy = |legacy: &[&str]| {
+        supported.len() == legacy.len() && supported.iter().zip(legacy).all(|(a, b)| a == b)
+    };
+    if matches_legacy(LEGACY_DEFAULT_THUMBNAIL_EXTENSIONS_V1)
+        || matches_legacy(LEGACY_DEFAULT_THUMBNAIL_EXTENSIONS_V2)
+    {
+        return default;
     }
     supported
 }
@@ -1979,6 +2000,7 @@ mod tests {
             "remote thumbnails download whole files, so they are opt-in"
         );
         assert!(defaults.thumbnail_extensions.iter().any(|e| e == "pdf"));
+        assert!(defaults.thumbnail_extensions.iter().any(|e| e == "exe"));
 
         let mut settings = defaults;
         settings.thumbnails_enabled = false;
@@ -2008,6 +2030,20 @@ mod tests {
         );
         let keys: Vec<_> = warnings.iter().map(|w| w.key).collect();
         assert_eq!(keys, ["thumbnail_extensions", "thumbnail_max_file_size_mb"]);
+
+        // Exact legacy default lists written before PE/desktop icons existed migrate automatically.
+        for legacy in [
+            "thumbnail_extensions = [\"png\", \"jpg\", \"jpeg\", \"gif\", \"webp\", \"bmp\", \"ico\", \"tif\", \"tiff\", \"tga\", \"qoi\", \"pnm\", \"svg\", \"pdf\"]\n",
+            "thumbnail_extensions = [\"png\", \"jpg\", \"jpeg\", \"gif\", \"webp\", \"bmp\", \"ico\", \"tif\", \"tiff\", \"tga\", \"qoi\", \"pnm\", \"svg\", \"pdf\", \"exe\"]\n",
+        ] {
+            fs::write(&path, legacy).unwrap();
+            let (migrated, warnings) = Settings::load_from(&path).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(
+                migrated.thumbnail_extensions,
+                Settings::default().thumbnail_extensions
+            );
+        }
     }
 
     #[test]

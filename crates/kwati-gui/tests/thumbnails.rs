@@ -346,3 +346,135 @@ fn list_modes_keep_icons_and_build_nothing(cx: &mut TestAppContext) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn minimal_pe_exe_with_png_icon(color: Rgba<u8>) -> Vec<u8> {
+    let mut png_buf = std::io::Cursor::new(Vec::new());
+    RgbaImage::from_pixel(32, 32, color)
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .unwrap();
+    let payload = png_buf.into_inner();
+    let rsrc_rva: u32 = 0x2000;
+    let rsrc_file_off: u32 = 0x200;
+    const SUBDIR: u32 = 0x8000_0000;
+
+    let mut rsrc = vec![0u8; 0x20];
+    let write_dir_hdr = |buf: &mut [u8], off: usize, ids: u16| {
+        buf[off + 14..off + 16].copy_from_slice(&ids.to_le_bytes());
+    };
+    let write_dir_entry = |buf: &mut [u8], off: usize, id: u32, val: u32| {
+        buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+    let alloc = |buf: &mut Vec<u8>, len: usize| -> u32 {
+        let off = buf.len() as u32;
+        buf.resize(buf.len() + len, 0);
+        off
+    };
+
+    write_dir_hdr(&mut rsrc, 0, 2);
+    let icon_dir_off = alloc(&mut rsrc, 24);
+    let group_dir_off = alloc(&mut rsrc, 24);
+    write_dir_entry(&mut rsrc, 16, 3, SUBDIR | icon_dir_off);
+    write_dir_entry(&mut rsrc, 24, 14, SUBDIR | group_dir_off);
+    write_dir_hdr(&mut rsrc, icon_dir_off as usize, 1);
+    write_dir_hdr(&mut rsrc, group_dir_off as usize, 1);
+
+    let icon_lang_off = alloc(&mut rsrc, 24);
+    let icon_data_off = alloc(&mut rsrc, 16);
+    write_dir_entry(
+        &mut rsrc,
+        icon_dir_off as usize + 16,
+        1,
+        SUBDIR | icon_lang_off,
+    );
+    write_dir_hdr(&mut rsrc, icon_lang_off as usize, 1);
+    write_dir_entry(&mut rsrc, icon_lang_off as usize + 16, 1033, icon_data_off);
+
+    let group_lang_off = alloc(&mut rsrc, 24);
+    let group_data_off = alloc(&mut rsrc, 16);
+    write_dir_entry(
+        &mut rsrc,
+        group_dir_off as usize + 16,
+        1,
+        SUBDIR | group_lang_off,
+    );
+    write_dir_hdr(&mut rsrc, group_lang_off as usize, 1);
+    write_dir_entry(
+        &mut rsrc,
+        group_lang_off as usize + 16,
+        1033,
+        group_data_off,
+    );
+
+    let mut grp = Vec::new();
+    grp.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    grp.extend_from_slice(&[32, 32, 0, 0, 1, 0, 32, 0]);
+    grp.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    grp.extend_from_slice(&1u16.to_le_bytes());
+    let grp_off = rsrc.len() as u32;
+    rsrc.extend_from_slice(&grp);
+    rsrc[group_data_off as usize..group_data_off as usize + 4]
+        .copy_from_slice(&(rsrc_rva + grp_off).to_le_bytes());
+    rsrc[group_data_off as usize + 4..group_data_off as usize + 8]
+        .copy_from_slice(&(grp.len() as u32).to_le_bytes());
+
+    let payload_off = rsrc.len() as u32;
+    rsrc.extend_from_slice(&payload);
+    rsrc[icon_data_off as usize..icon_data_off as usize + 4]
+        .copy_from_slice(&(rsrc_rva + payload_off).to_le_bytes());
+    rsrc[icon_data_off as usize + 4..icon_data_off as usize + 8]
+        .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    let mut exe = vec![0u8; rsrc_file_off as usize + rsrc.len()];
+    exe[0..2].copy_from_slice(b"MZ");
+    let pe_off = 0x80usize;
+    exe[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+    exe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+    exe[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes());
+    exe[pe_off + 20..pe_off + 22].copy_from_slice(&240u16.to_le_bytes());
+    let opt_off = pe_off + 24;
+    exe[opt_off..opt_off + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    exe[opt_off + 108..opt_off + 112].copy_from_slice(&16u32.to_le_bytes());
+    let rsrc_dd_off = opt_off + 112 + 2 * 8;
+    exe[rsrc_dd_off..rsrc_dd_off + 4].copy_from_slice(&rsrc_rva.to_le_bytes());
+    exe[rsrc_dd_off + 4..rsrc_dd_off + 8].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    let sec_off = opt_off + 240;
+    exe[sec_off..sec_off + 5].copy_from_slice(b".rsrc");
+    exe[sec_off + 8..sec_off + 12].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    exe[sec_off + 12..sec_off + 16].copy_from_slice(&rsrc_rva.to_le_bytes());
+    exe[sec_off + 16..sec_off + 20].copy_from_slice(&(rsrc.len() as u32).to_le_bytes());
+    exe[sec_off + 20..sec_off + 24].copy_from_slice(&rsrc_file_off.to_le_bytes());
+    exe[rsrc_file_off as usize..rsrc_file_off as usize + rsrc.len()].copy_from_slice(&rsrc);
+    exe
+}
+
+#[gpui::test]
+fn list_modes_extract_exe_icons_while_keeping_image_icons(cx: &mut TestAppContext) {
+    let dir = image_fixture("list_exe");
+    let icon_path = dir.join("launcher.svg");
+    fs::write(
+        dir.join("game.exe"),
+        minimal_pe_exe_with_png_icon(Rgba([20, 120, 220, 255])),
+    )
+    .unwrap();
+    fs::write(
+        &icon_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#00aa00"/></svg>"##,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app.desktop"),
+        format!("[Desktop Entry]\nName=App\nIcon={}\n", icon_path.display()),
+    )
+    .unwrap();
+
+    for mode in [ViewMode::Details, ViewMode::CompactList] {
+        let (main, cx) = open_window(cx, &dir, mode);
+        wait_until(cx, Duration::from_secs(5), |cx| {
+            ready_thumbnails(&main, cx) == 2
+        });
+        assert_eq!(ready_thumbnails(&main, cx), 2);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

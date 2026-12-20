@@ -20,7 +20,7 @@ use gpui::{
     ScrollWheelEvent, SharedString, Stateful, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
-use kwati_core::thumbnail::{generate_thumbnail, wants_thumbnail};
+use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
 use kwati_core::{
     format_date, format_size, Backend, Entry, IconPreferences, IconResolver, ListDensity, Local,
     Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
@@ -2231,16 +2231,22 @@ impl ListView {
         .detach();
     }
 
-    /// The grid picture for `entry` when it is ready; queues it the first time it is shown.
-    fn grid_thumbnail(
+    /// The thumbnail or embedded icon for `entry` when ready; queues it on first display.
+    /// Grid mode thumbnails all enabled extensions; Details and CompactList only extract embedded
+    /// PE/desktop icons so regular images keep their file type icons.
+    fn entry_thumbnail(
         &mut self,
         entry: &Entry,
         loc: &Location,
         is_remote: bool,
+        view_mode: ViewMode,
         cx: &gpui::App,
     ) -> Option<Arc<RenderImage>> {
+        if entry.is_dir() || (view_mode != ViewMode::Grid && !has_embedded_icon_path(&entry.path)) {
+            return None;
+        }
         let settings = &self.app_state.read(cx).settings;
-        if entry.is_dir() || !wants_thumbnail(settings, &entry.path, entry.size, is_remote) {
+        if !wants_thumbnail(settings, &entry.path, entry.size, is_remote) {
             return None;
         }
         self.thumbnails
@@ -2873,6 +2879,7 @@ impl ListView {
         is_selected: bool,
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
+        thumbnail: Option<Arc<RenderImage>>,
         base_icon_size: Pixels,
         theme: &Theme,
         fonts: &Fonts,
@@ -2915,13 +2922,20 @@ impl ListView {
                     .flex()
                     .items_center()
                     .gap(space::S8)
-                    .child(render_resolved_icon(
-                        &vis.resolved_icon,
-                        vis.glyph,
-                        vis.icon_motion,
-                        base_icon_size * vis.icon_scale,
-                        vis.glyph_col,
-                    ))
+                    .child(match thumbnail {
+                        Some(image) => img(image)
+                            .size(base_icon_size * vis.icon_scale)
+                            .flex_none()
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        None => render_resolved_icon(
+                            &vis.resolved_icon,
+                            vis.glyph,
+                            vis.icon_motion,
+                            base_icon_size * vis.icon_scale,
+                            vis.glyph_col,
+                        ),
+                    })
                     .child(div().flex_1().ellipsize().child(name)),
             )
             .child(
@@ -2951,6 +2965,7 @@ impl ListView {
         loc: Location,
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
+        thumbnail: Option<Arc<RenderImage>>,
         base_icon_size: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -2977,13 +2992,20 @@ impl ListView {
             .text_color(vis.text_col);
 
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
-            .child(render_resolved_icon(
-                &vis.resolved_icon,
-                vis.glyph,
-                vis.icon_motion,
-                base_icon_size * vis.icon_scale,
-                vis.glyph_col,
-            ))
+            .child(match thumbnail {
+                Some(image) => img(image)
+                    .size(base_icon_size * vis.icon_scale)
+                    .flex_none()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element(),
+                None => render_resolved_icon(
+                    &vis.resolved_icon,
+                    vis.glyph,
+                    vis.icon_motion,
+                    base_icon_size * vis.icon_scale,
+                    vis.glyph_col,
+                ),
+            })
             .child(div().flex_1().ellipsize().child(name))
             .into_any_element()
     }
@@ -4104,8 +4126,12 @@ impl Render for ListView {
                                                                     entry, &loc, vis.glyph,
                                                                 ))
                                                             };
-                                                            let thumbnail = this.grid_thumbnail(
-                                                                entry, &loc, is_remote, cx,
+                                                            let thumbnail = this.entry_thumbnail(
+                                                                entry,
+                                                                &loc,
+                                                                is_remote,
+                                                                ViewMode::Grid,
+                                                                cx,
                                                             );
                                                             row_tiles.push(this.render_grid_tile(
                                                                 ix,
@@ -4291,6 +4317,10 @@ impl Render for ListView {
                                                                     entry, &loc, vis.glyph,
                                                                 ))
                                                             };
+                                                            let thumbnail = this.entry_thumbnail(
+                                                                entry, &loc, is_remote, view_mode,
+                                                                cx,
+                                                            );
                                                             if view_mode == ViewMode::Details {
                                                                 items.push(
                                                                     this.render_details_row(
@@ -4300,6 +4330,7 @@ impl Render for ListView {
                                                                         is_selected,
                                                                         drag_entries,
                                                                         vis,
+                                                                        thumbnail,
                                                                         base_icon_size,
                                                                         &theme_for_rows,
                                                                         &row_fonts,
@@ -4314,6 +4345,7 @@ impl Render for ListView {
                                                                         loc,
                                                                         drag_entries,
                                                                         vis,
+                                                                        thumbnail,
                                                                         base_icon_size,
                                                                         cx,
                                                                     ),
@@ -4391,8 +4423,11 @@ impl Render for ListView {
                                                                             )
                                                                         };
                                                                     let thumbnail = this
-                                                                        .grid_thumbnail(
-                                                                            entry, &loc, is_remote,
+                                                                        .entry_thumbnail(
+                                                                            entry,
+                                                                            &loc,
+                                                                            is_remote,
+                                                                            ViewMode::Grid,
                                                                             cx,
                                                                         );
                                                                     row_tiles.push(
