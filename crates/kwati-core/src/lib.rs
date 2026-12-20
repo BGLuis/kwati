@@ -5,6 +5,7 @@ mod connection;
 mod copy;
 mod delete;
 pub mod drives;
+pub mod folder_preview;
 mod format;
 mod ftp;
 pub mod grouping;
@@ -44,14 +45,19 @@ pub use copy::{
 };
 pub use delete::{delete_permanently, Confirmed};
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
+pub use folder_preview::{
+    inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
+    FolderPreviewItem, FolderPreviewItemKind, FolderPreviewPalette, FolderPreviewSummary,
+    MAX_FOLDER_PREVIEW_ITEMS, MAX_FOLDER_PREVIEW_THUMBNAILS, MAX_FOLDER_SCAN_ENTRIES,
+};
 pub use format::{format_date, format_date_long, format_size, time_until_next_day};
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
 pub use grouping::{sort_entries_grouped, EntryGroup};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
-    is_symbolic_icon_path, list_installed_themes, normalize_type_key, IconColor, IconConfig,
-    IconGroup, IconPreferences, IconResolver, IconSource, IconTypeSpec, ResolvedIcon,
-    ICON_TYPE_SPECS,
+    is_symbolic_icon_path, list_installed_themes, normalize_type_key, type_key_for_extension,
+    IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, IconTypeSpec,
+    ResolvedIcon, ICON_TYPE_SPECS,
 };
 pub use move_entry::{move_entry, move_entry_with};
 pub use open_with::{

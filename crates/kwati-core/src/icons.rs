@@ -300,26 +300,13 @@ pub fn group_for_type_key(type_key: &str) -> IconGroup {
         })
 }
 
-/// Normalizes a type key or hand-written extension alias (e.g. `".pdf"` -> `"file-pdf"`,
-/// `"folder-download"` -> `"folder-downloads"`).
-pub fn normalize_type_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if ICON_TYPE_SPECS.iter().any(|s| s.key == lower) {
-        return lower;
-    }
+/// Maps a file extension (with or without leading dot, ASCII case-insensitive) to its canonical
+/// icon type key (e.g. `".PDF"` -> `Some("file-pdf")`), or `None` if unrecognized.
+pub fn type_key_for_extension(ext: &str) -> Option<&'static str> {
+    let trimmed = ext.trim();
+    let without_dot = trimmed.strip_prefix('.').unwrap_or(trimmed);
+    let lower = without_dot.to_ascii_lowercase();
     match lower.as_str() {
-        "folder-download" => return "folder-downloads".into(),
-        "folder-document" => return "folder-documents".into(),
-        "folder-picture" => return "folder-pictures".into(),
-        "folder-video" => return "folder-videos".into(),
-        "folder-publicshare" => return "folder-public".into(),
-        "folder-remote" => return "folder-network".into(),
-        _ => {}
-    }
-
-    let ext = lower.strip_prefix('.').unwrap_or(&lower);
-    let mapped = match ext {
         "txt" | "text" => Some("file-text"),
         "md" | "markdown" | "mdx" => Some("file-markdown"),
         "odt" | "doc" | "docx" | "rtf" | "pages" => Some("file-document"),
@@ -353,8 +340,30 @@ pub fn normalize_type_key(raw: &str) -> String {
         "log" => Some("file-log"),
         "part" | "crdownload" | "download" => Some("file-partial"),
         _ => None,
-    };
-    mapped.map(str::to_string).unwrap_or(lower)
+    }
+}
+
+/// Normalizes a type key or hand-written extension alias (e.g. `".pdf"` -> `"file-pdf"`,
+/// `"folder-download"` -> `"folder-downloads"`).
+pub fn normalize_type_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if ICON_TYPE_SPECS.iter().any(|s| s.key == lower) {
+        return lower;
+    }
+    match lower.as_str() {
+        "folder-download" => return "folder-downloads".into(),
+        "folder-document" => return "folder-documents".into(),
+        "folder-picture" => return "folder-pictures".into(),
+        "folder-video" => return "folder-videos".into(),
+        "folder-publicshare" => return "folder-public".into(),
+        "folder-remote" => return "folder-network".into(),
+        _ => {}
+    }
+
+    type_key_for_extension(&lower)
+        .map(str::to_string)
+        .unwrap_or(lower)
 }
 
 /// Ordered freedesktop icon names for `type_key`, always ending in a standard spec fallback.
@@ -1974,5 +1983,49 @@ file-pdf = "#B3261E"
                 default_icon_color("file-code")
             );
         }
+    }
+
+    #[test]
+    fn type_key_for_extension_handles_families_case_and_unknown() {
+        let cases = [
+            ("txt", Some("file-text")),
+            ("MD", Some("file-markdown")),
+            (".docx", Some("file-document")),
+            ("  .PDF  ", Some("file-pdf")),
+            ("JPEG", Some("file-image")),
+            ("svg", Some("file-vector")),
+            ("rs", Some("file-code")),
+            ("Py", Some("file-script")),
+            ("tsx", Some("file-web")),
+            ("YAML", Some("file-data")),
+            ("env", Some("file-config")),
+            ("sqlite3", Some("file-database")),
+            ("xlsx", Some("file-spreadsheet")),
+            ("PPTX", Some("file-presentation")),
+            ("zst", Some("file-archive")),
+            ("flac", Some("file-audio")),
+            ("MKV", Some("file-video")),
+            ("woff2", Some("file-font")),
+            ("EXE", Some("file-binary")),
+            ("AppImage", Some("file-package")),
+            ("iso", Some("file-disk-image")),
+            ("pem", Some("file-key")),
+            ("epub", Some("file-ebook")),
+            ("log", Some("file-log")),
+            ("crdownload", Some("file-partial")),
+            ("", None),
+            (".", None),
+            ("unknownext", None),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                type_key_for_extension(input),
+                expected,
+                "unexpected type key for {input:?}"
+            );
+        }
+        assert_eq!(normalize_type_key(".PDF"), "file-pdf");
+        assert_eq!(normalize_type_key("folder-download"), "folder-downloads");
     }
 }
