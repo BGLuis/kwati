@@ -83,13 +83,13 @@ pub use same_dir::is_already_in;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
-    default_path as settings_path, FolderPreferences, FolderSettingsScope, ListDensity,
-    MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning, ThemePreference, ViewMode,
-    DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE, DEFAULT_REFRESH_INTERVAL_SECS,
-    DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH, DEFAULT_REMOTE_SEARCH_PARALLEL,
-    DEFAULT_WINDOW_TRANSPARENCY_OPACITY, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP,
-    MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
-    MIN_REMOTE_POLL_INTERVAL_SECS,
+    default_path as settings_path, ExecutableOpenPolicy, FolderPreferences, FolderSettingsScope,
+    ListDensity, MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning,
+    ThemePreference, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH,
+    DEFAULT_REMOTE_SEARCH_PARALLEL, DEFAULT_WINDOW_TRANSPARENCY_OPACITY, GRID_ICON_SIZE_STEP,
+    LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE,
+    MIN_LIST_ICON_SIZE, MIN_REMOTE_POLL_INTERVAL_SECS,
 };
 pub use sftp::{known_hosts_path, HostKeyChanged, HostKeyUnknown, KnownHosts, SftpBackend};
 pub use smb::SmbBackend;

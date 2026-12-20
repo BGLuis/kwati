@@ -16,11 +16,11 @@ use kwati_core::thumbnail::{
 use kwati_core::{
     default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
     volume_kind, Backend, BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry,
-    FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver,
-    IconSource, ListOptions, LocalBackend, Location, NaiveDate, PlaceEntry, ReconnectingBackend,
-    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection,
-    Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack,
-    ViewMode, VolumeKind,
+    ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig,
+    IconGroup, IconResolver, IconSource, ListOptions, LocalBackend, Location, NaiveDate,
+    PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
+    ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn, SortDirection,
+    SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -2035,6 +2035,22 @@ impl AppState {
     pub fn set_folder_settings_scope(&mut self, scope: FolderSettingsScope) -> Result<(), String> {
         self.update_settings(|s| {
             s.folder_settings_scope = scope;
+            Ok(())
+        })
+    }
+
+    /// Returns the configured policy for opening executable files.
+    pub fn executable_open_policy(&self) -> ExecutableOpenPolicy {
+        self.settings.executable_open_policy
+    }
+
+    /// Sets the policy for opening executable files, persisting it via `update_settings`.
+    pub fn set_executable_open_policy(
+        &mut self,
+        policy: ExecutableOpenPolicy,
+    ) -> Result<(), String> {
+        self.update_settings(|s| {
+            s.executable_open_policy = policy;
             Ok(())
         })
     }
