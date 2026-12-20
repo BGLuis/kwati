@@ -1538,6 +1538,7 @@ fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestA
         let state = cx.new(|cx| {
             let mut s = AppState::new(Location::Local(dir.clone()))
                 .with_settings_path(Some(settings_file.clone()));
+            s.settings.motion_preference = kwati_core::MotionPreference::Reduced;
             s.attach(cx);
             s
         });
