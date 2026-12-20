@@ -891,11 +891,22 @@ fn desktop_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
     let contents = fs::read_to_string(path)?;
     let icon_value = parse_desktop_icon_value(&contents)
         .ok_or_else(|| invalid_data("desktop entry has no Icon"))?;
-    let candidate = Path::new(&icon_value);
-    if candidate.is_absolute() {
-        return decode_resolved_icon_file(candidate, max_px);
+    generate_app_icon(&icon_value, max_px)
+}
+
+/// Resolves and safely decodes a `.desktop` `Icon=` value (absolute path or freedesktop theme
+/// icon name) into a bounded `RgbaImage`.
+pub fn generate_app_icon(icon_ref: &str, max_px: u32) -> io::Result<RgbaImage> {
+    let trimmed = icon_ref.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_data("desktop icon reference is empty"));
     }
-    let resolved = lookup_desktop_icon_path(&icon_value, max_px)
+    let clamped = max_px.clamp(16, 128);
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() {
+        return decode_resolved_icon_file(candidate, clamped);
+    }
+    let resolved = lookup_desktop_icon_path(trimmed, clamped)
         .ok_or_else(|| invalid_data("desktop icon not found in icon theme"))?;
-    decode_resolved_icon_file(&resolved, max_px)
+    decode_resolved_icon_file(&resolved, clamped)
 }

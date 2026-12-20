@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
+use futures::StreamExt;
 use gpui::{
     div, point, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent,
     MouseButton, PathPromptOptions, ScrollHandle, Subscription, Task, Window,
@@ -23,6 +24,7 @@ use crate::actions::open_with::{
     MimeDefaultEntry,
 };
 
+use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
     animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
     resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
@@ -492,6 +494,9 @@ pub struct SettingsView {
     mime_task: Option<Task<()>>,
     mime_picker: Option<MimePickerState>,
     mime_picker_generation: u64,
+    app_icons: AppIconCache,
+    app_icon_inflight: Vec<String>,
+    app_icon_task: Option<Task<()>>,
     motion: MotionTracker<SettingsMotionKey>,
     last_open: bool,
     is_syncing: bool,
@@ -600,6 +605,9 @@ impl SettingsView {
             mime_task: None,
             mime_picker: None,
             mime_picker_generation: 0,
+            app_icons: AppIconCache::default(),
+            app_icon_inflight: Vec::new(),
+            app_icon_task: None,
             motion: MotionTracker::new(),
             last_open,
             is_syncing: false,
@@ -1130,11 +1138,45 @@ impl SettingsView {
                 view.mime_task = None;
                 view.mime_associations_loading = false;
                 view.mime_associations_loaded = true;
+                let refs = entries.iter().map(|e| e.icon.clone()).collect();
                 view.mime_associations = entries;
+                view.schedule_app_icons(refs, cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn schedule_app_icons(&mut self, refs: Vec<Option<String>>, cx: &mut Context<Self>) {
+        if !self.app_icon_inflight.is_empty() {
+            let old = std::mem::take(&mut self.app_icon_inflight);
+            self.app_icons.release_loading(&old);
+        }
+        let missing = self.app_icons.take_missing(refs);
+        if missing.is_empty() {
+            return;
+        }
+        self.app_icon_inflight = missing.clone();
+        let gen = self.app_icons.next_generation();
+        let mut rx = AppIconCache::decode_batched(missing, gen);
+        self.app_icon_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.next().await {
+                let updated = this
+                    .update(cx, |view, cx| {
+                        view.app_icons.insert_batch(batch, cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !updated {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, _| {
+                let remaining = std::mem::take(&mut view.app_icon_inflight);
+                view.app_icons.release_loading(&remaining);
+                view.app_icon_task = None;
+            });
+        }));
     }
 
     pub fn open_mime_picker(&mut self, mime: String, cx: &mut Context<Self>) {
@@ -1159,7 +1201,9 @@ impl SettingsView {
                 }
                 picker.apps_task = None;
                 picker.loading = false;
+                let refs: Vec<Option<String>> = apps.iter().map(|a| a.icon_name.clone()).collect();
                 picker.apps_for_mime = apps;
+                view.schedule_app_icons(refs, cx);
                 cx.notify();
             });
         });
@@ -1205,7 +1249,14 @@ impl SettingsView {
                     }
                     picker.all_apps_task = None;
                     picker.loading_all = false;
+                    let refs: Vec<Option<String>> = picker
+                        .apps_for_mime
+                        .iter()
+                        .chain(apps.iter())
+                        .map(|a| a.icon_name.clone())
+                        .collect();
                     picker.all_apps = Some(apps);
+                    view.schedule_app_icons(refs, cx);
                     cx.notify();
                 });
             });
@@ -1250,12 +1301,14 @@ impl SettingsView {
                 view.mime_associations_loading = false;
                 match outcome {
                     Ok(entries) => {
+                        let refs = entries.iter().map(|e| e.icon.clone()).collect();
                         view.mime_associations = entries;
                         view.mime_associations_loaded = true;
                         view.mime_associations_error = None;
                         if view.mime_picker.as_ref().is_some_and(|p| p.mime == mime) {
                             view.close_mime_picker_internal();
                         }
+                        view.schedule_app_icons(refs, cx);
                         let msg = format!("Padrão de {mime} definido como {display_name}.");
                         view.mime_associations_notice = Some(msg.clone());
                         view.app_state
@@ -3151,6 +3204,11 @@ impl SettingsView {
                                     .items_center()
                                     .flex_wrap()
                                     .gap(space::S8)
+                                    .child(render_app_icon_slot(
+                                        self.app_icons.get(entry.icon.as_deref()),
+                                        px(18.),
+                                        &theme,
+                                    ))
                                     .child(
                                         div()
                                             .text_body()
@@ -3444,6 +3502,11 @@ impl SettingsView {
                     theme.border
                 })
             })
+            .child(render_app_icon_slot(
+                self.app_icons.get(app.icon_name.as_deref()),
+                px(18.),
+                &theme,
+            ))
             .child(
                 div()
                     .flex()

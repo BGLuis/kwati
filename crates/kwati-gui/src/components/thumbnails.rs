@@ -1,16 +1,21 @@
 //! Bookkeeping for grid thumbnails: which pictures are ready, which are queued, and which are
 //! being built in a dedicated low-concurrency worker pool outside GPUI's shared executor.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::SystemTime;
 
-use futures::channel::oneshot;
-use gpui::RenderImage;
+use futures::channel::{mpsc, oneshot};
+use gpui::{
+    div, img, px, svg, AnyElement, IntoElement, ParentElement, Pixels, RenderImage, Styled,
+};
 use image::{Frame, RgbaImage};
 use kwati_core::{Entry, Location, Settings};
+
+use crate::components::icon::IconName;
+use crate::theme::Theme;
 
 /// Ready pictures kept in memory; older ones are evicted first.
 pub const MAX_READY_THUMBNAILS: usize = 512;
@@ -322,4 +327,165 @@ pub fn render_image_from_rgba(mut rgba: RgbaImage) -> Arc<RenderImage> {
         pixel.swap(0, 2);
     }
     Arc::new(RenderImage::new([Frame::new(rgba)]))
+}
+
+/// Target decode resolution for application icons shown in "Open With" and Settings lists.
+pub const APP_ICON_PX: u32 = 32;
+/// Maximum decoded application icons retained per cache to bound memory and `BladeAtlas` pages.
+pub const MAX_APP_ICON_CACHE: usize = 256;
+const APP_ICON_BATCH_SIZE: usize = 8;
+
+/// Bounded cache of decoded application icons (`Icon=` values from `.desktop` files).
+///
+/// Entries are not evicted on modal close so reopening a picker reuses the existing GPU atlas
+/// pages without churning `BladeAtlas`.
+pub struct AppIconCache {
+    entries: HashMap<String, Option<Arc<RenderImage>>>,
+    order: VecDeque<String>,
+    loading: HashSet<String>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Default for AppIconCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            loading: HashSet::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+impl AppIconCache {
+    pub fn get(&self, icon_ref: Option<&str>) -> Option<&Arc<RenderImage>> {
+        let key = icon_ref?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.entries.get(key).and_then(Option::as_ref)
+    }
+
+    /// Deduplicates `refs`, drops any already cached or in flight, marks the rest as loading, and
+    /// returns them in priority order.
+    pub fn take_missing(&mut self, refs: impl IntoIterator<Item = Option<String>>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut batch_seen = HashSet::new();
+        for icon_ref in refs.into_iter().flatten() {
+            let key = icon_ref.trim().to_string();
+            if key.is_empty()
+                || self.entries.contains_key(&key)
+                || self.loading.contains(&key)
+                || !batch_seen.insert(key.clone())
+            {
+                continue;
+            }
+            self.loading.insert(key.clone());
+            out.push(key);
+        }
+        out
+    }
+
+    /// Inserts a decoded batch and drops any oldest entries beyond [`MAX_APP_ICON_CACHE`].
+    pub fn insert_batch(
+        &mut self,
+        batch: Vec<(String, Option<Arc<RenderImage>>)>,
+        cx: &mut gpui::App,
+    ) {
+        for (key, image) in batch {
+            self.loading.remove(&key);
+            if !self.entries.contains_key(&key) {
+                self.order.push_back(key.clone());
+            }
+            self.entries.insert(key, image);
+        }
+        while self.order.len() > MAX_APP_ICON_CACHE {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(Some(image)) = self.entries.remove(&oldest) {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+
+    /// Releases in-flight markers for icons whose loader was cancelled or stopped early.
+    pub fn release_loading(&mut self, refs: &[String]) {
+        for key in refs {
+            self.loading.remove(key);
+        }
+    }
+
+    /// Advances and returns a cancellation token for a single batch loader.
+    pub fn next_generation(&self) -> (Arc<AtomicU64>, u64) {
+        let next = self
+            .generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        (Arc::clone(&self.generation), next)
+    }
+
+    /// Decodes `icon_refs` sequentially on a single slot of [`global_thumbnail_pool`] (so large
+    /// app lists never evict list/preview thumbnails from the bounded queue) and streams ready
+    /// batches of [`APP_ICON_BATCH_SIZE`] icons over the returned channel.
+    pub fn decode_batched(
+        icon_refs: Vec<String>,
+        gen: (Arc<AtomicU64>, u64),
+    ) -> mpsc::UnboundedReceiver<Vec<(String, Option<Arc<RenderImage>>)>> {
+        let (tx, rx) = mpsc::unbounded();
+        let (gen_arc, expected) = gen;
+        drop(global_thumbnail_pool().submit_value(
+            Some((Arc::clone(&gen_arc), expected)),
+            move || {
+                let mut batch = Vec::with_capacity(APP_ICON_BATCH_SIZE);
+                for icon_ref in icon_refs {
+                    if gen_arc.load(Ordering::Relaxed) != expected || tx.is_closed() {
+                        break;
+                    }
+                    let decoded = kwati_core::thumbnail::generate_app_icon(&icon_ref, APP_ICON_PX)
+                        .ok()
+                        .map(render_image_from_rgba);
+                    batch.push((icon_ref, decoded));
+                    if batch.len() >= APP_ICON_BATCH_SIZE
+                        && tx.unbounded_send(std::mem::take(&mut batch)).is_err()
+                    {
+                        break;
+                    }
+                }
+                if !batch.is_empty() && !tx.is_closed() {
+                    let _ = tx.unbounded_send(batch);
+                }
+            },
+        ));
+        rx
+    }
+}
+
+/// Renders a fixed-size slot for an application icon, falling back to a muted symbolic icon
+/// while loading or when the icon is unavailable.
+pub fn render_app_icon_slot(
+    image: Option<&Arc<RenderImage>>,
+    size_px: Pixels,
+    theme: &Theme,
+) -> AnyElement {
+    let base = div()
+        .size(size_px)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .rounded(px(3.));
+    if let Some(image) = image {
+        base.child(img(Arc::clone(image)).size(size_px))
+            .into_any_element()
+    } else {
+        base.child(
+            svg()
+                .path(IconName::OpenWith.path())
+                .size(px(14.))
+                .text_color(theme.text_muted),
+        )
+        .into_any_element()
+    }
 }

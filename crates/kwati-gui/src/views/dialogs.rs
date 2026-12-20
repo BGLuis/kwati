@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::StreamExt;
 use gpui::{
     div, prelude::*, px, relative, transparent_black, App, Context, Entity, FocusHandle,
     KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
@@ -33,6 +34,7 @@ use crate::actions::operations::{
     location_display_name, purge_trash_items_op, rename_location_on_backend, start_transfer,
     trash_locations_on_backends, validate_entry_name, Transfer, TrashOutcome,
 };
+use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
     animated_checkbox_row, animated_icon, cycle_focus_handles, modal_card_shell, modal_scrim_color,
     scroll_handle_scrollbar, ui_button, ui_icon_button, wrap_modal_card_entrance, IconMotion,
@@ -140,6 +142,9 @@ pub struct DialogsView {
     pending_op: bool,
     op_generation: u64,
     open_with_load: Option<Task<()>>,
+    app_icons: AppIconCache,
+    app_icon_inflight: Vec<String>,
+    app_icon_task: Option<Task<()>>,
     was_open: bool,
     confirm_hovered: bool,
     motion: MotionTracker<DialogMotionKey>,
@@ -360,6 +365,9 @@ impl DialogsView {
             pending_op: false,
             op_generation: 0,
             open_with_load: None,
+            app_icons: AppIconCache::default(),
+            app_icon_inflight: Vec::new(),
+            app_icon_task: None,
             was_open: false,
             confirm_hovered: false,
             motion: MotionTracker::new(),
@@ -758,7 +766,7 @@ impl DialogsView {
                 }
                 this.open_with_load = None;
                 let query = this.filter_input.read(cx).text().to_string();
-                if let DialogKind::OpenWith {
+                let icon_refs: Vec<Option<String>> = if let DialogKind::OpenWith {
                     mime_info: slot_mime,
                     available_apps,
                     all_apps,
@@ -769,13 +777,54 @@ impl DialogsView {
                     let (filtered_rec, filtered_other) =
                         filter_open_with_sections(&recommended, &others, &query);
                     let total = filtered_rec.len() + filtered_other.len();
+                    let refs: Vec<Option<String>> = recommended
+                        .iter()
+                        .chain(others.iter())
+                        .map(|app| app.icon_name.clone())
+                        .collect();
                     *slot_mime = mime_info;
                     *available_apps = recommended;
                     *all_apps = others;
                     *selected_index = (total > 0).then_some(0);
                     this.open_with_scroll.scroll_to_item(0);
-                }
+                    refs
+                } else {
+                    Vec::new()
+                };
+                this.schedule_app_icons(icon_refs, cx);
                 cx.notify();
+            });
+        }));
+    }
+
+    fn schedule_app_icons(&mut self, refs: Vec<Option<String>>, cx: &mut Context<Self>) {
+        if !self.app_icon_inflight.is_empty() {
+            let old = std::mem::take(&mut self.app_icon_inflight);
+            self.app_icons.release_loading(&old);
+        }
+        let missing = self.app_icons.take_missing(refs);
+        if missing.is_empty() {
+            return;
+        }
+        self.app_icon_inflight = missing.clone();
+        let gen = self.app_icons.next_generation();
+        let mut rx = AppIconCache::decode_batched(missing, gen);
+        self.app_icon_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.next().await {
+                let updated = this
+                    .update(cx, |this, cx| {
+                        this.app_icons.insert_batch(batch, cx);
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !updated {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, _| {
+                let remaining = std::mem::take(&mut this.app_icon_inflight);
+                this.app_icons.release_loading(&remaining);
+                this.app_icon_task = None;
             });
         }));
     }
@@ -1671,6 +1720,11 @@ impl Render for DialogsView {
                 this.register_focus(&item_handle);
                 let item_focused = item_handle.is_focused(window);
                 let app_name = app.name.clone();
+                let icon_slot = render_app_icon_slot(
+                    this.app_icons.get(app.icon_name.as_deref()),
+                    px(18.),
+                    &theme,
+                );
                 let subtext = app_subtext(app, &combined, &name_counts);
                 let badges = app_badges(app);
                 let subtext_color = if is_sel { theme.text } else { theme.text_muted };
@@ -1739,6 +1793,7 @@ impl Render for DialogsView {
                             .min_w_0()
                             .flex_1()
                             .child(radio_dot)
+                            .child(icon_slot)
                             .child(
                                 div()
                                     .flex()
