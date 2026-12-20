@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, ScrollHandle, Subscription, Task, Window,
+    div, prelude::*, px, relative, transparent_black, App, Context, Entity, FocusHandle,
+    KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::{
     is_already_in, volume_kind, Backend, Confirmed, ConflictPolicy, ExecutableOpenPolicy, Location,
@@ -1698,10 +1698,12 @@ impl Render for DialogsView {
 
                 div()
                     .id(("open-with-app", ix))
+                    .debug_selector(move || format!("open-with-app-{ix}"))
                     .track_focus(&item_handle)
+                    .flex_none()
                     .min_h(size::ROW_COMFORTABLE)
                     .px(space::S8)
-                    .py(space::S4)
+                    .py(px(6.))
                     .rounded(radius::CONTROL)
                     .border_1()
                     .border_color(if item_focused {
@@ -1741,13 +1743,21 @@ impl Render for DialogsView {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
                                     .min_w_0()
-                                    .child(div().truncate().child(app_name))
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .line_height(relative(1.25))
+                                            .child(app_name),
+                                    )
                                     .when_some(subtext, |col, sub| {
                                         col.child(
                                             div()
                                                 .truncate()
                                                 .text_label()
+                                                .line_height(relative(1.25))
                                                 .text_color(subtext_color)
                                                 .child(sub),
                                         )
@@ -1799,6 +1809,7 @@ impl Render for DialogsView {
             if !filtered_rec.is_empty() {
                 list_children.push(
                     div()
+                        .flex_none()
                         .px(space::S8)
                         .pt(space::S4)
                         .pb(space::S2)
@@ -1813,6 +1824,7 @@ impl Render for DialogsView {
             } else if !is_loading && !has_filter && !filtered_other.is_empty() {
                 list_children.push(
                     div()
+                        .flex_none()
                         .px(space::S8)
                         .pt(space::S4)
                         .pb(space::S2)
@@ -1823,6 +1835,7 @@ impl Render for DialogsView {
                 );
                 list_children.push(
                     div()
+                        .flex_none()
                         .px(space::S8)
                         .py(space::S4)
                         .text_body()
@@ -1835,6 +1848,7 @@ impl Render for DialogsView {
             if !filtered_other.is_empty() {
                 list_children.push(
                     div()
+                        .flex_none()
                         .px(space::S8)
                         .pt(if filtered_rec.is_empty() && has_filter {
                             space::S4
@@ -1861,6 +1875,7 @@ impl Render for DialogsView {
                 };
                 list_children.push(
                     div()
+                        .flex_none()
                         .px(space::S8)
                         .py(space::S8)
                         .text_body()
@@ -2087,7 +2102,7 @@ impl Render for DialogsView {
                                     .p(space::S4)
                                     .flex()
                                     .flex_col()
-                                    .gap(space::S2)
+                                    .gap(space::S4)
                                     .children(list_children),
                             )
                             .child(scroll_handle_scrollbar(

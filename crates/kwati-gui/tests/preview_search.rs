@@ -1882,3 +1882,56 @@ fn confirm_executable_dialog_can_transition_to_open_with(cx: &mut TestAppContext
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_app_rows_keep_height_and_do_not_overlap_when_scrolling(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_row_layout");
+    let apps_dir = temp_dir.join("data/applications");
+    // Create enough entries with GenericName subtext to exceed the 220px scroll container.
+    for i in 0..12 {
+        fs::write(
+            apps_dir.join(format!("app-{i:02}.desktop")),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Editor {i:02}\nGenericName=Text Editor\nExec=true %f\nMimeType=text/plain;\n"
+            ),
+        )
+        .unwrap();
+    }
+    let files = temp_dir.join("files");
+    let target = files.join("notes.txt");
+    fs::write(&target, "hello").unwrap();
+
+    let (main, cx) = open_with_main_view(cx, files);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+    dialogs.update(cx, |d, cx| d.open_open_with(target, cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+
+    let first = cx
+        .debug_bounds("open-with-app-0")
+        .expect("first open-with row bounds");
+    let second = cx
+        .debug_bounds("open-with-app-1")
+        .expect("second open-with row bounds");
+    let third = cx
+        .debug_bounds("open-with-app-2")
+        .expect("third open-with row bounds");
+
+    assert!(
+        first.size.height >= px(36.),
+        "two-line row should not shrink below its natural height: {first:?}"
+    );
+    assert!(
+        second.top() >= first.bottom(),
+        "second row overlaps first: first={first:?}, second={second:?}"
+    );
+    assert!(
+        third.top() >= second.bottom(),
+        "third row overlaps second: second={second:?}, third={third:?}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
