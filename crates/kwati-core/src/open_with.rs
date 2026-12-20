@@ -576,13 +576,122 @@ mod linux {
         terminal: bool,
     }
 
+    fn exec_basename_for_icon(exec: &str) -> Option<String> {
+        let tokens = split_exec_tokens(exec);
+        let first = tokens.first()?;
+        let base = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())?
+            .trim()
+            .to_ascii_lowercase();
+        if base.is_empty()
+            || matches!(
+                base.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "fish"
+                    | "dash"
+                    | "env"
+                    | "python"
+                    | "python2"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
+                    | "node"
+                    | "java"
+                    | "wine"
+                    | "wine64"
+                    | "flatpak"
+                    | "snap"
+                    | "xdg-open"
+                    | "gio"
+                    | "true"
+                    | "false"
+                    | "echo"
+                    | "cat"
+            )
+        {
+            return None;
+        }
+        Some(base)
+    }
+
+    type ExecIconCacheKey = Vec<(PathBuf, Option<std::time::SystemTime>)>;
+    type ExecIconCache = Option<(ExecIconCacheKey, HashMap<String, String>)>;
+
+    /// Maps executable basenames (e.g. `code`, `qview`) to an `Icon=` from a matching `.desktop`
+    /// entry so minimal user wrappers without `Icon=` (like `code-2.desktop`) reuse the real icon.
+    fn fallback_icon_for_exec(exec: &str) -> Option<String> {
+        let bin = exec_basename_for_icon(exec)?;
+        let data_dirs = xdg_data_dirs();
+        let key: ExecIconCacheKey = data_dirs
+            .iter()
+            .map(|dir| {
+                let app_dir = dir.join("applications");
+                let mtime = fs::metadata(&app_dir).ok().and_then(|m| m.modified().ok());
+                (app_dir, mtime)
+            })
+            .collect();
+
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<ExecIconCache>> =
+            std::sync::OnceLock::new();
+
+        let mutex = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, map)) = guard.as_ref() {
+            if cached_key == &key {
+                return map.get(&bin).cloned();
+            }
+        }
+
+        let mut preferred: HashMap<String, String> = HashMap::new();
+        let mut hidden: HashMap<String, String> = HashMap::new();
+        for (app_dir, _) in &key {
+            let Ok(read_dir) = fs::read_dir(app_dir) else {
+                continue;
+            };
+            for path in read_dir.flatten().map(|e| e.path()) {
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Some(Some(entry)) = parse_desktop_file(id.to_string(), &content) else {
+                    continue;
+                };
+                let Some(icon) = entry.icon.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let Some(entry_bin) = exec_basename_for_icon(&entry.exec) else {
+                    continue;
+                };
+                if entry.no_display {
+                    hidden.entry(entry_bin).or_insert(icon);
+                } else {
+                    preferred.entry(entry_bin).or_insert(icon);
+                }
+            }
+        }
+        for (k, v) in hidden {
+            preferred.entry(k).or_insert(v);
+        }
+        let found = preferred.get(&bin).cloned();
+        *guard = Some((key, preferred));
+        found
+    }
+
     impl DesktopEntry {
         fn into_app_info(self, is_default: bool, match_kind: AppMatchKind) -> AppInfo {
+            let icon = self.icon.or_else(|| fallback_icon_for_exec(&self.exec));
             AppInfo {
                 id: self.id,
                 name: self.name,
                 executable: self.exec,
-                icon: self.icon,
+                icon,
                 is_default,
                 no_display: self.no_display,
                 terminal: self.terminal,
@@ -1939,7 +2048,8 @@ mod linux {
                 desktop_id,
                 app_name: entry.map(|e| e.name.clone()),
                 executable: entry.map(|e| e.exec.clone()),
-                icon: entry.and_then(|e| e.icon.clone()),
+                icon: entry
+                    .and_then(|e| e.icon.clone().or_else(|| fallback_icon_for_exec(&e.exec))),
                 missing: entry.is_none(),
                 source,
                 candidate_count: resolved.apps.len(),

@@ -915,3 +915,43 @@ fn non_executable_file_rejected_and_terminal_launch_uses_env_terminal() {
     let recorded2 = wait_for_marker(&marker2);
     assert!(recorded2.contains(&app_script.display().to_string()));
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn desktop_entry_without_icon_inherits_icon_by_exec_basename() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("fallback_icon_exec");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    write_file(
+        &sys_data.join("applications/com.example.Editor.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Example Editor\nExec=myeditor %F\nIcon=myeditor-icon\nMimeType=application/x-example;\n",
+    );
+    write_file(
+        &data_home.join("applications/myeditor-2.desktop"),
+        "[Desktop Entry]\nType=Application\nName=myeditor\nExec=myeditor\nMimeType=text/plain;\nNoDisplay=true\n",
+    );
+    write_file(
+        &config_home.join("mimeapps.list"),
+        "[Default Applications]\ntext/plain=myeditor-2.desktop;\n",
+    );
+
+    let wrapper = resolve_desktop_entry_by_id("myeditor-2.desktop").expect("wrapper found");
+    assert_eq!(wrapper.icon.as_deref(), Some("myeditor-icon"));
+
+    let defaults = list_default_associations();
+    let txt = defaults
+        .iter()
+        .find(|d| d.mime == "text/plain")
+        .expect("text/plain default");
+    assert_eq!(txt.icon.as_deref(), Some("myeditor-icon"));
+}
