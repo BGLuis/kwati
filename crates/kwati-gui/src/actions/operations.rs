@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, is_already_in, move_between, move_entry, purge_trash_items, restore_conflict,
-    restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
-    CopyOutcome, EntryKind, LocalBackend, Location, Progress, TrashItem, UndoAction, UndoStack,
+    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items,
+    restore_conflict, restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy,
+    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, TrashItem, UndoAction,
+    UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -547,14 +548,21 @@ fn run_transfer(
         };
 
         let result = if !transfer.is_move() {
-            copy_between(
-                src_backend,
-                src,
-                dst_backend,
-                &transfer.dest_dir,
-                &options,
-                &mut on_progress,
-            )
+            if let (Location::Local(src_path), Location::Local(dst_path)) =
+                (src, &transfer.dest_dir)
+            {
+                copy_entry(src_path, dst_path, &options, &mut on_progress)
+                    .map_err(BackendError::from)
+            } else {
+                copy_between(
+                    src_backend,
+                    src,
+                    dst_backend,
+                    &transfer.dest_dir,
+                    &options,
+                    &mut on_progress,
+                )
+            }
         } else if let (Location::Local(src_path), Location::Local(dst_path), false) =
             (src, &transfer.dest_dir, transfer.simulate_cross_device)
         {

@@ -1,5 +1,6 @@
 use crate::copy::{copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress};
 use crate::same_dir::is_local_already_in;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -53,7 +54,8 @@ pub fn move_entry_with(
     }
     let outcome = copy_entry(src, dest_dir, options, on_progress)?;
     if outcome == CopyOutcome::Completed {
-        remove_moved(src, &skipped)?;
+        let skipped_set: HashSet<&Path> = skipped.iter().map(PathBuf::as_path).collect();
+        remove_moved(src, &skipped_set)?;
     }
     Ok(outcome)
 }
@@ -76,19 +78,23 @@ fn collect_skipped(src: &Path, dst: &Path, skipped: &mut Vec<PathBuf>) -> io::Re
 }
 
 /// Removes `path` except the skipped entries, then folders left empty, bottom-up.
-fn remove_moved(path: &Path, skipped: &[PathBuf]) -> io::Result<()> {
-    if skipped.iter().any(|s| s == path) {
-        return Ok(());
+/// Returns `true` when `path` was removed entirely.
+fn remove_moved(path: &Path, skipped: &HashSet<&Path>) -> io::Result<bool> {
+    if skipped.contains(path) {
+        return Ok(false);
     }
     if fs::symlink_metadata(path)?.is_dir() {
+        let mut emptied = true;
         for child in fs::read_dir(path)? {
-            remove_moved(&child?.path(), skipped)?;
+            emptied &= remove_moved(&child?.path(), skipped)?;
         }
-        if fs::read_dir(path)?.next().is_none() {
+        if emptied {
             fs::remove_dir(path)?;
+            return Ok(true);
         }
+        Ok(false)
     } else {
         fs::remove_file(path)?;
+        Ok(true)
     }
-    Ok(())
 }

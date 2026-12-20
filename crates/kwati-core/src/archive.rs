@@ -37,6 +37,7 @@ const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAGIC_READ_BYTES: usize = 512;
 const COPY_BUF_SIZE: usize = DEFAULT_CHUNK_SIZE;
+const IO_BUF_SIZE: usize = 256 * 1024;
 const RAR_TOOL_CANDIDATES: &[&str] = &["unrar", "7z", "7za", "bsdtar"];
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -957,6 +958,7 @@ struct ExtractState<'a> {
     bytes_done: u64,
     bytes_total: u64,
     entries_seen: usize,
+    buf: Vec<u8>,
 }
 
 impl ExtractState<'_> {
@@ -990,8 +992,11 @@ impl ExtractState<'_> {
         reader: &mut dyn Read,
         writer: &mut dyn Write,
     ) -> Result<bool, ArchiveError> {
-        let mut buf = vec![0u8; COPY_BUF_SIZE];
+        if self.buf.len() < COPY_BUF_SIZE {
+            self.buf.resize(COPY_BUF_SIZE, 0);
+        }
         let mut file_bytes: u64 = 0;
+        let mut buffered: usize = 0;
         loop {
             if self.cancelled() {
                 return Ok(false);
@@ -999,9 +1004,13 @@ impl ExtractState<'_> {
             let remaining_file = self.limits.max_file_bytes.saturating_sub(file_bytes);
             let remaining_total = self.limits.max_total_bytes.saturating_sub(self.bytes_done);
             let allowed = remaining_file.min(remaining_total);
-            let to_read = buf.len().min(allowed.saturating_add(1) as usize);
-            let n = reader.read(&mut buf[..to_read])?;
+            let space = self.buf.len() - buffered;
+            let to_read = space.min(allowed.saturating_add(1) as usize);
+            let n = reader.read(&mut self.buf[buffered..buffered + to_read])?;
             if n == 0 {
+                if buffered > 0 {
+                    writer.write_all(&self.buf[..buffered])?;
+                }
                 break;
             }
             let n64 = n as u64;
@@ -1021,7 +1030,11 @@ impl ExtractState<'_> {
                     actual: next_total,
                 });
             }
-            writer.write_all(&buf[..n])?;
+            buffered += n;
+            if buffered >= IO_BUF_SIZE {
+                writer.write_all(&self.buf[..buffered])?;
+                buffered = 0;
+            }
             self.bytes_done = next_total;
             self.report();
         }
@@ -1134,24 +1147,28 @@ pub fn extract_archive(
         bytes_done: 0,
         bytes_total: 0,
         entries_seen: 0,
+        buf: Vec::new(),
     };
     state.report();
 
     let extract_res = match format {
         ArchiveFormat::Zip => extract_zip(archive_path, staging.path(), options, &mut state),
         ArchiveFormat::Tar => extract_tar(
-            BufReader::new(File::open(archive_path)?),
+            BufReader::with_capacity(IO_BUF_SIZE, File::open(archive_path)?),
             staging.path(),
             &mut state,
         ),
         ArchiveFormat::TarGz => extract_tar(
-            MultiGzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiGzDecoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            )),
             staging.path(),
             &mut state,
         ),
         ArchiveFormat::TarXz => extract_tar(
             XzReader::new_mem_limit(
-                BufReader::new(File::open(archive_path)?),
+                BufReader::with_capacity(IO_BUF_SIZE, File::open(archive_path)?),
                 true,
                 mem_limit_u32(options.limits.max_memory_kb),
             ),
@@ -1160,7 +1177,7 @@ pub fn extract_archive(
         ),
         ArchiveFormat::TarLzma => {
             let reader = LzmaReader::new_mem_limit(
-                BufReader::new(File::open(archive_path)?),
+                BufReader::with_capacity(IO_BUF_SIZE, File::open(archive_path)?),
                 mem_limit_u32(options.limits.max_memory_kb),
                 None,
             )
@@ -1168,25 +1185,33 @@ pub fn extract_archive(
             extract_tar(reader, staging.path(), &mut state)
         }
         ArchiveFormat::TarZst => {
-            let decoder =
-                zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))
-                    .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
+            let decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            ))
+            .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             extract_tar(decoder, staging.path(), &mut state)
         }
         ArchiveFormat::TarBz2 => extract_tar(
-            MultiBzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiBzDecoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            )),
             staging.path(),
             &mut state,
         ),
         ArchiveFormat::Gz => extract_single_file(
-            MultiGzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiGzDecoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            )),
             archive_path,
             staging.path(),
             &mut state,
         ),
         ArchiveFormat::Xz => extract_single_file(
             XzReader::new_mem_limit(
-                BufReader::new(File::open(archive_path)?),
+                BufReader::with_capacity(IO_BUF_SIZE, File::open(archive_path)?),
                 true,
                 mem_limit_u32(options.limits.max_memory_kb),
             ),
@@ -1195,13 +1220,18 @@ pub fn extract_archive(
             &mut state,
         ),
         ArchiveFormat::Zst => {
-            let decoder =
-                zstd::stream::read::Decoder::new(BufReader::new(File::open(archive_path)?))
-                    .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
+            let decoder = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            ))
+            .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             extract_single_file(decoder, archive_path, staging.path(), &mut state)
         }
         ArchiveFormat::Bz2 => extract_single_file(
-            MultiBzDecoder::new(BufReader::new(File::open(archive_path)?)),
+            MultiBzDecoder::new(BufReader::with_capacity(
+                IO_BUF_SIZE,
+                File::open(archive_path)?,
+            )),
             archive_path,
             staging.path(),
             &mut state,
@@ -1456,8 +1486,8 @@ fn extract_zip(
 ) -> Result<bool, ArchiveError> {
     let file = File::open(archive_path)?;
     let had_password = options.password.is_some();
-    let mut archive =
-        ZipArchive::new(BufReader::new(file)).map_err(|e| map_zip_error(e, had_password))?;
+    let mut archive = ZipArchive::new(BufReader::with_capacity(IO_BUF_SIZE, file))
+        .map_err(|e| map_zip_error(e, had_password))?;
 
     if archive.len() > state.limits.max_entries {
         return Err(ArchiveError::LimitExceeded {
@@ -1548,7 +1578,7 @@ fn extract_zip(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out_file = BufWriter::new(File::create(&out_path)?);
+            let mut out_file = File::create(&out_path)?;
             let copy_res = state.copy_bounded(&mut zfile, &mut out_file);
             match copy_res {
                 Ok(true) => {}
@@ -1566,7 +1596,6 @@ fn extract_zip(
                 }
                 Err(err) => return Err(err),
             }
-            out_file.flush()?;
             drop(out_file);
             apply_sanitized_permissions(&out_path, unix_mode, false);
         }
@@ -1724,11 +1753,10 @@ fn extract_tar<R: Read>(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out_file = BufWriter::new(File::create(&out_path)?);
+            let mut out_file = File::create(&out_path)?;
             if !state.copy_bounded(&mut entry, &mut out_file)? {
                 return Ok(false);
             }
-            out_file.flush()?;
             drop(out_file);
             apply_sanitized_permissions(&out_path, raw_mode, false);
         } else if entry_type.is_symlink() {
@@ -1808,11 +1836,10 @@ fn extract_single_file<R: Read>(
     state.bump_entry()?;
     let out_name = single_file_output_name(archive_path);
     let out_path = staging.join(out_name);
-    let mut out_file = BufWriter::new(File::create(&out_path)?);
+    let mut out_file = File::create(&out_path)?;
     if !state.copy_bounded(&mut reader, &mut out_file)? {
         return Ok(false);
     }
-    out_file.flush()?;
     drop(out_file);
     apply_sanitized_permissions(&out_path, None, false);
     Ok(true)
@@ -1864,7 +1891,7 @@ fn open_7z_reader(
     archive_path: &Path,
     options: &ExtractOptions,
 ) -> Result<SevenZReader<BufReader<File>>, ArchiveError> {
-    let file = BufReader::new(File::open(archive_path)?);
+    let file = BufReader::with_capacity(IO_BUF_SIZE, File::open(archive_path)?);
     let had_password = options.password.is_some();
     let pw = sevenz_password(options);
     // ArchiveReader::new_with_limits is pub(crate); open with memory limit and check
@@ -1970,14 +1997,13 @@ fn extract_7z(
                     return Ok(false);
                 }
             }
-            let file = match File::create(&out_path) {
+            let mut out_file = match File::create(&out_path) {
                 Ok(f) => f,
                 Err(e) => {
                     extract_err = Some(e.into());
                     return Ok(false);
                 }
             };
-            let mut out_file = BufWriter::new(file);
             match state.copy_bounded(entry_reader, &mut out_file) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1988,10 +2014,6 @@ fn extract_7z(
                     extract_err = Some(e);
                     return Ok(false);
                 }
-            }
-            if let Err(e) = out_file.flush() {
-                extract_err = Some(e.into());
-                return Ok(false);
             }
             drop(out_file);
             apply_sanitized_permissions(&out_path, None, false);
@@ -2459,6 +2481,7 @@ struct ProgressReader<'a, R> {
     bytes_total: u64,
     on_progress: &'a mut dyn FnMut(Progress),
     cancelled: &'a mut bool,
+    unreported: u64,
 }
 
 impl<R: Read> Read for ProgressReader<'_, R> {
@@ -2469,7 +2492,18 @@ impl<R: Read> Read for ProgressReader<'_, R> {
         }
         let n = self.inner.read(buf)?;
         if n > 0 {
-            *self.bytes_done = self.bytes_done.saturating_add(n as u64);
+            let n64 = n as u64;
+            *self.bytes_done = self.bytes_done.saturating_add(n64);
+            self.unreported = self.unreported.saturating_add(n64);
+            if self.unreported >= IO_BUF_SIZE as u64 {
+                self.unreported = 0;
+                (self.on_progress)(Progress {
+                    bytes_done: *self.bytes_done,
+                    bytes_total: self.bytes_total.max(*self.bytes_done),
+                });
+            }
+        } else if self.unreported > 0 {
+            self.unreported = 0;
             (self.on_progress)(Progress {
                 bytes_done: *self.bytes_done,
                 bytes_total: self.bytes_total.max(*self.bytes_done),
@@ -2561,7 +2595,7 @@ pub fn compress_entries(
             on_progress,
         )?,
         ArchiveFormat::Tar => compress_tar(
-            BufWriter::new(tmp_file),
+            BufWriter::with_capacity(IO_BUF_SIZE, tmp_file),
             &entries,
             &options.cancel,
             &mut bytes_done,
@@ -2570,7 +2604,7 @@ pub fn compress_entries(
         )?,
         ArchiveFormat::TarGz => {
             let level = flate2::Compression::new(options.level.unwrap_or(6).min(9));
-            let mut enc = GzEncoder::new(BufWriter::new(tmp_file), level);
+            let mut enc = GzEncoder::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), level);
             let ok = compress_tar(
                 &mut enc,
                 &entries,
@@ -2586,7 +2620,7 @@ pub fn compress_entries(
         }
         ArchiveFormat::TarXz => {
             let opts = XzOptions::with_preset(options.level.unwrap_or(6).min(9));
-            let mut enc = XzWriter::new(BufWriter::new(tmp_file), opts)
+            let mut enc = XzWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), opts)
                 .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             let ok = compress_tar(
                 &mut enc,
@@ -2603,8 +2637,12 @@ pub fn compress_entries(
         }
         ArchiveFormat::TarLzma => {
             let opts = LzmaOptions::with_preset(options.level.unwrap_or(6).min(9));
-            let mut enc = LzmaWriter::new_use_header(BufWriter::new(tmp_file), &opts, None)
-                .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
+            let mut enc = LzmaWriter::new_use_header(
+                BufWriter::with_capacity(IO_BUF_SIZE, tmp_file),
+                &opts,
+                None,
+            )
+            .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             let ok = compress_tar(
                 &mut enc,
                 &entries,
@@ -2620,8 +2658,11 @@ pub fn compress_entries(
         }
         ArchiveFormat::TarZst => {
             let level = options.level.unwrap_or(3).min(22) as i32;
-            let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(tmp_file), level)
-                .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
+            let mut enc = zstd::stream::write::Encoder::new(
+                BufWriter::with_capacity(IO_BUF_SIZE, tmp_file),
+                level,
+            )
+            .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             let ok = compress_tar(
                 &mut enc,
                 &entries,
@@ -2637,7 +2678,7 @@ pub fn compress_entries(
         }
         ArchiveFormat::TarBz2 => {
             let level = bzip2::Compression::new(options.level.unwrap_or(6).clamp(1, 9));
-            let mut enc = BzEncoder::new(BufWriter::new(tmp_file), level);
+            let mut enc = BzEncoder::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), level);
             let ok = compress_tar(
                 &mut enc,
                 &entries,
@@ -2653,7 +2694,7 @@ pub fn compress_entries(
         }
         ArchiveFormat::Gz => {
             let level = flate2::Compression::new(options.level.unwrap_or(6).min(9));
-            let mut enc = GzEncoder::new(BufWriter::new(tmp_file), level);
+            let mut enc = GzEncoder::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), level);
             let ok = compress_single_file(
                 &entries[0].src,
                 &mut enc,
@@ -2669,7 +2710,7 @@ pub fn compress_entries(
         }
         ArchiveFormat::Xz => {
             let opts = XzOptions::with_preset(options.level.unwrap_or(6).min(9));
-            let mut enc = XzWriter::new(BufWriter::new(tmp_file), opts)
+            let mut enc = XzWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), opts)
                 .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             let ok = compress_single_file(
                 &entries[0].src,
@@ -2686,8 +2727,11 @@ pub fn compress_entries(
         }
         ArchiveFormat::Zst => {
             let level = options.level.unwrap_or(3).min(22) as i32;
-            let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(tmp_file), level)
-                .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
+            let mut enc = zstd::stream::write::Encoder::new(
+                BufWriter::with_capacity(IO_BUF_SIZE, tmp_file),
+                level,
+            )
+            .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
             let ok = compress_single_file(
                 &entries[0].src,
                 &mut enc,
@@ -2703,7 +2747,7 @@ pub fn compress_entries(
         }
         ArchiveFormat::Bz2 => {
             let level = bzip2::Compression::new(options.level.unwrap_or(6).clamp(1, 9));
-            let mut enc = BzEncoder::new(BufWriter::new(tmp_file), level);
+            let mut enc = BzEncoder::new(BufWriter::with_capacity(IO_BUF_SIZE, tmp_file), level);
             let ok = compress_single_file(
                 &entries[0].src,
                 &mut enc,
@@ -2739,18 +2783,21 @@ pub fn compress_entries(
 fn copy_stream_with_progress(
     src: &Path,
     dst: &mut dyn Write,
+    buf: &mut Vec<u8>,
     cancel: &AtomicBool,
     bytes_done: &mut u64,
     bytes_total: u64,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<bool, ArchiveError> {
-    let mut reader = BufReader::new(File::open(src)?);
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    if buf.len() < COPY_BUF_SIZE {
+        buf.resize(COPY_BUF_SIZE, 0);
+    }
+    let mut reader = File::open(src)?;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
@@ -2772,7 +2819,16 @@ fn compress_single_file(
     bytes_total: u64,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<bool, ArchiveError> {
-    copy_stream_with_progress(src, dst, cancel, bytes_done, bytes_total, on_progress)
+    let mut buf = Vec::new();
+    copy_stream_with_progress(
+        src,
+        dst,
+        &mut buf,
+        cancel,
+        bytes_done,
+        bytes_total,
+        on_progress,
+    )
 }
 
 fn compress_zip(
@@ -2783,7 +2839,8 @@ fn compress_zip(
     bytes_total: u64,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<bool, ArchiveError> {
-    let mut writer = ZipWriter::new(BufWriter::new(file));
+    let mut writer = ZipWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, file));
+    let mut buf = Vec::new();
     let level = options.level.map(|l| l.min(9) as i64);
     let password = options.password.as_deref().filter(|p| !p.is_empty());
 
@@ -2821,6 +2878,7 @@ fn compress_zip(
             if !copy_stream_with_progress(
                 &entry.src,
                 &mut writer,
+                &mut buf,
                 &options.cancel,
                 bytes_done,
                 bytes_total,
@@ -2866,13 +2924,15 @@ fn compress_tar<W: Write>(
 
             let mut cancelled = false;
             let file = File::open(&entry.src)?;
+            let buf_cap = entry.size.clamp(8 * 1024, IO_BUF_SIZE as u64) as usize;
             let reader = ProgressReader {
-                inner: BufReader::new(file),
+                inner: BufReader::with_capacity(buf_cap, file),
                 cancel,
                 bytes_done,
                 bytes_total,
                 on_progress,
                 cancelled: &mut cancelled,
+                unreported: 0,
             };
             match builder.append_data(&mut header, &entry.archive_name, reader) {
                 Ok(()) => {}
@@ -2894,7 +2954,7 @@ fn compress_7z(
     bytes_total: u64,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<bool, ArchiveError> {
-    let mut writer = SevenZWriter::new(BufWriter::new(file))
+    let mut writer = SevenZWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, file))
         .map_err(|e| map_7z_error(e, options.password.is_some()))?;
 
     let mut lzma2 = Lzma2Options::from_level(options.level.unwrap_or(5).min(9));
@@ -2921,13 +2981,15 @@ fn compress_7z(
         } else {
             let mut cancelled = false;
             let file = File::open(&entry.src)?;
+            let buf_cap = entry.size.clamp(8 * 1024, IO_BUF_SIZE as u64) as usize;
             let reader = ProgressReader {
-                inner: BufReader::new(file),
+                inner: BufReader::with_capacity(buf_cap, file),
                 cancel: &options.cancel,
                 bytes_done,
                 bytes_total,
                 on_progress,
                 cancelled: &mut cancelled,
+                unreported: 0,
             };
             match writer.push_archive_entry(sz_entry, Some(reader)) {
                 Ok(_) => {}

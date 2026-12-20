@@ -177,3 +177,30 @@ fn copy_progress() {
         .all(|w| w[0].bytes_done <= w[1].bytes_done));
     assert!(reports.iter().all(|p| p.bytes_total == 31));
 }
+
+#[cfg(unix)]
+#[test]
+fn copy_does_not_follow_existing_partial_symlink() {
+    let t = TestDir::new("copy_partial_symlink");
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let src = t.path().join("a.txt");
+    let sentinel = t.path().join("sentinel.txt");
+    fs::write(&src, b"new payload").unwrap();
+    fs::write(&sentinel, b"do not touch").unwrap();
+
+    // Pre-plant a symlink at the default partial sibling name.
+    let partial = dest.join(".a.txt.kwati-partial");
+    std::os::unix::fs::symlink(&sentinel, &partial).unwrap();
+
+    assert_eq!(
+        copy(&src, &dest, ConflictPolicy::Replace),
+        CopyOutcome::Completed
+    );
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"new payload");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+    assert!(fs::symlink_metadata(&partial)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

@@ -2,12 +2,12 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::same_dir::{refuse_into_itself, refuse_replacing_holder};
 
-pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// What to do when a target already exists. Applied per entry, so inside a merged folder each
 /// file is decided on its own.
@@ -76,6 +76,7 @@ pub fn copy_entry(
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
+        buf: Vec::new(),
     };
     job.report();
     match job.entry(src, &dest_dir.join(name)) {
@@ -118,11 +119,68 @@ fn unique_name(path: &Path) -> PathBuf {
         .expect("unbounded range")
 }
 
-fn partial_path(dst: &Path) -> PathBuf {
-    let mut name = OsString::from(".");
-    name.push(dst.file_name().unwrap_or_default());
-    name.push(".kwati-partial");
-    dst.with_file_name(name)
+fn create_partial_file(dst: &Path) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    let file_name = dst.file_name().unwrap_or_default();
+    let mut attempt = 0u32;
+    loop {
+        let mut name = OsString::from(".");
+        name.push(file_name);
+        if attempt > 0 {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            name.push(format!(".{}-{id}", std::process::id()));
+        }
+        name.push(".kwati-partial");
+        let path = dst.with_file_name(name);
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn copy_range_step(
+    reader: &fs::File,
+    writer: &fs::File,
+    max_len: usize,
+) -> io::Result<Option<usize>> {
+    use std::os::unix::io::AsRawFd;
+
+    let rc = unsafe {
+        libc::copy_file_range(
+            reader.as_raw_fd(),
+            std::ptr::null_mut(),
+            writer.as_raw_fd(),
+            std::ptr::null_mut(),
+            max_len,
+            0,
+        )
+    };
+    if rc >= 0 {
+        return Ok(Some(rc as usize));
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM)
+    ) {
+        return Ok(None);
+    }
+    Err(err)
 }
 
 struct Job<'a> {
@@ -131,6 +189,7 @@ struct Job<'a> {
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
+    buf: Vec<u8>,
 }
 
 impl Job<'_> {
@@ -225,25 +284,43 @@ impl Job<'_> {
 
     fn file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<bool> {
         let existed = fs::symlink_metadata(dst).is_ok();
-        let partial = partial_path(dst);
         let mut reader = fs::File::open(src)?;
-        let mut writer = fs::File::create(&partial)?;
+        let (partial, mut writer) = create_partial_file(dst)?;
         self.created.push(partial.clone());
-        let mut buf = vec![0; self.options.chunk_size.max(1)];
+        let chunk_size = self.options.chunk_size.max(1);
+        #[cfg(target_os = "linux")]
+        let mut use_copy_range = true;
         loop {
             if self.cancelled() {
                 return Ok(false);
             }
-            let n = reader.read(&mut buf)?;
+            #[cfg(target_os = "linux")]
+            if use_copy_range {
+                match copy_range_step(&reader, &writer, chunk_size)? {
+                    Some(0) => break,
+                    Some(n) => {
+                        self.done += n as u64;
+                        self.report();
+                        continue;
+                    }
+                    None => {
+                        use_copy_range = false;
+                    }
+                }
+            }
+            if self.buf.len() < chunk_size {
+                self.buf.resize(chunk_size, 0);
+            }
+            let n = reader.read(&mut self.buf)?;
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n])?;
+            writer.write_all(&self.buf[..n])?;
             self.done += n as u64;
             self.report();
         }
+        writer.set_permissions(meta.permissions())?;
         drop(writer);
-        fs::set_permissions(&partial, meta.permissions())?;
         fs::rename(&partial, dst)?;
         self.created.pop();
         if !existed {

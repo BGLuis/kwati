@@ -71,6 +71,7 @@ fn run(
         total: size_of(src, from)?,
         created: Vec::new(),
         skipped: Vec::new(),
+        buf: Vec::new(),
     };
     job.report();
     match job.entry(from, &dest_dir.join(name)) {
@@ -185,6 +186,7 @@ struct Job<'a> {
     total: u64,
     created: Vec<Location>,
     skipped: Vec<Location>,
+    buf: Vec<u8>,
 }
 
 impl Job<'_> {
@@ -280,16 +282,19 @@ impl Job<'_> {
         let mut reader = self.src.open_read(from)?;
         let mut writer = self.dst.open_write(&partial)?;
         self.created.push(partial.clone());
-        let mut buf = vec![0; self.options.chunk_size.max(1)];
+        let chunk_size = self.options.chunk_size.max(1);
+        if self.buf.len() < chunk_size {
+            self.buf.resize(chunk_size, 0);
+        }
         loop {
             if self.cancelled() {
                 return Ok(false);
             }
-            let n = reader.read(&mut buf)?;
+            let n = reader.read(&mut self.buf)?;
             if n == 0 {
                 break;
             }
-            writer.write_all(&buf[..n])?;
+            writer.write_all(&self.buf[..n])?;
             self.done += n as u64;
             self.report();
         }

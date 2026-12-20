@@ -559,6 +559,51 @@ fn contains_path_separator(path: &Path) -> bool {
     }
 }
 
+fn rename_noreplace(from: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        if let (Ok(c_from), Ok(c_to)) = (
+            CString::new(from.as_os_str().as_bytes()),
+            CString::new(target.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    c_from.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            // Some filesystems (e.g. ntfs-3g/FUSE) reject RENAME_NOREPLACE with EINVAL/ENOSYS/
+            // EOPNOTSUPP. Fall back to the metadata check + plain rename for compatibility; note
+            // that this fallback is not atomic in directories shared with untrusted writers.
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) {
+                return Err(err);
+            }
+        }
+    }
+
+    from.symlink_metadata()?;
+    if target.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "target already exists",
+        ));
+    }
+    fs::rename(from, target)
+}
+
 /// Renames a directory entry to a new name.
 ///
 /// Refuses to rename if the target already exists or if the new name contains a path separator.
@@ -578,10 +623,6 @@ pub fn rename_entry(from: impl AsRef<Path>, new_name: impl AsRef<Path>) -> io::R
             io::ErrorKind::InvalidInput,
             "new name cannot be empty",
         ));
-    }
-
-    if from.symlink_metadata().is_err() {
-        return Err(from.symlink_metadata().unwrap_err());
     }
 
     let parent = match from.parent() {
@@ -624,14 +665,7 @@ pub fn rename_entry(from: impl AsRef<Path>, new_name: impl AsRef<Path>) -> io::R
         ));
     }
 
-    if target.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "target already exists",
-        ));
-    }
-
-    fs::rename(from, &target)
+    rename_noreplace(from, &target)
 }
 
 /// Creates a new directory at the given path.
@@ -644,13 +678,6 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path cannot be empty",
-        ));
-    }
-
-    if path.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "target already exists",
         ));
     }
 
