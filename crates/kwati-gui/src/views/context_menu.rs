@@ -13,7 +13,9 @@ use kwati_core::{
     all_local_volumes, volume_kind, Location, SortColumn, SortDirection, ViewMode, VolumeKind,
 };
 
-use crate::actions::open_with::{menu_applications_for, AppInfo};
+use crate::actions::open_with::{
+    disambiguate_app_label, executable_kind, menu_applications_for, AppInfo, ExecutableKind,
+};
 use crate::actions::operations::can_paste;
 use crate::components::{animated_icon, popup_entrance_metrics, Ellipsize, IconMotion, IconName};
 use crate::motion::{
@@ -29,7 +31,10 @@ use crate::views::path_bar::PathSegment;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Open,
+    RunExecutable,
+    RunExecutableInTerminal,
     OpenWithApp(usize),
+    OpenWithDialog,
     OpenWithOther,
     Rename,
     Bookmark,
@@ -226,6 +231,26 @@ pub fn build_context_menu_entries(
     has_clipboard: bool,
     folder_bookmarked: Option<bool>,
     open_with_apps: Option<&[AppInfo]>,
+    folder_state: FolderMenuState,
+    undo_label: Option<&'static str>,
+) -> Vec<ContextMenuEntry> {
+    build_context_menu_entries_with_executable(
+        selected,
+        has_clipboard,
+        folder_bookmarked,
+        open_with_apps,
+        ExecutableKind::None,
+        folder_state,
+        undo_label,
+    )
+}
+
+fn build_context_menu_entries_with_executable(
+    selected: &[Location],
+    has_clipboard: bool,
+    folder_bookmarked: Option<bool>,
+    open_with_apps: Option<&[AppInfo]>,
+    exec_kind: ExecutableKind,
     folder_state: FolderMenuState,
     undo_label: Option<&'static str>,
 ) -> Vec<ContextMenuEntry> {
@@ -427,6 +452,25 @@ pub fn build_context_menu_entries(
                 false,
             ));
         }
+        if !matches!(
+            exec_kind,
+            ExecutableKind::None | ExecutableKind::WindowsExecutable
+        ) {
+            entries.push(menu_item(
+                ContextMenuAction::RunExecutable,
+                "Executar",
+                None,
+                true,
+                false,
+            ));
+            entries.push(menu_item(
+                ContextMenuAction::RunExecutableInTerminal,
+                "Executar no terminal",
+                None,
+                true,
+                false,
+            ));
+        }
         if let Some(apps) = open_with_apps {
             entries.push(submenu(
                 IconName::OpenWith,
@@ -473,13 +517,17 @@ pub fn build_context_menu_entries(
 }
 
 fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
-    let mut items = Vec::with_capacity(apps.len() + 2);
+    let mut items = Vec::with_capacity(apps.len() + 3);
     if !apps.is_empty() {
         for (ix, app) in apps.iter().enumerate() {
+            let base = match disambiguate_app_label(app, apps) {
+                Some(sub) => format!("{} — {sub}", app.name),
+                None => app.name.clone(),
+            };
             let label: Cow<'static, str> = if app.is_default {
-                Cow::Owned(format!("{} (Padrão)", app.name))
+                Cow::Owned(format!("{base} (Padrão)"))
             } else {
-                Cow::Owned(app.name.clone())
+                Cow::Owned(base)
             };
             items.push(menu_item(
                 ContextMenuAction::OpenWithApp(ix),
@@ -491,6 +539,13 @@ fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
         }
         items.push(ContextMenuEntry::Separator);
     }
+    items.push(menu_item(
+        ContextMenuAction::OpenWithDialog,
+        "Escolher / definir padrão...",
+        None,
+        true,
+        false,
+    ));
     items.push(menu_item(
         ContextMenuAction::OpenWithOther,
         "Outro aplicativo...",
@@ -917,9 +972,13 @@ impl ContextMenuView {
                     let generation = self.load_generation;
                     let loc = location;
                     self.load_task = Some(cx.spawn(async move |this, cx| {
-                        let apps = cx
+                        let (apps, exec_kind) = cx
                             .background_executor()
-                            .spawn(async move { menu_applications_for(&target_path) })
+                            .spawn(async move {
+                                let apps = menu_applications_for(&target_path);
+                                let exec_kind = executable_kind(&target_path);
+                                (apps, exec_kind)
+                            })
                             .await;
                         let _ = this.update(cx, |menu, cx| {
                             if !menu.is_open || menu.load_generation != generation {
@@ -927,11 +986,12 @@ impl ContextMenuView {
                             }
                             menu.load_task = None;
                             menu.open_with_apps = apps;
-                            menu.entries = build_context_menu_entries(
+                            menu.entries = build_context_menu_entries_with_executable(
                                 std::slice::from_ref(&loc),
                                 has_clipboard,
                                 folder_bookmarked,
                                 Some(menu.open_with_apps.as_slice()),
+                                exec_kind,
                                 folder_state,
                                 undo_label,
                             );
@@ -1253,14 +1313,16 @@ impl ContextMenuView {
 pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
         ContextMenuAction::Open | ContextMenuAction::OpenPathSegment(_) => Some(IconName::Folder),
+        ContextMenuAction::RunExecutable => Some(IconName::FileBinary),
+        ContextMenuAction::RunExecutableInTerminal => Some(IconName::FileScript),
         ContextMenuAction::Copy => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
         ContextMenuAction::Refresh => Some(IconName::Refresh),
         ContextMenuAction::SidebarRemove(_) => Some(IconName::Close),
-        ContextMenuAction::OpenWithApp(_) | ContextMenuAction::OpenWithOther => {
-            Some(IconName::OpenWith)
-        }
+        ContextMenuAction::OpenWithApp(_)
+        | ContextMenuAction::OpenWithDialog
+        | ContextMenuAction::OpenWithOther => Some(IconName::OpenWith),
         ContextMenuAction::Rename | ContextMenuAction::SidebarRename(_) => Some(IconName::Rename),
         ContextMenuAction::Bookmark => Some(IconName::Bookmark),
         ContextMenuAction::Cut => Some(IconName::Cut),

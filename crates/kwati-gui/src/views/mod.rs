@@ -45,7 +45,7 @@ use kwati_core::{
 use crate::actions::navigation::{
     FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
 };
-use crate::actions::open_with::{launch_application, OpenWithPicker};
+use crate::actions::open_with::{launch_application, launch_executable, OpenWithPicker};
 use crate::actions::operations::{
     self, apply_undo_result, clear_moved_cut_from_os_clipboard, read_clipboard, run_undo_step,
     write_clipboard,
@@ -246,6 +246,15 @@ impl MainView {
                 operation,
             } => {
                 this.execute_drop_transfer(sources.clone(), dest_dir.clone(), *operation, cx);
+            }
+            ListViewEvent::OpenExecutablePrompt {
+                path,
+                kind: _,
+                needs_exec_bit: _,
+            } => {
+                // Wired to dialogs.open_confirm_executable after gui-dialogs merge
+                let path = path.clone();
+                this.open_dialog(window, cx, |dialogs, cx| dialogs.open_open_with(path, cx));
             }
         })
         .detach();
@@ -650,6 +659,45 @@ impl MainView {
         }
     }
 
+    fn launch_context_menu_executable(
+        &mut self,
+        in_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .context_menu
+            .read(cx)
+            .open_with_target()
+            .cloned()
+            .or_else(|| {
+                let state = self.app_state.read(cx);
+                let selected = state.selected_locations();
+                match (state.selected_entries().as_slice(), selected.as_slice()) {
+                    ([entry], [Location::Local(path)]) if !entry.is_dir() => Some(path.clone()),
+                    _ => None,
+                }
+            });
+        self.list.read(cx).focus_handle.focus(window);
+        let Some(target) = target else {
+            self.set_status("Nenhum executável selecionado", cx);
+            return;
+        };
+        let display_name = target.display().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { launch_executable(&target, in_terminal) })
+                .await;
+            if let Err(err) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_status(format!("Falha ao executar {display_name}: {err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn execute_context_menu_action(
         &mut self,
         action: ContextMenuAction,
@@ -660,6 +708,15 @@ impl MainView {
             ContextMenuAction::Open => {
                 self.list.update(cx, |list, cx| list.open_selected(cx));
                 self.list.read(cx).focus_handle.focus(window);
+            }
+            ContextMenuAction::RunExecutable => {
+                self.launch_context_menu_executable(false, window, cx);
+            }
+            ContextMenuAction::RunExecutableInTerminal => {
+                self.launch_context_menu_executable(true, window, cx);
+            }
+            ContextMenuAction::OpenWithDialog => {
+                self.open_with_for_selection(window, cx);
             }
             ContextMenuAction::OpenWithApp(index) => {
                 let (target, app) = {

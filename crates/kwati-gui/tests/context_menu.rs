@@ -1110,8 +1110,11 @@ fn a_submenu_over_the_menu_keeps_the_pointer_to_itself(cx: &mut TestAppContext) 
 fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
     use ContextMenuAction::*;
     Some(match action {
-        Open => OpenWithApp(0),
-        OpenWithApp(_) => OpenWithOther,
+        Open => RunExecutable,
+        RunExecutable => RunExecutableInTerminal,
+        RunExecutableInTerminal => OpenWithApp(0),
+        OpenWithApp(_) => OpenWithDialog,
+        OpenWithDialog => OpenWithOther,
         OpenWithOther => Rename,
         Rename => Bookmark,
         Bookmark => Copy,
@@ -1170,7 +1173,10 @@ fn each_action_shows_its_own_icon() {
         (Paste, "icons/paste.svg"),
         (Undo, "icons/undo.svg"),
         (Bookmark, "icons/bookmark.svg"),
+        (RunExecutable, "icons/file-binary.svg"),
+        (RunExecutableInTerminal, "icons/file-script.svg"),
         (OpenWithApp(0), "icons/open-with.svg"),
+        (OpenWithDialog, "icons/open-with.svg"),
         (OpenWithOther, "icons/open-with.svg"),
     ] {
         let icon = menu_action_icon(action).map(|icon| icon.path());
@@ -1644,6 +1650,14 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
             },
             ContextMenuEntry::Separator,
             ContextMenuEntry::Item {
+                action: ContextMenuAction::OpenWithDialog,
+                label: Cow::Borrowed("Escolher / definir padrão..."),
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                checked: false,
+            },
+            ContextMenuEntry::Item {
                 action: ContextMenuAction::OpenWithOther,
                 label: Cow::Borrowed("Outro aplicativo..."),
                 shortcut: None,
@@ -1656,21 +1670,31 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // 2. Single local file with no registered apps: only "Outro aplicativo..." (no separator).
+    // 2. Single local file with no registered apps: "Escolher / definir padrão..." and "Outro aplicativo..." (no separator).
     let unknown_ix = row_of(&main, cx, "plain.unknown_kwati_999");
     let unknown_pos = row_center(&main, cx, unknown_ix);
     right_click(cx, unknown_pos);
     assert_eq!(menu_submenu_labels(&main, cx), ["Abrir com"]);
     assert_eq!(
         submenu_entries_for(&main, cx, "Abrir com"),
-        vec![ContextMenuEntry::Item {
-            action: ContextMenuAction::OpenWithOther,
-            label: Cow::Borrowed("Outro aplicativo..."),
-            shortcut: None,
-            enabled: true,
-            destructive: false,
-            checked: false,
-        }]
+        vec![
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::OpenWithDialog,
+                label: Cow::Borrowed("Escolher / definir padrão..."),
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                checked: false,
+            },
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::OpenWithOther,
+                label: Cow::Borrowed("Outro aplicativo..."),
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                checked: false,
+            },
+        ]
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -1878,6 +1902,79 @@ fn open_with_submenu_launches_desktop_script_and_reports_missing_executable(
         status.contains("Broken Runner") && status.contains("not found"),
         "unexpected status message: {status}"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn executable_local_file_shows_run_actions_while_regular_file_does_not(cx: &mut TestAppContext) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let root = fixture("exec_menu_actions");
+    let data_home = root.join("xdg_data");
+    let config_home = root.join("xdg_config");
+    let sys_data = root.join("sys_data");
+    let sys_config = root.join("sys_config");
+    fs::create_dir_all(data_home.join("mime")).unwrap();
+    fs::create_dir_all(data_home.join("applications")).unwrap();
+    fs::create_dir_all(&config_home).unwrap();
+    fs::create_dir_all(&sys_data).unwrap();
+    fs::create_dir_all(&sys_config).unwrap();
+    let _env = XdgEnvGuard::isolate(&data_home, &config_home, &sys_data, &sys_config);
+
+    let script = root.join("run_me.sh");
+    write_executable_script(&script, &root.join("sub/unused.txt"));
+
+    let (main, cx) = open_window(cx, &root);
+
+    let script_ix = row_of(&main, cx, "run_me.sh");
+    let script_pos = row_center(&main, cx, script_ix);
+    right_click(cx, script_pos);
+    cx.run_until_parked();
+    let entries = main.read_with(cx, |main, cx| main.context_menu.read(cx).entries().to_vec());
+    let run_ix = entries.iter().position(|e| {
+        matches!(
+            e,
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::RunExecutable,
+                label,
+                ..
+            } if label == "Executar"
+        )
+    });
+    let term_ix = entries.iter().position(|e| {
+        matches!(
+            e,
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::RunExecutableInTerminal,
+                label,
+                ..
+            } if label == "Executar no terminal"
+        )
+    });
+    let open_with_ix = entries.iter().position(|e| {
+        matches!(
+            e,
+            ContextMenuEntry::Submenu { label, .. } if label == "Abrir com"
+        )
+    });
+    let (run_ix, term_ix, open_with_ix) = (
+        run_ix.expect("Executar item missing"),
+        term_ix.expect("Executar no terminal item missing"),
+        open_with_ix.expect("Abrir com submenu missing"),
+    );
+    assert!(run_ix < term_ix && term_ix < open_with_ix);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let plain_ix = row_of(&main, cx, "alpha.txt");
+    let plain_pos = row_center(&main, cx, plain_ix);
+    right_click(cx, plain_pos);
+    cx.run_until_parked();
+    let actions = menu_actions(&main, cx);
+    assert!(!actions.contains(&ContextMenuAction::RunExecutable));
+    assert!(!actions.contains(&ContextMenuAction::RunExecutableInTerminal));
 
     let _ = fs::remove_dir_all(&root);
 }
