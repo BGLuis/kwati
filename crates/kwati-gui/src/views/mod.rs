@@ -249,12 +249,15 @@ impl MainView {
             }
             ListViewEvent::OpenExecutablePrompt {
                 path,
-                kind: _,
-                needs_exec_bit: _,
+                kind,
+                needs_exec_bit,
             } => {
-                // Wired to dialogs.open_confirm_executable after gui-dialogs merge
                 let path = path.clone();
-                this.open_dialog(window, cx, |dialogs, cx| dialogs.open_open_with(path, cx));
+                let kind = *kind;
+                let needs_exec_bit = *needs_exec_bit;
+                this.open_dialog(window, cx, |dialogs, cx| {
+                    dialogs.open_confirm_executable(path, kind, needs_exec_bit, cx)
+                });
             }
         })
         .detach();
