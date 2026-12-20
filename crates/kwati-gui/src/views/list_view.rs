@@ -1991,7 +1991,11 @@ fn is_special_folder_icon(glyph: IconName) -> bool {
 fn folder_item_count_label(summary: Option<&FolderPreviewSummary>) -> Option<SharedString> {
     let summary = summary?;
     Some(if summary.total_items == 0 {
-        SharedString::from("Pasta vazia")
+        if summary.truncated {
+            SharedString::from("Sem itens visíveis")
+        } else {
+            SharedString::from("Pasta vazia")
+        }
     } else if summary.truncated {
         SharedString::from(format!("{}+ itens", summary.total_items))
     } else if summary.total_items == 1 {
@@ -2847,13 +2851,17 @@ impl ListView {
         }
     }
 
-    fn flush_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn drop_evicted_thumbnails(&mut self, window: &mut Window) {
         for image in self.thumbnails.take_evicted() {
             let _ = window.drop_image(image);
         }
         for image in self.folder_previews.take_evicted() {
             let _ = window.drop_image(image);
         }
+    }
+
+    fn flush_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_evicted_thumbnails(window);
         self.start_pending_thumbnails(cx);
         self.start_pending_folder_previews(cx);
     }
@@ -3591,7 +3599,7 @@ impl ListView {
         let has_special_pill = is_special_folder_icon(vis.glyph);
 
         let summary = folder_preview.as_ref().map(|d| &d.summary);
-        let is_empty = summary.is_some_and(|s| s.total_items == 0);
+        let is_empty = summary.is_some_and(|s| s.total_items == 0 && !s.truncated);
         let has_items = summary.is_some_and(|s| !s.items.is_empty());
         let pile_image = folder_preview.as_ref().and_then(|d| d.pile_image.clone());
         let count_label = folder_item_count_label(summary);
@@ -4260,6 +4268,7 @@ impl Render for ListView {
                 scroll_metrics,
             )
         };
+        self.drop_evicted_thumbnails(window);
         if mode_changed {
             if let Some(ix) = self.app_state.read(cx).selected_index() {
                 self.scroll_to_item(ix);
