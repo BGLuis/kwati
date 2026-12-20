@@ -1883,6 +1883,7 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     click(cx, "settings-window-transparency-on");
     state.read_with(cx, |s, _| {
         assert!(s.settings.window_transparency);
+        assert!(!s.settings.window_sheet_transparency);
         assert!(
             s.frame_background.is_none(),
             "frame background texture must be dropped while real window transparency is active"
@@ -1891,8 +1892,14 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         assert!(s.settings.background_image.is_some());
     });
     assert!(cx
+        .debug_bounds("settings-window-transparency-scope-both")
+        .is_some());
+    assert!(cx
         .debug_bounds("settings-window-transparency-opacity-dec")
         .is_some());
+    assert!(cx
+        .debug_bounds("settings-window-sheet-transparency-opacity-dec")
+        .is_none());
     assert!(
         cx.debug_bounds("settings-frame-bg-pick").is_none(),
         "frame background image controls must be hidden while real window transparency is active"
@@ -1904,15 +1911,44 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         assert!((s.settings.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
     });
 
+    click(cx, "settings-window-transparency-scope-both");
+    settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.settings.window_sheet_transparency);
+    });
+    assert!(cx
+        .debug_bounds("settings-window-sheet-transparency-opacity-dec")
+        .is_some());
+
+    click(cx, "settings-window-sheet-transparency-opacity-dec");
+    click(cx, "settings-window-sheet-transparency-opacity-dec");
+    state.read_with(cx, |s, _| {
+        assert!((s.settings.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
+        assert!((s.settings.effective_window_sheet_transparency_opacity() - 0.65).abs() < 1e-4);
+    });
+
     let (loaded, warnings) = Settings::load_from(&settings_file).unwrap();
     assert!(warnings.is_empty());
     assert!(loaded.window_transparency);
+    assert!(loaded.window_sheet_transparency);
     assert!((loaded.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
+    assert!((loaded.effective_window_sheet_transparency_opacity() - 0.65).abs() < 1e-4);
 
+    click(cx, "settings-window-sheet-transparency-opacity-default");
     click(cx, "settings-window-transparency-opacity-default");
     state.read_with(cx, |s, _| {
         assert_eq!(s.settings.window_transparency_opacity, None);
+        assert_eq!(s.settings.window_sheet_transparency_opacity, None);
     });
+
+    click(cx, "settings-window-transparency-scope-frame");
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.window_sheet_transparency);
+    });
+    assert!(cx
+        .debug_bounds("settings-window-sheet-transparency-opacity-dec")
+        .is_none());
 
     click(cx, "settings-window-transparency-off");
     wait_frame_background_idle(&state, cx);
@@ -1925,7 +1961,13 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         );
     });
     assert!(cx
+        .debug_bounds("settings-window-transparency-scope-both")
+        .is_none());
+    assert!(cx
         .debug_bounds("settings-window-transparency-opacity-dec")
+        .is_none());
+    assert!(cx
+        .debug_bounds("settings-window-sheet-transparency-opacity-dec")
         .is_none());
     assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
 

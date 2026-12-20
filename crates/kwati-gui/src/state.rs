@@ -1122,6 +1122,38 @@ impl AppState {
         Ok(())
     }
 
+    /// Updates and persists `settings.window_sheet_transparency`.
+    pub fn set_window_sheet_transparency(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.update_settings(|s| {
+            s.window_sheet_transparency = enabled;
+            Ok(())
+        })?;
+        self.settings_warnings
+            .retain(|w| w.key != "window_sheet_transparency");
+        cx.notify();
+        Ok(())
+    }
+
+    /// Updates and persists `settings.window_sheet_transparency_opacity`.
+    pub fn set_window_sheet_transparency_opacity(
+        &mut self,
+        opacity: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.update_settings(|s| {
+            s.set_window_sheet_transparency_opacity(opacity)
+                .map_err(str::to_owned)
+        })?;
+        self.settings_warnings
+            .retain(|w| w.key != "window_sheet_transparency_opacity");
+        cx.notify();
+        Ok(())
+    }
+
     /// Moves directory reads to the background executor and refreshes the listing when the
     /// current directory changes on disk. Without this call every read runs inline, which is
     /// what headless tests rely on.

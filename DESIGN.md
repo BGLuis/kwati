@@ -66,9 +66,14 @@ Rules:
   themes; the user may raise it above that floor, never lower it.
 - **Window transparency:** optional, off by default. When enabled, the frame
   uses real compositor transparency beneath a configurable `bg` tint (default
-  75 %, adjustable from 0 % to 100 %) while `surface` (the sheet) remains
-  opaque. Compositor blur is requested automatically where the backend supports
-  it (Windows, macOS, and Wayland with `org_kde_kwin_blur_manager` or
+  75 %, adjustable from 0 % to 100 %). The user may choose **frame only**
+  (keeping `surface` opaque, the default) or **frame and sheet**, giving
+  `surface` its own independent tint opacity (default 75 %, adjustable from
+  0 % to 100 %). When the sheet is also transparent, the frame `bg` tint is
+  not painted behind the sheet interior and the sheet drop shadow is omitted so
+  both regions blend independently over the desktop. Compositor blur is
+  requested automatically where the backend supports it (Windows, macOS, and
+  Wayland with `org_kde_kwin_blur_manager` or
   `ext_background_effect_manager_v1`); on other compositors it falls back to
   plain alpha transparency. Because the application cannot inspect the desktop
   behind the window, the pixel-by-pixel contrast guarantee above does not apply

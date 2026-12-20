@@ -15,7 +15,8 @@ use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
     list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconSource,
     ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
-    DEFAULT_WINDOW_TRANSPARENCY_OPACITY, ICON_TYPE_SPECS,
+    DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY, DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
+    ICON_TYPE_SPECS,
 };
 
 use crate::actions::open_with::{
@@ -366,9 +367,13 @@ enum SettingsFocusKey {
     BackgroundImageOpacityInc,
     BackgroundImageOpacityMin,
     WindowTransparencyMode(usize),
+    WindowTransparencyScope(usize),
     WindowTransparencyOpacityDec,
     WindowTransparencyOpacityInc,
     WindowTransparencyOpacityDefault,
+    WindowSheetTransparencyOpacityDec,
+    WindowSheetTransparencyOpacityInc,
+    WindowSheetTransparencyOpacityDefault,
     GroupInherit(usize),
     GroupBuiltIn(usize),
     GroupTheme(usize),
@@ -1414,6 +1419,44 @@ impl SettingsView {
             .effective_window_transparency_opacity();
         let next = ((current + delta) * 20.0).round() / 20.0;
         self.set_window_transparency_opacity(Some(next.clamp(0.0, 1.0)), cx)
+    }
+
+    pub fn set_window_sheet_transparency(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.set_window_sheet_transparency(enabled, cx)
+        });
+        cx.notify();
+        res
+    }
+
+    pub fn set_window_sheet_transparency_opacity(
+        &mut self,
+        opacity: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.set_window_sheet_transparency_opacity(opacity, cx)
+        });
+        cx.notify();
+        res
+    }
+
+    pub fn step_window_sheet_transparency_opacity(
+        &mut self,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let current = self
+            .app_state
+            .read(cx)
+            .settings
+            .effective_window_sheet_transparency_opacity();
+        let next = ((current + delta) * 20.0).round() / 20.0;
+        self.set_window_sheet_transparency_opacity(Some(next.clamp(0.0, 1.0)), cx)
     }
 
     pub fn set_background_image(
@@ -4097,11 +4140,13 @@ impl SettingsView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let blur_supported = window.supports_background_blur();
-        let (enabled, effective_opacity) = {
+        let (enabled, effective_opacity, sheet_enabled, effective_sheet_opacity) = {
             let state = self.app_state.read(cx);
             (
                 state.settings.window_transparency,
                 state.settings.effective_window_transparency_opacity(),
+                state.settings.window_sheet_transparency,
+                state.settings.effective_window_sheet_transparency_opacity(),
             )
         };
 
@@ -4135,9 +4180,9 @@ impl SettingsView {
         }
 
         let subtitle = if blur_supported {
-            "Usa transparência real do compositor atrás da moldura e solicita desfoque automaticamente quando disponível."
+            "Usa transparência real do compositor atrás da moldura e, se desejar, da área central, solicitando desfoque automaticamente quando disponível."
         } else {
-            "Usa transparência real do compositor atrás da moldura. O desfoque, se houver, é controlado pelo compositor."
+            "Usa transparência real do compositor atrás da moldura e, se desejar, da área central. O desfoque, se houver, é controlado pelo compositor."
         };
 
         let mode_row = div()
@@ -4177,74 +4222,43 @@ impl SettingsView {
                     .children(mode_pills),
             );
 
-        let opacity_row = if enabled {
-            let pct = (effective_opacity * 100.0).round().clamp(0.0, 100.0) as u32;
-            let default_pct = (DEFAULT_WINDOW_TRANSPARENCY_OPACITY * 100.0).round() as u32;
-            let at_min = effective_opacity <= 1e-4;
-            let at_max = effective_opacity >= 1.0 - 1e-4;
-            let at_default = (effective_opacity - DEFAULT_WINDOW_TRANSPARENCY_OPACITY).abs() < 1e-4;
-
-            let dec_handle =
-                self.ensure_focus_handle(SettingsFocusKey::WindowTransparencyOpacityDec, cx);
-            self.register_focus(&dec_handle);
-            let dec_focused = dec_handle.is_focused(window);
-            let entity_dec = cx.entity();
-            let dec_btn = ui_option_pill(
-                "settings-window-transparency-opacity-dec",
-                "−",
-                false,
-                dec_focused,
-                &dec_handle,
-                &theme,
-                move |_, cx| {
-                    entity_dec.update(cx, |this, cx| {
-                        let _ = this.step_window_transparency_opacity(-0.05, cx);
-                    });
-                },
-            )
-            .debug_selector(|| "settings-window-transparency-opacity-dec".into())
-            .when(at_min, |el| el.opacity(0.45));
-
-            let inc_handle =
-                self.ensure_focus_handle(SettingsFocusKey::WindowTransparencyOpacityInc, cx);
-            self.register_focus(&inc_handle);
-            let inc_focused = inc_handle.is_focused(window);
-            let entity_inc = cx.entity();
-            let inc_btn = ui_option_pill(
-                "settings-window-transparency-opacity-inc",
-                "+",
-                false,
-                inc_focused,
-                &inc_handle,
-                &theme,
-                move |_, cx| {
-                    entity_inc.update(cx, |this, cx| {
-                        let _ = this.step_window_transparency_opacity(0.05, cx);
-                    });
-                },
-            )
-            .debug_selector(|| "settings-window-transparency-opacity-inc".into())
-            .when(at_max, |el| el.opacity(0.45));
-
-            let default_handle =
-                self.ensure_focus_handle(SettingsFocusKey::WindowTransparencyOpacityDefault, cx);
-            self.register_focus(&default_handle);
-            let default_focused = default_handle.is_focused(window);
-            let entity_default = cx.entity();
-            let default_btn = ui_option_pill(
-                "settings-window-transparency-opacity-default",
-                "Padrão",
-                at_default,
-                default_focused,
-                &default_handle,
-                &theme,
-                move |_, cx| {
-                    entity_default.update(cx, |this, cx| {
-                        let _ = this.set_window_transparency_opacity(None, cx);
-                    });
-                },
-            )
-            .debug_selector(|| "settings-window-transparency-opacity-default".into());
+        let scope_row = if enabled {
+            let scope_options = [
+                (
+                    false,
+                    "Apenas moldura",
+                    "settings-window-transparency-scope-frame",
+                ),
+                (
+                    true,
+                    "Moldura e área central",
+                    "settings-window-transparency-scope-both",
+                ),
+            ];
+            let mut scope_pills = Vec::with_capacity(scope_options.len());
+            for (idx, (target_sheet, label, selector)) in scope_options.into_iter().enumerate() {
+                let handle =
+                    self.ensure_focus_handle(SettingsFocusKey::WindowTransparencyScope(idx), cx);
+                self.register_focus(&handle);
+                let focused = handle.is_focused(window);
+                let entity = cx.entity();
+                scope_pills.push(
+                    ui_option_pill(
+                        selector,
+                        label,
+                        sheet_enabled == target_sheet,
+                        focused,
+                        &handle,
+                        &theme,
+                        move |_, cx| {
+                            entity.update(cx, |this, cx| {
+                                let _ = this.set_window_sheet_transparency(target_sheet, cx);
+                            });
+                        },
+                    )
+                    .debug_selector(move || selector.into()),
+                );
+            }
 
             Some(
                 div()
@@ -4266,12 +4280,10 @@ impl SettingsView {
                                 div()
                                     .text_body()
                                     .text_color(theme.text)
-                                    .child("Opacidade da moldura"),
+                                    .child("Área transparente"),
                             )
                             .child(div().text_label().text_color(theme.text_muted).child(
-                                format!(
-                                    "Cobertura da cor de fundo sobre a transparência real (padrão: {default_pct}%). Reduza para ver mais através da janela."
-                                ),
+                                "Escolha se apenas a moldura fica transparente ou se a lista e a visualização também usam transparência.",
                             )),
                     )
                     .child(
@@ -4280,32 +4292,199 @@ impl SettingsView {
                             .items_center()
                             .gap(space::S4)
                             .flex_shrink_0()
-                            .child(dec_btn)
-                            .child(
-                                div()
-                                    .debug_selector(|| {
-                                        "settings-window-transparency-opacity-value".into()
-                                    })
-                                    .w(px(44.))
-                                    .flex()
-                                    .justify_center()
-                                    .text_data(&fonts)
-                                    .text_color(theme.text)
-                                    .child(format!("{pct}%")),
-                            )
-                            .child(inc_btn)
-                            .child(default_btn),
+                            .children(scope_pills),
                     ),
             )
         } else {
             None
         };
 
+        let render_opacity_row = |this: &mut Self,
+                                  title: &'static str,
+                                  description: String,
+                                  effective: f32,
+                                  dec_key: SettingsFocusKey,
+                                  inc_key: SettingsFocusKey,
+                                  default_key: SettingsFocusKey,
+                                  dec_sel: &'static str,
+                                  val_sel: &'static str,
+                                  inc_sel: &'static str,
+                                  default_sel: &'static str,
+                                  default_opacity: f32,
+                                  is_sheet: bool,
+                                  cx: &mut Context<Self>| {
+            let pct = (effective * 100.0).round().clamp(0.0, 100.0) as u32;
+            let at_min = effective <= 1e-4;
+            let at_max = effective >= 1.0 - 1e-4;
+            let at_default = (effective - default_opacity).abs() < 1e-4;
+
+            let dec_handle = this.ensure_focus_handle(dec_key, cx);
+            this.register_focus(&dec_handle);
+            let dec_focused = dec_handle.is_focused(window);
+            let entity_dec = cx.entity();
+            let dec_btn = ui_option_pill(
+                dec_sel,
+                "−",
+                false,
+                dec_focused,
+                &dec_handle,
+                &theme,
+                move |_, cx| {
+                    entity_dec.update(cx, |this, cx| {
+                        let _ = if is_sheet {
+                            this.step_window_sheet_transparency_opacity(-0.05, cx)
+                        } else {
+                            this.step_window_transparency_opacity(-0.05, cx)
+                        };
+                    });
+                },
+            )
+            .debug_selector(move || dec_sel.into())
+            .when(at_min, |el| el.opacity(0.45));
+
+            let inc_handle = this.ensure_focus_handle(inc_key, cx);
+            this.register_focus(&inc_handle);
+            let inc_focused = inc_handle.is_focused(window);
+            let entity_inc = cx.entity();
+            let inc_btn = ui_option_pill(
+                inc_sel,
+                "+",
+                false,
+                inc_focused,
+                &inc_handle,
+                &theme,
+                move |_, cx| {
+                    entity_inc.update(cx, |this, cx| {
+                        let _ = if is_sheet {
+                            this.step_window_sheet_transparency_opacity(0.05, cx)
+                        } else {
+                            this.step_window_transparency_opacity(0.05, cx)
+                        };
+                    });
+                },
+            )
+            .debug_selector(move || inc_sel.into())
+            .when(at_max, |el| el.opacity(0.45));
+
+            let default_handle = this.ensure_focus_handle(default_key, cx);
+            this.register_focus(&default_handle);
+            let default_focused = default_handle.is_focused(window);
+            let entity_default = cx.entity();
+            let default_btn = ui_option_pill(
+                default_sel,
+                "Padrão",
+                at_default,
+                default_focused,
+                &default_handle,
+                &theme,
+                move |_, cx| {
+                    entity_default.update(cx, |this, cx| {
+                        let _ = if is_sheet {
+                            this.set_window_sheet_transparency_opacity(None, cx)
+                        } else {
+                            this.set_window_transparency_opacity(None, cx)
+                        };
+                    });
+                },
+            )
+            .debug_selector(move || default_sel.into());
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(space::S12)
+                .py(space::S8)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(space::S2)
+                        .child(div().text_body().text_color(theme.text).child(title))
+                        .child(
+                            div()
+                                .text_label()
+                                .text_color(theme.text_muted)
+                                .child(description),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .flex_shrink_0()
+                        .child(dec_btn)
+                        .child(
+                            div()
+                                .debug_selector(move || val_sel.into())
+                                .w(px(44.))
+                                .flex()
+                                .justify_center()
+                                .text_data(&fonts)
+                                .text_color(theme.text)
+                                .child(format!("{pct}%")),
+                        )
+                        .child(inc_btn)
+                        .child(default_btn),
+                )
+        };
+
+        let opacity_row = enabled.then(|| {
+            let default_pct = (DEFAULT_WINDOW_TRANSPARENCY_OPACITY * 100.0).round() as u32;
+            render_opacity_row(
+                self,
+                "Opacidade da moldura",
+                format!(
+                    "Cobertura da cor de fundo sobre a transparência real (padrão: {default_pct}%). Reduza para ver mais através da moldura."
+                ),
+                effective_opacity,
+                SettingsFocusKey::WindowTransparencyOpacityDec,
+                SettingsFocusKey::WindowTransparencyOpacityInc,
+                SettingsFocusKey::WindowTransparencyOpacityDefault,
+                "settings-window-transparency-opacity-dec",
+                "settings-window-transparency-opacity-value",
+                "settings-window-transparency-opacity-inc",
+                "settings-window-transparency-opacity-default",
+                DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
+                false,
+                cx,
+            )
+        });
+
+        let sheet_opacity_row = (enabled && sheet_enabled).then(|| {
+            let default_pct = (DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY * 100.0).round() as u32;
+            render_opacity_row(
+                self,
+                "Opacidade da área central",
+                format!(
+                    "Cobertura da cor de fundo da lista e da visualização sobre a transparência real (padrão: {default_pct}%)."
+                ),
+                effective_sheet_opacity,
+                SettingsFocusKey::WindowSheetTransparencyOpacityDec,
+                SettingsFocusKey::WindowSheetTransparencyOpacityInc,
+                SettingsFocusKey::WindowSheetTransparencyOpacityDefault,
+                "settings-window-sheet-transparency-opacity-dec",
+                "settings-window-sheet-transparency-opacity-value",
+                "settings-window-sheet-transparency-opacity-inc",
+                "settings-window-sheet-transparency-opacity-default",
+                DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
+                true,
+                cx,
+            )
+        });
+
         div()
             .flex()
             .flex_col()
             .child(mode_row)
+            .children(scope_row)
             .children(opacity_row)
+            .children(sheet_opacity_row)
             .into_any_element()
     }
 }

@@ -34,8 +34,9 @@ pub use trash_view::{TrashView, TrashViewEvent};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity,
-    ObjectFit, Pixels, Rgba, SharedString, Task, Window, WindowBackgroundAppearance,
+    canvas, div, img, point, prelude::*, px, App, Bounds, Context, CursorStyle, DragMoveEvent,
+    EmptyView, Entity, ObjectFit, PathBuilder, Pixels, Rgba, SharedString, Task, Window,
+    WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, time_until_next_day, Local, Location, SortColumn, SortDirection,
@@ -1078,6 +1079,8 @@ impl Render for MainView {
             frame_overlay_opacity,
             window_transparency,
             window_transparency_opacity,
+            window_sheet_transparency,
+            window_sheet_transparency_opacity,
         ) = {
             let state = self.app_state.read(cx);
             let summary_key = StatusSummaryKey {
@@ -1120,6 +1123,9 @@ impl Render for MainView {
             let window_transparency = state.settings.window_transparency;
             let window_transparency_opacity =
                 state.settings.effective_window_transparency_opacity();
+            let window_sheet_transparency = state.settings.window_sheet_transparency;
+            let window_sheet_transparency_opacity =
+                state.settings.effective_window_sheet_transparency_opacity();
             let frame_bg = (!window_transparency)
                 .then(|| state.frame_background.as_ref().map(|bg| bg.image.clone()))
                 .flatten();
@@ -1141,6 +1147,8 @@ impl Render for MainView {
                 frame_overlay_opacity,
                 window_transparency,
                 window_transparency_opacity,
+                window_sheet_transparency,
+                window_sheet_transparency_opacity,
             )
         };
 
@@ -1233,7 +1241,8 @@ impl Render for MainView {
         };
         let inner_preview_width = panels.preview.unwrap_or(panel_preview_setting);
 
-        let root_bg = if !window_transparency {
+        let sheet_transparent = window_transparency && window_sheet_transparency;
+        let frame_bg_color = if !window_transparency {
             theme.bg
         } else {
             Rgba {
@@ -1241,12 +1250,69 @@ impl Render for MainView {
                 ..theme.bg
             }
         };
+        let sheet_bg = if sheet_transparent {
+            Rgba {
+                a: window_sheet_transparency_opacity,
+                ..theme.surface
+            }
+        } else {
+            theme.surface
+        };
+        let left_margin = sheet_left_margin(px(display_sidebar));
+        let sheet_el = div()
+            .debug_selector(|| "sheet".into())
+            .flex()
+            .flex_row()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(radius::PANEL)
+            .border(SHEET_BORDER)
+            .border_color(theme.border)
+            .bg(sheet_bg)
+            .when(!sheet_transparent, |el| el.shadow(theme.sheet_shadow()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(if trash_active {
+                        self.trash.clone().into_any_element()
+                    } else {
+                        self.list.clone().into_any_element()
+                    })
+                    .child(self.jobs.clone()),
+            )
+            .when(display_preview > 1.0, |row| {
+                row.child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .w(px(display_preview))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(inner_preview_width)
+                                .h_full()
+                                .child(self.preview.clone()),
+                        )
+                        .child(resize_handle(
+                            "preview-edge",
+                            PreviewEdge,
+                            Edge::Left,
+                            &theme,
+                        )),
+                )
+            });
 
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(root_bg)
+            .when(!sheet_transparent, |root| root.bg(frame_bg_color))
             .font_family(fonts.sans.clone())
             .text_body()
             .text_color(theme.text)
@@ -1321,12 +1387,18 @@ impl Render for MainView {
                         .update(cx, |header, cx| header.focus_address(window, cx));
                 }
             }))
-            // Top Header (Address Bar + Nav)
-            .child(self.header.clone())
-            // Network banner (if active)
-            .child(self.network.clone())
-            // Search field (if active)
-            .child(self.search.clone())
+            // Top frame: Header, network banner, and search field
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_shrink_0()
+                    .when(sheet_transparent, |el| el.bg(frame_bg_color))
+                    .child(self.header.clone())
+                    .child(self.network.clone())
+                    .child(self.search.clone()),
+            )
             // Middle Body: Sidebar + Sheet (File List + Preview)
             .child(
                 div()
@@ -1344,6 +1416,7 @@ impl Render for MainView {
                             .w(px(display_sidebar.max(0.0)))
                             .h_full()
                             .overflow_hidden()
+                            .when(sheet_transparent, |el| el.bg(frame_bg_color))
                             .child(
                                 div()
                                     .w(shown_sidebar_width)
@@ -1359,58 +1432,60 @@ impl Render for MainView {
                                 ))
                             }),
                     )
-                    .child(
+                    .when(sheet_transparent && left_margin > px(0.), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(left_margin)
+                                .h_full()
+                                .bg(frame_bg_color),
+                        )
+                    })
+                    .child(if sheet_transparent {
                         div()
-                            .debug_selector(|| "sheet".into())
-                            .flex()
-                            .flex_row()
+                            .relative()
                             .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .ml(sheet_left_margin(px(display_sidebar)))
-                            .mr(SHEET_MARGIN)
-                            .overflow_hidden()
-                            .rounded(radius::PANEL)
-                            .border(SHEET_BORDER)
-                            .border_color(theme.border)
-                            .bg(theme.surface)
-                            .shadow(theme.sheet_shadow())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .child(if trash_active {
-                                        self.trash.clone().into_any_element()
-                                    } else {
-                                        self.list.clone().into_any_element()
-                                    })
-                                    .child(self.jobs.clone()),
-                            )
-                            .when(display_preview > 1.0, |row| {
-                                row.child(
-                                    div()
-                                        .relative()
-                                        .flex_shrink_0()
-                                        .w(px(display_preview))
-                                        .h_full()
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .w(inner_preview_width)
-                                                .h_full()
-                                                .child(self.preview.clone()),
-                                        )
-                                        .child(resize_handle(
-                                            "preview-edge",
-                                            PreviewEdge,
-                                            Edge::Left,
-                                            &theme,
-                                        )),
+                            .when(frame_bg_color.a > 0.0, |wrap| {
+                                wrap.child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, _| {
+                                            paint_sheet_outer_corners(
+                                                bounds,
+                                                radius::PANEL,
+                                                frame_bg_color,
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
                                 )
-                            }),
-                    ),
+                            })
+                            .child(sheet_el)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .pl(left_margin)
+                            .pr(SHEET_MARGIN)
+                            .child(sheet_el)
+                            .into_any_element()
+                    })
+                    .when(sheet_transparent, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(SHEET_MARGIN)
+                                .h_full()
+                                .bg(frame_bg_color),
+                        )
+                    }),
             )
             // Footer: Status Bar
             .child(
@@ -1421,6 +1496,7 @@ impl Render for MainView {
                     .items_center()
                     .h(size::STATUS_BAR)
                     .px(space::S16)
+                    .when(sheet_transparent, |el| el.bg(frame_bg_color))
                     .text_data(&fonts)
                     .text_color(theme.text_muted)
                     .child(
@@ -1563,6 +1639,50 @@ fn resize_handle<T: 'static>(
         .cursor(CursorStyle::ResizeLeftRight)
         .hover(move |handle| handle.bg(hover))
         .on_drag(payload, |_, _, _, cx| cx.new(|_| EmptyView))
+}
+
+fn paint_sheet_outer_corners(
+    bounds: Bounds<Pixels>,
+    radius: Pixels,
+    color: Rgba,
+    window: &mut Window,
+) {
+    let r = radius
+        .min(bounds.size.width * 0.5)
+        .min(bounds.size.height * 0.5);
+    if r <= px(0.) || color.a <= 0.0 {
+        return;
+    }
+    let x0 = bounds.origin.x;
+    let y0 = bounds.origin.y;
+    let x1 = x0 + bounds.size.width;
+    let y1 = y0 + bounds.size.height;
+    let radii = point(r, r);
+
+    let mut path = PathBuilder::fill();
+    path.move_to(point(x0, y0));
+    path.line_to(point(x0 + r, y0));
+    path.arc_to(radii, px(0.), false, false, point(x0, y0 + r));
+    path.close();
+
+    path.move_to(point(x1, y0));
+    path.line_to(point(x1, y0 + r));
+    path.arc_to(radii, px(0.), false, false, point(x1 - r, y0));
+    path.close();
+
+    path.move_to(point(x1, y1));
+    path.line_to(point(x1 - r, y1));
+    path.arc_to(radii, px(0.), false, false, point(x1, y1 - r));
+    path.close();
+
+    path.move_to(point(x0, y1));
+    path.line_to(point(x0, y1 - r));
+    path.arc_to(radii, px(0.), false, false, point(x0 + r, y1));
+    path.close();
+
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
 }
 
 fn window_background_appearance(enabled: bool, blur_supported: bool) -> WindowBackgroundAppearance {
