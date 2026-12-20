@@ -146,8 +146,7 @@ fn fast_file_icon_for(path: &Path, is_remote: bool) -> (IconName, bool) {
     }
 
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if let Some(icon) = icon_for_extension(&lower) {
+        if let Some(icon) = icon_for_extension(ext) {
             return (icon, false);
         }
     }
@@ -162,43 +161,7 @@ fn fast_file_icon_for(path: &Path, is_remote: bool) -> (IconName, bool) {
 }
 
 fn icon_for_extension(ext: &str) -> Option<IconName> {
-    match ext {
-        "txt" | "text" => Some(IconName::FileText),
-        "md" | "markdown" | "mdx" => Some(IconName::FileMarkdown),
-        "odt" | "doc" | "docx" | "rtf" | "pages" => Some(IconName::FileDocument),
-        "pdf" => Some(IconName::FilePdf),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "heic" | "avif"
-        | "ico" => Some(IconName::FileImage),
-        "svg" | "eps" | "ai" => Some(IconName::FileVector),
-        "rs" | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "kt" | "swift" | "cs" | "zig" => {
-            Some(IconName::FileCode)
-        }
-        "sh" | "bash" | "zsh" | "fish" | "py" | "rb" | "pl" | "lua" | "ps1" | "bat" => {
-            Some(IconName::FileScript)
-        }
-        "html" | "htm" | "css" | "scss" | "js" | "mjs" | "ts" | "jsx" | "tsx" | "vue" => {
-            Some(IconName::FileWeb)
-        }
-        "json" | "jsonc" | "yaml" | "yml" | "toml" | "xml" => Some(IconName::FileData),
-        "ini" | "conf" | "cfg" | "env" => Some(IconName::FileConfig),
-        "db" | "sqlite" | "sqlite3" | "sql" => Some(IconName::FileDatabase),
-        "ods" | "xls" | "xlsx" | "csv" | "tsv" => Some(IconName::FileSpreadsheet),
-        "odp" | "ppt" | "pptx" => Some(IconName::FilePresentation),
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" => {
-            Some(IconName::FileArchive)
-        }
-        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" => Some(IconName::FileAudio),
-        "mp4" | "mkv" | "webm" | "mov" | "avi" => Some(IconName::FileVideo),
-        "ttf" | "otf" | "woff" | "woff2" => Some(IconName::FileFont),
-        "bin" | "so" | "dll" | "o" | "a" | "exe" => Some(IconName::FileBinary),
-        "deb" | "rpm" | "apk" | "msi" | "flatpak" | "appimage" => Some(IconName::FilePackage),
-        "iso" | "img" | "dmg" | "qcow2" | "vdi" => Some(IconName::FileDiskImage),
-        "pem" | "key" | "pub" | "crt" | "cer" | "gpg" | "asc" => Some(IconName::FileKey),
-        "epub" | "mobi" | "azw3" | "djvu" => Some(IconName::FileEbook),
-        "log" => Some(IconName::FileLog),
-        "part" | "crdownload" | "download" => Some(IconName::FilePartial),
-        _ => None,
-    }
+    kwati_core::type_key_for_extension(ext).and_then(IconName::from_key_name)
 }
 
 #[cfg(unix)]

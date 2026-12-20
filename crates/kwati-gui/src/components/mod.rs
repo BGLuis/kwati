@@ -12,8 +12,8 @@ pub use file_icons::{
     fast_icon_for_entry, icon_for, icon_for_entry, icon_for_with, probe_entry_icon, SpecialFolders,
 };
 pub use icon::{
-    animated_icon, animated_icon_sized, icon, render_resolved_icon, resolve_icon_color,
-    resolved_icon, Assets, IconMotion, IconName, IconPart,
+    animated_icon, animated_icon_sized, icon, render_duotone_folder_icon, render_resolved_icon,
+    resolve_icon_color, resolved_icon, Assets, IconMotion, IconName, IconPart,
 };
 pub use interactive::{
     animated_checkbox_row, animated_toggle_switch, cycle_focus_handles, focus_ring_color, hover_bg,
