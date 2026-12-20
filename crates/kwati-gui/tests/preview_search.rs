@@ -84,6 +84,8 @@ fn preview_png_image_shows_image() {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+// Dotfiles are only hidden by Unix convention; Windows hides by file attribute instead.
+#[cfg(unix)]
 #[test]
 fn preview_local_folder_inspects_shallow_summary_and_counts() {
     let temp_dir =

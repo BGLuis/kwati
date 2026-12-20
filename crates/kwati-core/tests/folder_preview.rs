@@ -82,6 +82,8 @@ fn empty_folder_produces_empty_summary_and_transparent_canvas() {
     assert_eq!(non_transparent_pixels(&rendered), 0);
 }
 
+// Dotfiles are only hidden by Unix convention; Windows hides by file attribute instead.
+#[cfg(unix)]
 #[test]
 fn hidden_files_are_filtered_unless_requested() {
     let dir = TempDir::new("hidden");

@@ -2134,8 +2134,8 @@ mod linux {
             if let Some((start, end)) = self.find_section(section_header) {
                 let mut matching_indices = Vec::new();
                 let mut existing: Vec<String> = Vec::new();
-                for idx in (start + 1)..end {
-                    let trimmed = self.lines[idx].trim();
+                for (idx, line) in self.lines.iter().enumerate().take(end).skip(start + 1) {
+                    let trimmed = line.trim();
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
@@ -2161,12 +2161,10 @@ mod linux {
                 if matching_indices.is_empty() {
                     if !updated.is_empty() {
                         let new_line = format!("{mime}={};", updated.join(";"));
-                        let mut insert_at = start + 1;
-                        for idx in (start + 1)..end {
-                            if !self.lines[idx].trim().is_empty() {
-                                insert_at = idx + 1;
-                            }
-                        }
+                        let insert_at = self.lines[start + 1..end]
+                            .iter()
+                            .rposition(|l| !l.trim().is_empty())
+                            .map_or(start + 1, |rel| start + 2 + rel);
                         self.lines.insert(insert_at, new_line);
                         self.changed = true;
                     }
