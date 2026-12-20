@@ -12,7 +12,7 @@ use gpui::{
     div, img, px, svg, AnyElement, IntoElement, ParentElement, Pixels, RenderImage, Styled,
 };
 use image::{Frame, RgbaImage};
-use kwati_core::{Entry, Location, Settings};
+use kwati_core::{Entry, FolderPreviewSummary, Location, Settings};
 
 use crate::components::icon::IconName;
 use crate::theme::Theme;
@@ -26,6 +26,13 @@ pub const MAX_FAILED_THUMBNAILS: usize = 512;
 pub const MAX_QUEUED_THUMBNAILS: usize = 128;
 /// Thumbnails built at the same time in the dedicated worker pool.
 pub const MAX_THUMBNAIL_JOBS: usize = 2;
+
+/// Ready folder previews kept in memory; older ones are evicted first.
+pub const MAX_READY_FOLDER_PREVIEWS: usize = 128;
+/// Failed folder preview keys kept in memory so unreadable folders are not retried every frame.
+pub const MAX_FAILED_FOLDER_PREVIEWS: usize = 256;
+/// Folder preview requests waiting for a worker; older requests drop first while scrolling.
+pub const MAX_QUEUED_FOLDER_PREVIEWS: usize = 64;
 
 struct PoolTask {
     generation: Option<(Arc<AtomicU64>, u64)>,
@@ -318,6 +325,225 @@ impl ThumbnailCache {
 
     pub fn queued_count(&self) -> usize {
         self.queue.len()
+    }
+}
+
+/// Identifies one shallow view of a folder: changing modification time, hidden visibility, or
+/// light/dark theme produces a new preview key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FolderPreviewKey {
+    pub location: Location,
+    pub modified: Option<SystemTime>,
+    pub show_hidden: bool,
+    pub is_dark: bool,
+}
+
+impl FolderPreviewKey {
+    pub fn for_entry(location: Location, entry: &Entry, show_hidden: bool, is_dark: bool) -> Self {
+        Self {
+            location,
+            modified: entry.modified,
+            show_hidden,
+            is_dark,
+        }
+    }
+}
+
+/// A folder preview to inspect and rasterize for `key.location`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderPreviewJob {
+    pub key: FolderPreviewKey,
+    pub generation: u64,
+}
+
+/// Shallow summary and optional messy-pile image produced off-thread for a grid folder card.
+#[derive(Clone)]
+pub struct FolderPreviewData {
+    pub summary: FolderPreviewSummary,
+    pub pile_image: Option<Arc<RenderImage>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FolderPreviewPrefs {
+    enabled: bool,
+    remote_enabled: bool,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl FolderPreviewPrefs {
+    fn matches(&self, settings: &Settings, width_px: u32, height_px: u32) -> bool {
+        self.enabled == settings.thumbnails_enabled
+            && self.remote_enabled == settings.thumbnail_remote_enabled
+            && self.width_px == width_px
+            && self.height_px == height_px
+    }
+
+    fn from_settings(settings: &Settings, width_px: u32, height_px: u32) -> Self {
+        Self {
+            enabled: settings.thumbnails_enabled,
+            remote_enabled: settings.thumbnail_remote_enabled,
+            width_px,
+            height_px,
+        }
+    }
+}
+
+enum FolderSlot {
+    Queued,
+    Running,
+    Ready(FolderPreviewData),
+    Failed,
+}
+
+/// Folder preview states keyed by folder version, hidden flag, and theme, with bounded queue,
+/// ready, and failure caches.
+#[derive(Default)]
+pub struct FolderPreviewCache {
+    slots: HashMap<FolderPreviewKey, FolderSlot>,
+    queue: VecDeque<FolderPreviewJob>,
+    ready_order: VecDeque<FolderPreviewKey>,
+    failed_order: VecDeque<FolderPreviewKey>,
+    running: usize,
+    generation: u64,
+    prefs: FolderPreviewPrefs,
+    evicted: Vec<Arc<RenderImage>>,
+}
+
+impl FolderPreviewCache {
+    /// Adopts thumbnail settings and target canvas dimensions, dropping cached previews built
+    /// under different settings without losing track of still-running worker slots.
+    pub fn sync_settings(&mut self, settings: &Settings, width_px: u32, height_px: u32) {
+        if self.prefs.matches(settings, width_px, height_px) {
+            return;
+        }
+        self.prefs = FolderPreviewPrefs::from_settings(settings, width_px, height_px);
+        self.generation = self.generation.wrapping_add(1);
+        self.queue.clear();
+        self.ready_order.clear();
+        self.failed_order.clear();
+        for (_, slot) in self.slots.drain() {
+            if let FolderSlot::Ready(data) = slot {
+                if let Some(image) = data.pile_image {
+                    self.evicted.push(image);
+                }
+            }
+        }
+    }
+
+    /// Cancels pending queued requests and marks in-flight jobs as stale while preserving ready
+    /// previews, failure entries, and the real in-flight worker count.
+    pub fn cancel_pending(&mut self) {
+        if self.queue.is_empty() && self.running == 0 {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.queue.clear();
+        self.slots
+            .retain(|_, slot| matches!(slot, FolderSlot::Ready(_) | FolderSlot::Failed));
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.running
+    }
+
+    pub fn width_px(&self) -> u32 {
+        self.prefs.width_px
+    }
+
+    pub fn height_px(&self) -> u32 {
+        self.prefs.height_px
+    }
+
+    /// Returns cached folder preview data when ready; otherwise queues it once and returns `None`.
+    pub fn get_or_request(&mut self, key: &FolderPreviewKey) -> Option<FolderPreviewData> {
+        match self.slots.get(key) {
+            Some(FolderSlot::Ready(data)) => return Some(data.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        if self.queue.len() >= MAX_QUEUED_FOLDER_PREVIEWS {
+            if let Some(stale) = self.queue.pop_front() {
+                self.slots.remove(&stale.key);
+            }
+        }
+        self.slots.insert(key.clone(), FolderSlot::Queued);
+        self.queue.push_back(FolderPreviewJob {
+            key: key.clone(),
+            generation: self.generation,
+        });
+        None
+    }
+
+    /// Hands out queued folder preview jobs, newest first, while fewer than
+    /// [`MAX_THUMBNAIL_JOBS`] run.
+    pub fn start_jobs(&mut self) -> Vec<FolderPreviewJob> {
+        let mut started = Vec::new();
+        while self.running < MAX_THUMBNAIL_JOBS {
+            let Some(job) = self.queue.pop_back() else {
+                break;
+            };
+            self.slots.insert(job.key.clone(), FolderSlot::Running);
+            self.running += 1;
+            started.push(job);
+        }
+        started
+    }
+
+    /// Records a folder preview job's outcome. Always releases the worker slot; returns `true`
+    /// when the result belongs to the current generation and updated the cache.
+    pub fn finish(&mut self, job: &FolderPreviewJob, data: Option<FolderPreviewData>) -> bool {
+        self.running = self.running.saturating_sub(1);
+        if job.generation != self.generation {
+            return false;
+        }
+        let Some(data) = data else {
+            self.slots.insert(job.key.clone(), FolderSlot::Failed);
+            self.failed_order.push_back(job.key.clone());
+            while self.failed_order.len() > MAX_FAILED_FOLDER_PREVIEWS {
+                let Some(old) = self.failed_order.pop_front() else {
+                    break;
+                };
+                if matches!(self.slots.get(&old), Some(FolderSlot::Failed)) {
+                    self.slots.remove(&old);
+                }
+            }
+            return true;
+        };
+        self.slots.insert(job.key.clone(), FolderSlot::Ready(data));
+        self.ready_order.push_back(job.key.clone());
+        while self.ready_order.len() > MAX_READY_FOLDER_PREVIEWS {
+            let Some(old) = self.ready_order.pop_front() else {
+                break;
+            };
+            if let Some(FolderSlot::Ready(evicted)) = self.slots.remove(&old) {
+                if let Some(image) = evicted.pile_image {
+                    self.evicted.push(image);
+                }
+            }
+        }
+        true
+    }
+
+    /// Pile images no longer cached, for the caller to release from the GPU atlas.
+    pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.evicted)
+    }
+
+    pub fn ready_count(&self) -> usize {
+        self.ready_order.len()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.failed_order.len()
     }
 }
 

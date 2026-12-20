@@ -12,20 +12,24 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, font, img, list, point, prelude::*, px, transparent_black, uniform_list,
-    ClickEvent, Context, CursorStyle, DispatchPhase, Div, Entity, EventEmitter, ExternalPaths,
-    FocusHandle, Focusable, Font, HitboxBehavior, Hsla, KeyDownEvent, LineFragment, LineWrapper,
-    ListAlignment, ListOffset, ListState, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Stateful, Task, UniformListScrollHandle, Window,
+    canvas, div, font, img, list, point, prelude::*, px, svg, transparent_black, uniform_list,
+    Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Font, FontWeight, HitboxBehavior, Hsla, KeyDownEvent,
+    LineFragment, LineWrapper, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point,
+    RenderImage, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful, Task,
+    UniformListScrollHandle, Window,
 };
 use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
 use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
 use kwati_core::{
-    format_date, format_size, Backend, Entry, ExecutableOpenPolicy, IconPreferences, IconResolver,
-    ListDensity, Local, Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn,
-    SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP,
-    MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
+    format_date, format_size, inspect_folder_preview, load_folder_preview_thumbnails,
+    render_folder_pile_preview, Backend, Entry, ExecutableOpenPolicy, FolderPreviewItem,
+    FolderPreviewItemKind, FolderPreviewPalette, FolderPreviewSummary, IconPreferences,
+    IconResolver, ListDensity, Local, Location, NaiveDate, RemoteFileCache, ResolvedIcon,
+    SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, GRID_ICON_SIZE_STEP,
+    LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE,
+    MIN_LIST_ICON_SIZE,
 };
 
 use crate::actions::navigation::{
@@ -38,9 +42,11 @@ use crate::actions::open_with::{
     ExecutableKind,
 };
 use crate::actions::operations::cut_location_set;
+use crate::components::icon::render_duotone_folder_icon;
 use crate::components::interactive::focus_ring_color;
 use crate::components::thumbnails::{
-    global_thumbnail_pool, render_image_from_rgba, ThumbnailCache, ThumbnailJob, ThumbnailKey,
+    global_thumbnail_pool, render_image_from_rgba, FolderPreviewCache, FolderPreviewData,
+    FolderPreviewJob, FolderPreviewKey, ThumbnailCache, ThumbnailJob, ThumbnailKey,
 };
 use crate::components::{
     animated_icon_sized, fast_icon_for_entry, probe_entry_icon, render_resolved_icon,
@@ -52,7 +58,7 @@ use crate::layout::SHEET_BORDER;
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     MotionTracker, DELETE_THROW, DELETE_THROW_PX, INSTANT, LIST_CASCADE_CAP, LIST_CASCADE_STEP,
-    LIST_ENTER_OFFSET_PX, PRESS_SCALE, ROW_INSERT_START_SCALE, SETTLE,
+    LIST_ENTER_OFFSET_PX, PRESS_SCALE, QUICK, ROW_INSERT_START_SCALE, SETTLE,
 };
 use crate::state::{entry_location, AppState, EntryChangeOrigin, NavigationDirection};
 use crate::theme::Theme;
@@ -382,6 +388,9 @@ pub struct ListView {
     thumbnails: ThumbnailCache,
     thumbnail_bucket_px: u32,
     thumbnail_generation: Arc<AtomicU64>,
+    folder_previews: FolderPreviewCache,
+    folder_preview_bucket: (u32, u32),
+    folder_preview_generation: Arc<AtomicU64>,
     thumbnail_notify_task: Option<Task<()>>,
     cached_theme: Option<Theme>,
     cached_grid_font: Option<SharedString>,
@@ -410,6 +419,7 @@ impl ListView {
             initial_icon_prefs,
             initial_grid_metrics,
             initial_thumbnail_bucket_px,
+            initial_folder_preview_bucket,
             initial_row_height,
         ) = {
             let state = app_state.read(cx);
@@ -430,6 +440,7 @@ impl ListView {
                 state.icon_config.active.clone(),
                 GridMetrics::for_icon_px(grid_icon_px),
                 thumbnail_bucket_px(grid_icon_px),
+                folder_preview_bucket_px(grid_icon_px),
                 base_row_height(
                     state.view_mode,
                     state.settings.list_density,
@@ -482,6 +493,9 @@ impl ListView {
             thumbnails: ThumbnailCache::default(),
             thumbnail_bucket_px: initial_thumbnail_bucket_px,
             thumbnail_generation: Arc::new(AtomicU64::new(0)),
+            folder_previews: FolderPreviewCache::default(),
+            folder_preview_bucket: initial_folder_preview_bucket,
+            folder_preview_generation: Arc::new(AtomicU64::new(0)),
             thumbnail_notify_task: None,
             cached_theme: None,
             cached_grid_font: None,
@@ -511,6 +525,11 @@ impl ListView {
     /// Grid thumbnails decoded and held in memory.
     pub fn ready_thumbnail_count(&self) -> usize {
         self.thumbnails.ready_count()
+    }
+
+    /// Grid folder previews decoded and held in memory.
+    pub fn ready_folder_preview_count(&self) -> usize {
+        self.folder_previews.ready_count()
     }
 
     /// Size and date text held for the row at `ix`, or `None` until that row is rendered.
@@ -1927,6 +1946,317 @@ fn thumbnail_bucket_px(icon_px: u32) -> u32 {
     }
 }
 
+fn folder_preview_bucket_px(icon_px: u32) -> (u32, u32) {
+    if icon_px <= 48 {
+        (96, 64)
+    } else if icon_px <= 96 {
+        (152, 100)
+    } else {
+        (184, 124)
+    }
+}
+
+fn rgba_bytes([r, g, b, a]: [u8; 4]) -> Hsla {
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a as f32 / 255.0,
+    }
+    .into()
+}
+
+fn with_alpha_hsla(color: impl Into<Hsla>, alpha: f32) -> Hsla {
+    let mut c: Hsla = color.into();
+    c.a = alpha.clamp(0.0, 1.0);
+    c
+}
+
+fn is_special_folder_icon(glyph: IconName) -> bool {
+    matches!(
+        glyph,
+        IconName::FolderDesktop
+            | IconName::FolderDocuments
+            | IconName::FolderDownloads
+            | IconName::FolderHome
+            | IconName::FolderMusic
+            | IconName::FolderNetwork
+            | IconName::FolderPictures
+            | IconName::FolderProjects
+            | IconName::FolderPublic
+            | IconName::FolderVideos
+    )
+}
+
+fn folder_item_count_label(summary: Option<&FolderPreviewSummary>) -> Option<SharedString> {
+    let summary = summary?;
+    Some(if summary.total_items == 0 {
+        SharedString::from("Pasta vazia")
+    } else if summary.truncated {
+        SharedString::from(format!("{}+ itens", summary.total_items))
+    } else if summary.total_items == 1 {
+        SharedString::from("1 item")
+    } else {
+        SharedString::from(format!("{} itens", summary.total_items))
+    })
+}
+
+fn mini_item_badge_label(item: &FolderPreviewItem) -> String {
+    if item.is_dir {
+        return "DIR".to_string();
+    }
+    if let Some(ext) = item.ext.as_deref() {
+        let trimmed = ext.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .chars()
+                .take(3)
+                .collect::<String>()
+                .to_ascii_uppercase();
+        }
+    }
+    match item.kind {
+        FolderPreviewItemKind::Image => "IMG",
+        FolderPreviewItemKind::Pdf => "PDF",
+        FolderPreviewItemKind::Document => "DOC",
+        FolderPreviewItemKind::Note => "TXT",
+        FolderPreviewItemKind::Spreadsheet => "XLS",
+        FolderPreviewItemKind::Presentation => "PPT",
+        FolderPreviewItemKind::Archive => "ZIP",
+        FolderPreviewItemKind::Executable => "EXE",
+        FolderPreviewItemKind::Code => "DEV",
+        FolderPreviewItemKind::Config => "CFG",
+        FolderPreviewItemKind::Audio => "AUD",
+        FolderPreviewItemKind::Video => "VID",
+        FolderPreviewItemKind::Subfolder => "DIR",
+        FolderPreviewItemKind::Other => "ARQ",
+    }
+    .to_string()
+}
+
+fn mini_item_accent(kind: FolderPreviewItemKind, palette: &FolderPreviewPalette) -> Hsla {
+    rgba_bytes(match kind {
+        FolderPreviewItemKind::Image => palette.image_accent,
+        FolderPreviewItemKind::Pdf => palette.pdf_badge,
+        FolderPreviewItemKind::Document => palette.doc_accent,
+        FolderPreviewItemKind::Note => palette.note_header,
+        FolderPreviewItemKind::Spreadsheet => palette.spreadsheet_accent,
+        FolderPreviewItemKind::Presentation => palette.presentation_accent,
+        FolderPreviewItemKind::Archive => palette.archive_accent,
+        FolderPreviewItemKind::Executable => palette.app_tile_border,
+        FolderPreviewItemKind::Code => palette.code_accent,
+        FolderPreviewItemKind::Config => palette.config_accent,
+        FolderPreviewItemKind::Audio | FolderPreviewItemKind::Video => palette.media_accent,
+        FolderPreviewItemKind::Subfolder => palette.folder_tab,
+        FolderPreviewItemKind::Other => palette.ink_muted,
+    })
+}
+
+fn mini_item_fill(kind: FolderPreviewItemKind, palette: &FolderPreviewPalette) -> Hsla {
+    rgba_bytes(match kind {
+        FolderPreviewItemKind::Note => palette.note_fill,
+        FolderPreviewItemKind::Archive => palette.kraft_fill,
+        FolderPreviewItemKind::Subfolder => palette.folder_fill,
+        FolderPreviewItemKind::Executable => palette.app_tile_fill,
+        _ => palette.paper_fill,
+    })
+}
+
+struct FolderCardColors {
+    back_fill: Hsla,
+    tab_fill: Hsla,
+    back_border: Hsla,
+    pocket_fill: Hsla,
+    pocket_highlight: Hsla,
+    pocket_border: Hsla,
+    pill_bg: Hsla,
+    pill_fg: Hsla,
+}
+
+fn folder_card_colors(theme: &Theme, select_t: f32, is_selected: bool) -> FolderCardColors {
+    let accent: Hsla = theme.accent.into();
+    let (back_fill, tab_fill, back_border, base_pocket, pocket_highlight, pocket_border) =
+        if theme.is_dark() {
+            let back = color_lerp(theme.surface_raised, accent, 0.20);
+            let tab = color_lerp(theme.surface_raised, accent, 0.30);
+            let border = color_lerp(theme.border, accent, 0.26);
+            let pocket = with_alpha_hsla(theme.surface_raised, 0.80);
+            let highlight = with_alpha_hsla(theme.on_accent, 0.14);
+            let p_border = color_lerp(theme.border, accent, 0.20);
+            (back, tab, border, pocket, highlight, p_border)
+        } else {
+            let back = color_lerp(theme.surface_raised, accent, 0.16);
+            let tab = color_lerp(theme.surface_raised, accent, 0.28);
+            let border = color_lerp(theme.border, accent, 0.28);
+            let pocket = with_alpha_hsla(theme.surface, 0.82);
+            let highlight = with_alpha_hsla(gpui::white(), 0.60);
+            let p_border = color_lerp(theme.border, accent, 0.22);
+            (back, tab, border, pocket, highlight, p_border)
+        };
+    let selected_pocket = with_alpha_hsla(theme.selection, 0.90);
+    let pocket_fill = color_lerp(base_pocket, selected_pocket, select_t);
+    let (pill_bg, pill_fg) = if is_selected {
+        (with_alpha_hsla(theme.text, 0.10), theme.text.into())
+    } else {
+        (with_alpha_hsla(accent, 0.16), accent)
+    };
+    FolderCardColors {
+        back_fill,
+        tab_fill,
+        back_border,
+        pocket_fill,
+        pocket_highlight,
+        pocket_border,
+        pill_bg,
+        pill_fg,
+    }
+}
+
+fn render_neat_folder_row(
+    summary: &FolderPreviewSummary,
+    card_w: f32,
+    max_h: f32,
+    palette: &FolderPreviewPalette,
+) -> gpui::AnyElement {
+    let max_cards = if card_w < 116.0 {
+        3
+    } else if card_w < 152.0 {
+        4
+    } else {
+        5
+    };
+    let visible = &summary.items[..summary.items.len().min(max_cards)];
+    let avail_w = (card_w - 10.0).max(40.0);
+    let gap = if card_w < 116.0 { 3.0 } else { 4.0 };
+    let mini_w = ((avail_w - gap * (max_cards.saturating_sub(1) as f32)) / max_cards as f32)
+        .clamp(20.0, 34.0);
+    let mini_h = (mini_w * 1.24).min(max_h).max(24.0);
+    let edge = rgba_bytes(palette.paper_edge);
+    let ink = rgba_bytes(palette.ink);
+
+    div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .justify_center()
+        .gap(px(gap))
+        .children(visible.iter().map(|item| {
+            let accent = mini_item_accent(item.kind, palette);
+            let fill = mini_item_fill(item.kind, palette);
+            let badge = mini_item_badge_label(item);
+            div()
+                .w(px(mini_w))
+                .h(px(mini_h))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(3.))
+                .bg(fill)
+                .border_1()
+                .border_color(edge)
+                .child(div().w_full().h(px(3.)).flex_none().bg(accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink)
+                        .child(badge),
+                )
+        }))
+        .into_any_element()
+}
+
+fn render_empty_folder_card(width: f32, height: f32, theme: &Theme) -> gpui::AnyElement {
+    let stroke_color = with_alpha_hsla(theme.border_strong, 0.55);
+    let fill_color = with_alpha_hsla(theme.surface, if theme.is_dark() { 0.14 } else { 0.35 });
+    div()
+        .w(px(width))
+        .h(px(height))
+        .relative()
+        .rounded(px(4.))
+        .bg(fill_color)
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                    let x0 = bounds.left() + px(0.5);
+                    let y0 = bounds.top() + px(0.5);
+                    let x1 = bounds.right() - px(0.5);
+                    let y1 = bounds.bottom() - px(0.5);
+                    let dash = px(4.);
+                    let step = px(7.);
+                    let mut path = PathBuilder::stroke(px(1.));
+                    let mut x = x0;
+                    while x < x1 {
+                        let end = (x + dash).min(x1);
+                        path.move_to(point(x, y0));
+                        path.line_to(point(end, y0));
+                        path.move_to(point(x, y1));
+                        path.line_to(point(end, y1));
+                        x += step;
+                    }
+                    let mut y = y0;
+                    while y < y1 {
+                        let end = (y + dash).min(y1);
+                        path.move_to(point(x0, y));
+                        path.line_to(point(x0, end));
+                        path.move_to(point(x1, y));
+                        path.line_to(point(x1, end));
+                        y += step;
+                    }
+                    if let Ok(built) = path.build() {
+                        window.paint_path(built, stroke_color);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+fn build_folder_preview_data(
+    job: &FolderPreviewJob,
+    width_px: u32,
+    height_px: u32,
+) -> Option<FolderPreviewData> {
+    let Location::Local(path) = &job.key.location else {
+        return None;
+    };
+    let summary = inspect_folder_preview(path, job.key.show_hidden).ok()?;
+    if summary.total_items == 0 {
+        return Some(FolderPreviewData {
+            summary,
+            pile_image: None,
+        });
+    }
+    let thumb_px = (width_px.min(height_px) * 2 / 3).clamp(24, 128);
+    let item_thumbs = load_folder_preview_thumbnails(&summary, thumb_px);
+    let palette = if job.key.is_dark {
+        FolderPreviewPalette::dark()
+    } else {
+        FolderPreviewPalette::light()
+    };
+    let dir_key = path.to_string_lossy();
+    let rgba = render_folder_pile_preview(
+        &dir_key,
+        &summary,
+        width_px,
+        height_px,
+        palette,
+        &item_thumbs,
+    );
+    Some(FolderPreviewData {
+        summary,
+        pile_image: Some(render_image_from_rgba(rgba)),
+    })
+}
+
 /// Splits `name` into at most two lines that each fit inside `max_width` at `font_size`,
 /// truncating the second line with an ellipsis (`…`) when the full name does not fit.
 pub fn fit_two_line_label(
@@ -2081,6 +2411,9 @@ struct ItemVisuals {
     x_offset: f32,
     y_offset: f32,
     icon_scale: f32,
+    hover_t: f32,
+    select_t: f32,
+    folder_open_t: f32,
     icon_motion: IconMotion,
     glyph: IconName,
     resolved_icon: ResolvedIcon,
@@ -2376,19 +2709,50 @@ impl ListView {
             .get_or_request(&ThumbnailKey::for_entry(loc.clone(), entry))
     }
 
+    fn folder_preview(
+        &mut self,
+        entry: &Entry,
+        loc: &Location,
+        is_remote: bool,
+        show_hidden: bool,
+        is_dark: bool,
+        cx: &gpui::App,
+    ) -> Option<FolderPreviewData> {
+        if !entry.is_dir() || is_remote {
+            return None;
+        }
+        let settings = &self.app_state.read(cx).settings;
+        if !settings.thumbnails_enabled {
+            return None;
+        }
+        let key = FolderPreviewKey::for_entry(loc.clone(), entry, show_hidden, is_dark);
+        self.folder_previews.get_or_request(&key)
+    }
+
     fn sync_thumbnail_generation(&self) {
         self.thumbnail_generation
             .store(self.thumbnails.generation(), Ordering::Relaxed);
     }
 
+    fn sync_folder_preview_generation(&self) {
+        self.folder_preview_generation
+            .store(self.folder_previews.generation(), Ordering::Relaxed);
+    }
+
     fn cancel_pending_thumbnails(&mut self) {
         self.thumbnails.cancel_pending();
         self.sync_thumbnail_generation();
+        self.folder_previews.cancel_pending();
+        self.sync_folder_preview_generation();
         self.thumbnail_notify_task = None;
     }
 
     fn schedule_thumbnail_notify(&mut self, cx: &mut Context<Self>) {
-        if self.thumbnails.in_flight_count() == 0 && self.thumbnails.queued_count() == 0 {
+        if self.thumbnails.in_flight_count() == 0
+            && self.thumbnails.queued_count() == 0
+            && self.folder_previews.in_flight_count() == 0
+            && self.folder_previews.queued_count() == 0
+        {
             self.thumbnail_notify_task = None;
             cx.notify();
             return;
@@ -2451,11 +2815,47 @@ impl ListView {
         }
     }
 
+    fn start_pending_folder_previews(&mut self, cx: &mut Context<Self>) {
+        let jobs = self.folder_previews.start_jobs();
+        if jobs.is_empty() {
+            return;
+        }
+        let width_px = self.folder_previews.width_px();
+        let height_px = self.folder_previews.height_px();
+        let pool = global_thumbnail_pool();
+        for job in jobs {
+            if !matches!(job.key.location, Location::Local(_)) {
+                self.folder_previews.finish(&job, None);
+                continue;
+            }
+            let work = job.clone();
+            let rx = pool.submit_value(
+                Some((Arc::clone(&self.folder_preview_generation), job.generation)),
+                move || build_folder_preview_data(&work, width_px, height_px),
+            );
+            cx.spawn(async move |this, cx| {
+                let data = rx.await.ok().flatten().flatten();
+                let _ = this.update(cx, |this, cx| {
+                    let applied = this.folder_previews.finish(&job, data);
+                    this.start_pending_folder_previews(cx);
+                    if applied {
+                        this.schedule_thumbnail_notify(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     fn flush_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for image in self.thumbnails.take_evicted() {
             let _ = window.drop_image(image);
         }
+        for image in self.folder_previews.take_evicted() {
+            let _ = window.drop_image(image);
+        }
         self.start_pending_thumbnails(cx);
+        self.start_pending_folder_previews(cx);
     }
 
     fn cached_row_text(
@@ -2627,7 +3027,7 @@ impl ListView {
             self.motion.step_scalar_or_zero(
                 ListMotionKey::FolderOpen(loc.clone()),
                 if is_hovered { 1.0 } else { 0.0 },
-                INSTANT,
+                QUICK,
                 Curve::Spring,
                 MotionKind::MovementOrScale,
                 now,
@@ -2750,6 +3150,9 @@ impl ListView {
             x_offset,
             y_offset,
             icon_scale,
+            hover_t,
+            select_t,
+            folder_open_t,
             icon_motion,
             glyph,
             resolved_icon,
@@ -3051,6 +3454,16 @@ impl ListView {
                             .flex_none()
                             .object_fit(ObjectFit::Contain)
                             .into_any_element(),
+                        None if entry.is_dir()
+                            && matches!(vis.resolved_icon, ResolvedIcon::BuiltIn) =>
+                        {
+                            render_duotone_folder_icon(
+                                vis.glyph,
+                                base_icon_size * vis.icon_scale,
+                                vis.folder_open_t,
+                                theme,
+                            )
+                        }
                         None => render_resolved_icon(
                             &vis.resolved_icon,
                             vis.glyph,
@@ -3090,6 +3503,7 @@ impl ListView {
         vis: ItemVisuals,
         thumbnail: Option<Arc<RenderImage>>,
         base_icon_size: Pixels,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (name, _, _) = self.cached_row_text(ix, entry);
@@ -3121,6 +3535,14 @@ impl ListView {
                     .flex_none()
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
+                None if entry.is_dir() && matches!(vis.resolved_icon, ResolvedIcon::BuiltIn) => {
+                    render_duotone_folder_icon(
+                        vis.glyph,
+                        base_icon_size * vis.icon_scale,
+                        vis.folder_open_t,
+                        theme,
+                    )
+                }
                 None => render_resolved_icon(
                     &vis.resolved_icon,
                     vis.glyph,
@@ -3134,19 +3556,281 @@ impl ListView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_folder_grid_tile(
+        &mut self,
+        ix: usize,
+        entry: &Entry,
+        loc: Location,
+        is_selected: bool,
+        drag_entries: Option<DragEntries>,
+        vis: ItemVisuals,
+        folder_preview: Option<FolderPreviewData>,
+        grid_metrics: GridMetrics,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (name, _, _) = self.cached_row_text(ix, entry);
+        let colors = folder_card_colors(theme, vis.select_t, is_selected);
+        let palette = if theme.is_dark() {
+            FolderPreviewPalette::dark()
+        } else {
+            FolderPreviewPalette::light()
+        };
+
+        let card_w = ((grid_metrics.tile_width - px(10.)) / px(1.)).max(60.0);
+        let card_h = ((grid_metrics.tile_height - px(10.)) / px(1.)).max(56.0);
+        let tab_h = (card_h * 0.11).clamp(8.0, 14.0);
+        let tab_w = (card_w * 0.36).clamp(30.0, 62.0);
+        let back_top = tab_h - 3.0;
+        let back_h = card_h - back_top;
+        let pocket_base_h = (card_h * 0.44).clamp(39.0, 64.0);
+        let open_visual = vis.folder_open_t.clamp(0.0, 1.15);
+        let pocket_drop = (card_h * 0.045).clamp(3.0, 6.0) * open_visual;
+        let pocket_h = (pocket_base_h - pocket_drop).max(35.0);
+        let pile_h = (card_h - pocket_base_h + 14.0).clamp(44.0, card_h * 0.76);
+        let has_special_pill = is_special_folder_icon(vis.glyph);
+
+        let summary = folder_preview.as_ref().map(|d| &d.summary);
+        let is_empty = summary.is_some_and(|s| s.total_items == 0);
+        let has_items = summary.is_some_and(|s| !s.items.is_empty());
+        let pile_image = folder_preview.as_ref().and_then(|d| d.pile_image.clone());
+        let count_label = folder_item_count_label(summary);
+        let count_col: Hsla = if is_selected {
+            theme.text.into()
+        } else {
+            theme.text_muted.into()
+        };
+
+        let pile_opacity = (1.0 - vis.hover_t).clamp(0.0, 1.0);
+        let neat_opacity = vis.hover_t.clamp(0.0, 1.0);
+        let neat_bottom = pocket_base_h - 4.0 + 4.0 * open_visual;
+        let neat_max_h = (card_h - pocket_base_h - 2.0).max(24.0);
+
+        let base = div()
+            .id(ix)
+            .relative()
+            .left(px(vis.x_offset))
+            .top(px(vis.y_offset))
+            .w(grid_metrics.tile_width)
+            .h(grid_metrics.tile_height)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(space::S4)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(vis.border_col)
+            .bg(vis.bg)
+            .opacity(vis.opacity)
+            .overflow_hidden()
+            .cursor_pointer()
+            .text_body()
+            .text_color(vis.text_col);
+
+        let mut card = div()
+            .relative()
+            .w(px(card_w))
+            .h(px(card_h))
+            .flex_none()
+            // Top-left folder tab
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(0.))
+                    .w(px(tab_w))
+                    .h(px(tab_h))
+                    .rounded_t(px(5.))
+                    .bg(colors.tab_fill)
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(colors.back_border),
+            )
+            // Warm earthy back plate
+            .child(
+                div()
+                    .absolute()
+                    .top(px(back_top))
+                    .left_0()
+                    .w(px(card_w))
+                    .h(px(back_h))
+                    .rounded(radius::CONTROL)
+                    .bg(colors.back_fill)
+                    .border_1()
+                    .border_color(colors.back_border),
+            );
+
+        if is_empty {
+            let empty_w = (card_w * 0.44).clamp(32.0, 58.0);
+            let empty_h = (card_h - pocket_base_h - 4.0).clamp(24.0, 52.0);
+            card = card.child(
+                div()
+                    .absolute()
+                    .bottom(px(pocket_base_h - 2.0))
+                    .left_0()
+                    .w(px(card_w))
+                    .flex()
+                    .justify_center()
+                    .child(render_empty_folder_card(empty_w, empty_h, theme)),
+            );
+        } else {
+            if let Some(image) = pile_image {
+                if pile_opacity > 0.01 {
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(2.))
+                            .w(px((card_w - 4.0).max(20.0)))
+                            .h(px(pile_h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(pile_opacity)
+                            .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                    );
+                }
+            }
+            if has_items && neat_opacity > 0.01 {
+                if let Some(summary) = summary {
+                    card = card.child(
+                        div()
+                            .absolute()
+                            .bottom(px(neat_bottom))
+                            .left_0()
+                            .w(px(card_w))
+                            .flex()
+                            .justify_center()
+                            .opacity(neat_opacity)
+                            .child(render_neat_folder_row(
+                                summary, card_w, neat_max_h, &palette,
+                            )),
+                    );
+                }
+            }
+        }
+
+        // Semi-opaque vellum front pocket
+        card = card.child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .w(px(card_w))
+                .h(px(pocket_h))
+                .rounded(radius::CONTROL)
+                .bg(colors.pocket_fill)
+                .border_1()
+                .border_color(colors.pocket_border)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .px(px(6.))
+                .py(px(3.))
+                .gap(px(1.))
+                // Crisp 1 px top highlight rim
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .h(px(1.))
+                        .bg(colors.pocket_highlight),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .when(has_special_pill, |row| {
+                            row.child(
+                                div()
+                                    .size(px(16.))
+                                    .flex_none()
+                                    .rounded(radius::PART)
+                                    .bg(colors.pill_bg)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path(vis.glyph.path())
+                                            .size(px(11.))
+                                            .text_color(colors.pill_fg),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(16.))
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(12.))
+                                .ellipsize()
+                                .text_color(vis.text_col)
+                                .child(name),
+                        ),
+                )
+                .when_some(count_label, |col, label| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(14.))
+                            .line_height(px(14.))
+                            .text_label()
+                            .text_color(count_col)
+                            .ellipsize()
+                            .child(label),
+                    )
+                }),
+        );
+
+        self.attach_entry_interactions(base, ix, loc, true, drag_entries, cx)
+            .child(card)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_grid_tile(
         &mut self,
         ix: usize,
         entry: &Entry,
         loc: Location,
+        is_selected: bool,
         drag_entries: Option<DragEntries>,
         vis: ItemVisuals,
         thumbnail: Option<Arc<RenderImage>>,
+        folder_preview: Option<FolderPreviewData>,
         grid_metrics: GridMetrics,
+        theme: &Theme,
         fonts: &Fonts,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        if entry.is_dir() {
+            return self.render_folder_grid_tile(
+                ix,
+                entry,
+                loc,
+                is_selected,
+                drag_entries,
+                vis,
+                folder_preview,
+                grid_metrics,
+                theme,
+                cx,
+            );
+        }
         let (name, _, _) = self.cached_row_text(ix, entry);
         let (line1, line2) = self.cached_grid_label(ix, &name, font(fonts.sans.clone()), window);
         let base = div()
@@ -3535,16 +4219,29 @@ impl Render for ListView {
                 self.base_icon_color_cache.clear();
             }
             let desired_bucket = thumbnail_bucket_px(grid_icon_px);
+            let desired_folder_bucket = folder_preview_bucket_px(grid_icon_px);
             let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
             if mode_changed || dir_changed || view_mode != ViewMode::Grid {
                 self.thumbnail_bucket_px = desired_bucket;
+                self.folder_preview_bucket = desired_folder_bucket;
             } else {
                 self.thumbnail_bucket_px = self.thumbnail_bucket_px.max(desired_bucket);
+                self.folder_preview_bucket = (
+                    self.folder_preview_bucket.0.max(desired_folder_bucket.0),
+                    self.folder_preview_bucket.1.max(desired_folder_bucket.1),
+                );
             }
-            let thumbnail_px =
-                (self.thumbnail_bucket_px as f32 * window.scale_factor()).round() as u32;
+            let scale = window.scale_factor();
+            let thumbnail_px = (self.thumbnail_bucket_px as f32 * scale).round() as u32;
+            let folder_w_px =
+                ((self.folder_preview_bucket.0 as f32 * scale).round() as u32).clamp(64, 384);
+            let folder_h_px =
+                ((self.folder_preview_bucket.1 as f32 * scale).round() as u32).clamp(48, 256);
             self.thumbnails.sync_settings(&state.settings, thumbnail_px);
             self.sync_thumbnail_generation();
+            self.folder_previews
+                .sync_settings(&state.settings, folder_w_px, folder_h_px);
+            self.sync_folder_preview_generation();
             (
                 state.entries.clone(),
                 state.current_location.clone(),
@@ -4256,14 +4953,26 @@ impl Render for ListView {
                                                                 ViewMode::Grid,
                                                                 cx,
                                                             );
+                                                            let folder_preview = this
+                                                                .folder_preview(
+                                                                    entry,
+                                                                    &loc,
+                                                                    is_remote,
+                                                                    show_hidden,
+                                                                    theme_for_rows.is_dark(),
+                                                                    cx,
+                                                                );
                                                             row_tiles.push(this.render_grid_tile(
                                                                 ix,
                                                                 entry,
                                                                 loc,
+                                                                is_selected,
                                                                 drag_entries,
                                                                 vis,
                                                                 thumbnail,
+                                                                folder_preview,
                                                                 grid_metrics,
+                                                                &theme_for_rows,
                                                                 &row_fonts,
                                                                 window,
                                                                 cx,
@@ -4470,6 +5179,7 @@ impl Render for ListView {
                                                                         vis,
                                                                         thumbnail,
                                                                         base_icon_size,
+                                                                        &theme_for_rows,
                                                                         cx,
                                                                     ),
                                                                 );
@@ -4553,15 +5263,28 @@ impl Render for ListView {
                                                                             ViewMode::Grid,
                                                                             cx,
                                                                         );
+                                                                    let folder_preview = this
+                                                                        .folder_preview(
+                                                                            entry,
+                                                                            &loc,
+                                                                            is_remote,
+                                                                            show_hidden,
+                                                                            theme_for_rows
+                                                                                .is_dark(),
+                                                                            cx,
+                                                                        );
                                                                     row_tiles.push(
                                                                         this.render_grid_tile(
                                                                             ix,
                                                                             entry,
                                                                             loc,
+                                                                            is_selected,
                                                                             drag_entries,
                                                                             vis,
                                                                             thumbnail,
+                                                                            folder_preview,
                                                                             grid_metrics,
+                                                                            &theme_for_rows,
                                                                             &row_fonts,
                                                                             window,
                                                                             cx,

@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use gpui::{px, size, AppContext as _, Entity, TestAppContext, VisualTestContext};
 use image::{Rgba, RgbaImage};
-use kwati_core::{Entry, Location, Settings, ViewMode};
+use kwati_core::{Entry, FolderPreviewSummary, Location, Settings, ViewMode};
 use kwati_gui::components::thumbnails::{
-    render_image_from_rgba, ThumbnailCache, ThumbnailKey, MAX_FAILED_THUMBNAILS,
-    MAX_QUEUED_THUMBNAILS, MAX_READY_THUMBNAILS, MAX_THUMBNAIL_JOBS,
+    render_image_from_rgba, FolderPreviewCache, FolderPreviewData, FolderPreviewKey,
+    ThumbnailCache, ThumbnailKey, MAX_FAILED_FOLDER_PREVIEWS, MAX_FAILED_THUMBNAILS,
+    MAX_QUEUED_FOLDER_PREVIEWS, MAX_QUEUED_THUMBNAILS, MAX_READY_FOLDER_PREVIEWS,
+    MAX_READY_THUMBNAILS, MAX_THUMBNAIL_JOBS,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::views::MainView;
@@ -475,6 +477,233 @@ fn list_modes_extract_exe_icons_while_keeping_image_icons(cx: &mut TestAppContex
         });
         assert_eq!(ready_thumbnails(&main, cx), 2);
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn folder_key(name: &str, show_hidden: bool, is_dark: bool) -> FolderPreviewKey {
+    let path = PathBuf::from("/dirs").join(name);
+    FolderPreviewKey::for_entry(
+        Location::Local(path.clone()),
+        &Entry::new(name.into(), path, true),
+        show_hidden,
+        is_dark,
+    )
+}
+
+fn folder_data(total_items: usize, with_image: bool) -> FolderPreviewData {
+    FolderPreviewData {
+        summary: FolderPreviewSummary {
+            total_items,
+            file_count: total_items,
+            ..Default::default()
+        },
+        pile_image: with_image.then(picture),
+    }
+}
+
+#[test]
+fn folder_preview_cache_limits_queue_and_evicts_pile_images() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+
+    for i in 0..MAX_QUEUED_FOLDER_PREVIEWS + 5 {
+        assert!(cache
+            .get_or_request(&folder_key(&format!("q_{i}"), false, false))
+            .is_none());
+    }
+    assert_eq!(cache.queued_count(), MAX_QUEUED_FOLDER_PREVIEWS);
+
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+    let first = folder_key("first", false, false);
+    cache.get_or_request(&first);
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, Some(folder_data(3, true))));
+
+    for i in 0..MAX_READY_FOLDER_PREVIEWS {
+        let k = folder_key(&format!("dir_{i}"), false, false);
+        cache.get_or_request(&k);
+        for job in cache.start_jobs() {
+            assert!(cache.finish(&job, Some(folder_data(2, true))));
+        }
+    }
+
+    assert_eq!(cache.ready_count(), MAX_READY_FOLDER_PREVIEWS);
+    assert_eq!(
+        cache.take_evicted().len(),
+        1,
+        "evicted folder pile images must be returned for GPU atlas drop"
+    );
+    assert!(
+        cache.get_or_request(&first).is_none(),
+        "oldest folder preview was evicted"
+    );
+}
+
+#[test]
+fn folder_preview_cache_cancel_pending_bumps_generation_and_preserves_running() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+
+    let ready = folder_key("ready", false, true);
+    cache.get_or_request(&ready);
+    let ready_job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&ready_job, Some(folder_data(5, true))));
+
+    for i in 0..MAX_THUMBNAIL_JOBS + 2 {
+        cache.get_or_request(&folder_key(&format!("busy_{i}"), false, true));
+    }
+    let stale_jobs = cache.start_jobs();
+    assert_eq!(stale_jobs.len(), MAX_THUMBNAIL_JOBS);
+    assert_eq!(cache.in_flight_count(), MAX_THUMBNAIL_JOBS);
+    assert_eq!(cache.queued_count(), 2);
+
+    let gen_before = cache.generation();
+    cache.cancel_pending();
+    assert_ne!(cache.generation(), gen_before);
+    assert_eq!(cache.queued_count(), 0);
+    assert_eq!(
+        cache.in_flight_count(),
+        MAX_THUMBNAIL_JOBS,
+        "cancel_pending must never reset running worker count"
+    );
+    assert_eq!(cache.ready_count(), 1);
+    assert!(cache.get_or_request(&ready).is_some());
+
+    cache.get_or_request(&folder_key("fresh", false, true));
+    assert!(
+        cache.start_jobs().is_empty(),
+        "stale workers still occupy slots until completion"
+    );
+
+    for job in stale_jobs {
+        assert!(!cache.finish(&job, Some(folder_data(1, true))));
+    }
+    assert_eq!(cache.in_flight_count(), 0);
+    assert_eq!(cache.ready_count(), 1, "stale results were dropped");
+    assert_eq!(cache.start_jobs().len(), 1);
+}
+
+#[test]
+fn folder_preview_cache_theme_and_hidden_change_invalidate_key() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+
+    let light = folder_key("docs", false, false);
+    let dark = folder_key("docs", false, true);
+    let hidden = folder_key("docs", true, true);
+    assert_ne!(light, dark);
+    assert_ne!(dark, hidden);
+
+    cache.get_or_request(&light);
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, Some(folder_data(4, true))));
+    assert!(cache.get_or_request(&light).is_some());
+    assert!(
+        cache.get_or_request(&dark).is_none(),
+        "switching theme must miss and re-queue with the new palette"
+    );
+    assert!(
+        cache.get_or_request(&hidden).is_none(),
+        "toggling hidden files must miss and re-inspect"
+    );
+    assert_eq!(cache.queued_count(), 2);
+}
+
+#[test]
+fn folder_preview_cache_sync_settings_and_failed_bounds() {
+    let mut settings = Settings::default();
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&settings, 96, 64);
+
+    let ready = folder_key("ready", false, false);
+    let busy = folder_key("busy", false, false);
+    cache.get_or_request(&ready);
+    let ready_job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&ready_job, Some(folder_data(3, true))));
+
+    cache.get_or_request(&busy);
+    let busy_job = cache.start_jobs().remove(0);
+    assert_eq!(cache.in_flight_count(), 1);
+
+    settings.thumbnails_enabled = false;
+    cache.sync_settings(&settings, 96, 64);
+    assert_eq!(cache.ready_count(), 0);
+    assert_eq!(cache.take_evicted().len(), 1);
+    assert_eq!(cache.in_flight_count(), 1);
+    assert!(!cache.finish(&busy_job, Some(folder_data(1, true))));
+    assert_eq!(cache.in_flight_count(), 0);
+
+    settings.thumbnails_enabled = true;
+    cache.sync_settings(&settings, 152, 100);
+    assert_eq!((cache.width_px(), cache.height_px()), (152, 100));
+
+    let first_fail = folder_key("fail_0", false, false);
+    cache.get_or_request(&first_fail);
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, None));
+    for i in 1..=MAX_FAILED_FOLDER_PREVIEWS + 5 {
+        let k = folder_key(&format!("fail_{i}"), false, false);
+        cache.get_or_request(&k);
+        for job in cache.start_jobs() {
+            assert!(cache.finish(&job, None));
+        }
+    }
+    assert!(cache.get_or_request(&first_fail).is_none());
+    assert_eq!(cache.queued_count(), 1);
+}
+
+fn ready_folder_previews(main: &Entity<MainView>, cx: &mut VisualTestContext) -> usize {
+    main.read_with(cx, |main, cx| {
+        main.list.read(cx).ready_folder_preview_count()
+    })
+}
+
+#[gpui::test]
+fn grid_builds_folder_previews_and_respects_toggle(cx: &mut TestAppContext) {
+    let dir =
+        std::env::temp_dir().join(format!("kwati_test_folder_previews_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let populated = dir.join("populated");
+    let empty = dir.join("empty");
+    fs::create_dir_all(&populated).unwrap();
+    fs::create_dir_all(&empty).unwrap();
+    fs::write(populated.join("notes.txt"), b"hello").unwrap();
+    RgbaImage::from_pixel(32, 32, Rgba([10, 120, 200, 255]))
+        .save(populated.join("pic.png"))
+        .unwrap();
+
+    let (main, cx) = open_window(cx, &dir, ViewMode::Details);
+    cx.run_until_parked();
+    assert_eq!(ready_folder_previews(&main, cx), 0);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        });
+    });
+    wait_until(cx, Duration::from_secs(5), |cx| {
+        ready_folder_previews(&main, cx) == 2
+    });
+    assert_eq!(ready_folder_previews(&main, cx), 2);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state
+                .update_settings(|s| {
+                    s.thumbnails_enabled = false;
+                    Ok(())
+                })
+                .unwrap();
+            cx.notify();
+        });
+    });
+    wait_until(cx, Duration::from_secs(5), |cx| {
+        ready_folder_previews(&main, cx) == 0
+    });
+    assert_eq!(ready_folder_previews(&main, cx), 0);
 
     let _ = fs::remove_dir_all(&dir);
 }
