@@ -36,9 +36,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # cache-on-failure: a failing test on main used to skip the save, so after a Cargo.lock
+      # change that cell kept restoring the old cache and recompiled most dependencies
+      # (Windows "Build workspace": 83-94 s warm, 360-570 s on the stale cache).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       - name: Install GPUI system libraries
         if: runner.os == 'Linux'
@@ -91,6 +95,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
 
       # One server limited to SMB2+ for the tests, one limited to SMB1 for smb_refuses_smb1.
       - name: Start Samba servers
