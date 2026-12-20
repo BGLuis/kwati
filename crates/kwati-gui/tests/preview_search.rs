@@ -346,7 +346,7 @@ fn search_cancellation_on_directory_change() {
 
 use kwati_gui::actions::open_with::{
     applications_for, launch_application, launch_custom_command, menu_applications_for,
-    which_in_path, AppInfo,
+    which_in_path, AppInfo, ExecutableKind,
 };
 use kwati_gui::views::dialogs::DialogKind;
 
@@ -391,8 +391,13 @@ fn open_with_dialog_kind_state() {
     let apps = applications_for(&target);
     let dialog = DialogKind::OpenWith {
         target_path: target.clone(),
+        mime_info: None,
         available_apps: apps.clone(),
+        all_apps: Vec::new(),
         selected_index: Some(0),
+        show_hidden: false,
+        set_as_default: false,
+        remember_custom: false,
         error: None,
     };
 
@@ -401,6 +406,7 @@ fn open_with_dialog_kind_state() {
         available_apps,
         selected_index,
         error,
+        ..
     } = dialog
     {
         assert_eq!(target_path, target);
@@ -834,8 +840,14 @@ fn open_with_dialog_loads_apps_off_ui_thread_and_discards_stale_results(cx: &mut
     assert!(
         matches!(
             &dialog,
-            DialogKind::OpenWith { target_path, available_apps, selected_index: None, error: None }
-                if *target_path == png && available_apps.is_empty()
+            DialogKind::OpenWith {
+                target_path,
+                available_apps,
+                all_apps,
+                selected_index: None,
+                error: None,
+                ..
+            } if *target_path == png && available_apps.is_empty() && all_apps.is_empty()
         ),
         "discovery must not run on the UI thread inside open_open_with, got {dialog:?}"
     );
@@ -1527,4 +1539,346 @@ fn in_a_short_window_the_information_scrolls_and_starts_at_the_top(cx: &mut Test
 
     select(&state, cx, 1);
     assert_eq!(cx.debug_bounds("preview-info-Tipo").unwrap().top(), top);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_filters_apps_across_recommended_and_all(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_filter_all");
+    fs::write(
+        temp_dir.join("data/applications/code-editor.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Code Studio\nGenericName=Editor de Código\nExec=/usr/bin/true %f\nMimeType=text/plain;\n",
+    )
+    .unwrap();
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update_in(cx, |d, window, cx| {
+        d.open_open_with(png.clone(), cx);
+        d.focus(window, cx);
+    });
+    cx.run_until_parked();
+
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(!loading);
+    let DialogKind::OpenWith {
+        available_apps,
+        all_apps,
+        selected_index,
+        ..
+    } = dialog
+    else {
+        panic!("expected DialogKind::OpenWith");
+    };
+    assert_eq!(
+        available_apps
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Png Viewer"]
+    );
+    // Deduplicated against recommended: Jpeg Viewer and Code Studio appear in all_apps, not Png Viewer.
+    assert!(all_apps.iter().any(|a| a.name == "Code Studio"));
+    assert!(all_apps.iter().any(|a| a.name == "Jpeg Viewer"));
+    assert!(!all_apps.iter().any(|a| a.name == "Png Viewer"));
+    assert_eq!(selected_index, Some(0));
+
+    // Filtering by generic_name matches Code Studio in all_apps and resets selection to 0.
+    dialogs.update(cx, |d, cx| {
+        d.filter_input
+            .update(cx, |input, cx| input.set_text("código", cx));
+    });
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: Some(0),
+            ..
+        }
+    ));
+
+    // Filtering by a query with no matches clears selection.
+    dialogs.update(cx, |d, cx| {
+        d.filter_input
+            .update(cx, |input, cx| input.set_text("zzz_sem_match_zzz", cx));
+    });
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            selected_index: None,
+            ..
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_show_hidden_reloads_nodisplay_apps(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_show_hidden");
+    fs::write(
+        temp_dir.join("data/applications/hidden-png.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden Png Tool\nExec=/bin/true %f\nNoDisplay=true\nMimeType=image/png;\n",
+    )
+    .unwrap();
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(!app_names(&dialog).iter().any(|n| n == "Hidden Png Tool"));
+
+    dialogs.update(cx, |d, cx| d.toggle_open_with_show_hidden(cx));
+    assert!(
+        open_with_dialog_state(&main, cx).1,
+        "toggle must reload in background"
+    );
+    cx.run_until_parked();
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(!loading);
+    assert!(matches!(
+        dialog,
+        DialogKind::OpenWith {
+            show_hidden: true,
+            ..
+        }
+    ));
+    assert!(app_names(&dialog).iter().any(|n| n == "Hidden Png Tool"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_persists_and_clears_default_in_mimeapps(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_default_persist");
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    dialogs.update(cx, |d, cx| {
+        d.toggle_open_with_set_as_default(cx);
+        d.submit(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let mimeapps = fs::read_to_string(temp_dir.join("config/mimeapps.list")).unwrap();
+    assert!(
+        mimeapps.contains("image/png=png-viewer.desktop"),
+        "expected persisted default in mimeapps.list, got:\n{mimeapps}"
+    );
+
+    // Reopening shows the configured default; clearing removes it and reloads.
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    let DialogKind::OpenWith {
+        mime_info: Some(mime),
+        ..
+    } = dialog
+    else {
+        panic!("expected mime_info on OpenWith dialog");
+    };
+    assert_eq!(
+        mime.configured_default_id.as_deref(),
+        Some("png-viewer.desktop")
+    );
+    assert!(!mime.configured_default_missing);
+
+    dialogs.update(cx, |d, cx| d.clear_open_with_default(cx));
+    cx.run_until_parked();
+    let (dialog, loading) = open_with_dialog_state(&main, cx);
+    assert!(!loading);
+    let DialogKind::OpenWith {
+        mime_info: Some(mime),
+        ..
+    } = dialog
+    else {
+        panic!("expected mime_info after clearing default");
+    };
+    assert!(mime.configured_default_id.is_none());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_detects_missing_configured_default(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_missing_default");
+    fs::write(
+        temp_dir.join("config/mimeapps.list"),
+        "[Default Applications]\nimage/png=deleted-app.desktop;\n",
+    )
+    .unwrap();
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    let DialogKind::OpenWith {
+        mime_info: Some(mime),
+        ..
+    } = dialog
+    else {
+        panic!("expected mime_info on OpenWith dialog");
+    };
+    assert_eq!(
+        mime.configured_default_id.as_deref(),
+        Some("deleted-app.desktop")
+    );
+    assert!(mime.configured_default_missing);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_dialog_remember_custom_creates_desktop_entry(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_remember_custom");
+    let files = temp_dir.join("files");
+    let png = files.join("picture.png");
+    fs::write(&png, b"not really a png").unwrap();
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update(cx, |d, cx| d.open_open_with(png.clone(), cx));
+    cx.run_until_parked();
+    dialogs.update(cx, |d, cx| {
+        d.input.update(cx, |input, cx| input.set_text("true", cx));
+        d.toggle_open_with_remember_custom(cx);
+        d.submit(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let apps_dir = temp_dir.join("data/applications");
+    let created = fs::read_dir(&apps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().starts_with("kwati-custom-"));
+    assert!(created, "expected custom .desktop entry in {apps_dir:?}");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn confirm_executable_dialog_grants_exec_bit_and_saves_policy(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("confirm_exec");
+    let files = temp_dir.join("files");
+    let script = files.join("run.sh");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let (main, cx) = open_with_main_view(cx, files);
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+    let app_state = main.read_with(cx, |main, _| main.app_state.clone());
+
+    dialogs.update(cx, |d, cx| {
+        d.open_confirm_executable(script.clone(), ExecutableKind::Script, true, cx);
+    });
+    cx.run_until_parked();
+    let (dialog, _) = open_with_dialog_state(&main, cx);
+    assert!(matches!(
+        &dialog,
+        DialogKind::ConfirmExecutable {
+            target_path,
+            kind: ExecutableKind::Script,
+            needs_exec_bit: true,
+            remember_run: false,
+            error: None,
+        } if *target_path == script
+    ));
+
+    // Generic submit() must NOT run executables.
+    dialogs.update(cx, |d, cx| d.submit(cx));
+    cx.run_until_parked();
+    assert!(matches!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::ConfirmExecutable { .. }
+    ));
+
+    // Toggling remember_run and calling run_executable sets +x, saves policy, and closes.
+    dialogs.update(cx, |d, cx| {
+        d.toggle_remember_run(cx);
+        d.run_executable(false, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+    assert_ne!(
+        fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+        0
+    );
+    assert_eq!(
+        app_state.read_with(cx, |s, _| s.executable_open_policy()),
+        kwati_core::ExecutableOpenPolicy::Run
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn confirm_executable_dialog_can_transition_to_open_with(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("confirm_exec_open_with");
+    let files = temp_dir.join("files");
+    let exe = files.join("setup.exe");
+    fs::write(&exe, b"MZfake").unwrap();
+
+    let (main, cx) = open_with_main_view(cx, files);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+
+    dialogs.update(cx, |d, cx| {
+        d.open_confirm_executable(exe.clone(), ExecutableKind::Script, false, cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dialog-exec-terminal").is_some());
+
+    dialogs.update(cx, |d, cx| {
+        d.open_confirm_executable(exe.clone(), ExecutableKind::WindowsExecutable, false, cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dialog-exec-terminal").is_none());
+    click(cx, "dialog-exec-open-with");
+    assert!(matches!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::OpenWith { target_path, .. } if target_path == exe
+    ));
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }
