@@ -1159,6 +1159,10 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(open_with_system))
     }
 
+    pub(crate) fn has_local_opener_override(&self) -> bool {
+        self.local_opener.is_some()
+    }
+
     pub(crate) fn stream_launcher_override(&self) -> Option<StreamLauncherResolver> {
         self.stream_launcher_override.clone()
     }

@@ -22,15 +22,20 @@ use gpui::{
 use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
 use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
 use kwati_core::{
-    format_date, format_size, Backend, Entry, IconPreferences, IconResolver, ListDensity, Local,
-    Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn, SortDirection, ViewMode,
-    DEFAULT_GRID_ICON_SIZE, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE,
-    MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
+    format_date, format_size, Backend, Entry, ExecutableOpenPolicy, IconPreferences, IconResolver,
+    ListDensity, Local, Location, NaiveDate, RemoteFileCache, ResolvedIcon, SortColumn,
+    SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP,
+    MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 
 use crate::actions::navigation::{
-    ClearSelection, GoBack, GoForward, GoUp, OpenContextMenu, OpenSelected, PageDown, PageUp,
-    Refresh, SelectAll, SelectFirst, SelectLast, SelectNext, SelectPrevious, ToggleHidden,
+    open_with_system, ClearSelection, GoBack, GoForward, GoUp, OpenContextMenu, OpenSelected,
+    PageDown, PageUp, Refresh, SelectAll, SelectFirst, SelectLast, SelectNext, SelectPrevious,
+    ToggleHidden,
+};
+use crate::actions::open_with::{
+    executable_kind, launch_application, launch_executable, menu_applications_for, AppInfo,
+    ExecutableKind,
 };
 use crate::actions::operations::cut_location_set;
 use crate::components::interactive::focus_ring_color;
@@ -61,6 +66,38 @@ use crate::views::preview_view::fetch_remote_preview_copy;
 
 fn size_text(entry: &Entry) -> String {
     format_size(entry.size.filter(|_| !entry.is_dir()))
+}
+
+fn path_needs_exec_bit(path: &Path, kind: ExecutableKind) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if matches!(
+            kind,
+            ExecutableKind::Script | ExecutableKind::AppImage | ExecutableKind::NativeBinary
+        ) {
+            return std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 == 0)
+                .unwrap_or(false);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, kind);
+        false
+    }
+}
+
+fn is_wine_app(app: &AppInfo) -> bool {
+    if app.id.trim().to_ascii_lowercase().starts_with("wine") {
+        return true;
+    }
+    app.executable
+        .split_whitespace()
+        .next()
+        .and_then(|bin| Path::new(bin).file_name().and_then(|n| n.to_str()))
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("wine"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +328,11 @@ pub enum ListViewEvent {
         sources: Vec<Location>,
         dest_dir: Location,
         operation: DropOperation,
+    },
+    OpenExecutablePrompt {
+        path: PathBuf,
+        kind: ExecutableKind,
+        needs_exec_bit: bool,
     },
 }
 
@@ -1629,15 +1671,96 @@ impl ListView {
         let location = self.app_state.read(cx).location_of(&entry);
         match location {
             Location::Local(path) => {
-                let open = self.app_state.read(cx).local_opener();
-                if let Err(err) = open(&path) {
-                    self.app_state.update(cx, |state, _cx| {
-                        state.set_status(format!(
-                            "Não foi possível abrir {}: {err}",
-                            path.display()
-                        ));
-                    });
+                let (policy, has_override) = {
+                    let state = self.app_state.read(cx);
+                    (
+                        state.executable_open_policy(),
+                        state.has_local_opener_override(),
+                    )
+                };
+                if has_override || policy == ExecutableOpenPolicy::OpenWithDefault {
+                    let open = self.app_state.read(cx).local_opener();
+                    if let Err(err) = open(&path) {
+                        self.app_state.update(cx, |state, _cx| {
+                            state.set_status(format!(
+                                "Não foi possível abrir {}: {err}",
+                                path.display()
+                            ));
+                        });
+                    }
+                    return;
                 }
+                cx.spawn(async move |this, cx| {
+                    enum OpenOutcome {
+                        Prompt {
+                            path: PathBuf,
+                            kind: ExecutableKind,
+                            needs_exec_bit: bool,
+                        },
+                        Done(Result<(), String>),
+                    }
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let kind = executable_kind(&path);
+                            let needs_exec_bit = path_needs_exec_bit(&path, kind);
+                            if kind == ExecutableKind::None {
+                                return OpenOutcome::Done(open_with_system(&path).map_err(|err| {
+                                    format!("Não foi possível abrir {}: {err}", path.display())
+                                }));
+                            }
+                            match policy {
+                                ExecutableOpenPolicy::Ask => OpenOutcome::Prompt {
+                                    path,
+                                    kind,
+                                    needs_exec_bit,
+                                },
+                                ExecutableOpenPolicy::Run => {
+                                    let res = if kind == ExecutableKind::WindowsExecutable {
+                                        let wine_app = menu_applications_for(&path)
+                                            .into_iter()
+                                            .find(is_wine_app);
+                                        if let Some(app) = wine_app {
+                                            launch_application(&app, &path)
+                                        } else {
+                                            open_with_system(&path)
+                                        }
+                                    } else {
+                                        launch_executable(&path, false)
+                                    };
+                                    OpenOutcome::Done(res.map_err(|err| {
+                                        format!(
+                                            "Não foi possível executar {}: {err}",
+                                            path.display()
+                                        )
+                                    }))
+                                }
+                                ExecutableOpenPolicy::OpenWithDefault => unreachable!(),
+                            }
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match outcome {
+                        OpenOutcome::Prompt {
+                            path,
+                            kind,
+                            needs_exec_bit,
+                        } => {
+                            cx.emit(ListViewEvent::OpenExecutablePrompt {
+                                path,
+                                kind,
+                                needs_exec_bit,
+                            });
+                        }
+                        OpenOutcome::Done(Err(msg)) => {
+                            this.app_state.update(cx, |state, cx| {
+                                state.set_status(msg);
+                                cx.notify();
+                            });
+                        }
+                        OpenOutcome::Done(Ok(())) => {}
+                    });
+                })
+                .detach();
             }
             remote @ Location::Remote { .. } => {
                 self.app_state.update(cx, |state, _cx| {
