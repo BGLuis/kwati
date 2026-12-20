@@ -532,6 +532,11 @@ impl ListView {
         self.folder_previews.ready_count()
     }
 
+    /// Number of individual item thumbnails cached for a ready folder preview of `location`.
+    pub fn ready_folder_preview_item_image_count(&self, location: &Location) -> Option<usize> {
+        self.folder_previews.ready_item_image_count(location)
+    }
+
     /// Size and date text held for the row at `ix`, or `None` until that row is rendered.
     pub fn cached_row_details(&self, ix: usize) -> Option<(SharedString, SharedString)> {
         let (_, size, date) = self.row_text_cache.get(ix)?.as_ref()?;
@@ -2118,6 +2123,7 @@ fn folder_card_colors(theme: &Theme, select_t: f32, is_selected: bool) -> Folder
 
 fn render_neat_folder_row(
     summary: &FolderPreviewSummary,
+    item_images: Option<&HashMap<PathBuf, Arc<RenderImage>>>,
     card_w: f32,
     max_h: f32,
     palette: &FolderPreviewPalette,
@@ -2145,33 +2151,95 @@ fn render_neat_folder_row(
         .justify_center()
         .gap(px(gap))
         .children(visible.iter().map(|item| {
-            let accent = mini_item_accent(item.kind, palette);
-            let fill = mini_item_fill(item.kind, palette);
-            let badge = mini_item_badge_label(item);
-            div()
-                .w(px(mini_w))
-                .h(px(mini_h))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .rounded(px(3.))
-                .bg(fill)
-                .border_1()
-                .border_color(edge)
-                .child(div().w_full().h(px(3.)).flex_none().bg(accent))
-                .child(
+            let thumb = item_images
+                .and_then(|images| images.get(&item.path))
+                .cloned();
+            match (item.kind, thumb) {
+                (FolderPreviewItemKind::Image, Some(thumb)) => div()
+                    .w(px(mini_w))
+                    .h(px(mini_h))
+                    .flex_none()
+                    .overflow_hidden()
+                    .rounded(px(3.))
+                    .bg(rgba_bytes(palette.paper_fill))
+                    .border_1()
+                    .border_color(edge)
+                    .p(px(1.5))
+                    .child(
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .rounded(px(1.5))
+                            .child(img(thumb).size_full().object_fit(ObjectFit::Cover)),
+                    ),
+                (FolderPreviewItemKind::Pdf, Some(thumb)) => div()
+                    .relative()
+                    .w(px(mini_w))
+                    .h(px(mini_h))
+                    .flex_none()
+                    .overflow_hidden()
+                    .rounded(px(3.))
+                    .bg(rgba_bytes(palette.paper_fill))
+                    .border_1()
+                    .border_color(edge)
+                    .child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(1.))
+                            .right(px(1.))
+                            .px(px(2.))
+                            .rounded(px(1.5))
+                            .bg(rgba_bytes(palette.pdf_badge))
+                            .text_size(px(6.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(gpui::white())
+                            .child("PDF"),
+                    ),
+                (FolderPreviewItemKind::Executable, Some(thumb)) => div()
+                    .w(px(mini_w))
+                    .h(px(mini_h))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .rounded(px(4.))
+                    .bg(rgba_bytes(palette.app_tile_fill))
+                    .border_1()
+                    .border_color(rgba_bytes(palette.app_tile_border))
+                    .p(px(2.))
+                    .child(img(thumb).size_full().object_fit(ObjectFit::Contain)),
+                _ => {
+                    let accent = mini_item_accent(item.kind, palette);
+                    let fill = mini_item_fill(item.kind, palette);
+                    let badge = mini_item_badge_label(item);
                     div()
-                        .flex_1()
-                        .w_full()
+                        .w(px(mini_w))
+                        .h(px(mini_h))
+                        .flex_none()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink)
-                        .child(badge),
-                )
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded(px(3.))
+                        .bg(fill)
+                        .border_1()
+                        .border_color(edge)
+                        .child(div().w_full().h(px(3.)).flex_none().bg(accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ink)
+                                .child(badge),
+                        )
+                }
+            }
         }))
         .into_any_element()
 }
@@ -2237,9 +2305,10 @@ fn build_folder_preview_data(
         return Some(FolderPreviewData {
             summary,
             pile_image: None,
+            item_images: HashMap::new(),
         });
     }
-    let thumb_px = (width_px.min(height_px) * 2 / 3).clamp(24, 128);
+    let thumb_px = (width_px.min(height_px) * 2 / 3).clamp(24, 96);
     let item_thumbs = load_folder_preview_thumbnails(&summary, thumb_px);
     let palette = if job.key.is_dark {
         FolderPreviewPalette::dark()
@@ -2255,9 +2324,14 @@ fn build_folder_preview_data(
         palette,
         &item_thumbs,
     );
+    let item_images = item_thumbs
+        .into_iter()
+        .map(|(item_path, img)| (item_path, render_image_from_rgba(img)))
+        .collect();
     Some(FolderPreviewData {
         summary,
         pile_image: Some(render_image_from_rgba(rgba)),
+        item_images,
     })
 }
 
@@ -3602,6 +3676,7 @@ impl ListView {
         let is_empty = summary.is_some_and(|s| s.total_items == 0 && !s.truncated);
         let has_items = summary.is_some_and(|s| !s.items.is_empty());
         let pile_image = folder_preview.as_ref().and_then(|d| d.pile_image.clone());
+        let item_images = folder_preview.as_ref().map(|d| &d.item_images);
         let count_label = folder_item_count_label(summary);
         let count_col: Hsla = if is_selected {
             theme.text.into()
@@ -3713,7 +3788,11 @@ impl ListView {
                             .justify_center()
                             .opacity(neat_opacity)
                             .child(render_neat_folder_row(
-                                summary, card_w, neat_max_h, &palette,
+                                summary,
+                                item_images,
+                                card_w,
+                                neat_max_h,
+                                &palette,
                             )),
                     );
                 }

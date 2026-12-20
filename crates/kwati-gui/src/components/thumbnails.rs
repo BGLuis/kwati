@@ -2,6 +2,7 @@
 //! being built in a dedicated low-concurrency worker pool outside GPUI's shared executor.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -356,11 +357,20 @@ pub struct FolderPreviewJob {
     pub generation: u64,
 }
 
-/// Shallow summary and optional messy-pile image produced off-thread for a grid folder card.
+/// Shallow summary, messy-pile image, and per-item thumbnails produced off-thread for a grid
+/// folder card.
 #[derive(Clone)]
 pub struct FolderPreviewData {
     pub summary: FolderPreviewSummary,
     pub pile_image: Option<Arc<RenderImage>>,
+    pub item_images: HashMap<PathBuf, Arc<RenderImage>>,
+}
+
+fn push_evicted_from(data: FolderPreviewData, evicted: &mut Vec<Arc<RenderImage>>) {
+    if let Some(image) = data.pile_image {
+        evicted.push(image);
+    }
+    evicted.extend(data.item_images.into_values());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -424,9 +434,7 @@ impl FolderPreviewCache {
         self.failed_order.clear();
         for (_, slot) in self.slots.drain() {
             if let FolderSlot::Ready(data) = slot {
-                if let Some(image) = data.pile_image {
-                    self.evicted.push(image);
-                }
+                push_evicted_from(data, &mut self.evicted);
             }
         }
     }
@@ -521,9 +529,7 @@ impl FolderPreviewCache {
                 break;
             };
             if let Some(FolderSlot::Ready(evicted)) = self.slots.remove(&old) {
-                if let Some(image) = evicted.pile_image {
-                    self.evicted.push(image);
-                }
+                push_evicted_from(evicted, &mut self.evicted);
             }
         }
         true
@@ -532,6 +538,14 @@ impl FolderPreviewCache {
     /// Pile images no longer cached, for the caller to release from the GPU atlas.
     pub fn take_evicted(&mut self) -> Vec<Arc<RenderImage>> {
         std::mem::take(&mut self.evicted)
+    }
+
+    /// Number of individual item thumbnails cached for a ready folder preview of `location`.
+    pub fn ready_item_image_count(&self, location: &Location) -> Option<usize> {
+        self.slots.iter().find_map(|(k, slot)| match slot {
+            FolderSlot::Ready(data) if &k.location == location => Some(data.item_images.len()),
+            _ => None,
+        })
     }
 
     pub fn ready_count(&self) -> usize {

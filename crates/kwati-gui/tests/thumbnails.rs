@@ -1,5 +1,6 @@
 //! Grid thumbnails: the cache's bookkeeping and the list view building pictures for image files.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -492,6 +493,11 @@ fn folder_key(name: &str, show_hidden: bool, is_dark: bool) -> FolderPreviewKey 
 }
 
 fn folder_data(total_items: usize, with_image: bool) -> FolderPreviewData {
+    let mut item_images = HashMap::new();
+    if with_image {
+        item_images.insert(PathBuf::from("/dirs/item_0.png"), picture());
+        item_images.insert(PathBuf::from("/dirs/item_1.pdf"), picture());
+    }
     FolderPreviewData {
         summary: FolderPreviewSummary {
             total_items,
@@ -499,6 +505,7 @@ fn folder_data(total_items: usize, with_image: bool) -> FolderPreviewData {
             ..Default::default()
         },
         pile_image: with_image.then(picture),
+        item_images,
     }
 }
 
@@ -532,8 +539,8 @@ fn folder_preview_cache_limits_queue_and_evicts_pile_images() {
     assert_eq!(cache.ready_count(), MAX_READY_FOLDER_PREVIEWS);
     assert_eq!(
         cache.take_evicted().len(),
-        1,
-        "evicted folder pile images must be returned for GPU atlas drop"
+        3,
+        "evicted folder pile image and all item_images must be returned for GPU atlas drop"
     );
     assert!(
         cache.get_or_request(&first).is_none(),
@@ -630,7 +637,11 @@ fn folder_preview_cache_sync_settings_and_failed_bounds() {
     settings.thumbnails_enabled = false;
     cache.sync_settings(&settings, 96, 64);
     assert_eq!(cache.ready_count(), 0);
-    assert_eq!(cache.take_evicted().len(), 1);
+    assert_eq!(
+        cache.take_evicted().len(),
+        3,
+        "sync_settings must return evicted pile image and all item_images"
+    );
     assert_eq!(cache.in_flight_count(), 1);
     assert!(!cache.finish(&busy_job, Some(folder_data(1, true))));
     assert_eq!(cache.in_flight_count(), 0);
@@ -688,6 +699,24 @@ fn grid_builds_folder_previews_and_respects_toggle(cx: &mut TestAppContext) {
         ready_folder_previews(&main, cx) == 2
     });
     assert_eq!(ready_folder_previews(&main, cx), 2);
+    assert_eq!(
+        main.read_with(cx, |main, cx| {
+            main.list
+                .read(cx)
+                .ready_folder_preview_item_image_count(&Location::Local(populated.clone()))
+        }),
+        Some(1),
+        "populated folder with pic.png must keep its decoded item thumbnail"
+    );
+    assert_eq!(
+        main.read_with(cx, |main, cx| {
+            main.list
+                .read(cx)
+                .ready_folder_preview_item_image_count(&Location::Local(empty.clone()))
+        }),
+        Some(0),
+        "empty folder must have no item thumbnails"
+    );
 
     main.update(cx, |main, cx| {
         main.app_state.update(cx, |state, cx| {
