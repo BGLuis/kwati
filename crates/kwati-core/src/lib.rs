@@ -54,7 +54,14 @@ pub use icons::{
     ICON_TYPE_SPECS,
 };
 pub use move_entry::{move_entry, move_entry_with};
-pub use open_with::{applications_for, open_with, open_with_executable, which_in_path, AppInfo};
+pub use open_with::{
+    add_association, all_applications, applications_for, applications_for_mime,
+    clear_default_application, create_custom_desktop_entry, detect_mime_for_path, executable_kind,
+    is_likely_hidden_handler, launch_executable, list_default_associations, open_with,
+    open_with_executable, remove_association, resolve_desktop_entry_by_id, resolve_mime_info,
+    set_default_application, set_executable_bit, which_in_path, AppInfo, AppMatchKind,
+    ExecutableKind, MimeDefaultEntry, MimeResolution,
+};
 pub use places::{
     default_place_entries, ensure_trash_present, list_places, resolve_bookmarks, standard_places,
     standard_places_from, Bookmark, Place, PlaceEntry, PlaceKind, ResolvedBookmark, SidebarPlaces,

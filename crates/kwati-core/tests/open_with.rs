@@ -5,7 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use kwati_core::{applications_for, open_with, open_with_executable, which_in_path, AppInfo};
+use kwati_core::{
+    add_association, all_applications, applications_for, applications_for_mime,
+    clear_default_application, create_custom_desktop_entry, detect_mime_for_path, executable_kind,
+    is_likely_hidden_handler, launch_executable, list_default_associations, open_with,
+    open_with_executable, remove_association, resolve_desktop_entry_by_id, resolve_mime_info,
+    set_default_application, set_executable_bit, which_in_path, AppInfo, AppMatchKind,
+    ExecutableKind,
+};
 
 struct TestDir {
     path: PathBuf,
@@ -55,6 +62,11 @@ impl EnvGuard {
         ));
         std::env::set_var("XDG_CURRENT_DESKTOP", "");
         Self { saved }
+    }
+
+    fn set_str(&mut self, key: &'static str, val: &str) {
+        self.saved.push((key, std::env::var_os(key)));
+        std::env::set_var(key, val);
     }
 }
 
@@ -167,6 +179,9 @@ fn open_with_missing_app() {
         is_default: false,
         no_display: false,
         terminal: false,
+        generic_name: None,
+        comment: None,
+        match_kind: AppMatchKind::Other,
     };
 
     let err = open_with(&missing, &[target.as_path()]).expect_err("missing app must fail");
@@ -422,4 +437,481 @@ fn applications_for_uses_mimeinfo_cache_and_respects_hidden_shadowing() {
         "expected only cached-app.desktop, got {apps:?}"
     );
     assert_eq!(apps[0].id, "cached-app.desktop");
+}
+
+#[cfg(target_os = "linux")]
+fn write_executable_bytes(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, bytes).expect("write bytes");
+    let mut perms = fs::metadata(path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn bidirectional_aliases_find_wine_for_exe() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("wine_alias");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    write_file(
+        &sys_data.join("mime/globs2"),
+        "50:application/x-msdownload:*.exe\n",
+    );
+    write_file(
+        &sys_data.join("mime/aliases"),
+        "application/x-ms-dos-executable application/x-msdownload\n",
+    );
+    write_file(
+        &sys_data.join("applications/wine.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Wine\nExec=/bin/true start /unix %f\nIcon=wine\nNoDisplay=true\nMimeType=application/x-ms-dos-executable;\n",
+    );
+
+    let exe = root.path.join("setup.exe");
+    fs::write(&exe, b"MZ\x90\x00").unwrap();
+
+    let apps = applications_for(&exe);
+    assert_eq!(apps.len(), 1, "expected wine.desktop, got {apps:?}");
+    assert_eq!(apps[0].id, "wine.desktop");
+    assert_eq!(apps[0].match_kind, AppMatchKind::Alias);
+    assert!(apps[0].no_display);
+    assert!(is_likely_hidden_handler(&apps[0]));
+
+    let info = resolve_mime_info(&exe).expect("mime info");
+    assert_eq!(info.mime, "application/x-msdownload");
+    assert!(info
+        .aliases
+        .contains(&"application/x-ms-dos-executable".to_string()));
+    assert_eq!(info.configured_default_id, None);
+    assert!(!info.configured_default_missing);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn subclasses_cycle_safe_and_match_kind_ordering() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("subclasses_order");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    write_file(&sys_data.join("mime/globs2"), "50:text/x-python:*.py\n");
+    write_file(
+        &sys_data.join("mime/aliases"),
+        "text/x-python3 text/x-python\ntext/x-python-cycle text/x-python3\ntext/x-python3 text/x-python-cycle\n",
+    );
+    write_file(
+        &sys_data.join("mime/subclasses"),
+        "text/x-python text/plain\ntext/plain text/x-python\n",
+    );
+
+    for (id, name, mime) in [
+        ("def.desktop", "Default App", "text/x-python"),
+        ("added.desktop", "Added App", "text/plain"),
+        ("exact.desktop", "Exact App", "text/x-python"),
+        ("alias.desktop", "Alias App", "text/x-python3"),
+        ("sub.desktop", "Subclass App", "text/plain"),
+    ] {
+        write_file(
+            &data_home.join(format!("applications/{id}")),
+            &format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true %f\nMimeType={mime};\n"),
+        );
+    }
+    write_file(
+        &config_home.join("mimeapps.list"),
+        "[Default Applications]\ntext/x-python=def.desktop;\n\n[Added Associations]\ntext/x-python=added.desktop;\n",
+    );
+
+    let py = root.path.join("script.py");
+    write_file(&py, "print('hi')\n");
+
+    let apps = applications_for(&py);
+    let summary: Vec<(&str, AppMatchKind)> =
+        apps.iter().map(|a| (a.id.as_str(), a.match_kind)).collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("def.desktop", AppMatchKind::Default),
+            ("added.desktop", AppMatchKind::Added),
+            ("exact.desktop", AppMatchKind::Exact),
+            ("alias.desktop", AppMatchKind::Alias),
+            ("sub.desktop", AppMatchKind::Subclass),
+        ]
+    );
+
+    let via_mime = applications_for_mime("text/x-python3");
+    assert_eq!(via_mime.len(), 5);
+    assert_eq!(via_mime[0].id, "def.desktop");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn resolve_mime_info_reports_missing_configured_default() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("missing_default");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    write_file(&data_home.join("mime/globs2"), "50:text/plain:*.txt\n");
+    write_file(
+        &data_home.join("applications/real.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Real Editor\nExec=/bin/true %f\nMimeType=text/plain;\n",
+    );
+    write_file(
+        &config_home.join("mimeapps.list"),
+        "[Default Applications]\ntext/plain=code.desktop;real.desktop;\n",
+    );
+
+    let txt = root.path.join("note.txt");
+    write_file(&txt, "hello");
+
+    let info = resolve_mime_info(&txt).expect("mime info");
+    assert_eq!(info.mime, "text/plain");
+    assert_eq!(info.configured_default_id.as_deref(), Some("code.desktop"));
+    assert!(info.configured_default_missing);
+
+    let apps = applications_for(&txt);
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].id, "real.desktop");
+    assert!(apps[0].is_default);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn all_applications_filters_hidden_and_desktop_env_and_localizes() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("all_apps");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let mut env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+    env.set_str("XDG_CURRENT_DESKTOP", "GNOME");
+    env.set_str("LC_ALL", "pt_BR.UTF-8");
+
+    write_file(
+        &data_home.join("applications/visible.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Visible\nName[pt_br]=Visivel\nGenericName=Tool\nGenericName[pt_BR]=Ferramenta\nComment=Desc\nComment[pt]=Descricao\nExec=/bin/true %f\nOnlyShowIn=GNOME;\n",
+    );
+    write_file(
+        &data_home.join("applications/nodisplay.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Hidden UI\nExec=/bin/true %f\nNoDisplay=true\n",
+    );
+    write_file(
+        &data_home.join("applications/kde-only.desktop"),
+        "[Desktop Entry]\nType=Application\nName=KDE Only\nExec=/bin/true %f\nOnlyShowIn=KDE;\n",
+    );
+    write_file(
+        &data_home.join("applications/not-gnome.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Not Gnome\nExec=/bin/true %f\nNotShowIn=gnome;\n",
+    );
+    write_file(
+        &sys_data.join("applications/sub/nested.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Nested App\nExec=/bin/true %f\n",
+    );
+
+    let visible = all_applications(false);
+    let ids: Vec<&str> = visible.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["sub-nested.desktop", "visible.desktop"]);
+    assert_eq!(visible[1].name, "Visivel");
+    assert_eq!(visible[1].generic_name.as_deref(), Some("Ferramenta"));
+    assert_eq!(visible[1].comment.as_deref(), Some("Descricao"));
+
+    let with_hidden = all_applications(true);
+    assert!(with_hidden.iter().any(|a| a.id == "nodisplay.desktop"));
+    assert!(!with_hidden.iter().any(|a| a.id == "kde-only.desktop"));
+    assert!(!with_hidden.iter().any(|a| a.id == "not-gnome.desktop"));
+
+    let nested = resolve_desktop_entry_by_id("sub-nested.desktop").expect("resolve nested");
+    assert_eq!(nested.name, "Nested App");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn mimeapps_persistence_preserves_comments_and_handles_overrides() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("mimeapps_persist");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let mut env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+    env.set_str("XDG_CURRENT_DESKTOP", "Hyprland");
+
+    write_file(
+        &sys_data.join("applications/sys.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Sys App\nExec=/bin/true %f\nMimeType=text/plain;\n",
+    );
+    write_file(
+        &sys_data.join("applications/mimeinfo.cache"),
+        "[MIME Cache]\ntext/plain=sys.desktop;\n",
+    );
+    write_file(
+        &data_home.join("applications/user.desktop"),
+        "[Desktop Entry]\nType=Application\nName=User App\nExec=/bin/true %f\nMimeType=text/plain;\n",
+    );
+    write_file(
+        &config_home.join("mimeapps.list"),
+        "# keep top comment\n[Custom]\nflag=1\n\n[Default Applications]\n# keep section comment\nimage/png=viewer.desktop;\n",
+    );
+    write_file(
+        &config_home.join("hyprland-mimeapps.list"),
+        "[Default Applications]\ntext/plain=sys.desktop;\n",
+    );
+
+    set_default_application("text/plain", "user.desktop").expect("set default");
+
+    let content = fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+    assert!(content.contains("# keep top comment"));
+    assert!(content.contains("[Custom]\nflag=1"));
+    assert!(content.contains("# keep section comment"));
+    assert!(content.contains("image/png=viewer.desktop;"));
+    assert!(content.contains("text/plain=user.desktop;"));
+
+    let desk_content = fs::read_to_string(config_home.join("hyprland-mimeapps.list")).unwrap();
+    assert!(desk_content.contains("text/plain=user.desktop;sys.desktop;"));
+
+    let defaults = list_default_associations();
+    let txt_def = defaults.iter().find(|d| d.mime == "text/plain").unwrap();
+    assert_eq!(txt_def.desktop_id, "user.desktop");
+    assert!(!txt_def.missing);
+    assert_eq!(txt_def.app_name.as_deref(), Some("User App"));
+    assert_eq!(txt_def.candidate_count, 2);
+
+    let png_def = defaults.iter().find(|d| d.mime == "image/png").unwrap();
+    assert_eq!(png_def.desktop_id, "viewer.desktop");
+    assert!(png_def.missing);
+
+    add_association("text/plain", "extra.desktop").expect("add assoc");
+    let content = fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+    assert!(content.contains("extra.desktop"));
+
+    remove_association("text/plain", "sys.desktop").expect("remove sys assoc");
+    let content = fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+    assert!(content.contains("[Removed Associations]\ntext/plain=sys.desktop;"));
+
+    clear_default_application("text/plain").expect("clear default");
+    let defaults_after = list_default_associations();
+    assert!(!defaults_after.iter().any(|d| d.mime == "text/plain"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn create_custom_desktop_entry_avoids_collision_and_associates() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("custom_desktop");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    let id1 = create_custom_desktop_entry(
+        "My Tool!",
+        "/bin/true %f",
+        Some("application/x-mytool"),
+        true,
+    )
+    .expect("create first");
+    let id2 = create_custom_desktop_entry("My Tool!", "/bin/true %f", None, false)
+        .expect("create second");
+
+    assert_eq!(id1, "kwati-custom-my-tool.desktop");
+    assert_eq!(id2, "kwati-custom-my-tool-2.desktop");
+    assert!(data_home.join("applications").join(&id1).is_file());
+    assert!(data_home.join("applications").join(&id2).is_file());
+
+    let apps = applications_for_mime("application/x-mytool");
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].id, id1);
+    assert!(apps[0].terminal);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn magic_bytes_and_executable_kind_detection() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("magic_and_exec");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let _env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    let elf = root.path.join("mybin");
+    write_executable_bytes(&elf, b"\x7fELF\x02\x01\x01\x00");
+    assert_eq!(
+        detect_mime_for_path(&elf).as_deref(),
+        Some("application/x-executable")
+    );
+    assert_eq!(executable_kind(&elf), ExecutableKind::NativeBinary);
+
+    let non_exec_elf = root.path.join("mybin_noexec");
+    fs::write(&non_exec_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+    assert_eq!(executable_kind(&non_exec_elf), ExecutableKind::None);
+    set_executable_bit(&non_exec_elf).unwrap();
+    assert_eq!(executable_kind(&non_exec_elf), ExecutableKind::NativeBinary);
+
+    let pe = root.path.join("installer_noext");
+    fs::write(&pe, b"MZ\x90\x00\x03\x00").unwrap();
+    assert_eq!(
+        detect_mime_for_path(&pe).as_deref(),
+        Some("application/x-msdownload")
+    );
+
+    let shebang = root.path.join("runme");
+    write_executable_bytes(&shebang, b"#!/bin/sh\necho hi\n");
+    assert_eq!(
+        detect_mime_for_path(&shebang).as_deref(),
+        Some("text/x-shellscript")
+    );
+    assert_eq!(executable_kind(&shebang), ExecutableKind::Script);
+
+    let pdf = root.path.join("doc_noext");
+    fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+    assert_eq!(
+        detect_mime_for_path(&pdf).as_deref(),
+        Some("application/pdf")
+    );
+
+    let text = root.path.join("readme_noext");
+    fs::write(&text, b"hello plain text\n").unwrap();
+    assert_eq!(detect_mime_for_path(&text).as_deref(), Some("text/plain"));
+
+    let appimage = root.path.join("App.AppImage");
+    fs::write(&appimage, b"x").unwrap();
+    assert_eq!(executable_kind(&appimage), ExecutableKind::AppImage);
+
+    let desktop = root.path.join("foo.desktop");
+    fs::write(&desktop, b"[Desktop Entry]\n").unwrap();
+    assert_eq!(executable_kind(&desktop), ExecutableKind::DesktopEntry);
+
+    let exe = root.path.join("prog.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    assert_eq!(executable_kind(&exe), ExecutableKind::WindowsExecutable);
+
+    assert_eq!(executable_kind(&root.path), ExecutableKind::None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn non_executable_file_rejected_and_terminal_launch_uses_env_terminal() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("term_launch");
+    let data_home = root.path.join("data");
+    let config_home = root.path.join("config");
+    let sys_data = root.path.join("sys_data");
+    let sys_config = root.path.join("sys_config");
+    let mut env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &config_home),
+        ("XDG_DATA_DIRS", &sys_data),
+        ("XDG_CONFIG_DIRS", &sys_config),
+    ]);
+
+    let not_exec = root.path.join("not_exec.sh");
+    write_file(&not_exec, "#!/bin/sh\necho hi\n");
+    assert!(!which_in_path(&not_exec.display().to_string()));
+    let err = open_with_executable(&not_exec.display().to_string(), &[] as &[&Path])
+        .expect_err("non-executable script must be rejected");
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+
+    let marker = root.path.join("term_marker.txt");
+    let fake_term = root.path.join("fake_term.sh");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n", marker.display());
+        write_file(&fake_term, &script);
+        let mut perms = fs::metadata(&fake_term).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_term, perms).unwrap();
+    }
+    env.set_str("TERMINAL", &fake_term.display().to_string());
+
+    let app_script = root.path.join("cli_app.sh");
+    write_executable_bytes(&app_script, b"#!/bin/sh\nexit 0\n");
+
+    let app = AppInfo {
+        id: "cli.desktop".into(),
+        name: "CLI".into(),
+        executable: format!("{} %f", app_script.display()),
+        icon: None,
+        is_default: false,
+        no_display: false,
+        terminal: true,
+        generic_name: None,
+        comment: None,
+        match_kind: AppMatchKind::Exact,
+    };
+    let target = root.path.join("input.txt");
+    write_file(&target, "abc");
+
+    open_with(&app, &[target.as_path()]).expect("launch terminal app");
+    let recorded = wait_for_marker(&marker);
+    assert!(recorded.contains("-e"), "expected -e flag, got: {recorded}");
+    assert!(recorded.contains(&app_script.display().to_string()));
+    assert!(recorded.contains(&target.display().to_string()));
+
+    // Also verify launch_executable with in_terminal=true.
+    let marker2 = root.path.join("term_marker2.txt");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = format!("#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n", marker2.display());
+        write_file(&fake_term, &script);
+        let mut perms = fs::metadata(&fake_term).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_term, perms).unwrap();
+    }
+    launch_executable(&app_script, true).expect("launch_executable in terminal");
+    let recorded2 = wait_for_marker(&marker2);
+    assert!(recorded2.contains(&app_script.display().to_string()));
 }

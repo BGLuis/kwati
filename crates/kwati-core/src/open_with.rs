@@ -1,8 +1,34 @@
-//! Cross-platform discovery and launching of applications that can open a local file.
+//! Cross-platform discovery, association management, and launching of applications for local files.
 
 use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// How an application was matched to a queried file or MIME type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppMatchKind {
+    Default,
+    Added,
+    Exact,
+    Alias,
+    Subclass,
+    #[default]
+    Other,
+}
+
+impl AppMatchKind {
+    #[cfg(target_os = "linux")]
+    fn rank(self) -> u8 {
+        match self {
+            AppMatchKind::Default => 0,
+            AppMatchKind::Added => 1,
+            AppMatchKind::Exact => 2,
+            AppMatchKind::Alias => 3,
+            AppMatchKind::Subclass => 4,
+            AppMatchKind::Other => 5,
+        }
+    }
+}
 
 /// Metadata for an application capable of opening a local file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,9 +47,61 @@ pub struct AppInfo {
     pub no_display: bool,
     /// Whether the application expects a terminal (`Terminal=true` on Linux).
     pub terminal: bool,
+    /// Optional generic application description (`GenericName` on Linux).
+    pub generic_name: Option<String>,
+    /// Optional tooltip/summary description (`Comment` on Linux).
+    pub comment: Option<String>,
+    /// How this application matched the queried file or MIME type.
+    pub match_kind: AppMatchKind,
 }
 
-/// Lists applications registered to open local `path`, ordered with the default application first.
+/// Resolved MIME information for a file, including bidirectional aliases, subclasses, and default status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeResolution {
+    pub mime: String,
+    pub aliases: Vec<String>,
+    pub subclasses: Vec<String>,
+    pub configured_default_id: Option<String>,
+    pub configured_default_missing: bool,
+}
+
+/// Effective default application association entry from `mimeapps.list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeDefaultEntry {
+    pub mime: String,
+    pub desktop_id: String,
+    pub app_name: Option<String>,
+    pub executable: Option<String>,
+    pub icon: Option<String>,
+    pub missing: bool,
+    pub source: PathBuf,
+    pub candidate_count: usize,
+}
+
+/// Classification of a local executable-like file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutableKind {
+    #[default]
+    None,
+    NativeBinary,
+    Script,
+    AppImage,
+    DesktopEntry,
+    WindowsExecutable,
+}
+
+/// Returns `true` when `app` has `NoDisplay=true` yet is explicitly registered for the queried
+/// MIME type (or one of its aliases), such as `wine.desktop` for `.exe` files.
+pub fn is_likely_hidden_handler(app: &AppInfo) -> bool {
+    app.no_display
+        && matches!(
+            app.match_kind,
+            AppMatchKind::Default | AppMatchKind::Added | AppMatchKind::Exact | AppMatchKind::Alias
+        )
+}
+
+/// Lists applications registered to open local `path`, ordered by match strength:
+/// `Default > Added > Exact > Alias > Subclass > Other`.
 ///
 /// Returns an empty list for directories or when no registered application matches.
 pub fn applications_for(path: &Path) -> Vec<AppInfo> {
@@ -46,6 +124,282 @@ pub fn applications_for(path: &Path) -> Vec<AppInfo> {
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         Vec::new()
+    }
+}
+
+/// Lists applications registered to open `mime` (including bidirectional aliases and subclasses).
+pub fn applications_for_mime(mime: &str) -> Vec<AppInfo> {
+    if mime.trim().is_empty() {
+        return Vec::new();
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::applications_for_mime(mime)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mime;
+        Vec::new()
+    }
+}
+
+/// Lists installed applications across XDG `applications/` directories.
+///
+/// Respects directory shadowing, `Hidden=true`, `OnlyShowIn`/`NotShowIn`, and `TryExec`.
+/// Entries with `NoDisplay=true` are excluded unless `include_hidden` is `true`.
+pub fn all_applications(include_hidden: bool) -> Vec<AppInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::all_applications(include_hidden)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = include_hidden;
+        Vec::new()
+    }
+}
+
+/// Resolves a single desktop entry by its desktop ID (for example `org.gnome.TextEditor.desktop`).
+pub fn resolve_desktop_entry_by_id(desktop_id: &str) -> Option<AppInfo> {
+    if desktop_id.trim().is_empty() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::resolve_desktop_entry_by_id(desktop_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = desktop_id;
+        None
+    }
+}
+
+/// Detects the canonical MIME type for `path` using XDG `globs2`, aliases, fallback extensions,
+/// and content magic bytes for extensionless or unknown files.
+pub fn detect_mime_for_path(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::detect_mime_type(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Resolves MIME metadata, aliases, subclasses, and configured default status for `path`.
+pub fn resolve_mime_info(path: &Path) -> Option<MimeResolution> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::resolve_mime_info(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Lists effective `[Default Applications]` entries across `mimeapps.list` in XDG precedence order.
+pub fn list_default_associations() -> Vec<MimeDefaultEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_default_associations()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Sets `desktop_id` as the default application for `mime` in `mimeapps.list` (and any existing
+/// `{desktop}-mimeapps.list` in `$XDG_CONFIG_HOME` that already overrides `mime`).
+pub fn set_default_application(mime: &str, desktop_id: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_default_application(mime, desktop_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mime, desktop_id);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "set_default_application is not supported on this platform",
+        ))
+    }
+}
+
+/// Removes the `[Default Applications]` entry for `mime` from user `mimeapps.list` files.
+pub fn clear_default_application(mime: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::clear_default_application(mime)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mime;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "clear_default_application is not supported on this platform",
+        ))
+    }
+}
+
+/// Adds `desktop_id` to `[Added Associations]` for `mime` and removes it from `[Removed Associations]`.
+pub fn add_association(mime: &str, desktop_id: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::add_association(mime, desktop_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mime, desktop_id);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "add_association is not supported on this platform",
+        ))
+    }
+}
+
+/// Removes `desktop_id` from `[Added Associations]` and `[Default Applications]` for `mime`,
+/// and records it in `[Removed Associations]` when it originates from system/lower-precedence sources.
+pub fn remove_association(mime: &str, desktop_id: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::remove_association(mime, desktop_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mime, desktop_id);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remove_association is not supported on this platform",
+        ))
+    }
+}
+
+/// Creates a custom `.desktop` entry in `$XDG_DATA_HOME/applications/kwati-custom-<slug>.desktop`
+/// without overwriting existing files, optionally associating it with `mime`.
+///
+/// Returns the created desktop ID.
+pub fn create_custom_desktop_entry(
+    name: &str,
+    exec: &str,
+    mime: Option<&str>,
+    terminal: bool,
+) -> io::Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::create_custom_desktop_entry(name, exec, mime, terminal)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (name, exec, mime, terminal);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "create_custom_desktop_entry is not supported on this platform",
+        ))
+    }
+}
+
+/// Classifies whether `path` is an executable binary, script, AppImage, desktop entry, or Windows executable.
+pub fn executable_kind(path: &Path) -> ExecutableKind {
+    if path.as_os_str().is_empty() || !path.is_file() {
+        return ExecutableKind::None;
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("exe") | Some("msi") => return ExecutableKind::WindowsExecutable,
+        Some("appimage") => return ExecutableKind::AppImage,
+        Some("desktop") => return ExecutableKind::DesktopEntry,
+        _ => {}
+    }
+
+    if !is_executable_file(path) {
+        return ExecutableKind::None;
+    }
+
+    let header = read_header_bytes(path, 512);
+    if header.starts_with(b"#!") {
+        return ExecutableKind::Script;
+    }
+    if header.starts_with(b"\x7fELF") || is_mach_o_magic(&header) {
+        return ExecutableKind::NativeBinary;
+    }
+    if header.starts_with(b"MZ") {
+        return ExecutableKind::WindowsExecutable;
+    }
+    if matches!(
+        ext.as_deref(),
+        Some("sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "py" | "rb" | "pl" | "js")
+    ) {
+        return ExecutableKind::Script;
+    }
+
+    ExecutableKind::None
+}
+
+/// Launches `path` as an executable, `.desktop` entry, or inside a terminal emulator when `in_terminal` is `true`.
+pub fn launch_executable(path: &Path, in_terminal: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::launch_executable(path, in_terminal)
+    }
+    #[cfg(windows)]
+    {
+        let _ = in_terminal;
+        let path_str = path.to_string_lossy();
+        windows::open_with_executable(&path_str, &[])
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (path, in_terminal);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "launch_executable is not supported on this platform",
+        ))
+    }
+}
+
+/// Adds execute permission bits to `path` on Unix (respecting existing read bits for group/other).
+pub fn set_executable_bit(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        let mut add = 0o100;
+        if mode & 0o040 != 0 {
+            add |= 0o010;
+        }
+        if mode & 0o004 != 0 {
+            add |= 0o001;
+        }
+        perms.set_mode(mode | add);
+        std::fs::set_permissions(path, perms)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -106,9 +460,51 @@ pub fn open_with_executable(executable: &str, paths: &[impl AsRef<Path>]) -> io:
     }
 }
 
-/// Checks if an executable exists either as a file path or on `PATH`.
+/// Checks if an executable exists either as a file path or on `PATH` (and is executable on Unix).
 pub fn which_in_path(bin: &str) -> bool {
     resolve_executable(bin).is_some()
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn read_header_bytes(path: &Path, limit: usize) -> Vec<u8> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::with_capacity(limit.min(4096));
+    let _ = file.take(limit as u64).read_to_end(&mut buf);
+    buf
+}
+
+fn is_mach_o_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    matches!(
+        [bytes[0], bytes[1], bytes[2], bytes[3]],
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+    )
 }
 
 pub(crate) fn resolve_executable(bin: &str) -> Option<PathBuf> {
@@ -120,17 +516,17 @@ pub(crate) fn resolve_executable(bin: &str) -> Option<PathBuf> {
     let path = Path::new(bin);
     let has_separator = bin.contains('/') || (cfg!(windows) && bin.contains('\\'));
     if has_separator {
-        return path.is_file().then(|| path.to_path_buf());
+        return is_executable_file(path).then(|| path.to_path_buf());
     }
 
-    if path.is_file() {
+    if is_executable_file(path) {
         return Some(path.to_path_buf());
     }
 
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(windows)]
@@ -138,7 +534,7 @@ pub(crate) fn resolve_executable(bin: &str) -> Option<PathBuf> {
             let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
             for ext in pathext.split(';').filter(|e| !e.is_empty()) {
                 let with_ext = dir.join(format!("{bin}{ext}"));
-                if with_ext.is_file() {
+                if is_executable_file(&with_ext) {
                     return Some(with_ext);
                 }
             }
@@ -148,27 +544,53 @@ pub(crate) fn resolve_executable(bin: &str) -> Option<PathBuf> {
     None
 }
 
-/// Linux XDG MIME detection, `mimeapps.list` resolution, `.desktop` parsing, and launching.
+/// Linux XDG MIME detection, `mimeapps.list` resolution/persistence, `.desktop` parsing, and launching.
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::env;
+    use std::ffi::OsString;
     use std::fs;
-    use std::io;
+    use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{resolve_executable, which_in_path, AppInfo};
+    use super::{
+        executable_kind, is_executable_file, resolve_executable, which_in_path, AppInfo,
+        AppMatchKind, ExecutableKind, MimeDefaultEntry, MimeResolution,
+    };
 
     #[derive(Debug, Clone)]
     struct DesktopEntry {
         id: String,
         name: String,
+        generic_name: Option<String>,
+        comment: Option<String>,
         exec: String,
         icon: Option<String>,
         mimes: Vec<String>,
         no_display: bool,
         terminal: bool,
+    }
+
+    impl DesktopEntry {
+        fn into_app_info(self, is_default: bool, match_kind: AppMatchKind) -> AppInfo {
+            AppInfo {
+                id: self.id,
+                name: self.name,
+                executable: self.exec,
+                icon: self.icon,
+                is_default,
+                no_display: self.no_display,
+                terminal: self.terminal,
+                generic_name: self.generic_name,
+                comment: self.comment,
+                match_kind,
+            }
+        }
     }
 
     #[derive(Debug, Default)]
@@ -178,14 +600,43 @@ mod linux {
         removed: HashMap<String, Vec<String>>,
     }
 
+    #[derive(Debug, Clone)]
+    struct GlobRule {
+        weight: u32,
+        mime: String,
+        pattern: String,
+        case_sensitive: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct MimeDbKey {
+        data_dirs: Vec<PathBuf>,
+        files: Vec<(PathBuf, Option<SystemTime>, Option<u64>)>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MimeDb {
+        globs: Vec<GlobRule>,
+        alias_to_canon: HashMap<String, String>,
+        alias_adj: HashMap<String, Vec<String>>,
+        subclasses: HashMap<String, Vec<String>>,
+    }
+
+    const FALLBACK_TERMINALS: &[&str] = &[
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "xterm",
+    ];
+
     /// Returns XDG data directories (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`) in precedence order.
     fn xdg_data_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        if let Some(home_data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(home_data));
-        } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(home).join(".local/share"));
-        }
+        dirs.push(xdg_data_home());
 
         if let Some(data_dirs) = env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
             dirs.extend(env::split_paths(&data_dirs));
@@ -196,14 +647,30 @@ mod linux {
         dirs
     }
 
+    fn xdg_data_home() -> PathBuf {
+        if let Some(home_data) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(home_data)
+        } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(home).join(".local/share")
+        } else {
+            PathBuf::from(".local/share")
+        }
+    }
+
+    fn xdg_config_home() -> PathBuf {
+        if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(cfg_home)
+        } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(home).join(".config")
+        } else {
+            PathBuf::from(".config")
+        }
+    }
+
     /// Returns XDG config directories (`$XDG_CONFIG_HOME`, then `$XDG_CONFIG_DIRS`) in precedence order.
     fn xdg_config_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        if let Some(cfg_home) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(cfg_home));
-        } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
-            dirs.push(PathBuf::from(home).join(".config"));
-        }
+        dirs.push(xdg_config_home());
 
         if let Some(cfg_dirs) = env::var_os("XDG_CONFIG_DIRS").filter(|v| !v.is_empty()) {
             dirs.extend(env::split_paths(&cfg_dirs));
@@ -221,6 +688,124 @@ mod linux {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// Returns the active locale parsed from `LC_ALL`, `LC_MESSAGES`, or `LANG` (ignoring `C`/`POSIX`).
+    fn current_locale() -> Option<LocaleSpec> {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return LocaleSpec::parse(trimmed);
+                }
+            }
+        }
+        None
+    }
+
+    #[derive(Debug, Clone)]
+    struct LocaleSpec {
+        lang: String,
+        country: Option<String>,
+        modifier: Option<String>,
+    }
+
+    impl LocaleSpec {
+        fn parse(raw: &str) -> Option<Self> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("C")
+                || trimmed.eq_ignore_ascii_case("POSIX")
+            {
+                return None;
+            }
+            // Strip optional .CODESET while preserving optional @MODIFIER.
+            let (before_mod, modifier) = match trimmed.split_once('@') {
+                Some((b, m)) => (
+                    b,
+                    (!m.trim().is_empty()).then(|| m.trim().to_ascii_lowercase()),
+                ),
+                None => (trimmed, None),
+            };
+            let base = before_mod.split('.').next().unwrap_or(before_mod).trim();
+            if base.is_empty()
+                || base.eq_ignore_ascii_case("C")
+                || base.eq_ignore_ascii_case("POSIX")
+            {
+                return None;
+            }
+            let (lang, country) = match base.split_once('_') {
+                Some((l, c)) => (
+                    l.to_ascii_lowercase(),
+                    (!c.is_empty()).then(|| c.to_ascii_lowercase()),
+                ),
+                None => (base.to_ascii_lowercase(), None),
+            };
+            Some(Self {
+                lang,
+                country,
+                modifier,
+            })
+        }
+
+        /// Returns a priority rank (0 = best exact match, 3 = language-only), or `None` if incompatible.
+        fn match_rank(&self, key_locale: &str) -> Option<u8> {
+            let key = key_locale.trim();
+            let (before_mod, key_mod) = match key.split_once('@') {
+                Some((b, m)) => (b, Some(m.to_ascii_lowercase())),
+                None => (key, None),
+            };
+            let base = before_mod.split('.').next().unwrap_or(before_mod);
+            let (key_lang, key_country) = match base.split_once('_') {
+                Some((l, c)) => (l.to_ascii_lowercase(), Some(c.to_ascii_lowercase())),
+                None => (base.to_ascii_lowercase(), None),
+            };
+            if key_lang != self.lang {
+                return None;
+            }
+            match (key_country.as_deref(), key_mod.as_deref()) {
+                (Some(kc), Some(km))
+                    if self.country.as_deref() == Some(kc)
+                        && self.modifier.as_deref() == Some(km) =>
+                {
+                    Some(0)
+                }
+                (Some(kc), None) if self.country.as_deref() == Some(kc) => Some(1),
+                (None, Some(km)) if self.modifier.as_deref() == Some(km) => Some(2),
+                (None, None) => Some(3),
+                _ => None,
+            }
+        }
+    }
+
+    fn update_localized_field(
+        slot: &mut Option<(u8, String)>,
+        key: &str,
+        base: &str,
+        val: &str,
+        locale: Option<&LocaleSpec>,
+    ) -> bool {
+        if key == base {
+            if !val.is_empty() && slot.as_ref().is_none_or(|(r, _)| *r > 4) {
+                *slot = Some((4, val.to_string()));
+            }
+            return true;
+        }
+        if let Some(rest) = key
+            .strip_prefix(base)
+            .and_then(|r| r.strip_prefix('['))
+            .and_then(|r| r.strip_suffix(']'))
+        {
+            if let (Some(loc), false) = (locale, val.is_empty()) {
+                if let Some(rank) = loc.match_rank(rest) {
+                    if slot.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        *slot = Some((rank, val.to_string()));
+                    }
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Ordered list of `mimeapps.list` paths per XDG MIME Apps Specification 1.0.1.
@@ -246,63 +831,336 @@ mod linux {
         out
     }
 
-    /// Detects the canonical MIME type for `path` using XDG `mime/globs2` and `mime/aliases`,
-    /// falling back to common extensions if no `globs2` match is found.
-    fn detect_mime_type(path: &Path) -> Option<String> {
-        let file_name = path.file_name()?.to_str()?;
-        let data_dirs = xdg_data_dirs();
+    fn user_mimeapps_path() -> PathBuf {
+        xdg_config_home().join("mimeapps.list")
+    }
 
-        let mut best: Option<(u32, usize, String)> = None;
-        for dir in &data_dirs {
-            let globs_path = dir.join("mime/globs2");
-            let Ok(content) = fs::read_to_string(&globs_path) else {
-                continue;
-            };
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let mut parts = line.split(':');
-                let (Some(weight_str), Some(mime), Some(pattern)) =
-                    (parts.next(), parts.next(), parts.next())
-                else {
-                    continue;
+    fn user_desktop_mimeapps_paths() -> Vec<PathBuf> {
+        let cfg_home = xdg_config_home();
+        current_desktops()
+            .into_iter()
+            .map(|d| cfg_home.join(format!("{d}-mimeapps.list")))
+            .collect()
+    }
+
+    fn mime_db_key(data_dirs: &[PathBuf]) -> MimeDbKey {
+        let mut files = Vec::with_capacity(data_dirs.len() * 3);
+        for dir in data_dirs {
+            for rel in ["mime/globs2", "mime/aliases", "mime/subclasses"] {
+                let path = dir.join(rel);
+                let (mtime, len) = match fs::metadata(&path) {
+                    Ok(meta) => (meta.modified().ok(), Some(meta.len())),
+                    Err(_) => (None, None),
                 };
-                let flags = parts.next().unwrap_or("");
-                if pattern == "__NOGLOBS__" {
-                    continue;
+                files.push((path, mtime, len));
+            }
+        }
+        MimeDbKey {
+            data_dirs: data_dirs.to_vec(),
+            files,
+        }
+    }
+
+    fn load_mime_db(data_dirs: &[PathBuf]) -> Arc<MimeDb> {
+        type MimeDbCache = Mutex<Option<(MimeDbKey, Arc<MimeDb>)>>;
+        static CACHE: OnceLock<MimeDbCache> = OnceLock::new();
+        let key = mime_db_key(data_dirs);
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((ref cached_key, ref db)) = *guard {
+                if *cached_key == key {
+                    return Arc::clone(db);
                 }
-                let Ok(weight) = weight_str.parse::<u32>() else {
-                    continue;
-                };
-                let case_sensitive = flags.split(',').any(|f| f == "cs");
-                if glob_matches(pattern, file_name, case_sensitive) {
-                    let specificity = pattern.len();
-                    let replace = match &best {
-                        None => true,
-                        Some((bw, bs, _)) => (weight, specificity) > (*bw, *bs),
+            }
+        }
+
+        let mut db = MimeDb::default();
+        for dir in data_dirs {
+            if let Ok(content) = fs::read_to_string(dir.join("mime/globs2")) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let mut parts = line.split(':');
+                    let (Some(weight_str), Some(mime), Some(pattern)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
                     };
-                    if replace {
-                        best = Some((weight, specificity, mime.to_ascii_lowercase()));
+                    let flags = parts.next().unwrap_or("");
+                    if pattern == "__NOGLOBS__" {
+                        continue;
+                    }
+                    let Ok(weight) = weight_str.parse::<u32>() else {
+                        continue;
+                    };
+                    db.globs.push(GlobRule {
+                        weight,
+                        mime: mime.to_ascii_lowercase(),
+                        pattern: pattern.to_string(),
+                        case_sensitive: flags.split(',').any(|f| f == "cs"),
+                    });
+                }
+            }
+
+            if let Ok(content) = fs::read_to_string(dir.join("mime/aliases")) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let mut parts = line.split_whitespace();
+                    if let (Some(alias), Some(canon)) = (parts.next(), parts.next()) {
+                        let alias = alias.to_ascii_lowercase();
+                        let canon = canon.to_ascii_lowercase();
+                        if alias == canon {
+                            continue;
+                        }
+                        db.alias_to_canon
+                            .entry(alias.clone())
+                            .or_insert_with(|| canon.clone());
+                        let adj_a = db.alias_adj.entry(alias.clone()).or_default();
+                        if !adj_a.contains(&canon) {
+                            adj_a.push(canon.clone());
+                        }
+                        let adj_c = db.alias_adj.entry(canon).or_default();
+                        if !adj_c.contains(&alias) {
+                            adj_c.push(alias);
+                        }
+                    }
+                }
+            }
+
+            if let Ok(content) = fs::read_to_string(dir.join("mime/subclasses")) {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let mut parts = line.split_whitespace();
+                    if let (Some(child), Some(parent)) = (parts.next(), parts.next()) {
+                        let child = child.to_ascii_lowercase();
+                        let parent = parent.to_ascii_lowercase();
+                        if child == parent {
+                            continue;
+                        }
+                        let list = db.subclasses.entry(child).or_default();
+                        if !list.contains(&parent) {
+                            list.push(parent);
+                        }
                     }
                 }
             }
         }
 
-        let raw_mime = best
-            .map(|(_, _, m)| m)
-            .or_else(|| fallback_mime_for_extension(path))?;
+        let arc = Arc::new(db);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((key, Arc::clone(&arc)));
+        }
+        arc
+    }
 
-        Some(resolve_mime_alias(&raw_mime, &data_dirs))
+    impl MimeDb {
+        fn canonicalize(&self, mime: &str) -> String {
+            let mut cur = mime.trim().to_ascii_lowercase();
+            let mut visited = HashSet::new();
+            visited.insert(cur.clone());
+            while let Some(next) = self.alias_to_canon.get(&cur) {
+                if !visited.insert(next.clone()) {
+                    break;
+                }
+                cur = next.clone();
+            }
+            cur
+        }
+
+        /// Expands all equivalent MIME types reachable bidirectionally through `mime/aliases`,
+        /// excluding `canonical` itself.
+        fn expand_aliases(&self, canonical: &str) -> Vec<String> {
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            let mut out = Vec::new();
+            visited.insert(canonical.to_string());
+            queue.push_back(canonical.to_string());
+            while let Some(cur) = queue.pop_front() {
+                if let Some(neighbors) = self.alias_adj.get(&cur) {
+                    for n in neighbors {
+                        if visited.insert(n.clone()) {
+                            out.push(n.clone());
+                            queue.push_back(n.clone());
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Expands ancestor MIME types via BFS over `mime/subclasses` (cycle-safe),
+        /// starting from `canonical` and its `aliases`, and also following aliases of ancestors.
+        fn expand_subclasses(&self, canonical: &str, aliases: &[String]) -> Vec<String> {
+            let mut exact_and_aliases: HashSet<String> = HashSet::new();
+            exact_and_aliases.insert(canonical.to_string());
+            for a in aliases {
+                exact_and_aliases.insert(a.clone());
+            }
+
+            let mut visited = exact_and_aliases.clone();
+            let mut queue: VecDeque<String> = VecDeque::new();
+            queue.push_back(canonical.to_string());
+            for a in aliases {
+                queue.push_back(a.clone());
+            }
+
+            let mut out = Vec::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(parents) = self.subclasses.get(&cur) {
+                    for parent in parents {
+                        let parent_canon = self.canonicalize(parent);
+                        for candidate in std::iter::once(parent_canon.clone())
+                            .chain(std::iter::once(parent.clone()))
+                            .chain(self.expand_aliases(&parent_canon))
+                        {
+                            if visited.insert(candidate.clone()) {
+                                out.push(candidate.clone());
+                                queue.push_back(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn match_globs(&self, file_name: &str) -> Option<String> {
+            let mut best: Option<(u32, usize, &str)> = None;
+            for rule in &self.globs {
+                if glob_matches(&rule.pattern, file_name, rule.case_sensitive) {
+                    let specificity = rule.pattern.len();
+                    let replace = match best {
+                        None => true,
+                        Some((bw, bs, _)) => (rule.weight, specificity) > (bw, bs),
+                    };
+                    if replace {
+                        best = Some((rule.weight, specificity, rule.mime.as_str()));
+                    }
+                }
+            }
+            best.map(|(_, _, m)| m.to_string())
+        }
+    }
+
+    /// Detects the canonical MIME type for `path` using cached XDG `mime/globs2` and `mime/aliases`,
+    /// falling back to common extensions and then content magic bytes.
+    pub(super) fn detect_mime_type(path: &Path) -> Option<String> {
+        let data_dirs = xdg_data_dirs();
+        let db = load_mime_db(&data_dirs);
+
+        let raw_mime = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|name| db.match_globs(name))
+            .or_else(|| fallback_mime_for_extension(path))
+            .or_else(|| detect_mime_by_content(path))?;
+
+        Some(db.canonicalize(&raw_mime))
+    }
+
+    fn detect_mime_by_content(path: &Path) -> Option<String> {
+        if !path.is_file() {
+            return None;
+        }
+        const SAMPLE_LIMIT: usize = 4096;
+        let file = fs::File::open(path).ok()?;
+        let mut buf = Vec::with_capacity(SAMPLE_LIMIT);
+        file.take((SAMPLE_LIMIT + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.is_empty() {
+            return None;
+        }
+        let truncated = buf.len() > SAMPLE_LIMIT;
+        if truncated {
+            buf.truncate(SAMPLE_LIMIT);
+        }
+
+        let mime = detect_mime_from_bytes(&buf, !truncated)?;
+        Some(mime.to_string())
+    }
+
+    fn detect_mime_from_bytes(buf: &[u8], is_complete: bool) -> Option<&'static str> {
+        if buf.is_empty() {
+            return None;
+        }
+        if buf.starts_with(b"MZ") {
+            return Some("application/x-msdownload");
+        }
+        if buf.starts_with(b"\x7fELF") {
+            return Some("application/x-executable");
+        }
+        if buf.starts_with(b"%PDF-") {
+            return Some("application/pdf");
+        }
+        if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some("image/png");
+        }
+        if buf.starts_with(b"\xff\xd8\xff") {
+            return Some("image/jpeg");
+        }
+        if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
+            return Some("image/gif");
+        }
+        if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+            return Some("image/webp");
+        }
+        if buf.starts_with(b"#!") {
+            let first_line = buf
+                .split(|&b| b == b'\n')
+                .next()
+                .and_then(|l| std::str::from_utf8(l).ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if first_line.contains("python") {
+                return Some("text/x-python");
+            }
+            return Some("text/x-shellscript");
+        }
+
+        if buf.contains(&0) {
+            return None;
+        }
+
+        // Validate UTF-8, allowing an incomplete multi-byte sequence at the sample boundary.
+        let text = match std::str::from_utf8(buf) {
+            Ok(s) => s,
+            Err(err) if !is_complete && err.error_len().is_none() => {
+                std::str::from_utf8(&buf[..err.valid_up_to()]).ok()?
+            }
+            Err(_) => return None,
+        };
+
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        let lower_prefix: String = trimmed
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if lower_prefix.starts_with("<svg")
+            || (lower_prefix.starts_with("<?xml") && lower_prefix.contains("<svg"))
+        {
+            return Some("image/svg+xml");
+        }
+        if is_complete
+            && (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+        {
+            return Some("application/json");
+        }
+        Some("text/plain")
     }
 
     fn glob_matches(pattern: &str, name: &str, case_sensitive: bool) -> bool {
-        if case_sensitive {
-            wildcard_match(pattern.as_bytes(), name.as_bytes(), false)
-        } else {
-            wildcard_match(pattern.as_bytes(), name.as_bytes(), true)
-        }
+        wildcard_match(pattern.as_bytes(), name.as_bytes(), !case_sensitive)
     }
 
     fn wildcard_match(pat: &[u8], text: &[u8], ignore_ascii_case: bool) -> bool {
@@ -347,27 +1205,6 @@ mod linux {
         pi == pat.len()
     }
 
-    fn resolve_mime_alias(mime: &str, data_dirs: &[PathBuf]) -> String {
-        for dir in data_dirs {
-            let Ok(content) = fs::read_to_string(dir.join("mime/aliases")) else {
-                continue;
-            };
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let mut parts = line.split_whitespace();
-                if let (Some(alias), Some(canon)) = (parts.next(), parts.next()) {
-                    if alias.eq_ignore_ascii_case(mime) {
-                        return canon.to_ascii_lowercase();
-                    }
-                }
-            }
-        }
-        mime.to_string()
-    }
-
     fn fallback_mime_for_extension(path: &Path) -> Option<String> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         let mime = match ext.as_str() {
@@ -382,6 +1219,12 @@ mod linux {
             "webp" => "image/webp",
             "gif" => "image/gif",
             "pdf" => "application/pdf",
+            "exe" | "dll" => "application/x-msdownload",
+            "msi" => "application/x-msi",
+            "sh" => "text/x-shellscript",
+            "py" => "text/x-python",
+            "desktop" => "application/x-desktop",
+            "appimage" => "application/vnd.appimage",
             _ => return None,
         };
         Some(mime.to_string())
@@ -441,18 +1284,41 @@ mod linux {
         data
     }
 
+    fn parse_desktop_list(val: &str) -> Vec<String> {
+        val.split(';')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
     /// Parses a `.desktop` file `[Desktop Entry]` section.
     ///
     /// Returns `Some(None)` if `Hidden=true` (so the caller masks lower-precedence entries with the
-    /// same desktop ID), `None` if invalid or `TryExec` is missing, or `Some(Some(entry))`.
+    /// same desktop ID), `None` if invalid, filtered by `OnlyShowIn`/`NotShowIn`, or `TryExec` is
+    /// missing, or `Some(Some(entry))`.
     fn parse_desktop_file(id: String, content: &str) -> Option<Option<DesktopEntry>> {
+        let locale = current_locale();
+        let desktops = current_desktops();
+        parse_desktop_file_with_env(id, content, locale.as_ref(), &desktops)
+    }
+
+    fn parse_desktop_file_with_env(
+        id: String,
+        content: &str,
+        locale: Option<&LocaleSpec>,
+        desktops: &[String],
+    ) -> Option<Option<DesktopEntry>> {
         let mut in_entry = false;
         let mut entry_type: Option<String> = None;
-        let mut name: Option<String> = None;
+        let mut name: Option<(u8, String)> = None;
+        let mut generic_name: Option<(u8, String)> = None;
+        let mut comment: Option<(u8, String)> = None;
         let mut exec: Option<String> = None;
         let mut try_exec: Option<String> = None;
         let mut icon: Option<String> = None;
         let mut mimes = Vec::new();
+        let mut only_show_in: Vec<String> = Vec::new();
+        let mut not_show_in: Vec<String> = Vec::new();
         let mut hidden = false;
         let mut no_display = false;
         let mut terminal = false;
@@ -474,15 +1340,27 @@ mod linux {
             };
             let key = key.trim();
             let val = val.trim();
+
+            if update_localized_field(&mut name, key, "Name", val, locale) {
+                continue;
+            }
+            if update_localized_field(&mut generic_name, key, "GenericName", val, locale) {
+                continue;
+            }
+            if update_localized_field(&mut comment, key, "Comment", val, locale) {
+                continue;
+            }
+
             match key {
                 "Type" => entry_type = Some(val.to_string()),
-                "Name" if name.is_none() => name = Some(val.to_string()),
                 "Exec" if exec.is_none() => exec = Some(val.to_string()),
                 "TryExec" if try_exec.is_none() => try_exec = Some(val.to_string()),
                 "Icon" if icon.is_none() => icon = Some(val.to_string()),
                 "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
                 "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
                 "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
+                "OnlyShowIn" => only_show_in = parse_desktop_list(val),
+                "NotShowIn" => not_show_in = parse_desktop_list(val),
                 "MimeType" => {
                     for m in val.split(';') {
                         let m = m.trim().to_ascii_lowercase();
@@ -501,17 +1379,25 @@ mod linux {
         if entry_type.as_deref() != Some("Application") {
             return None;
         }
+        if !only_show_in.is_empty() && !desktops.iter().any(|d| only_show_in.contains(d)) {
+            return None;
+        }
+        if !not_show_in.is_empty() && desktops.iter().any(|d| not_show_in.contains(d)) {
+            return None;
+        }
         if let Some(ref te) = try_exec {
             if !which_in_path(te) {
                 return None;
             }
         }
 
-        let name = name?;
+        let name = name.map(|(_, v)| v)?;
         let exec = exec?;
         Some(Some(DesktopEntry {
             id,
             name,
+            generic_name: generic_name.map(|(_, v)| v),
+            comment: comment.map(|(_, v)| v),
             exec,
             icon,
             mimes,
@@ -608,8 +1494,6 @@ mod linux {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            // A higher-precedence desktop file with this ID shadows lower-precedence directories
-            // even when it fails TryExec or sets Hidden=true.
             seen_ids.insert(desktop_id.clone());
             if let Some(Some(entry)) = parse_desktop_file(desktop_id.clone(), &content) {
                 entries.insert(desktop_id, entry);
@@ -617,9 +1501,12 @@ mod linux {
         }
     }
 
-    /// Reads `[MIME Cache]` entries for `mime` from a single `mimeinfo.cache` file.
-    fn parse_mimeinfo_cache(content: &str, mime: &str) -> Vec<String> {
-        let mut ids = Vec::new();
+    /// Reads all `[MIME Cache]` entries for the requested `mimes` (or all MIMEs if `filter` is `None`).
+    fn parse_mimeinfo_cache_multi(
+        content: &str,
+        filter: Option<&HashSet<String>>,
+    ) -> HashMap<String, Vec<String>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
         let mut in_cache = false;
         for line in content.lines() {
             let trimmed = line.trim();
@@ -631,53 +1518,248 @@ mod linux {
                 continue;
             }
             if let Some((m, val)) = trimmed.split_once('=') {
-                if m.trim().eq_ignore_ascii_case(mime) {
-                    for id in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                        ids.push(id.to_string());
+                let mime = m.trim().to_ascii_lowercase();
+                if let Some(allowed) = filter {
+                    if !allowed.contains(&mime) {
+                        continue;
+                    }
+                }
+                let list = out.entry(mime).or_default();
+                for id in val.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    list.push(id.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    struct ResolvedMimeApps {
+        apps: Vec<AppInfo>,
+        configured_default_id: Option<String>,
+        configured_default_missing: bool,
+    }
+
+    struct MimeLookupCtx<'a> {
+        data_dirs: &'a [PathBuf],
+        parsed_mimeapps: &'a [MimeAppsData],
+        mimeinfo_caches: &'a [HashMap<String, Vec<String>>],
+    }
+
+    fn resolve_for_mime_context(
+        canonical_mime: &str,
+        aliases: &[String],
+        subclasses: &[String],
+        ctx: &MimeLookupCtx<'_>,
+        seen_ids: &mut HashSet<String>,
+        entries: &mut HashMap<String, DesktopEntry>,
+    ) -> ResolvedMimeApps {
+        let MimeLookupCtx {
+            data_dirs,
+            parsed_mimeapps,
+            mimeinfo_caches,
+        } = *ctx;
+        let mut mime_priority: Vec<(&str, AppMatchKind)> = Vec::new();
+        mime_priority.push((canonical_mime, AppMatchKind::Exact));
+        for a in aliases {
+            mime_priority.push((a.as_str(), AppMatchKind::Alias));
+        }
+        for s in subclasses {
+            mime_priority.push((s.as_str(), AppMatchKind::Subclass));
+        }
+
+        let mut candidate_ids: Vec<String> = Vec::new();
+        let mut candidate_seen: HashSet<String> = HashSet::new();
+
+        for parsed in parsed_mimeapps {
+            for &(m, _) in &mime_priority {
+                for id in parsed
+                    .default_apps
+                    .get(m)
+                    .into_iter()
+                    .flatten()
+                    .chain(parsed.added.get(m).into_iter().flatten())
+                {
+                    if candidate_seen.insert(id.clone()) {
+                        candidate_ids.push(id.clone());
                     }
                 }
             }
         }
-        ids
-    }
 
-    /// Lists all applications capable of opening `path` per XDG MIME Apps Spec 1.0.1.
-    ///
-    /// Uses `mimeapps.list` and `mimeinfo.cache` to resolve only candidate `.desktop` files on
-    /// cached directories, scanning `applications/` recursively only where `mimeinfo.cache` is
-    /// absent (such as `~/.local/share/applications` or isolated test directories).
-    pub(super) fn applications_for(path: &Path) -> Vec<AppInfo> {
-        let Some(mime) = detect_mime_type(path) else {
-            return Vec::new();
-        };
-
-        let data_dirs = xdg_data_dirs();
-        let mut parsed_mimeapps = Vec::new();
-        let mut candidate_ids: Vec<String> = Vec::new();
-        let mut candidate_seen: HashSet<String> = HashSet::new();
-
-        for ma_path in mimeapps_list_paths() {
-            let Ok(content) = fs::read_to_string(&ma_path) else {
-                continue;
-            };
-            let parsed = parse_mimeapps_file(&content);
-            for id in parsed
-                .default_apps
-                .get(&mime)
-                .into_iter()
-                .flatten()
-                .chain(parsed.added.get(&mime).into_iter().flatten())
-            {
-                if candidate_seen.insert(id.clone()) {
-                    candidate_ids.push(id.clone());
+        for cache_map in mimeinfo_caches {
+            for &(m, _) in &mime_priority {
+                if let Some(ids) = cache_map.get(m) {
+                    for id in ids {
+                        if candidate_seen.insert(id.clone()) {
+                            candidate_ids.push(id.clone());
+                        }
+                    }
                 }
             }
-            parsed_mimeapps.push(parsed);
         }
 
-        let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut entries: HashMap<String, DesktopEntry> = HashMap::new();
-        let mut cache_ids: Vec<String> = Vec::new();
+        for id in &candidate_ids {
+            let _ = resolve_desktop_entry(id, data_dirs, seen_ids, entries);
+        }
+
+        let mut configured_default_id: Option<String> = None;
+        let mut configured_default_missing = false;
+        let mut active_default: Option<String> = None;
+        let mut added_order: HashMap<String, usize> = HashMap::new();
+        let mut next_added = 0usize;
+        let mut removed: HashSet<String> = HashSet::new();
+        let mut match_kinds: HashMap<String, AppMatchKind> = HashMap::new();
+
+        let record_kind =
+            |kinds: &mut HashMap<String, AppMatchKind>, id: &str, kind: AppMatchKind| {
+                kinds
+                    .entry(id.to_string())
+                    .and_modify(|existing| {
+                        if kind.rank() < existing.rank() {
+                            *existing = kind;
+                        }
+                    })
+                    .or_insert(kind);
+            };
+
+        for parsed in parsed_mimeapps {
+            // Check defaults in priority order: exact, then alias, then subclass.
+            if active_default.is_none() {
+                for &(m, mkind) in &mime_priority {
+                    if let Some(defs) = parsed.default_apps.get(m) {
+                        for id in defs {
+                            if removed.contains(id) {
+                                continue;
+                            }
+                            if configured_default_id.is_none()
+                                && matches!(mkind, AppMatchKind::Exact | AppMatchKind::Alias)
+                            {
+                                configured_default_id = Some(id.clone());
+                                configured_default_missing = !entries.contains_key(id);
+                            }
+                            if entries.contains_key(id) {
+                                active_default = Some(id.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if active_default.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            for &(m, _) in &mime_priority {
+                if let Some(added) = parsed.added.get(m) {
+                    for id in added {
+                        if !removed.contains(id) && entries.contains_key(id) {
+                            added_order.entry(id.clone()).or_insert_with(|| {
+                                let idx = next_added;
+                                next_added += 1;
+                                idx
+                            });
+                            record_kind(&mut match_kinds, id, AppMatchKind::Added);
+                        }
+                    }
+                }
+            }
+
+            for &(m, _) in &mime_priority {
+                if let Some(rems) = parsed.removed.get(m) {
+                    for id in rems {
+                        removed.insert(id.clone());
+                    }
+                }
+            }
+        }
+
+        for cache_map in mimeinfo_caches {
+            for &(m, mkind) in &mime_priority {
+                if let Some(ids) = cache_map.get(m) {
+                    for id in ids {
+                        if !removed.contains(id) && entries.contains_key(id) {
+                            record_kind(&mut match_kinds, id, mkind);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Supplement from .desktop MimeType= lines discovered in uncached directories.
+        let mime_rank_map: HashMap<&str, AppMatchKind> = mime_priority.iter().copied().collect();
+        for entry in entries.values() {
+            if removed.contains(&entry.id) {
+                continue;
+            }
+            for m in &entry.mimes {
+                if let Some(&mkind) = mime_rank_map.get(m.as_str()) {
+                    record_kind(&mut match_kinds, &entry.id, mkind);
+                }
+            }
+        }
+
+        if let Some(ref def_id) = active_default {
+            record_kind(&mut match_kinds, def_id, AppMatchKind::Default);
+        }
+
+        let mut apps: Vec<AppInfo> = match_kinds
+            .into_iter()
+            .filter_map(|(id, kind)| {
+                if kind != AppMatchKind::Default && removed.contains(&id) {
+                    return None;
+                }
+                let entry = entries.get(&id)?.clone();
+                let is_default = active_default.as_deref() == Some(id.as_str());
+                Some(entry.into_app_info(is_default, kind))
+            })
+            .collect();
+
+        apps.sort_by(|a, b| {
+            a.match_kind
+                .rank()
+                .cmp(&b.match_kind.rank())
+                .then_with(|| {
+                    if a.match_kind == AppMatchKind::Added {
+                        added_order
+                            .get(&a.id)
+                            .unwrap_or(&usize::MAX)
+                            .cmp(added_order.get(&b.id).unwrap_or(&usize::MAX))
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        ResolvedMimeApps {
+            apps,
+            configured_default_id,
+            configured_default_missing,
+        }
+    }
+
+    fn resolve_mime_apps(mime: &str) -> (String, Vec<String>, Vec<String>, ResolvedMimeApps) {
+        let data_dirs = xdg_data_dirs();
+        let db = load_mime_db(&data_dirs);
+        let canonical = db.canonicalize(mime);
+        let aliases = db.expand_aliases(&canonical);
+        let subclasses = db.expand_subclasses(&canonical, &aliases);
+
+        let mut target_set: HashSet<String> = HashSet::new();
+        target_set.insert(canonical.clone());
+        target_set.extend(aliases.iter().cloned());
+        target_set.extend(subclasses.iter().cloned());
+
+        let parsed_mimeapps: Vec<MimeAppsData> = mimeapps_list_paths()
+            .into_iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .map(|c| parse_mimeapps_file(&c))
+            .collect();
+
+        let mut seen_ids = HashSet::new();
+        let mut entries = HashMap::new();
+        let mut mimeinfo_caches = Vec::new();
 
         for (dir_ix, data_dir) in data_dirs.iter().enumerate() {
             let app_dir = data_dir.join("applications");
@@ -686,11 +1768,530 @@ mod linux {
             }
             let cache_path = app_dir.join("mimeinfo.cache");
             if let Ok(cache_content) = fs::read_to_string(&cache_path) {
-                for id in parse_mimeinfo_cache(&cache_content, &mime) {
-                    if candidate_seen.insert(id.clone()) {
-                        candidate_ids.push(id.clone());
+                mimeinfo_caches.push(parse_mimeinfo_cache_multi(
+                    &cache_content,
+                    Some(&target_set),
+                ));
+            } else {
+                collect_desktop_dir(
+                    &app_dir,
+                    &app_dir,
+                    &data_dirs[..dir_ix],
+                    &mut seen_ids,
+                    &mut entries,
+                );
+            }
+        }
+
+        let ctx = MimeLookupCtx {
+            data_dirs: &data_dirs,
+            parsed_mimeapps: &parsed_mimeapps,
+            mimeinfo_caches: &mimeinfo_caches,
+        };
+        let resolved = resolve_for_mime_context(
+            &canonical,
+            &aliases,
+            &subclasses,
+            &ctx,
+            &mut seen_ids,
+            &mut entries,
+        );
+        (canonical, aliases, subclasses, resolved)
+    }
+
+    pub(super) fn applications_for(path: &Path) -> Vec<AppInfo> {
+        let Some(mime) = detect_mime_type(path) else {
+            return Vec::new();
+        };
+        let (_, _, _, resolved) = resolve_mime_apps(&mime);
+        resolved.apps
+    }
+
+    pub(super) fn applications_for_mime(mime: &str) -> Vec<AppInfo> {
+        let (_, _, _, resolved) = resolve_mime_apps(mime);
+        resolved.apps
+    }
+
+    pub(super) fn resolve_mime_info(path: &Path) -> Option<MimeResolution> {
+        let mime = detect_mime_type(path)?;
+        let (canonical, aliases, subclasses, resolved) = resolve_mime_apps(&mime);
+        Some(MimeResolution {
+            mime: canonical,
+            aliases,
+            subclasses,
+            configured_default_id: resolved.configured_default_id,
+            configured_default_missing: resolved.configured_default_missing,
+        })
+    }
+
+    pub(super) fn all_applications(include_hidden: bool) -> Vec<AppInfo> {
+        let data_dirs = xdg_data_dirs();
+        let mut seen_ids = HashSet::new();
+        let mut entries = HashMap::new();
+        for (dir_ix, data_dir) in data_dirs.iter().enumerate() {
+            let app_dir = data_dir.join("applications");
+            if app_dir.is_dir() {
+                collect_desktop_dir(
+                    &app_dir,
+                    &app_dir,
+                    &data_dirs[..dir_ix],
+                    &mut seen_ids,
+                    &mut entries,
+                );
+            }
+        }
+        let mut apps: Vec<AppInfo> = entries
+            .into_values()
+            .filter(|e| include_hidden || !e.no_display)
+            .map(|e| e.into_app_info(false, AppMatchKind::Other))
+            .collect();
+        apps.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        apps
+    }
+
+    pub(super) fn resolve_desktop_entry_by_id(desktop_id: &str) -> Option<AppInfo> {
+        let data_dirs = xdg_data_dirs();
+        let mut seen_ids = HashSet::new();
+        let mut entries = HashMap::new();
+        let _ = resolve_desktop_entry(desktop_id.trim(), &data_dirs, &mut seen_ids, &mut entries);
+        entries
+            .remove(desktop_id.trim())
+            .map(|e| e.into_app_info(false, AppMatchKind::Other))
+    }
+
+    pub(super) fn list_default_associations() -> Vec<MimeDefaultEntry> {
+        let data_dirs = xdg_data_dirs();
+        let db = load_mime_db(&data_dirs);
+
+        let mut parsed_mimeapps = Vec::new();
+        let mut effective_defaults: HashMap<String, (String, PathBuf)> = HashMap::new();
+
+        for ma_path in mimeapps_list_paths() {
+            let Ok(content) = fs::read_to_string(&ma_path) else {
+                continue;
+            };
+            let parsed = parse_mimeapps_file(&content);
+            for (mime, ids) in &parsed.default_apps {
+                if !effective_defaults.contains_key(mime) {
+                    if let Some(first_id) = ids.first() {
+                        effective_defaults
+                            .insert(mime.clone(), (first_id.clone(), ma_path.clone()));
                     }
-                    cache_ids.push(id);
+                }
+            }
+            parsed_mimeapps.push(parsed);
+        }
+
+        if effective_defaults.is_empty() {
+            return Vec::new();
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut entries = HashMap::new();
+        let mut mimeinfo_caches = Vec::new();
+
+        for (dir_ix, data_dir) in data_dirs.iter().enumerate() {
+            let app_dir = data_dir.join("applications");
+            if !app_dir.is_dir() {
+                continue;
+            }
+            let cache_path = app_dir.join("mimeinfo.cache");
+            if let Ok(cache_content) = fs::read_to_string(&cache_path) {
+                mimeinfo_caches.push(parse_mimeinfo_cache_multi(&cache_content, None));
+            } else {
+                collect_desktop_dir(
+                    &app_dir,
+                    &app_dir,
+                    &data_dirs[..dir_ix],
+                    &mut seen_ids,
+                    &mut entries,
+                );
+            }
+        }
+
+        let ctx = MimeLookupCtx {
+            data_dirs: &data_dirs,
+            parsed_mimeapps: &parsed_mimeapps,
+            mimeinfo_caches: &mimeinfo_caches,
+        };
+        let mut result: Vec<MimeDefaultEntry> = Vec::with_capacity(effective_defaults.len());
+        for (mime, (desktop_id, source)) in effective_defaults {
+            let _ = resolve_desktop_entry(&desktop_id, &data_dirs, &mut seen_ids, &mut entries);
+            let canonical = db.canonicalize(&mime);
+            let aliases = db.expand_aliases(&canonical);
+            let subclasses = db.expand_subclasses(&canonical, &aliases);
+            let resolved = resolve_for_mime_context(
+                &canonical,
+                &aliases,
+                &subclasses,
+                &ctx,
+                &mut seen_ids,
+                &mut entries,
+            );
+            let entry = entries.get(&desktop_id);
+            result.push(MimeDefaultEntry {
+                mime,
+                desktop_id,
+                app_name: entry.map(|e| e.name.clone()),
+                executable: entry.map(|e| e.exec.clone()),
+                icon: entry.and_then(|e| e.icon.clone()),
+                missing: entry.is_none(),
+                source,
+                candidate_count: resolved.apps.len(),
+            });
+        }
+        result.sort_by(|a, b| a.mime.cmp(&b.mime));
+        result
+    }
+
+    fn validate_mimeapps_token(val: &str, label: &str) -> io::Result<String> {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed.contains(['\n', '\r', '=', ';']) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {label}: '{val}'"),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    struct MimeAppsEditor {
+        lines: Vec<String>,
+        changed: bool,
+    }
+
+    impl MimeAppsEditor {
+        fn from_content(content: &str) -> Self {
+            let lines = if content.is_empty() {
+                Vec::new()
+            } else {
+                content.lines().map(ToString::to_string).collect()
+            };
+            Self {
+                lines,
+                changed: false,
+            }
+        }
+
+        fn has_entry(&self, section_header: &str, mime: &str) -> bool {
+            let Some((start, end)) = self.find_section(section_header) else {
+                return false;
+            };
+            for line in &self.lines[start + 1..end] {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case(mime)
+                        && v.split(';').any(|s| !s.trim().is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn find_section(&self, section_header: &str) -> Option<(usize, usize)> {
+            let start = self.lines.iter().position(|l| l.trim() == section_header)?;
+            let end = self.lines[start + 1..]
+                .iter()
+                .position(|l| {
+                    let t = l.trim();
+                    t.starts_with('[') && t.ends_with(']')
+                })
+                .map(|rel| start + 1 + rel)
+                .unwrap_or(self.lines.len());
+            Some((start, end))
+        }
+
+        fn edit_mime<F>(&mut self, section_header: &str, mime: &str, f: F)
+        where
+            F: FnOnce(Vec<String>) -> Vec<String>,
+        {
+            if let Some((start, end)) = self.find_section(section_header) {
+                let mut matching_indices = Vec::new();
+                let mut existing: Vec<String> = Vec::new();
+                for idx in (start + 1)..end {
+                    let trimmed = self.lines[idx].trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = trimmed.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case(mime) {
+                            matching_indices.push(idx);
+                            for id in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                                if !existing.iter().any(|e| e == id) {
+                                    existing.push(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut updated = Vec::new();
+                for id in f(existing) {
+                    if !id.is_empty() && !updated.contains(&id) {
+                        updated.push(id);
+                    }
+                }
+
+                if matching_indices.is_empty() {
+                    if !updated.is_empty() {
+                        let new_line = format!("{mime}={};", updated.join(";"));
+                        let mut insert_at = start + 1;
+                        for idx in (start + 1)..end {
+                            if !self.lines[idx].trim().is_empty() {
+                                insert_at = idx + 1;
+                            }
+                        }
+                        self.lines.insert(insert_at, new_line);
+                        self.changed = true;
+                    }
+                } else {
+                    let first_idx = matching_indices[0];
+                    if updated.is_empty() {
+                        for &idx in matching_indices.iter().rev() {
+                            self.lines.remove(idx);
+                        }
+                        self.changed = true;
+                    } else {
+                        let new_line = format!("{mime}={};", updated.join(";"));
+                        if self.lines[first_idx] != new_line || matching_indices.len() > 1 {
+                            self.lines[first_idx] = new_line;
+                            for &idx in matching_indices[1..].iter().rev() {
+                                self.lines.remove(idx);
+                            }
+                            self.changed = true;
+                        }
+                    }
+                }
+            } else {
+                let mut updated = Vec::new();
+                for id in f(Vec::new()) {
+                    if !id.is_empty() && !updated.contains(&id) {
+                        updated.push(id);
+                    }
+                }
+                if !updated.is_empty() {
+                    if !self.lines.is_empty()
+                        && self.lines.last().is_some_and(|l| !l.trim().is_empty())
+                    {
+                        self.lines.push(String::new());
+                    }
+                    self.lines.push(section_header.to_string());
+                    self.lines.push(format!("{mime}={};", updated.join(";")));
+                    self.changed = true;
+                }
+            }
+        }
+
+        fn to_content(&self) -> String {
+            if self.lines.is_empty() {
+                String::new()
+            } else {
+                let mut out = self.lines.join("\n");
+                out.push('\n');
+                out
+            }
+        }
+    }
+
+    fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mimeapps.list");
+        static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!(".{file_name}.kwati.{pid}.{seq}.{nanos}.tmp"));
+
+        let write_res = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_res
+    }
+
+    fn read_mimeapps_or_empty(path: &Path) -> io::Result<String> {
+        match fs::read_to_string(path) {
+            Ok(c) => Ok(c),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn set_default_application(mime: &str, desktop_id: &str) -> io::Result<()> {
+        let mime = validate_mimeapps_token(mime, "mime")?.to_ascii_lowercase();
+        let desktop_id = validate_mimeapps_token(desktop_id, "desktop_id")?;
+
+        let user_path = user_mimeapps_path();
+        let mut editor = MimeAppsEditor::from_content(&read_mimeapps_or_empty(&user_path)?);
+        editor.edit_mime("[Default Applications]", &mime, |mut ids| {
+            ids.retain(|id| id != &desktop_id);
+            ids.insert(0, desktop_id.clone());
+            ids
+        });
+        editor.edit_mime("[Added Associations]", &mime, |mut ids| {
+            if !ids.contains(&desktop_id) {
+                ids.push(desktop_id.clone());
+            }
+            ids
+        });
+        editor.edit_mime("[Removed Associations]", &mime, |mut ids| {
+            ids.retain(|id| id != &desktop_id);
+            ids
+        });
+        if editor.changed {
+            atomic_write(&user_path, &editor.to_content())?;
+        }
+
+        // Keep any existing desktop-specific override in $XDG_CONFIG_HOME coherent.
+        for desk_path in user_desktop_mimeapps_paths() {
+            let Ok(content) = fs::read_to_string(&desk_path) else {
+                continue;
+            };
+            let mut desk_editor = MimeAppsEditor::from_content(&content);
+            if desk_editor.has_entry("[Default Applications]", &mime) {
+                desk_editor.edit_mime("[Default Applications]", &mime, |mut ids| {
+                    ids.retain(|id| id != &desktop_id);
+                    ids.insert(0, desktop_id.clone());
+                    ids
+                });
+                desk_editor.edit_mime("[Removed Associations]", &mime, |mut ids| {
+                    ids.retain(|id| id != &desktop_id);
+                    ids
+                });
+                if desk_editor.changed {
+                    atomic_write(&desk_path, &desk_editor.to_content())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_default_application(mime: &str) -> io::Result<()> {
+        let mime = validate_mimeapps_token(mime, "mime")?.to_ascii_lowercase();
+        let mut paths = vec![user_mimeapps_path()];
+        paths.extend(user_desktop_mimeapps_paths());
+
+        for path in paths {
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut editor = MimeAppsEditor::from_content(&content);
+            editor.edit_mime("[Default Applications]", &mime, |_| Vec::new());
+            if editor.changed {
+                atomic_write(&path, &editor.to_content())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_association(mime: &str, desktop_id: &str) -> io::Result<()> {
+        let mime = validate_mimeapps_token(mime, "mime")?.to_ascii_lowercase();
+        let desktop_id = validate_mimeapps_token(desktop_id, "desktop_id")?;
+
+        let user_path = user_mimeapps_path();
+        let mut editor = MimeAppsEditor::from_content(&read_mimeapps_or_empty(&user_path)?);
+        editor.edit_mime("[Added Associations]", &mime, |mut ids| {
+            if !ids.contains(&desktop_id) {
+                ids.push(desktop_id.clone());
+            }
+            ids
+        });
+        editor.edit_mime("[Removed Associations]", &mime, |mut ids| {
+            ids.retain(|id| id != &desktop_id);
+            ids
+        });
+        if editor.changed {
+            atomic_write(&user_path, &editor.to_content())?;
+        }
+
+        for desk_path in user_desktop_mimeapps_paths() {
+            let Ok(content) = fs::read_to_string(&desk_path) else {
+                continue;
+            };
+            let mut desk_editor = MimeAppsEditor::from_content(&content);
+            desk_editor.edit_mime("[Removed Associations]", &mime, |mut ids| {
+                ids.retain(|id| id != &desktop_id);
+                ids
+            });
+            if desk_editor.changed {
+                atomic_write(&desk_path, &desk_editor.to_content())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_system_associated(mime: &str, desktop_id: &str, user_path: &Path) -> bool {
+        let data_dirs = xdg_data_dirs();
+        let desk_paths = user_desktop_mimeapps_paths();
+
+        for ma_path in mimeapps_list_paths() {
+            if ma_path == user_path || desk_paths.contains(&ma_path) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&ma_path) {
+                let parsed = parse_mimeapps_file(&content);
+                if parsed
+                    .default_apps
+                    .get(mime)
+                    .into_iter()
+                    .flatten()
+                    .chain(parsed.added.get(mime).into_iter().flatten())
+                    .any(|id| id == desktop_id)
+                {
+                    return true;
+                }
+            }
+        }
+
+        let mut filter = HashSet::new();
+        filter.insert(mime.to_string());
+        let mut seen_ids = HashSet::new();
+        let mut entries = HashMap::new();
+
+        for (dir_ix, data_dir) in data_dirs.iter().enumerate() {
+            let app_dir = data_dir.join("applications");
+            if !app_dir.is_dir() {
+                continue;
+            }
+            let cache_path = app_dir.join("mimeinfo.cache");
+            if let Ok(content) = fs::read_to_string(&cache_path) {
+                let parsed = parse_mimeinfo_cache_multi(&content, Some(&filter));
+                if parsed
+                    .get(mime)
+                    .is_some_and(|ids| ids.iter().any(|id| id == desktop_id))
+                {
+                    return true;
                 }
             } else {
                 collect_desktop_dir(
@@ -703,83 +2304,153 @@ mod linux {
             }
         }
 
-        for id in &candidate_ids {
-            let _ = resolve_desktop_entry(id, &data_dirs, &mut seen_ids, &mut entries);
-        }
+        entries
+            .get(desktop_id)
+            .is_some_and(|e| e.mimes.iter().any(|m| m == mime))
+    }
 
-        let mut default_candidate: Option<String> = None;
-        let mut ordered_ids: Vec<String> = Vec::new();
-        let mut removed: HashSet<String> = HashSet::new();
+    pub(super) fn remove_association(mime: &str, desktop_id: &str) -> io::Result<()> {
+        let mime = validate_mimeapps_token(mime, "mime")?.to_ascii_lowercase();
+        let desktop_id = validate_mimeapps_token(desktop_id, "desktop_id")?;
 
-        for parsed in &parsed_mimeapps {
-            if default_candidate.is_none() {
-                if let Some(defs) = parsed.default_apps.get(&mime) {
-                    for id in defs {
-                        if !removed.contains(id) && entries.contains_key(id) {
-                            default_candidate = Some(id.clone());
-                            break;
-                        }
-                    }
+        let user_path = user_mimeapps_path();
+        let from_system = is_system_associated(&mime, &desktop_id, &user_path);
+
+        let mut editor = MimeAppsEditor::from_content(&read_mimeapps_or_empty(&user_path)?);
+        editor.edit_mime("[Default Applications]", &mime, |mut ids| {
+            ids.retain(|id| id != &desktop_id);
+            ids
+        });
+        editor.edit_mime("[Added Associations]", &mime, |mut ids| {
+            ids.retain(|id| id != &desktop_id);
+            ids
+        });
+        if from_system {
+            editor.edit_mime("[Removed Associations]", &mime, |mut ids| {
+                if !ids.contains(&desktop_id) {
+                    ids.push(desktop_id.clone());
                 }
-            }
+                ids
+            });
+        }
+        if editor.changed {
+            atomic_write(&user_path, &editor.to_content())?;
+        }
 
-            if let Some(added) = parsed.added.get(&mime) {
-                for id in added {
-                    if !removed.contains(id)
-                        && entries.contains_key(id)
-                        && !ordered_ids.contains(id)
-                    {
-                        ordered_ids.push(id.clone());
-                    }
+        for desk_path in user_desktop_mimeapps_paths() {
+            let Ok(content) = fs::read_to_string(&desk_path) else {
+                continue;
+            };
+            let mut desk_editor = MimeAppsEditor::from_content(&content);
+            desk_editor.edit_mime("[Default Applications]", &mime, |mut ids| {
+                ids.retain(|id| id != &desktop_id);
+                ids
+            });
+            desk_editor.edit_mime("[Added Associations]", &mime, |mut ids| {
+                ids.retain(|id| id != &desktop_id);
+                ids
+            });
+            if desk_editor.changed {
+                atomic_write(&desk_path, &desk_editor.to_content())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn slugify_name(name: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+            if slug.len() >= 48 {
+                break;
+            }
+        }
+        let trimmed = slug.trim_matches('-').to_string();
+        if trimmed.is_empty() {
+            "app".to_string()
+        } else {
+            trimmed
+        }
+    }
+
+    pub(super) fn create_custom_desktop_entry(
+        name: &str,
+        exec: &str,
+        mime: Option<&str>,
+        terminal: bool,
+    ) -> io::Result<String> {
+        let name = name.trim().replace(['\n', '\r'], " ");
+        let exec = exec.trim().replace(['\n', '\r'], " ");
+        if name.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "application name cannot be empty",
+            ));
+        }
+        if exec.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "application exec cannot be empty",
+            ));
+        }
+
+        let clean_mime = match mime {
+            Some(m) if !m.trim().is_empty() => {
+                Some(validate_mimeapps_token(m, "mime")?.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+
+        let app_dir = xdg_data_home().join("applications");
+        fs::create_dir_all(&app_dir)?;
+        let slug = slugify_name(&name);
+
+        let mut content = String::new();
+        content.push_str("[Desktop Entry]\n");
+        content.push_str("Type=Application\n");
+        content.push_str(&format!("Name={name}\n"));
+        content.push_str(&format!("Exec={exec}\n"));
+        content.push_str(&format!("Terminal={terminal}\n"));
+        if let Some(ref m) = clean_mime {
+            content.push_str(&format!("MimeType={m};\n"));
+        }
+
+        let mut suffix = 1usize;
+        let desktop_id = loop {
+            let candidate_id = if suffix == 1 {
+                format!("kwati-custom-{slug}.desktop")
+            } else {
+                format!("kwati-custom-{slug}-{suffix}.desktop")
+            };
+            let path = app_dir.join(&candidate_id);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    file.write_all(content.as_bytes())?;
+                    file.sync_all()?;
+                    break candidate_id;
                 }
-            }
-
-            if let Some(rems) = parsed.removed.get(&mime) {
-                for id in rems {
-                    removed.insert(id.clone());
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
                 }
+                Err(err) => return Err(err),
             }
-        }
+        };
 
-        for id in cache_ids {
-            if !removed.contains(&id) && entries.contains_key(&id) && !ordered_ids.contains(&id) {
-                ordered_ids.push(id);
-            }
+        if let Some(ref m) = clean_mime {
+            add_association(m, &desktop_id)?;
         }
-
-        // Supplement from .desktop MimeType= lines discovered in uncached directories.
-        let mut scanned: Vec<&DesktopEntry> = entries
-            .values()
-            .filter(|e| e.mimes.iter().any(|m| m == &mime))
-            .collect();
-        scanned.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        for entry in scanned {
-            if !removed.contains(&entry.id) && !ordered_ids.contains(&entry.id) {
-                ordered_ids.push(entry.id.clone());
-            }
-        }
-
-        if let Some(ref def_id) = default_candidate {
-            ordered_ids.retain(|id| id != def_id);
-            ordered_ids.insert(0, def_id.clone());
-        }
-
-        ordered_ids
-            .into_iter()
-            .filter_map(|id| {
-                let entry = entries.get(&id)?;
-                let is_default = default_candidate.as_deref() == Some(id.as_str());
-                Some(AppInfo {
-                    id: entry.id.clone(),
-                    name: entry.name.clone(),
-                    executable: entry.exec.clone(),
-                    icon: entry.icon.clone(),
-                    is_default,
-                    no_display: entry.no_display,
-                    terminal: entry.terminal,
-                })
-            })
-            .collect()
+        Ok(desktop_id)
     }
 
     /// Tokenizes a `.desktop` `Exec` line according to FreeDesktop Desktop Entry Spec quoting rules.
@@ -837,6 +2508,121 @@ mod linux {
         uri
     }
 
+    fn detect_terminal_emulator() -> Option<PathBuf> {
+        if let Some(term) = env::var_os("TERMINAL").filter(|v| !v.is_empty()) {
+            let term_str = term.to_string_lossy();
+            let first = split_exec_tokens(&term_str).into_iter().next();
+            if let Some(bin) = first {
+                if let Some(resolved) = resolve_executable(&bin) {
+                    return Some(resolved);
+                }
+            }
+        }
+        for candidate in FALLBACK_TERMINALS {
+            if let Some(resolved) = resolve_executable(candidate) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    fn build_terminal_command(target_bin: &Path, target_args: &[OsString]) -> io::Result<Command> {
+        let term = detect_terminal_emulator().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no terminal emulator found (set $TERMINAL or install kitty, alacritty, foot, wezterm, gnome-terminal, konsole, xfce4-terminal, or xterm)",
+            )
+        })?;
+        let name = term
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut cmd = Command::new(&term);
+        match name.as_str() {
+            "kitty" | "gnome-terminal" | "foot" => {
+                cmd.arg("--");
+            }
+            "wezterm" => {
+                cmd.arg("start").arg("--");
+            }
+            "xfce4-terminal" => {
+                cmd.arg("-x");
+            }
+            _ => {
+                cmd.arg("-e");
+            }
+        }
+        cmd.arg(target_bin).args(target_args);
+        Ok(cmd)
+    }
+
+    /// Launches `path` according to its [`ExecutableKind`].
+    pub(super) fn launch_executable(path: &Path, in_terminal: bool) -> io::Result<()> {
+        if !path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("executable '{}' not found", path.display()),
+            ));
+        }
+        match executable_kind(path) {
+            ExecutableKind::DesktopEntry => {
+                let content = fs::read_to_string(path)?;
+                let id = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("entry.desktop")
+                    .to_string();
+                let entry = parse_desktop_file(id, &content)
+                    .and_then(|opt| opt)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid or hidden desktop entry '{}'", path.display()),
+                        )
+                    })?;
+                let mut app = entry.into_app_info(false, AppMatchKind::Other);
+                app.terminal |= in_terminal;
+                open_with(&app, &[])
+            }
+            ExecutableKind::NativeBinary | ExecutableKind::Script | ExecutableKind::AppImage => {
+                if !is_executable_file(path) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("'{}' does not have execute permission", path.display()),
+                    ));
+                }
+                let mut cmd = if in_terminal {
+                    build_terminal_command(path, &[])?
+                } else {
+                    Command::new(path)
+                };
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    cmd.current_dir(parent);
+                }
+                spawn_detached(&mut cmd)
+            }
+            ExecutableKind::WindowsExecutable => {
+                let apps = applications_for(path);
+                if let Some(app) = apps.first() {
+                    let mut app = app.clone();
+                    app.terminal |= in_terminal;
+                    open_with(&app, &[path])
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("no handler registered to run '{}'", path.display()),
+                    ))
+                }
+            }
+            ExecutableKind::None => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' is not executable", path.display()),
+            )),
+        }
+    }
+
     /// Launches `app` with `paths`, expanding `%f/%F/%u/%U/%i/%c/%k/%%` field codes.
     pub(super) fn open_with(app: &AppInfo, paths: &[&Path]) -> io::Result<()> {
         let trimmed = app.executable.trim();
@@ -877,49 +2663,50 @@ mod linux {
 
     fn spawn_exec_tokens(tokens: &[String], app: &AppInfo, paths: &[&Path]) -> io::Result<()> {
         let bin = &tokens[0];
-        let mut cmd = Command::new(bin);
+        let mut args: Vec<OsString> = Vec::new();
         let mut added_paths = false;
 
         for token in &tokens[1..] {
             match token.as_str() {
                 "%f" => {
                     if let Some(p) = paths.first() {
-                        cmd.arg(p);
+                        args.push(p.as_os_str().to_os_string());
                     }
                     added_paths = true;
                 }
                 "%F" => {
                     for p in paths {
-                        cmd.arg(p);
+                        args.push(p.as_os_str().to_os_string());
                     }
                     added_paths = true;
                 }
                 "%u" => {
                     if let Some(p) = paths.first() {
-                        cmd.arg(path_to_file_uri(p));
+                        args.push(OsString::from(path_to_file_uri(p)));
                     }
                     added_paths = true;
                 }
                 "%U" => {
                     for p in paths {
-                        cmd.arg(path_to_file_uri(p));
+                        args.push(OsString::from(path_to_file_uri(p)));
                     }
                     added_paths = true;
                 }
                 "%i" => {
                     if let Some(ref icon) = app.icon {
-                        cmd.arg("--icon").arg(icon);
+                        args.push(OsString::from("--icon"));
+                        args.push(OsString::from(icon));
                     }
                 }
                 "%c" => {
-                    cmd.arg(&app.name);
+                    args.push(OsString::from(&app.name));
                 }
                 "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
                 other => {
                     if other.contains("%%") {
-                        cmd.arg(other.replace("%%", "%"));
+                        args.push(OsString::from(other.replace("%%", "%")));
                     } else {
-                        cmd.arg(other);
+                        args.push(OsString::from(other));
                     }
                 }
             }
@@ -927,9 +2714,17 @@ mod linux {
 
         if !added_paths {
             for p in paths {
-                cmd.arg(p);
+                args.push(p.as_os_str().to_os_string());
             }
         }
+
+        let mut cmd = if app.terminal {
+            build_terminal_command(Path::new(bin), &args)?
+        } else {
+            let mut c = Command::new(bin);
+            c.args(&args);
+            c
+        };
 
         spawn_detached(&mut cmd)
     }
@@ -970,6 +2765,9 @@ mod linux {
             is_default: false,
             no_display: false,
             terminal: false,
+            generic_name: None,
+            comment: None,
+            match_kind: AppMatchKind::Other,
         };
         let wants_single = tokens.iter().any(|t| t == "%f" || t == "%u");
         if wants_single && paths.len() > 1 {
@@ -999,29 +2797,100 @@ mod linux {
         #[test]
         fn parses_desktop_entry_ignoring_actions() {
             let content = "\
-    [Desktop Entry]
-    Type=Application
-    Name=Firefox
-    Exec=/usr/lib/firefox/firefox %u
-    Icon=firefox
-    MimeType=text/html;image/png;
+[Desktop Entry]
+Type=Application
+Name=Firefox
+GenericName=Web Browser
+Comment=Browse the Web
+Exec=/usr/lib/firefox/firefox %u
+Icon=firefox
+MimeType=text/html;image/png;
 
-    [Desktop Action NewWindow]
-    Name=New Window
-    Exec=/usr/lib/firefox/firefox --new-window %u
-    ";
-            let parsed = parse_desktop_file("firefox.desktop".into(), content)
+[Desktop Action NewWindow]
+Name=New Window
+Exec=/usr/lib/firefox/firefox --new-window %u
+";
+            let parsed = parse_desktop_file_with_env("firefox.desktop".into(), content, None, &[])
                 .unwrap()
                 .unwrap();
             assert_eq!(parsed.name, "Firefox");
+            assert_eq!(parsed.generic_name.as_deref(), Some("Web Browser"));
+            assert_eq!(parsed.comment.as_deref(), Some("Browse the Web"));
             assert_eq!(parsed.exec, "/usr/lib/firefox/firefox %u");
             assert_eq!(parsed.mimes, vec!["text/html", "image/png"]);
         }
 
         #[test]
+        fn parses_localized_fields_case_insensitively() {
+            let content = "\
+[Desktop Entry]
+Type=Application
+Name=Wine
+Name[pt]=Carregador Wine
+Name[pt_br]=Carregador PT-BR
+GenericName=Emulator
+GenericName[pt_BR]=Emulador Windows
+Comment=Run Windows programs
+Comment[pt]=Executa programas Windows
+Exec=/bin/sh %f
+";
+            let locale = LocaleSpec::parse("pt_BR.UTF-8").unwrap();
+            let parsed =
+                parse_desktop_file_with_env("wine.desktop".into(), content, Some(&locale), &[])
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(parsed.name, "Carregador PT-BR");
+            assert_eq!(parsed.generic_name.as_deref(), Some("Emulador Windows"));
+            assert_eq!(parsed.comment.as_deref(), Some("Executa programas Windows"));
+        }
+
+        #[test]
+        fn filters_only_show_in_and_not_show_in() {
+            let only_gnome = "\
+[Desktop Entry]
+Type=Application
+Name=GNOME Tool
+OnlyShowIn=GNOME;
+Exec=/bin/sh %f
+";
+            assert!(
+                parse_desktop_file_with_env("g.desktop".into(), only_gnome, None, &[]).is_none()
+            );
+            assert!(parse_desktop_file_with_env(
+                "g.desktop".into(),
+                only_gnome,
+                None,
+                &["gnome".into()]
+            )
+            .is_some());
+
+            let not_kde = "\
+[Desktop Entry]
+Type=Application
+Name=Non-KDE Tool
+NotShowIn=KDE;
+Exec=/bin/sh %f
+";
+            assert!(parse_desktop_file_with_env(
+                "nk.desktop".into(),
+                not_kde,
+                None,
+                &["kde".into()]
+            )
+            .is_none());
+            assert!(parse_desktop_file_with_env(
+                "nk.desktop".into(),
+                not_kde,
+                None,
+                &["hyprland".into()]
+            )
+            .is_some());
+        }
+
+        #[test]
         fn hidden_true_masks_entry() {
             let content = "[Desktop Entry]\nType=Application\nName=Gone\nExec=true\nHidden=true\n";
-            let parsed = parse_desktop_file("gone.desktop".into(), content);
+            let parsed = parse_desktop_file_with_env("gone.desktop".into(), content, None, &[]);
             assert!(matches!(parsed, Some(None)));
         }
 
@@ -1029,15 +2898,15 @@ mod linux {
         fn mimeapps_parses_sections() {
             let data = parse_mimeapps_file(
                 "\
-    [Default Applications]
-    text/plain=user-nodisplay.desktop;
+[Default Applications]
+text/plain=user-nodisplay.desktop;
 
-    [Added Associations]
-    text/plain=extra.desktop;
+[Added Associations]
+text/plain=extra.desktop;
 
-    [Removed Associations]
-    text/plain=unwanted.desktop;
-    ",
+[Removed Associations]
+text/plain=unwanted.desktop;
+",
             );
             assert_eq!(
                 data.default_apps.get("text/plain").unwrap(),
@@ -1057,6 +2926,68 @@ mod linux {
         fn exec_tokenizer_handles_quotes_and_field_codes() {
             let tokens = split_exec_tokens("\"/opt/My App/bin\" --flag %F \"arg two\"");
             assert_eq!(tokens, vec!["/opt/My App/bin", "--flag", "%F", "arg two"]);
+        }
+
+        #[test]
+        fn magic_bytes_detect_common_formats() {
+            assert_eq!(
+                detect_mime_from_bytes(b"MZ\x90\x00", true),
+                Some("application/x-msdownload")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"\x7fELF\x02\x01", true),
+                Some("application/x-executable")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"%PDF-1.7\n", true),
+                Some("application/pdf")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"\x89PNG\r\n\x1a\n\x00\x00", true),
+                Some("image/png")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"\xff\xd8\xff\xe0", true),
+                Some("image/jpeg")
+            );
+            assert_eq!(detect_mime_from_bytes(b"GIF89a", true), Some("image/gif"));
+            assert_eq!(
+                detect_mime_from_bytes(b"RIFF\x00\x00\x00\x00WEBP", true),
+                Some("image/webp")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"#!/bin/sh\necho hi\n", true),
+                Some("text/x-shellscript")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", true),
+                Some("image/svg+xml")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"{\"hello\": 1}", true),
+                Some("application/json")
+            );
+            assert_eq!(
+                detect_mime_from_bytes(b"just plain utf8 text\n", true),
+                Some("text/plain")
+            );
+            assert_eq!(detect_mime_from_bytes(b"\x00\x01\x02", true), None);
+        }
+
+        #[test]
+        fn mimeapps_editor_preserves_comments_and_other_sections() {
+            let original = "# Header comment\n[Custom Section]\nfoo=bar\n\n[Default Applications]\n# keep me\nimage/png=viewer.desktop;\n";
+            let mut editor = MimeAppsEditor::from_content(original);
+            editor.edit_mime("[Default Applications]", "text/plain", |mut ids| {
+                ids.insert(0, "editor.desktop".into());
+                ids
+            });
+            let out = editor.to_content();
+            assert!(out.contains("# Header comment\n"));
+            assert!(out.contains("[Custom Section]\nfoo=bar\n"));
+            assert!(out.contains("# keep me\n"));
+            assert!(out.contains("image/png=viewer.desktop;\n"));
+            assert!(out.contains("text/plain=editor.desktop;\n"));
         }
     }
 }
@@ -1084,7 +3015,7 @@ mod windows {
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    use super::{resolve_executable, AppInfo};
+    use super::{resolve_executable, AppInfo, AppMatchKind};
 
     struct ComGuard {
         initialized: bool,
@@ -1227,6 +3158,13 @@ mod windows {
                 is_default,
                 no_display: false,
                 terminal: false,
+                generic_name: None,
+                comment: None,
+                match_kind: if is_default {
+                    AppMatchKind::Default
+                } else {
+                    AppMatchKind::Exact
+                },
             });
         }
 
@@ -1379,7 +3317,7 @@ mod macos {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
 
-    use super::AppInfo;
+    use super::{AppInfo, AppMatchKind};
 
     /// Lists applications registered to open `path` via `NSWorkspace::URLsForApplicationsToOpenURL:`.
     pub(super) fn applications_for(path: &Path) -> Vec<AppInfo> {
@@ -1424,6 +3362,13 @@ mod macos {
                 is_default,
                 no_display: false,
                 terminal: false,
+                generic_name: None,
+                comment: None,
+                match_kind: if is_default {
+                    AppMatchKind::Default
+                } else {
+                    AppMatchKind::Exact
+                },
             });
         }
 
