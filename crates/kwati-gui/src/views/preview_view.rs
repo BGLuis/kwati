@@ -1028,7 +1028,7 @@ impl Render for PreviewView {
             fast_icon_for_entry(&preview_path, is_dir, is_remote, &self.special_folders).0;
         let header_icon_color = resolve_icon_color(header_icon.key_name(), &icon_prefs, &theme);
 
-        let can_open_with = !is_remote && self.metadata.as_ref().is_some_and(|m| !m.is_dir);
+        let can_open_with = !is_remote && self.metadata.is_some();
         let open_focused = self.open_handle.is_focused(window);
         let open_with_focused = self.open_with_handle.is_focused(window);
         let emit = |event: fn() -> PreviewViewEvent| {

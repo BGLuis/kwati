@@ -1299,7 +1299,7 @@ fn a_folder_that_cannot_be_read_is_still_a_folder(cx: &mut TestAppContext) {
     select(&state, cx, 0);
     finish_preview_load(cx);
     assert_eq!(info(&main, cx, "Tipo").as_deref(), Some("Pasta"));
-    assert!(cx.debug_bounds("preview-open-with").is_none());
+    assert!(cx.debug_bounds("preview-open-with").is_some());
 }
 
 #[gpui::test]
@@ -1377,7 +1377,9 @@ fn the_open_button_opens_the_file_without_the_list_having_the_keyboard(cx: &mut 
 }
 
 #[gpui::test]
-fn the_open_button_enters_a_folder_and_open_with_is_only_for_files(cx: &mut TestAppContext) {
+fn the_open_button_enters_a_folder_and_open_with_works_for_files_and_folders(
+    cx: &mut TestAppContext,
+) {
     let dir = PathBuf::from("/kwati-no-such-folder");
     let folder = Entry::new("docs".into(), dir.join("docs"), true);
     let (_main, state, cx) = window_listing(cx, dir.clone(), vec![folder, known_entry(&dir, "a")]);
@@ -1385,7 +1387,7 @@ fn the_open_button_enters_a_folder_and_open_with_is_only_for_files(cx: &mut Test
     select(&state, cx, 1);
     assert!(cx.debug_bounds("preview-open-with").is_some());
     select(&state, cx, 0);
-    assert!(cx.debug_bounds("preview-open-with").is_none());
+    assert!(cx.debug_bounds("preview-open-with").is_some());
 
     let target = std::env::temp_dir();
     let folder = Entry::new("tmp".into(), target.clone(), true);

@@ -363,7 +363,7 @@ fn open_with_executable_validates_and_launches() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn applications_for_returns_empty_for_directory_or_unknown_extension() {
+fn applications_for_handles_directory_as_inode_directory_and_empty_for_unknown() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = TestDir::new("empty_cases");
     let data_home = root.path.join("data");
@@ -377,7 +377,24 @@ fn applications_for_returns_empty_for_directory_or_unknown_extension() {
         ("XDG_CONFIG_DIRS", &sys_config),
     ]);
 
+    assert_eq!(
+        detect_mime_for_path(&root.path).as_deref(),
+        Some("inode/directory")
+    );
     assert!(applications_for(&root.path).is_empty());
+
+    write_file(
+        &data_home.join("applications/dir-opener.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Dir Opener\nExec=/bin/true %f\nMimeType=inode/directory;\n",
+    );
+    write_file(
+        &config_home.join("mimeapps.list"),
+        "[Default Applications]\ninode/directory=dir-opener.desktop;\n",
+    );
+    let dir_apps = applications_for(&root.path);
+    assert_eq!(dir_apps.len(), 1);
+    assert_eq!(dir_apps[0].id, "dir-opener.desktop");
+    assert!(dir_apps[0].is_default);
 
     let unknown = root.path.join("file.unknown_kwati_ext_999");
     write_file(&unknown, "x");

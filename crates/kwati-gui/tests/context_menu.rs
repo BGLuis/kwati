@@ -1699,11 +1699,11 @@ fn single_local_file_has_open_with_submenu_while_dir_and_multi_do_not(cx: &mut T
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
-    // 3. Single local directory does NOT include "Open With".
+    // 3. Single local directory ALSO includes "Abrir com" (inode/directory).
     let sub_ix = row_of(&main, cx, "sub");
     let sub_pos = row_center(&main, cx, sub_ix);
     right_click(cx, sub_pos);
-    assert!(menu_submenu_labels(&main, cx).is_empty());
+    assert_eq!(menu_submenu_labels(&main, cx), ["Abrir com"]);
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 

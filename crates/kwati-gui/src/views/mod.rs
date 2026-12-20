@@ -653,7 +653,7 @@ impl MainView {
             let state = self.app_state.read(cx);
             let selected = state.selected_locations();
             match (state.selected_entries().as_slice(), selected.as_slice()) {
-                ([entry], [Location::Local(path)]) if !entry.is_dir() => Some(path.clone()),
+                ([_entry], [Location::Local(path)]) => Some(path.clone()),
                 _ => None,
             }
         };
@@ -677,7 +677,7 @@ impl MainView {
                 let state = self.app_state.read(cx);
                 let selected = state.selected_locations();
                 match (state.selected_entries().as_slice(), selected.as_slice()) {
-                    ([entry], [Location::Local(path)]) if !entry.is_dir() => Some(path.clone()),
+                    ([_entry], [Location::Local(path)]) => Some(path.clone()),
                     _ => None,
                 }
             });

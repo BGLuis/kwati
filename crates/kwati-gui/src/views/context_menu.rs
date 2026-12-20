@@ -942,11 +942,9 @@ impl ContextMenuView {
                         let location = state.location_of(entry);
                         let (folder_bookmarked, open_with_target) = match &location {
                             Location::Local(path) => {
-                                if entry.is_dir() {
-                                    (Some(state.is_place_pinned(path)), None)
-                                } else {
-                                    (None, Some(path.clone()))
-                                }
+                                let bookmarked =
+                                    entry.is_dir().then(|| state.is_place_pinned(path));
+                                (bookmarked, Some(path.clone()))
                             }
                             Location::Remote { .. } => (None, None),
                         };

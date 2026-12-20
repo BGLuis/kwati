@@ -100,12 +100,12 @@ pub fn is_likely_hidden_handler(app: &AppInfo) -> bool {
         )
 }
 
-/// Lists applications registered to open local `path`, ordered by match strength:
-/// `Default > Added > Exact > Alias > Subclass > Other`.
+/// Lists applications registered to open local `path` (including directories as `inode/directory`
+/// on Linux), ordered by match strength: `Default > Added > Exact > Alias > Subclass > Other`.
 ///
-/// Returns an empty list for directories or when no registered application matches.
+/// Returns an empty list when no registered application matches.
 pub fn applications_for(path: &Path) -> Vec<AppInfo> {
-    if path.as_os_str().is_empty() || path.is_dir() {
+    if path.as_os_str().is_empty() {
         return Vec::new();
     }
 
@@ -177,10 +177,11 @@ pub fn resolve_desktop_entry_by_id(desktop_id: &str) -> Option<AppInfo> {
     }
 }
 
-/// Detects the canonical MIME type for `path` using XDG `globs2`, aliases, fallback extensions,
-/// and content magic bytes for extensionless or unknown files.
+/// Detects the canonical MIME type for `path` (including `inode/directory` for directories on
+/// Linux) using XDG `globs2`, aliases, fallback extensions, and content magic bytes for
+/// extensionless or unknown files.
 pub fn detect_mime_for_path(path: &Path) -> Option<String> {
-    if path.as_os_str().is_empty() || path.is_dir() {
+    if path.as_os_str().is_empty() {
         return None;
     }
 
@@ -195,9 +196,10 @@ pub fn detect_mime_for_path(path: &Path) -> Option<String> {
     }
 }
 
-/// Resolves MIME metadata, aliases, subclasses, and configured default status for `path`.
+/// Resolves MIME metadata, aliases, subclasses, and configured default status for `path`
+/// (including directories as `inode/directory` on Linux).
 pub fn resolve_mime_info(path: &Path) -> Option<MimeResolution> {
-    if path.as_os_str().is_empty() || path.is_dir() {
+    if path.as_os_str().is_empty() {
         return None;
     }
 
@@ -1159,9 +1161,13 @@ mod linux {
         }
     }
 
-    /// Detects the canonical MIME type for `path` using cached XDG `mime/globs2` and `mime/aliases`,
-    /// falling back to common extensions and then content magic bytes.
+    /// Detects the canonical MIME type for `path` (`inode/directory` for directories, otherwise
+    /// cached XDG `mime/globs2` and `mime/aliases`, falling back to common extensions and then
+    /// content magic bytes).
     pub(super) fn detect_mime_type(path: &Path) -> Option<String> {
+        if path.is_dir() {
+            return Some("inode/directory".to_string());
+        }
         let data_dirs = xdg_data_dirs();
         let db = load_mime_db(&data_dirs);
 
@@ -3202,6 +3208,9 @@ mod windows {
 
     /// Lists handlers registered for `path`'s extension via `SHAssocEnumHandlers`.
     pub(super) fn applications_for(path: &Path) -> Vec<AppInfo> {
+        if path.is_dir() {
+            return Vec::new();
+        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             return Vec::new();
         };
