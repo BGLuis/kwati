@@ -97,6 +97,15 @@ pub enum FolderSettingsScope {
     AllFolders,
 }
 
+/// Default action when activating an executable file (binary, script, AppImage, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutableOpenPolicy {
+    #[default]
+    Ask,
+    Run,
+    OpenWithDefault,
+}
+
 /// Per-folder overrides for listing display and sorting. `None` inherits the global default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FolderPreferences {
@@ -163,6 +172,7 @@ pub struct Settings {
     pub remote_search_parallel: u32,
     pub theme: ThemePreference,
     pub motion_preference: MotionPreference,
+    pub executable_open_policy: ExecutableOpenPolicy,
     /// Grid tiles show a picture of the file instead of its icon (see `thumbnail::wants_thumbnail`).
     pub thumbnails_enabled: bool,
     /// Lower-case extensions, without the dot, that get a thumbnail; each one is supported.
@@ -211,6 +221,7 @@ impl Default for Settings {
             remote_search_parallel: DEFAULT_REMOTE_SEARCH_PARALLEL,
             theme: ThemePreference::default(),
             motion_preference: MotionPreference::default(),
+            executable_open_policy: ExecutableOpenPolicy::default(),
             thumbnails_enabled: DEFAULT_THUMBNAILS_ENABLED,
             thumbnail_extensions: default_thumbnail_extensions(),
             thumbnail_max_file_size_mb: DEFAULT_THUMBNAIL_MAX_FILE_SIZE_MB,
@@ -845,6 +856,52 @@ fn take_motion_preference_or_default(
     }
 }
 
+fn parse_executable_open_policy(raw: &str) -> Option<ExecutableOpenPolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => Some(ExecutableOpenPolicy::Ask),
+        "run" => Some(ExecutableOpenPolicy::Run),
+        "open_with_default" | "open-with-default" => Some(ExecutableOpenPolicy::OpenWithDefault),
+        _ => None,
+    }
+}
+
+fn executable_open_policy_str(policy: ExecutableOpenPolicy) -> &'static str {
+    match policy {
+        ExecutableOpenPolicy::Ask => "ask",
+        ExecutableOpenPolicy::Run => "run",
+        ExecutableOpenPolicy::OpenWithDefault => "open_with_default",
+    }
+}
+
+fn take_executable_open_policy_or_default(
+    table: &mut Table,
+    default: ExecutableOpenPolicy,
+    warnings: &mut Vec<SettingsWarning>,
+) -> ExecutableOpenPolicy {
+    let Some(value) = table.remove("executable_open_policy") else {
+        return default;
+    };
+    match value {
+        Value::String(raw) => match parse_executable_open_policy(&raw) {
+            Some(policy) => policy,
+            None => {
+                warnings.push(SettingsWarning {
+                    key: "executable_open_policy",
+                    message: format!("unknown executable_open_policy '{raw}'"),
+                });
+                default
+            }
+        },
+        _ => {
+            warnings.push(SettingsWarning {
+                key: "executable_open_policy",
+                message: "executable_open_policy must be a string".into(),
+            });
+            default
+        }
+    }
+}
+
 fn take_list_density_or_default(
     table: &mut Table,
     default: ListDensity,
@@ -1270,6 +1327,11 @@ impl Settings {
             defaults.motion_preference,
             &mut warnings,
         );
+        let executable_open_policy = take_executable_open_policy_or_default(
+            &mut table,
+            defaults.executable_open_policy,
+            &mut warnings,
+        );
         let thumbnails_enabled = take_bool_or_default(
             &mut table,
             "thumbnails_enabled",
@@ -1444,6 +1506,7 @@ impl Settings {
             remote_search_parallel,
             theme,
             motion_preference,
+            executable_open_policy,
             thumbnails_enabled,
             thumbnail_extensions,
             thumbnail_max_file_size_mb,
@@ -1869,6 +1932,10 @@ impl Settings {
         table.insert(
             "motion_preference".into(),
             Value::String(motion_preference_str(self.motion_preference).into()),
+        );
+        table.insert(
+            "executable_open_policy".into(),
+            Value::String(executable_open_policy_str(self.executable_open_policy).into()),
         );
         table.insert(
             "thumbnails_enabled".into(),
@@ -2642,5 +2709,53 @@ mod tests {
             ..Default::default()
         };
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn settings_executable_open_policy_roundtrip_and_invalid_warning() {
+        let dir = TestDir::new("settings_executable_open_policy");
+        let path = dir.path.join("settings.toml");
+
+        let mut s = Settings::default();
+        assert_eq!(s.executable_open_policy, ExecutableOpenPolicy::Ask);
+
+        // Missing key yields default Ask with no warnings.
+        fs::write(&path, "version = 1\n").unwrap();
+        let (compat, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(compat.executable_open_policy, ExecutableOpenPolicy::Ask);
+
+        for (policy, expected_toml) in [
+            (ExecutableOpenPolicy::Ask, "ask"),
+            (ExecutableOpenPolicy::Run, "run"),
+            (ExecutableOpenPolicy::OpenWithDefault, "open_with_default"),
+        ] {
+            s.executable_open_policy = policy;
+            s.save_to(&path).unwrap();
+            let raw: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert_eq!(raw["executable_open_policy"].as_str(), Some(expected_toml));
+
+            let (loaded, warnings) = Settings::load_from(&path).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(loaded.executable_open_policy, policy);
+        }
+
+        // Hyphenated alias and case-insensitivity.
+        fs::write(&path, "executable_open_policy = \"OPEN-WITH-DEFAULT\"\n").unwrap();
+        let (alias, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            alias.executable_open_policy,
+            ExecutableOpenPolicy::OpenWithDefault
+        );
+
+        // Invalid string and non-string warn and fall back to Ask.
+        for invalid in ["\"always\"", "true", "42"] {
+            fs::write(&path, format!("executable_open_policy = {invalid}\n")).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert_eq!(fallback.executable_open_policy, ExecutableOpenPolicy::Ask);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].key, "executable_open_policy");
+        }
     }
 }
