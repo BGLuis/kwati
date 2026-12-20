@@ -811,6 +811,22 @@ impl MainView {
                 self.copy_selection_to_clipboard(false, cx);
                 self.list.read(cx).focus_handle.focus(window);
             }
+            ContextMenuAction::CopyLocation => {
+                let locations = self.selected_locations(cx);
+                if !locations.is_empty() {
+                    let text =
+                        gpui::file_clipboard::paths_as_text(locations.iter().map(Location::path));
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    let msg = if locations.len() == 1 {
+                        "Localização copiada"
+                    } else {
+                        "Localizações copiadas"
+                    };
+                    self.app_state
+                        .update(cx, |state, _| state.set_completion_status(msg));
+                }
+                self.list.read(cx).focus_handle.focus(window);
+            }
             ContextMenuAction::Cut => {
                 self.copy_selection_to_clipboard(true, cx);
                 self.list.read(cx).focus_handle.focus(window);

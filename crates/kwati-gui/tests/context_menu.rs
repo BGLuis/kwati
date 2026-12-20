@@ -197,6 +197,7 @@ fn right_click_unselected_entry_selects_only_it_and_opens_at_pointer(cx: &mut Te
             ContextMenuAction::Open,
             ContextMenuAction::Rename,
             ContextMenuAction::Copy,
+            ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
             ContextMenuAction::Paste,
             ContextMenuAction::Remove,
@@ -229,6 +230,7 @@ fn right_click_inside_multi_selection_preserves_selection(cx: &mut TestAppContex
         menu_actions(&main, cx),
         [
             ContextMenuAction::Copy,
+            ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
             ContextMenuAction::Remove,
         ]
@@ -1118,7 +1120,8 @@ fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
         OpenWithOther => Rename,
         Rename => Bookmark,
         Bookmark => Copy,
-        Copy => Cut,
+        Copy => CopyLocation,
+        CopyLocation => Cut,
         Cut => Paste,
         Paste => Remove,
         Remove => NewFolder,
@@ -1170,6 +1173,7 @@ fn each_action_shows_its_own_icon() {
         (SidebarRename(0), "icons/rename.svg"),
         (Cut, "icons/cut.svg"),
         (Copy, "icons/copy.svg"),
+        (CopyLocation, "icons/copy.svg"),
         (Paste, "icons/paste.svg"),
         (Undo, "icons/undo.svg"),
         (Bookmark, "icons/bookmark.svg"),
@@ -1801,6 +1805,7 @@ fn remote_file_context_menu_does_not_include_open_with(cx: &mut TestAppContext) 
             ContextMenuAction::Open,
             ContextMenuAction::Rename,
             ContextMenuAction::Copy,
+            ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
             ContextMenuAction::Paste,
             ContextMenuAction::Remove,
@@ -2009,6 +2014,7 @@ fn context_menu_open_at_handles_large_multi_selection_without_open_with(cx: &mut
         menu_actions(&main, cx),
         [
             ContextMenuAction::Copy,
+            ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
             ContextMenuAction::Remove,
         ]
@@ -2036,6 +2042,79 @@ fn context_menu_open_at_handles_large_multi_selection_without_open_with(cx: &mut
     assert!(is_menu_open(&main, cx));
     assert!(menu_actions(&main, cx).contains(&ContextMenuAction::Paste));
     assert!(menu_actions(&main, cx).contains(&ContextMenuAction::NewFolder));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn copy_location_works_for_file_and_folder(cx: &mut TestAppContext) {
+    let _clipboard = clipboard();
+    let root = fixture("copy_location");
+    let file_path = root.join("hello.txt");
+    let folder_path = root.join("sub");
+    fs::write(&file_path, "hi").unwrap();
+
+    let (main, cx) = open_window(cx, &root);
+
+    // Single file
+    let file_ix = row_of(&main, cx, "hello.txt");
+    let file_pos = row_center(&main, cx, file_ix);
+    right_click(cx, file_pos);
+    let actions = menu_actions(&main, cx);
+    assert!(actions.contains(&ContextMenuAction::CopyLocation));
+    let copy_loc_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::CopyLocation,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+    });
+    let item_center = menu_item_bounds(cx, &format!("context-menu-item-{copy_loc_ix}"));
+    cx.simulate_mouse_down(item_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(item_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some(file_path.to_string_lossy().into_owned())
+    );
+
+    // Single folder
+    let folder_ix = row_of(&main, cx, "sub");
+    let folder_pos = row_center(&main, cx, folder_ix);
+    right_click(cx, folder_pos);
+    let copy_loc_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::CopyLocation,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+    });
+    let item_center = menu_item_bounds(cx, &format!("context-menu-item-{copy_loc_ix}"));
+    cx.simulate_mouse_down(item_center, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(item_center, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some(folder_path.to_string_lossy().into_owned())
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
