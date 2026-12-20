@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     div, img, prelude::*, px, App, Context, CursorStyle, DragMoveEvent, EmptyView, Entity,
-    ObjectFit, Pixels, Rgba, SharedString, Task, Window,
+    ObjectFit, Pixels, Rgba, SharedString, Task, Window, WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, time_until_next_day, Local, Location, SortColumn, SortDirection,
@@ -107,6 +107,8 @@ pub struct MainView {
     status_pop_started_at: Option<Instant>,
     undo_in_flight: bool,
     cached_status_summary: Option<(StatusSummaryKey, u64, String)>,
+    applied_window_transparency: bool,
+    applied_blur_supported: bool,
     moved_while_inactive: Vec<Location>,
     _midnight_refresh: Task<()>,
 }
@@ -338,9 +340,15 @@ impl MainView {
         });
 
         let initial_status_rev = app_state.read(cx).status_revision;
-        app_state.update(cx, |state, cx| {
-            state.sync_frame_background(Some(window), cx)
+        let initial_transparency = app_state.update(cx, |state, cx| {
+            state.sync_frame_background(Some(window), cx);
+            state.settings.window_transparency
         });
+        let initial_blur_supported = window.supports_background_blur();
+        window.set_background_appearance(window_background_appearance(
+            initial_transparency,
+            initial_blur_supported,
+        ));
         Self {
             app_state,
             header,
@@ -371,6 +379,8 @@ impl MainView {
             status_pop_started_at: None,
             undo_in_flight: false,
             cached_status_summary: None,
+            applied_window_transparency: initial_transparency,
+            applied_blur_supported: initial_blur_supported,
             moved_while_inactive: Vec::new(),
             _midnight_refresh: midnight_refresh,
         }
@@ -990,6 +1000,8 @@ impl Render for MainView {
             shown_sidebar_width,
             frame_bg,
             frame_overlay_opacity,
+            window_transparency,
+            window_transparency_opacity,
         ) = {
             let state = self.app_state.read(cx);
             let summary_key = StatusSummaryKey {
@@ -1029,7 +1041,12 @@ impl Render for MainView {
                 .status_message
                 .clone()
                 .or_else(|| state.settings_warnings.first().map(|w| w.message.clone()));
-            let frame_bg = state.frame_background.as_ref().map(|bg| bg.image.clone());
+            let window_transparency = state.settings.window_transparency;
+            let window_transparency_opacity =
+                state.settings.effective_window_transparency_opacity();
+            let frame_bg = (!window_transparency)
+                .then(|| state.frame_background.as_ref().map(|bg| bg.image.clone()))
+                .flatten();
             let frame_overlay_opacity = state.effective_frame_overlay_opacity(&theme);
             (
                 state.panels.resolve(window_width),
@@ -1046,8 +1063,22 @@ impl Render for MainView {
                 state.panels.shown_sidebar(window_width).sidebar,
                 frame_bg,
                 frame_overlay_opacity,
+                window_transparency,
+                window_transparency_opacity,
             )
         };
+
+        let blur_supported = window.supports_background_blur();
+        if window_transparency != self.applied_window_transparency
+            || blur_supported != self.applied_blur_supported
+        {
+            window.set_background_appearance(window_background_appearance(
+                window_transparency,
+                blur_supported,
+            ));
+            self.applied_window_transparency = window_transparency;
+            self.applied_blur_supported = blur_supported;
+        }
 
         let target_sidebar_px = panels.sidebar / px(1.);
         let target_preview_px = panels.preview.map_or(0.0, |w| w / px(1.));
@@ -1126,11 +1157,20 @@ impl Render for MainView {
         };
         let inner_preview_width = panels.preview.unwrap_or(panel_preview_setting);
 
+        let root_bg = if !window_transparency {
+            theme.bg
+        } else {
+            Rgba {
+                a: window_transparency_opacity,
+                ..theme.bg
+            }
+        };
+
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.bg)
+            .bg(root_bg)
             .font_family(fonts.sans.clone())
             .text_body()
             .text_color(theme.text)
@@ -1447,4 +1487,14 @@ fn resize_handle<T: 'static>(
         .cursor(CursorStyle::ResizeLeftRight)
         .hover(move |handle| handle.bg(hover))
         .on_drag(payload, |_, _, _, cx| cx.new(|_| EmptyView))
+}
+
+fn window_background_appearance(enabled: bool, blur_supported: bool) -> WindowBackgroundAppearance {
+    if !enabled {
+        WindowBackgroundAppearance::Opaque
+    } else if blur_supported {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Transparent
+    }
 }

@@ -775,6 +775,10 @@ impl PlatformWindow for WindowsWindow {
         }
     }
 
+    fn supports_background_blur(&self) -> bool {
+        true
+    }
+
     fn minimize(&self) {
         unsafe { ShowWindowAsync(self.0.hwnd, SW_MINIMIZE).ok().log_err() };
     }

@@ -44,6 +44,7 @@ pub const DEFAULT_LIST_ICON_SIZE: u32 = 16;
 pub const MIN_LIST_ICON_SIZE: u32 = 12;
 pub const MAX_LIST_ICON_SIZE: u32 = 48;
 pub const LIST_ICON_SIZE_STEP: u32 = 4;
+pub const DEFAULT_WINDOW_TRANSPARENCY_OPACITY: f32 = 0.75;
 
 /// A value in the settings file that was ignored in favour of its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +176,11 @@ pub struct Settings {
     /// Optional opacity (`0.0..=1.0`) for the `bg` overlay above the frame background image.
     /// Clamped at render/apply time so it can only raise opacity above the contrast floor.
     pub background_image_opacity: Option<f32>,
+    /// Enable real compositor transparency behind the window frame (automatically requesting blur
+    /// when the backend supports it).
+    pub window_transparency: bool,
+    /// Optional opacity (`0.0..=1.0`) for the frame `bg` tint when `window_transparency` is enabled.
+    pub window_transparency_opacity: Option<f32>,
     pub bookmarks: Vec<Bookmark>,
     pub places: Option<Vec<PlaceEntry>>,
     /// Keys this version does not know, kept so a newer version's file survives a save.
@@ -211,6 +217,8 @@ impl Default for Settings {
             thumbnail_remote_enabled: false,
             background_image: None,
             background_image_opacity: None,
+            window_transparency: false,
+            window_transparency_opacity: None,
             bookmarks: Vec::new(),
             places: None,
             unknown: Table::new(),
@@ -1060,6 +1068,32 @@ impl Settings {
         }
     }
 
+    /// Sets or clears the frame `bg` tint opacity (`0.0..=1.0`) for real window transparency.
+    pub fn set_window_transparency_opacity(
+        &mut self,
+        opacity: Option<f32>,
+    ) -> Result<(), &'static str> {
+        match opacity {
+            None => {
+                self.window_transparency_opacity = None;
+                Ok(())
+            }
+            Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => {
+                self.window_transparency_opacity = Some(v);
+                Ok(())
+            }
+            Some(_) => Err("window transparency opacity must be between 0.0 and 1.0"),
+        }
+    }
+
+    /// Returns the effective frame `bg` tint opacity when real window transparency is active.
+    pub fn effective_window_transparency_opacity(&self) -> f32 {
+        match self.window_transparency_opacity {
+            Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+            _ => DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
+        }
+    }
+
     /// Validates all numeric bounds in `self`.
     pub fn validate(&self) -> Result<(), &'static str> {
         if !(MIN_REFRESH_INTERVAL_SECS..=MAX_REFRESH_INTERVAL_SECS)
@@ -1098,6 +1132,11 @@ impl Settings {
         if let Some(opacity) = self.background_image_opacity {
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
                 return Err("background image opacity must be between 0.0 and 1.0");
+            }
+        }
+        if let Some(opacity) = self.window_transparency_opacity {
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err("window transparency opacity must be between 0.0 and 1.0");
             }
         }
         Ok(())
@@ -1263,6 +1302,17 @@ impl Settings {
             "background_image_opacity",
             &mut warnings,
         );
+        let window_transparency = take_bool_or_default(
+            &mut table,
+            "window_transparency",
+            defaults.window_transparency,
+            &mut warnings,
+        );
+        let window_transparency_opacity = take_optional_unit_f32_or_default(
+            &mut table,
+            "window_transparency_opacity",
+            &mut warnings,
+        );
 
         let mut bookmarks = Vec::new();
         if let Some(val) = table.remove("bookmarks") {
@@ -1400,6 +1450,8 @@ impl Settings {
             thumbnail_remote_enabled,
             background_image,
             background_image_opacity,
+            window_transparency,
+            window_transparency_opacity,
             bookmarks,
             places,
             unknown: table,
@@ -1848,6 +1900,13 @@ impl Settings {
         if let Some(opacity) = self.background_image_opacity {
             let rounded = (f64::from(opacity.clamp(0.0, 1.0)) * 10_000.0).round() / 10_000.0;
             table.insert("background_image_opacity".into(), Value::Float(rounded));
+        }
+        if self.window_transparency {
+            table.insert("window_transparency".into(), Value::Boolean(true));
+        }
+        if let Some(opacity) = self.window_transparency_opacity {
+            let rounded = (f64::from(opacity.clamp(0.0, 1.0)) * 10_000.0).round() / 10_000.0;
+            table.insert("window_transparency_opacity".into(), Value::Float(rounded));
         }
         let bookmark_tables: Vec<Value> = self
             .bookmarks
@@ -2489,6 +2548,50 @@ mod tests {
             let (fallback, warnings) = Settings::load_from(&path).unwrap();
             assert_eq!(fallback.background_image, None, "input: {bad}");
             assert_eq!(fallback.background_image_opacity, None, "input: {bad}");
+            assert_eq!(warnings.len(), 1, "input: {bad}");
+        }
+    }
+
+    #[test]
+    fn settings_window_transparency_roundtrip_and_invalid_warnings() {
+        let dir = TestDir::new("settings_window_transparency");
+        let path = dir.path.join("settings.toml");
+
+        let mut s = Settings::default();
+        assert!(!s.window_transparency);
+        assert_eq!(s.window_transparency_opacity, None);
+        assert_eq!(
+            s.effective_window_transparency_opacity(),
+            DEFAULT_WINDOW_TRANSPARENCY_OPACITY
+        );
+        s.save_to(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("window_transparency"));
+
+        assert!(s.set_window_transparency_opacity(Some(1.5)).is_err());
+        assert!(s.set_window_transparency_opacity(Some(-0.1)).is_err());
+        assert!(s.set_window_transparency_opacity(Some(f32::NAN)).is_err());
+
+        s.window_transparency = true;
+        s.set_window_transparency_opacity(Some(0.60)).unwrap();
+        s.save_to(&path).unwrap();
+        let (loaded, warnings) = Settings::load_from(&path).unwrap();
+        assert!(warnings.is_empty());
+        assert!(loaded.window_transparency);
+        assert_eq!(loaded.window_transparency_opacity, Some(0.60));
+        assert_eq!(loaded.effective_window_transparency_opacity(), 0.60);
+
+        for bad in [
+            "window_transparency = \"glass\"\n",
+            "window_transparency = 42\n",
+            "window_transparency_opacity = -0.1\n",
+            "window_transparency_opacity = 1.2\n",
+            "window_transparency_opacity = \"low\"\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let (fallback, warnings) = Settings::load_from(&path).unwrap();
+            assert!(!fallback.window_transparency, "input: {bad}");
+            assert_eq!(fallback.window_transparency_opacity, None, "input: {bad}");
             assert_eq!(warnings.len(), 1, "input: {bad}");
         }
     }

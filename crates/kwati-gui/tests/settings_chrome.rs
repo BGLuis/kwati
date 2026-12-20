@@ -1814,3 +1814,93 @@ fn frame_background_reloads_same_path_on_apply_loaded_settings(cx: &mut TestAppC
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut TestAppContext) {
+    let dir = temp_dir("window_transparency_controls");
+    let settings_file = dir.join("settings.toml");
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.load_settings_from(&settings_file).unwrap();
+            s.settings.motion_preference = kwati_core::MotionPreference::Reduced;
+            s.attach(cx);
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let (state, settings_view) = main.read_with(cx, |main, _| {
+        (main.app_state.clone(), main.settings.clone())
+    });
+
+    settings_view.update(cx, |view, cx| {
+        view.open(cx);
+        view.select_section(SettingsSectionId::General, cx);
+    });
+    cx.run_until_parked();
+    settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    cx.run_until_parked();
+
+    // Default is off; opacity row is hidden, image picker is visible.
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.window_transparency);
+    });
+    assert!(cx
+        .debug_bounds("settings-window-transparency-opacity-dec")
+        .is_none());
+    assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
+
+    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        let center = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing bounds for {selector}"))
+            .center();
+        cx.simulate_mouse_move(center, None, Modifiers::none());
+        cx.simulate_mouse_down(center, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(center, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    click(cx, "settings-window-transparency-on");
+    state.read_with(cx, |s, _| {
+        assert!(s.settings.window_transparency);
+    });
+    assert!(cx
+        .debug_bounds("settings-window-transparency-opacity-dec")
+        .is_some());
+    assert!(
+        cx.debug_bounds("settings-frame-bg-pick").is_none(),
+        "frame background image controls must be hidden while real window transparency is active"
+    );
+
+    click(cx, "settings-window-transparency-opacity-dec");
+    state.read_with(cx, |s, _| {
+        assert!(s.settings.window_transparency);
+        assert!((s.settings.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
+    });
+
+    let (loaded, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert!(loaded.window_transparency);
+    assert!((loaded.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
+
+    click(cx, "settings-window-transparency-opacity-default");
+    state.read_with(cx, |s, _| {
+        assert_eq!(s.settings.window_transparency_opacity, None);
+    });
+
+    click(cx, "settings-window-transparency-off");
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.window_transparency);
+    });
+    assert!(cx
+        .debug_bounds("settings-window-transparency-opacity-dec")
+        .is_none());
+    assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

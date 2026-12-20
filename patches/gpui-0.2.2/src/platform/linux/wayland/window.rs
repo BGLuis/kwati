@@ -22,6 +22,7 @@ use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::shell::client::xdg_toplevel::XdgToplevel,
 };
+use wayland_protocols_ext::ext::background_effect::v1::client::ext_background_effect_surface_v1;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 
 use crate::{
@@ -90,6 +91,7 @@ pub struct WaylandWindowState {
     app_id: Option<String>,
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
+    background_effect: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     toplevel: xdg_toplevel::XdgToplevel,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: HashMap<ObjectId, Output>,
@@ -164,6 +166,7 @@ impl WaylandWindowState {
             decoration,
             app_id: None,
             blur: None,
+            background_effect: None,
             toplevel,
             viewport,
             globals,
@@ -242,6 +245,9 @@ impl Drop for WaylandWindow {
         }
         if let Some(blur) = &state.blur {
             blur.release();
+        }
+        if let Some(background_effect) = &state.background_effect {
+            background_effect.destroy();
         }
         state.toplevel.destroy();
         if let Some(viewport) = &state.viewport {
@@ -351,6 +357,10 @@ impl WaylandWindowStatePtr {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.state, &other.state)
+    }
+
+    pub fn refresh_background_effect(&self) {
+        update_window(self.state.borrow_mut());
     }
 
     pub fn frame(&self) {
@@ -952,6 +962,11 @@ impl PlatformWindow for WaylandWindow {
         update_window(state);
     }
 
+    fn supports_background_blur(&self) -> bool {
+        let state = self.borrow();
+        state.globals.blur_manager.is_some() || state.globals.background_effect_blur_capable()
+    }
+
     fn minimize(&self) {
         self.borrow().toplevel.set_minimized();
     }
@@ -1143,6 +1158,23 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
             if let Some(b) = state.blur.take() {
                 b.release()
             }
+        }
+    } else if let Some(ref bg_effect_manager) = state.globals.background_effect_manager {
+        if state.background_appearance == WindowBackgroundAppearance::Blurred
+            && state.globals.background_effect_blur_capable()
+        {
+            if state.background_effect.is_none() {
+                let effect =
+                    bg_effect_manager.get_background_effect(&state.surface, &state.globals.qh, ());
+                state.background_effect = Some(effect);
+            }
+            state
+                .background_effect
+                .as_ref()
+                .unwrap()
+                .set_blur_region(Some(&region));
+        } else if let Some(effect) = state.background_effect.as_ref() {
+            effect.set_blur_region(None);
         }
     }
 
