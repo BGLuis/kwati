@@ -467,7 +467,8 @@ fn rejects_tar_slip_symlink_and_hardlink_escapes() {
         );
     }
 
-    // 5. Symlink directory followed by file inside it
+    // 5. Symlink directory followed by file inside it (symlinks are only materialised on unix)
+    #[cfg(unix)]
     {
         let tar_path = tmp.path().join("sym_parent.tar");
         let file = File::create(&tar_path).unwrap();
@@ -557,7 +558,7 @@ fn compress_skips_self_and_symlinks() {
         list_archive_entries(&out_zip, &default_extract_opts(ConflictPolicy::Skip)).unwrap();
     let names: Vec<_> = entries
         .iter()
-        .map(|e| e.path.to_string_lossy().into_owned())
+        .map(|e| e.path.to_string_lossy().replace('\\', "/"))
         .collect();
     assert!(names.contains(&"folder/keep.txt".to_string()));
     assert!(!names.contains(&"folder/self.zip".to_string()));
