@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod navigation;
 pub mod open_with;
 pub mod operations;
@@ -5,6 +6,7 @@ pub mod remote_files;
 pub mod remote_sync;
 mod replaceable;
 
+pub use archive::*;
 pub use navigation::*;
 pub use open_with::*;
 pub use operations::*;

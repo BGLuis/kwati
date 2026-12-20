@@ -15,12 +15,12 @@ use kwati_core::thumbnail::{
 };
 use kwati_core::{
     default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
-    volume_kind, Backend, BackendError, ConnectionProfile, ConnectionState, DirWatcher, Entry,
-    ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig,
-    IconGroup, IconResolver, IconSource, ListOptions, LocalBackend, Location, NaiveDate,
-    PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
-    ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn, SortDirection,
-    SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
+    volume_kind, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
+    DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
+    IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
+    Location, NaiveDate, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
+    RemoteStreamServer, ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn,
+    SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -80,6 +80,18 @@ pub enum JobKind {
     Delete,
     Trash,
     Open,
+    Extract,
+    Compress,
+}
+
+/// Request queued by a background archive extraction that requires a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivePasswordPrompt {
+    pub archive: PathBuf,
+    pub dest_dir: PathBuf,
+    pub policy: ConflictPolicy,
+    pub select_target: Option<PathBuf>,
+    pub error: Option<String>,
 }
 
 /// Completed background job kept briefly for the `secondary` completion pulse and 1s fade.
@@ -256,6 +268,7 @@ pub struct AppState {
     pub remote: RemoteSessions,
     /// Set when a connection needs an answer; the remote dialogs take it.
     pub remote_prompt: Option<RemotePrompt>,
+    pub archive_password_prompt: Option<ArchivePasswordPrompt>,
     /// The profile being connected, while the attempt runs.
     pub connecting: Option<String>,
     pub status_message: Option<String>,
@@ -351,6 +364,7 @@ impl AppState {
             connecting_since: None,
             remote: RemoteSessions::in_memory(),
             remote_prompt: None,
+            archive_password_prompt: None,
             connecting: None,
             status_message: None,
             status_revision: 0,
@@ -1803,6 +1817,50 @@ impl AppState {
         self.selection.clear();
         self.preview_state = None;
         self.watch_for_changes();
+    }
+
+    pub(crate) fn has_foreground(&self) -> bool {
+        self.foreground.is_some()
+    }
+
+    /// Tracks work already dispatched onto a dedicated thread pool (outside GPUI's shared
+    /// `background_executor`) using the same `JOB_TICK` polling loop as [`Self::spawn_job`].
+    pub(crate) fn track_job<T: Send + 'static>(
+        &mut self,
+        rx: futures::channel::oneshot::Receiver<T>,
+        tick: impl Fn(&mut AppState) + 'static,
+        done: impl FnOnce(&mut AppState, Option<T>) + 'static,
+    ) {
+        let Some(foreground) = &self.foreground else {
+            return;
+        };
+        let this = foreground.this.clone();
+        let timer = foreground.cx.background_executor().clone();
+        foreground
+            .cx
+            .spawn(async move |cx| {
+                let ticker = {
+                    let this = this.clone();
+                    cx.spawn(async move |cx| loop {
+                        timer.timer(JOB_TICK).await;
+                        let ticked = this.update(cx, |state, cx| {
+                            tick(state);
+                            cx.notify();
+                        });
+                        if ticked.is_err() {
+                            break;
+                        }
+                    })
+                };
+                let result = rx.await.ok();
+                drop(ticker);
+                this.update(cx, |state, cx| {
+                    done(state, result);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
     }
 
     /// Runs blocking `work` and hands its result to `done`. Attached state runs it on the

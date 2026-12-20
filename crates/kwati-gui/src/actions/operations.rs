@@ -194,6 +194,10 @@ pub fn clear_clipboard() {
     *cb = None;
 }
 
+pub(crate) fn next_job_id() -> u64 {
+    NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst)
+}
+
 pub fn register_job_cancel(job_id: u64, cancel: Arc<AtomicBool>) {
     let mut map = ACTIVE_JOB_CANCELS.lock().unwrap();
     let map = map.get_or_insert_with(HashMap::new);
@@ -448,7 +452,7 @@ fn compute_total_size(transfer: &Transfer) -> u64 {
 }
 
 fn begin_transfer(state: &mut AppState, transfer: &Transfer) -> u64 {
-    let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::SeqCst);
+    let job_id = next_job_id();
     register_job_cancel(job_id, transfer.cancel.clone());
 
     let verb = if transfer.is_move() {

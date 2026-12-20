@@ -16,9 +16,11 @@ use gpui::{
     KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::{
-    is_already_in, volume_kind, Backend, Confirmed, ConflictPolicy, ExecutableOpenPolicy, Location,
-    TrashItem, VolumeKind,
+    is_already_in, suggested_archive_name, volume_kind, ArchiveFormat, Backend, Confirmed,
+    ConflictPolicy, ExecutableOpenPolicy, Location, TrashItem, VolumeKind,
 };
+
+use crate::actions::archive::{start_compress, start_extract};
 
 use crate::actions::open_with::{
     all_applications_for_picker, clear_default_application, create_custom_desktop_entry,
@@ -37,8 +39,8 @@ use crate::actions::operations::{
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
     animated_checkbox_row, animated_icon, cycle_focus_handles, modal_card_shell, modal_scrim_color,
-    scroll_handle_scrollbar, ui_button, ui_icon_button, wrap_modal_card_entrance, IconMotion,
-    IconName, ScrollbarDrag, TextInput, UiButtonTone,
+    scroll_handle_scrollbar, ui_button, ui_icon_button, ui_option_pill, wrap_modal_card_entrance,
+    IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
@@ -96,6 +98,60 @@ pub enum DialogKind {
         remember_run: bool,
         error: Option<String>,
     },
+    Compress {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        format: ArchiveFormat,
+        error: Option<String>,
+    },
+    ArchivePassword {
+        archive: PathBuf,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        select_target: Option<PathBuf>,
+        error: Option<String>,
+    },
+}
+
+const DIALOG_COMPRESS_FORMATS: &[ArchiveFormat] = &[
+    ArchiveFormat::Zip,
+    ArchiveFormat::TarGz,
+    ArchiveFormat::TarXz,
+    ArchiveFormat::TarZst,
+    ArchiveFormat::TarBz2,
+    ArchiveFormat::SevenZ,
+];
+
+fn replace_archive_extension(name: &str, format: ArchiveFormat) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut stem = trimmed;
+    for suffix in [
+        ".tar.gz",
+        ".tar.xz",
+        ".tar.lzma",
+        ".tar.zst",
+        ".tar.bz2",
+        ".tgz",
+        ".txz",
+        ".tlz",
+        ".tbz2",
+        ".tbz",
+        ".tzst",
+        ".zip",
+        ".tar",
+        ".7z",
+        ".gz",
+        ".xz",
+        ".zst",
+        ".bz2",
+    ] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            stem = &trimmed[..trimmed.len() - suffix.len()];
+            break;
+        }
+    }
+    format!("{stem}.{}", format.extension())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,6 +176,7 @@ enum DialogFocusKey {
     OpenWithBtn,
     RunInTerminal,
     RunExec,
+    CompressFormat(usize),
     Cancel,
     Skip,
     KeepBoth,
@@ -131,6 +188,7 @@ pub struct DialogsView {
     pub app_state: Entity<AppState>,
     pub input: Entity<TextInput>,
     pub filter_input: Entity<TextInput>,
+    pub password_input: Entity<TextInput>,
     pub current_dialog: DialogKind,
     focus_handle: FocusHandle,
     focus_handles: HashMap<DialogFocusKey, FocusHandle>,
@@ -338,6 +396,7 @@ impl DialogsView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let input = cx.new(TextInput::new);
         let filter_input = cx.new(|cx| TextInput::with_placeholder("Filtrar aplicativos…", cx));
+        let password_input = cx.new(|cx| TextInput::password("Senha…", cx));
         let filter_sub = cx.observe(&filter_input, |this, _, cx| {
             this.on_open_with_filter_changed(cx);
         });
@@ -354,6 +413,7 @@ impl DialogsView {
             app_state,
             input,
             filter_input,
+            password_input,
             current_dialog: DialogKind::None,
             focus_handle: cx.focus_handle(),
             focus_handles: HashMap::new(),
@@ -415,8 +475,11 @@ impl DialogsView {
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_dialog {
             DialogKind::None => {}
-            DialogKind::NewFolder { .. } | DialogKind::Rename { .. } => {
-                self.input.read(cx).focus_handle.focus(window)
+            DialogKind::NewFolder { .. }
+            | DialogKind::Rename { .. }
+            | DialogKind::Compress { .. } => self.input.read(cx).focus_handle.focus(window),
+            DialogKind::ArchivePassword { .. } => {
+                self.password_input.read(cx).focus_handle.focus(window)
             }
             DialogKind::OpenWith { .. } => self.filter_input.read(cx).focus_handle.focus(window),
             _ => self.focus_handle.focus(window),
@@ -503,9 +566,96 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.password_input.update(cx, |input, cx| input.clear(cx));
         self.focus_order.clear();
         self.current_dialog = DialogKind::None;
         cx.notify();
+    }
+
+    /// Opens the Compress dialog for local `sources`, writing the archive under `dest_dir`.
+    pub fn open_compress(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let format = ArchiveFormat::Zip;
+        let suggested = suggested_archive_name(&sources, format);
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("arquivo.zip", cx);
+            input.set_text(suggested, cx);
+        });
+        self.password_input.update(cx, |input, cx| {
+            input.set_placeholder("Senha (opcional)", cx);
+            input.clear(cx);
+        });
+        self.show(
+            DialogKind::Compress {
+                sources,
+                dest_dir,
+                format,
+                error: None,
+            },
+            cx,
+        );
+    }
+
+    /// Updates the selected compression format and swaps the filename extension accordingly.
+    pub fn set_compress_format(&mut self, format: ArchiveFormat, cx: &mut Context<Self>) {
+        let current_name = self.input.read(cx).text().to_string();
+        let next_name = match &mut self.current_dialog {
+            DialogKind::Compress {
+                sources,
+                format: slot,
+                error,
+                ..
+            } => {
+                *slot = format;
+                *error = None;
+                if current_name.trim().is_empty() {
+                    suggested_archive_name(sources, format)
+                } else {
+                    replace_archive_extension(&current_name, format)
+                }
+            }
+            _ => return,
+        };
+        self.input.update(cx, |input, cx| {
+            input.set_text(next_name, cx);
+        });
+        if !format.supports_password() {
+            self.password_input.update(cx, |input, cx| input.clear(cx));
+        }
+        cx.notify();
+    }
+
+    /// Opens the password prompt for an encrypted archive extraction.
+    pub fn open_archive_password(
+        &mut self,
+        archive: PathBuf,
+        dest_dir: PathBuf,
+        policy: ConflictPolicy,
+        select_target: Option<PathBuf>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.password_input.update(cx, |input, cx| {
+            input.set_placeholder("Senha do arquivo", cx);
+            input.clear(cx);
+        });
+        self.show(
+            DialogKind::ArchivePassword {
+                archive,
+                dest_dir,
+                policy,
+                select_target,
+                error,
+            },
+            cx,
+        );
     }
 
     /// Opens the New Folder dialog under `parent` (local or remote).
@@ -1476,6 +1626,110 @@ impl DialogsView {
                 })
                 .detach();
             }
+            DialogKind::Compress {
+                sources,
+                dest_dir,
+                format,
+                ..
+            } => {
+                let sources = sources.clone();
+                let dest_dir = dest_dir.clone();
+                let format = *format;
+                let file_name = self.input.read(cx).text().trim().to_string();
+                if let Err(err) = validate_entry_name(&file_name) {
+                    self.current_dialog = DialogKind::Compress {
+                        sources,
+                        dest_dir,
+                        format,
+                        error: Some(err.to_string()),
+                    };
+                    self.input.update(cx, |input, cx| input.trigger_shake(cx));
+                    cx.notify();
+                    return;
+                }
+                let output_path = dest_dir.join(file_name);
+                let check_path = output_path.clone();
+                self.pending_op = true;
+                self.op_generation = self.op_generation.wrapping_add(1);
+                let gen = self.op_generation;
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let exists = cx
+                        .background_executor()
+                        .spawn(async move { std::fs::symlink_metadata(&check_path).is_ok() })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.op_generation != gen {
+                            return;
+                        }
+                        this.pending_op = false;
+                        if exists {
+                            this.current_dialog = DialogKind::Compress {
+                                sources,
+                                dest_dir,
+                                format,
+                                error: Some(
+                                    "Já existe um arquivo com esse nome nesta pasta.".to_string(),
+                                ),
+                            };
+                            this.input.update(cx, |input, cx| input.trigger_shake(cx));
+                            cx.notify();
+                            return;
+                        }
+                        let password = if format.supports_password() {
+                            let raw = this.password_input.read(cx).text().to_string();
+                            (!raw.is_empty()).then_some(raw)
+                        } else {
+                            None
+                        };
+                        this.password_input.update(cx, |input, cx| input.clear(cx));
+                        this.app_state.update(cx, |state, _| {
+                            start_compress(state, sources, output_path, format, password);
+                        });
+                        this.close(cx);
+                    });
+                })
+                .detach();
+            }
+            DialogKind::ArchivePassword {
+                archive,
+                dest_dir,
+                policy,
+                select_target,
+                ..
+            } => {
+                let archive = archive.clone();
+                let dest_dir = dest_dir.clone();
+                let policy = *policy;
+                let select_target = select_target.clone();
+                let password = self.password_input.read(cx).text().to_string();
+                self.password_input.update(cx, |input, cx| input.clear(cx));
+                if password.is_empty() {
+                    self.current_dialog = DialogKind::ArchivePassword {
+                        archive,
+                        dest_dir,
+                        policy,
+                        select_target,
+                        error: Some("Digite a senha do arquivo.".to_string()),
+                    };
+                    self.password_input
+                        .update(cx, |input, cx| input.trigger_shake(cx));
+                    cx.notify();
+                    return;
+                }
+                self.app_state.update(cx, |state, _| {
+                    start_extract(
+                        state,
+                        archive,
+                        dest_dir,
+                        policy,
+                        Some(password),
+                        select_target,
+                    );
+                });
+                self.close(cx);
+            }
             DialogKind::None => {}
         }
     }
@@ -1530,6 +1784,8 @@ impl Render for DialogsView {
         let is_trash_dialog = matches!(self.current_dialog, DialogKind::ConfirmTrash { .. });
         let is_open_with = matches!(self.current_dialog, DialogKind::OpenWith { .. });
         let is_confirm_exec = matches!(self.current_dialog, DialogKind::ConfirmExecutable { .. });
+        let is_compress_dialog = matches!(self.current_dialog, DialogKind::Compress { .. });
+        let is_archive_password = matches!(self.current_dialog, DialogKind::ArchivePassword { .. });
         let is_destructive_dialog = is_delete_dialog || is_empty_trash_dialog;
 
         let (title, error_msg, is_input_dialog, prompt_text) = match &self.current_dialog {
@@ -1589,6 +1845,37 @@ impl Render for DialogsView {
                     file_name
                 );
                 ("Executar arquivo?", None, false, Some(msg))
+            }
+            DialogKind::Compress {
+                sources,
+                dest_dir,
+                error,
+                ..
+            } => {
+                let title = if sources.len() == 1 {
+                    "Compactar"
+                } else {
+                    "Compactar itens"
+                };
+                let dest_name = dest_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| dest_dir.to_string_lossy().to_string());
+                let count_label = if sources.len() == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{} itens", sources.len())
+                };
+                let msg = format!("Criar arquivo compactado com {count_label} em \"{dest_name}\".");
+                (title, error.clone(), false, Some(msg))
+            }
+            DialogKind::ArchivePassword { archive, error, .. } => {
+                let file_name = archive
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| archive.to_string_lossy().to_string());
+                let msg = format!("O arquivo \"{file_name}\" é protegido por senha.");
+                ("Senha necessária", error.clone(), false, Some(msg))
             }
             DialogKind::None => ("", None, false, None),
         };
@@ -2293,6 +2580,102 @@ impl Render for DialogsView {
             None
         };
 
+        let compress_section =
+            if let DialogKind::Compress { format, error, .. } = self.current_dialog.clone() {
+                let mut pills = Vec::with_capacity(DIALOG_COMPRESS_FORMATS.len());
+                for (ix, &fmt) in DIALOG_COMPRESS_FORMATS.iter().enumerate() {
+                    let handle = self.ensure_focus_handle(DialogFocusKey::CompressFormat(ix), cx);
+                    self.register_focus(&handle);
+                    let focused = handle.is_focused(window);
+                    let entity = cx.entity();
+                    pills.push(ui_option_pill(
+                        ("dialog-compress-format", ix),
+                        format!(".{}", fmt.extension()),
+                        format == fmt,
+                        focused,
+                        &handle,
+                        &theme,
+                        move |_, cx| {
+                            entity.update(cx, |this, cx| this.set_compress_format(fmt, cx));
+                        },
+                    ));
+                }
+                self.register_focus(&self.input.read(cx).focus_handle);
+                let show_password = format.supports_password();
+                if show_password {
+                    self.register_focus(&self.password_input.read(cx).focus_handle);
+                }
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S8)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(space::S4)
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child("Formato"),
+                                )
+                                .child(div().flex().flex_wrap().gap(space::S4).children(pills)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(space::S4)
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .text_color(theme.text_muted)
+                                        .child("Nome do arquivo"),
+                                )
+                                .child(self.input.clone()),
+                        )
+                        .when(show_password, |col| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(space::S4)
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .child("Senha (opcional)"),
+                                    )
+                                    .child(self.password_input.clone()),
+                            )
+                        })
+                        .when_some(error, |col, err| {
+                            col.child(div().text_label().text_color(theme.danger).child(err))
+                        }),
+                )
+            } else {
+                None
+            };
+
+        let archive_password_section =
+            if let DialogKind::ArchivePassword { error, .. } = self.current_dialog.clone() {
+                self.register_focus(&self.password_input.read(cx).focus_handle);
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(self.password_input.clone())
+                        .when_some(error, |col, err| {
+                            col.child(div().text_label().text_color(theme.danger).child(err))
+                        }),
+                )
+            } else {
+                None
+            };
+
         let actions_row = if is_conflict_dialog {
             let cancel_h = self.ensure_focus_handle(DialogFocusKey::Cancel, cx);
             self.register_focus(&cancel_h);
@@ -2478,6 +2861,10 @@ impl Render for DialogsView {
                 "OK"
             } else if is_open_with {
                 "Abrir"
+            } else if is_compress_dialog {
+                "Compactar"
+            } else if is_archive_password {
+                "Extrair"
             } else {
                 "Confirmar"
             };
@@ -2540,7 +2927,7 @@ impl Render for DialogsView {
 
         let card_width = if is_confirm_exec {
             px(520.)
-        } else if is_open_with {
+        } else if is_open_with || is_compress_dialog {
             px(480.)
         } else if is_conflict_dialog {
             px(460.)
@@ -2595,6 +2982,8 @@ impl Render for DialogsView {
             })
             .children(open_with_section)
             .children(confirm_exec_section)
+            .children(compress_section)
+            .children(archive_password_section)
             .child(actions_row)
             .into_any_element();
 

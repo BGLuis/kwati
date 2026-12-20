@@ -39,9 +39,11 @@ use gpui::{
     WindowBackgroundAppearance,
 };
 use kwati_core::{
-    format_date_long, format_size, time_until_next_day, Local, Location, SortColumn, SortDirection,
-    TimeZone, ViewMode,
+    format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
+    ConflictPolicy, Local, Location, SortColumn, SortDirection, TimeZone, ViewMode,
 };
+
+use crate::actions::archive::start_extract;
 
 use crate::actions::navigation::{
     FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
@@ -142,6 +144,20 @@ impl MainView {
                 }
             }
             this.forget_moved_cut(window, cx);
+            let password_prompt =
+                app_state.update(cx, |state, _| state.archive_password_prompt.take());
+            if let Some(prompt) = password_prompt {
+                this.open_dialog(window, cx, |dialogs, cx| {
+                    dialogs.open_archive_password(
+                        prompt.archive,
+                        prompt.dest_dir,
+                        prompt.policy,
+                        prompt.select_target,
+                        prompt.error,
+                        cx,
+                    );
+                });
+            }
             cx.notify();
         })
         .detach();
@@ -794,6 +810,91 @@ impl MainView {
                     }
                 })
                 .detach();
+            }
+            ContextMenuAction::ExtractHere => {
+                let selected = self.selected_locations(cx);
+                if let [Location::Local(archive)] = selected.as_slice() {
+                    if is_archive_path(archive) {
+                        let archive = archive.clone();
+                        let dest_dir = match &self.app_state.read(cx).current_location {
+                            Location::Local(dir) => dir.clone(),
+                            Location::Remote { .. } => {
+                                self.set_status(
+                                    "Extração disponível apenas para arquivos locais.",
+                                    cx,
+                                );
+                                self.list.read(cx).focus_handle.focus(window);
+                                return;
+                            }
+                        };
+                        self.app_state.update(cx, |state, _| {
+                            start_extract(
+                                state,
+                                archive,
+                                dest_dir,
+                                ConflictPolicy::KeepBoth,
+                                None,
+                                None,
+                            );
+                        });
+                    } else {
+                        self.set_status("O item selecionado não é um arquivo compactado.", cx);
+                    }
+                } else {
+                    self.set_status("Extração disponível apenas para arquivos locais.", cx);
+                }
+                self.list.read(cx).focus_handle.focus(window);
+            }
+            ContextMenuAction::ExtractToSubdir => {
+                let selected = self.selected_locations(cx);
+                if let [Location::Local(archive)] = selected.as_slice() {
+                    if is_archive_path(archive) {
+                        let archive = archive.clone();
+                        let dest_dir = suggested_extract_dir(&archive);
+                        let select_target = Some(dest_dir.clone());
+                        self.app_state.update(cx, |state, _| {
+                            start_extract(
+                                state,
+                                archive,
+                                dest_dir,
+                                ConflictPolicy::KeepBoth,
+                                None,
+                                select_target,
+                            );
+                        });
+                    } else {
+                        self.set_status("O item selecionado não é um arquivo compactado.", cx);
+                    }
+                } else {
+                    self.set_status("Extração disponível apenas para arquivos locais.", cx);
+                }
+                self.list.read(cx).focus_handle.focus(window);
+            }
+            ContextMenuAction::Compress => {
+                let selected = self.selected_locations(cx);
+                if selected.is_empty() {
+                    self.list.read(cx).focus_handle.focus(window);
+                    return;
+                }
+                let local_sources: Option<Vec<_>> = selected
+                    .iter()
+                    .map(|loc| match loc {
+                        Location::Local(path) => Some(path.clone()),
+                        Location::Remote { .. } => None,
+                    })
+                    .collect();
+                let dest_dir = match &self.app_state.read(cx).current_location {
+                    Location::Local(dir) => Some(dir.clone()),
+                    Location::Remote { .. } => None,
+                };
+                if let (Some(sources), Some(dest_dir)) = (local_sources, dest_dir) {
+                    self.open_dialog(window, cx, |dialogs, cx| {
+                        dialogs.open_compress(sources, dest_dir, cx);
+                    });
+                } else {
+                    self.set_status("Compactação disponível apenas para arquivos locais.", cx);
+                    self.list.read(cx).focus_handle.focus(window);
+                }
             }
             ContextMenuAction::Rename => self.open_rename_for_selection(window, cx),
             ContextMenuAction::Bookmark => {

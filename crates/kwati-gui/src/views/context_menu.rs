@@ -38,6 +38,9 @@ pub enum ContextMenuAction {
     OpenWithApp(usize),
     OpenWithDialog,
     OpenWithOther,
+    ExtractHere,
+    ExtractToSubdir,
+    Compress,
     Rename,
     Bookmark,
     Copy,
@@ -193,13 +196,16 @@ const UNDO_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "Ctrl+Z"
 };
 
-fn build_multi_selection_menu_entries(trash_available: bool) -> Vec<ContextMenuEntry> {
+fn build_multi_selection_menu_entries(
+    trash_available: bool,
+    all_local: bool,
+) -> Vec<ContextMenuEntry> {
     let remove_label = if trash_available {
         "Mover para a Lixeira"
     } else {
         "Excluir permanentemente"
     };
-    vec![
+    let mut entries = vec![
         menu_item(
             ContextMenuAction::Copy,
             "Copiar",
@@ -221,15 +227,25 @@ fn build_multi_selection_menu_entries(trash_available: bool) -> Vec<ContextMenuE
             true,
             false,
         ),
-        ContextMenuEntry::Separator,
-        menu_item(
-            ContextMenuAction::Remove,
-            remove_label,
-            Some("Delete"),
+    ];
+    if all_local {
+        entries.push(menu_item(
+            ContextMenuAction::Compress,
+            "Compactar…",
+            None,
             true,
-            true,
-        ),
-    ]
+            false,
+        ));
+    }
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(menu_item(
+        ContextMenuAction::Remove,
+        remove_label,
+        Some("Delete"),
+        true,
+        true,
+    ));
+    entries
 }
 
 /// Builds the context menu entries applicable to the current selection, clipboard, and undo stack.
@@ -488,6 +504,36 @@ fn build_context_menu_entries_with_executable(
                 build_open_with_submenu_items(apps),
             ));
         }
+        if let Location::Local(path) = &selected[0] {
+            if folder_bookmarked.is_none() && kwati_core::is_archive_path(path) {
+                let subdir_name = kwati_core::suggested_extract_dir(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "pasta".to_string());
+                entries.push(menu_item(
+                    ContextMenuAction::ExtractHere,
+                    "Extrair aqui",
+                    None,
+                    true,
+                    false,
+                ));
+                entries.push(menu_item(
+                    ContextMenuAction::ExtractToSubdir,
+                    format!("Extrair para {subdir_name}…"),
+                    None,
+                    true,
+                    false,
+                ));
+            }
+            entries.push(menu_item(
+                ContextMenuAction::Compress,
+                "Compactar…",
+                None,
+                true,
+                false,
+            ));
+        }
         entries.extend([
             ContextMenuEntry::Separator,
             menu_item(
@@ -529,7 +575,8 @@ fn build_context_menu_entries_with_executable(
         ]);
         entries
     } else {
-        build_multi_selection_menu_entries(trash_available)
+        let all_local = local_paths.len() == selected.len();
+        build_multi_selection_menu_entries(trash_available, all_local)
     }
 }
 
@@ -945,6 +992,7 @@ impl ContextMenuView {
             },
             Multi {
                 local_dir: Option<PathBuf>,
+                all_local: bool,
             },
         }
 
@@ -976,7 +1024,15 @@ impl ContextMenuView {
                         Location::Local(dir) => Some(dir.clone()),
                         Location::Remote { .. } => None,
                     };
-                    MenuSelectionKind::Multi { local_dir }
+                    let all_local = local_dir.is_some()
+                        && state
+                            .selected_locations()
+                            .iter()
+                            .all(|loc| matches!(loc, Location::Local(_)));
+                    MenuSelectionKind::Multi {
+                        local_dir,
+                        all_local,
+                    }
                 }
             };
             let folder_state = FolderMenuState {
@@ -1056,17 +1112,22 @@ impl ContextMenuView {
                     }));
                 }
             }
-            MenuSelectionKind::Multi { local_dir } => {
+            MenuSelectionKind::Multi {
+                local_dir,
+                all_local,
+            } => {
                 self.open_with_target = None;
                 self.open_with_apps.clear();
-                let initial_trash = local_dir.is_some();
-                self.entries = build_multi_selection_menu_entries(initial_trash);
+                let initial_trash = all_local;
+                self.entries = build_multi_selection_menu_entries(initial_trash, all_local);
                 if let Some(dir) = local_dir {
                     let generation = self.load_generation;
                     self.load_task = Some(cx.spawn(async move |this, cx| {
                         let trash_available = cx
                             .background_executor()
-                            .spawn(async move { volume_kind(&dir) == VolumeKind::Local })
+                            .spawn(
+                                async move { all_local && volume_kind(&dir) == VolumeKind::Local },
+                            )
                             .await;
                         let _ = this.update(cx, |menu, cx| {
                             if !menu.is_open || menu.load_generation != generation {
@@ -1074,7 +1135,8 @@ impl ContextMenuView {
                             }
                             menu.load_task = None;
                             if trash_available != initial_trash {
-                                menu.entries = build_multi_selection_menu_entries(trash_available);
+                                menu.entries =
+                                    build_multi_selection_menu_entries(trash_available, all_local);
                                 menu.clamp_focus_indices();
                                 cx.notify();
                             }
@@ -1378,6 +1440,8 @@ pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         ContextMenuAction::OpenWithApp(_)
         | ContextMenuAction::OpenWithDialog
         | ContextMenuAction::OpenWithOther => Some(IconName::OpenWith),
+        ContextMenuAction::ExtractHere | ContextMenuAction::Compress => Some(IconName::FileArchive),
+        ContextMenuAction::ExtractToSubdir => Some(IconName::Folder),
         ContextMenuAction::Rename | ContextMenuAction::SidebarRename(_) => Some(IconName::Rename),
         ContextMenuAction::Bookmark => Some(IconName::Bookmark),
         ContextMenuAction::Cut => Some(IconName::Cut),

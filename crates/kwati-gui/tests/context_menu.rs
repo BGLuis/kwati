@@ -196,6 +196,7 @@ fn right_click_unselected_entry_selects_only_it_and_opens_at_pointer(cx: &mut Te
         [
             ContextMenuAction::Open,
             ContextMenuAction::Rename,
+            ContextMenuAction::Compress,
             ContextMenuAction::Copy,
             ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
@@ -232,6 +233,7 @@ fn right_click_inside_multi_selection_preserves_selection(cx: &mut TestAppContex
             ContextMenuAction::Copy,
             ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
+            ContextMenuAction::Compress,
             ContextMenuAction::Remove,
         ]
     );
@@ -1117,7 +1119,10 @@ fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
         RunExecutableInTerminal => OpenWithApp(0),
         OpenWithApp(_) => OpenWithDialog,
         OpenWithDialog => OpenWithOther,
-        OpenWithOther => Rename,
+        OpenWithOther => ExtractHere,
+        ExtractHere => ExtractToSubdir,
+        ExtractToSubdir => Compress,
+        Compress => Rename,
         Rename => Bookmark,
         Bookmark => Copy,
         Copy => CopyLocation,
@@ -1182,6 +1187,9 @@ fn each_action_shows_its_own_icon() {
         (OpenWithApp(0), "icons/open-with.svg"),
         (OpenWithDialog, "icons/open-with.svg"),
         (OpenWithOther, "icons/open-with.svg"),
+        (ExtractHere, "icons/file-archive.svg"),
+        (ExtractToSubdir, "icons/folder.svg"),
+        (Compress, "icons/file-archive.svg"),
     ] {
         let icon = menu_action_icon(action).map(|icon| icon.path());
         assert_eq!(icon, Some(file), "{action:?}");
@@ -2016,6 +2024,7 @@ fn context_menu_open_at_handles_large_multi_selection_without_open_with(cx: &mut
             ContextMenuAction::Copy,
             ContextMenuAction::CopyLocation,
             ContextMenuAction::Cut,
+            ContextMenuAction::Compress,
             ContextMenuAction::Remove,
         ]
     );
@@ -2117,4 +2126,143 @@ fn copy_location_works_for_file_and_folder(cx: &mut TestAppContext) {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn archive_actions_appear_only_for_local_archive_files() {
+    use kwati_gui::views::context_menu::{build_context_menu_entries, FolderMenuState};
+
+    let folder_state = FolderMenuState::default();
+
+    let zip_entries = build_context_menu_entries(
+        &[Location::Local(PathBuf::from("/tmp/bundle.zip"))],
+        false,
+        None,
+        Some(&[]),
+        folder_state,
+        None,
+    );
+    let zip_actions: Vec<_> = zip_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(zip_actions.contains(&ContextMenuAction::ExtractHere));
+    assert!(zip_actions.contains(&ContextMenuAction::ExtractToSubdir));
+    assert!(zip_actions.contains(&ContextMenuAction::Compress));
+    assert!(zip_entries.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::ExtractToSubdir,
+            label,
+            ..
+        } if label == "Extrair para bundle…"
+    )));
+
+    let targz_entries = build_context_menu_entries(
+        &[Location::Local(PathBuf::from("/tmp/backup.tar.gz"))],
+        false,
+        None,
+        Some(&[]),
+        folder_state,
+        None,
+    );
+    let targz_actions: Vec<_> = targz_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(targz_actions.contains(&ContextMenuAction::ExtractHere));
+    assert!(targz_actions.contains(&ContextMenuAction::ExtractToSubdir));
+    assert!(targz_actions.contains(&ContextMenuAction::Compress));
+
+    let txt_entries = build_context_menu_entries(
+        &[Location::Local(PathBuf::from("/tmp/notes.txt"))],
+        false,
+        None,
+        Some(&[]),
+        folder_state,
+        None,
+    );
+    let txt_actions: Vec<_> = txt_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(!txt_actions.contains(&ContextMenuAction::ExtractHere));
+    assert!(!txt_actions.contains(&ContextMenuAction::ExtractToSubdir));
+    assert!(txt_actions.contains(&ContextMenuAction::Compress));
+
+    // A local folder named `.zip` is a folder (`folder_bookmarked.is_some()`), not an archive file.
+    let dir_entries = build_context_menu_entries(
+        &[Location::Local(PathBuf::from("/tmp/folder.zip"))],
+        false,
+        Some(false),
+        Some(&[]),
+        folder_state,
+        None,
+    );
+    let dir_actions: Vec<_> = dir_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(!dir_actions.contains(&ContextMenuAction::ExtractHere));
+    assert!(!dir_actions.contains(&ContextMenuAction::ExtractToSubdir));
+    assert!(dir_actions.contains(&ContextMenuAction::Compress));
+
+    // Remote archive files must never expose local-only archive actions.
+    let remote_entries = build_context_menu_entries(
+        &[Location::Remote {
+            profile_id: "srv".into(),
+            path: PathBuf::from("/backup.tar.gz"),
+        }],
+        false,
+        None,
+        None,
+        folder_state,
+        None,
+    );
+    let remote_actions: Vec<_> = remote_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(!remote_actions.contains(&ContextMenuAction::ExtractHere));
+    assert!(!remote_actions.contains(&ContextMenuAction::ExtractToSubdir));
+    assert!(!remote_actions.contains(&ContextMenuAction::Compress));
+
+    // Mixed local + remote multi-selection must hide Compress.
+    let mixed_entries = build_context_menu_entries(
+        &[
+            Location::Local(PathBuf::from("/tmp/a.txt")),
+            Location::Remote {
+                profile_id: "srv".into(),
+                path: PathBuf::from("/b.txt"),
+            },
+        ],
+        false,
+        None,
+        None,
+        folder_state,
+        None,
+    );
+    let mixed_actions: Vec<_> = mixed_entries
+        .iter()
+        .filter_map(|e| match e {
+            ContextMenuEntry::Item { action, .. } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert!(!mixed_actions.contains(&ContextMenuAction::Compress));
 }

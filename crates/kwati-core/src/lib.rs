@@ -1,4 +1,5 @@
 mod access;
+pub mod archive;
 mod bounded;
 pub mod chunking;
 mod connection;
@@ -36,6 +37,13 @@ mod watcher;
 pub use chrono::{FixedOffset, Local, NaiveDate, TimeZone};
 
 pub use access::{file_access, FileAccess};
+pub use archive::{
+    compress_entries, detect_archive_format, detect_archive_format_by_extension,
+    detect_archive_format_by_magic, extract_archive, has_single_root_dir, is_archive_path,
+    list_archive_entries, suggested_archive_name, suggested_extract_dir, ArchiveEntryInfo,
+    ArchiveError, ArchiveFormat, ArchiveLimits, CompressOptions, ExtractOptions,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_MEMORY_KB, DEFAULT_MAX_TOTAL_BYTES,
+};
 pub use bounded::{
     list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, DEFAULT_MAX_ABANDONED,
 };
