@@ -51,8 +51,12 @@ const CONTENT_MIN_HEIGHT: Pixels = px(96.);
 
 /// Formats a concise Portuguese count label for a folder preview summary.
 pub fn format_folder_preview_count(summary: &FolderPreviewSummary) -> String {
-    if summary.total_items == 0 && !summary.truncated {
-        return "Pasta vazia".into();
+    if summary.total_items == 0 {
+        return if summary.truncated {
+            "Sem itens visíveis".into()
+        } else {
+            "Pasta vazia".into()
+        };
     }
     if summary.truncated {
         return format!("{}+ itens", summary.total_items);
@@ -576,6 +580,7 @@ pub struct PreviewView {
     text_lines: Arc<Vec<SharedString>>,
     text_lines_path: Option<PathBuf>,
     decoded_image: Option<(PathBuf, Arc<RenderImage>)>,
+    decoded_folder_is_dark: Option<bool>,
     decoded_image_failed_path: Option<PathBuf>,
     text_scroll_handle: UniformListScrollHandle,
     load_task: Option<Task<()>>,
@@ -585,8 +590,10 @@ pub struct PreviewView {
     preview_generation: Arc<AtomicU64>,
     last_icon_config: IconConfig,
     last_show_hidden: bool,
+    last_is_dark: bool,
     special_folders: SpecialFolders,
     _subscription: Subscription,
+    _theme_subscription: Subscription,
 }
 
 impl PreviewView {
@@ -595,8 +602,17 @@ impl PreviewView {
             let state = app_state.read(cx);
             (state.icon_config.clone(), state.show_hidden)
         };
+        let last_is_dark = Theme::get(cx).is_dark();
         let subscription = cx.observe(&app_state, |this, app_state, cx| {
             this.sync_with_selection(app_state, cx);
+        });
+        let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
+            let is_dark = Theme::get(cx).is_dark();
+            if is_dark == this.last_is_dark {
+                return;
+            }
+            this.last_is_dark = is_dark;
+            this.rebuild_folder_pile_for_theme(cx);
         });
 
         Self {
@@ -612,6 +628,7 @@ impl PreviewView {
             text_lines: Arc::new(Vec::new()),
             text_lines_path: None,
             decoded_image: None,
+            decoded_folder_is_dark: None,
             decoded_image_failed_path: None,
             text_scroll_handle: UniformListScrollHandle::new(),
             load_task: None,
@@ -620,8 +637,10 @@ impl PreviewView {
             preview_generation: Arc::new(AtomicU64::new(0)),
             last_icon_config,
             last_show_hidden,
+            last_is_dark,
             special_folders: SpecialFolders::from_system(),
             _subscription: subscription,
+            _theme_subscription: theme_subscription,
         }
     }
 
@@ -634,6 +653,10 @@ impl PreviewView {
             let size = img.size(0);
             (size.width.0, size.height.0)
         })
+    }
+
+    pub fn decoded_folder_is_dark(&self) -> Option<bool> {
+        self.decoded_folder_is_dark
     }
 
     fn set_metadata(&mut self, metadata: Option<MetadataSummary>) {
@@ -661,7 +684,101 @@ impl PreviewView {
         if let Some((_, old)) = self.decoded_image.take() {
             cx.drop_image(old, None);
         }
+        self.decoded_folder_is_dark = None;
         self.decoded_image_failed_path = None;
+    }
+
+    fn rebuild_folder_pile_for_theme(&mut self, cx: &mut Context<Self>) {
+        let is_dark = Theme::get(cx).is_dark();
+        let (preview_open, folder_snapshot) = {
+            let state = self.app_state.read(cx);
+            let snapshot = state.preview_state.as_ref().map(|preview| {
+                let kind = match &preview.kind {
+                    PreviewKind::Folder {
+                        summary: Some(summary),
+                        ..
+                    } if !summary.items.is_empty() => Some(Ok(summary.clone())),
+                    PreviewKind::Loading => Some(Err(())),
+                    _ => None,
+                };
+                (preview.path.clone(), kind)
+            });
+            (state.panels.preview_open, snapshot)
+        };
+        if !preview_open {
+            return;
+        }
+        let Some((preview_path, Some(target))) = folder_snapshot else {
+            return;
+        };
+        match target {
+            Ok(summary) => {
+                if self.decoded_folder_is_dark == Some(is_dark) {
+                    return;
+                }
+                self.cancel_pending_load();
+                let generation = self.request_generation;
+                let preview_gen = Arc::clone(&self.preview_generation);
+                let dir_key = preview_path.to_string_lossy().into_owned();
+                let palette = if is_dark {
+                    FolderPreviewPalette::dark()
+                } else {
+                    FolderPreviewPalette::light()
+                };
+                self.load_task = Some(cx.spawn(async move |this, cx| {
+                    let pile_image = global_thumbnail_pool()
+                        .submit(Some((preview_gen, generation)), move || {
+                            let thumbs =
+                                load_folder_preview_thumbnails(&summary, FOLDER_PILE_THUMB_PX);
+                            let pile = render_folder_pile_preview(
+                                &dir_key,
+                                &summary,
+                                FOLDER_PILE_WIDTH,
+                                FOLDER_PILE_HEIGHT,
+                                palette,
+                                &thumbs,
+                            );
+                            Some(render_image_from_rgba(pile))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                    let _ = this.update(cx, |view, cx| {
+                        if view.request_generation != generation {
+                            if let Some(unused) = pile_image {
+                                cx.drop_image(unused, None);
+                            }
+                            return;
+                        }
+                        if let Some(img) = pile_image {
+                            view.clear_image_cache(cx);
+                            view.decoded_image = Some((preview_path, img));
+                            view.decoded_folder_is_dark = Some(is_dark);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+            Err(()) => {
+                if !self.metadata.as_ref().is_some_and(|m| m.is_dir) {
+                    return;
+                }
+                if !matches!(self.current_location, Some(Location::Local(_))) {
+                    return;
+                }
+                self.cancel_pending_load();
+                let show_hidden = self.last_show_hidden;
+                let path_for_bg = preview_path.clone();
+                self.spawn_preview_load(
+                    preview_path,
+                    true,
+                    cx,
+                    move || generate_preview_for_with_options(&path_for_bg, show_hidden),
+                    || None,
+                );
+            }
+        }
     }
 
     /// `read_modified` runs after the content is shown, and only if the date is still unknown:
@@ -799,9 +916,15 @@ impl PreviewView {
                             view.decoded_image_failed_path = Some(img_path.clone());
                         }
                     },
-                    PreviewKind::Binary { .. } | PreviewKind::Folder { .. } => {
+                    PreviewKind::Binary { .. } => {
                         if let Some(img) = decoded_image {
                             view.decoded_image = Some((preview_data.path.clone(), img));
+                        }
+                    }
+                    PreviewKind::Folder { .. } => {
+                        if let Some(img) = decoded_image {
+                            view.decoded_image = Some((preview_data.path.clone(), img));
+                            view.decoded_folder_is_dark = Some(is_dark);
                         }
                     }
                     _ => {}
@@ -1498,14 +1621,14 @@ impl Render for PreviewView {
                                     .children(mini_rows),
                             )
                     }
-                    Some(_) => centered(content)
+                    Some(folder_summary) => centered(content)
                         .child(render_duotone_folder_icon(
                             header_icon,
                             px(64.),
                             0.0,
                             &theme,
                         ))
-                        .child("Pasta vazia"),
+                        .child(format_folder_preview_count(&folder_summary)),
                     None => centered(content)
                         .child(render_duotone_folder_icon(
                             header_icon,

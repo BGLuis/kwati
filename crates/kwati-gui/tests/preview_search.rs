@@ -149,6 +149,18 @@ fn preview_local_folder_inspects_shallow_summary_and_counts() {
         "256+ itens"
     );
 
+    let hidden_only_truncated = kwati_core::FolderPreviewSummary {
+        items: Vec::new(),
+        subfolder_count: 0,
+        file_count: 0,
+        total_items: 0,
+        truncated: true,
+    };
+    assert_eq!(
+        format_folder_preview_count(&hidden_only_truncated),
+        "Sem itens visíveis"
+    );
+
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
@@ -253,6 +265,36 @@ fn folder_preview_builds_pile_image_off_thread_and_clears_on_close(cx: &mut Test
     });
     assert_eq!(dims, Some((220, 152)));
     assert_eq!(folder_total, Some(2));
+
+    // Toggling Light <-> Dark theme while a folder is selected rebuilds pile image palette.
+    let initial_dark = main
+        .read_with(cx, |main, cx| {
+            main.preview.read(cx).decoded_folder_is_dark()
+        })
+        .expect("folder pile palette flag should be recorded");
+    let next_pref = if initial_dark {
+        kwati_core::ThemePreference::Light
+    } else {
+        kwati_core::ThemePreference::Dark
+    };
+    cx.update(|_window, cx| {
+        kwati_gui::theme::Theme::apply(next_pref, gpui::WindowAppearance::Dark, cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let updated_dark = main.read_with(cx, |main, cx| {
+            main.preview.read(cx).decoded_folder_is_dark()
+        });
+        if updated_dark == Some(!initial_dark) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for folder pile preview image to rebuild for theme change"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // Switch to `empty` folder: pile image must be released and summary reports 0 items.
     main.update(cx, |main, cx| {
