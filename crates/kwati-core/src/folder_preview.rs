@@ -194,16 +194,19 @@ pub fn inspect_folder_preview(dir: &Path, show_hidden: bool) -> io::Result<Folde
         };
         let os_name = entry.file_name();
         let path = entry.path();
-        let metadata = fs::metadata(&path).ok();
+        // Never follow symlinks here: a link targeting a stalled network mount would pin a
+        // ThumbnailWorkerPool thread inside `stat`.
+        let metadata = fs::symlink_metadata(&path).ok();
+        let file_type = metadata
+            .as_ref()
+            .map(fs::Metadata::file_type)
+            .or_else(|| entry.file_type().ok());
+        let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
         if !show_hidden && is_hidden_entry(&os_name, metadata.as_ref()) {
             continue;
         }
 
-        let is_dir = metadata
-            .as_ref()
-            .map(fs::Metadata::is_dir)
-            .or_else(|| entry.file_type().ok().map(|ft| ft.is_dir()))
-            .unwrap_or(false);
+        let is_dir = !is_symlink && file_type.is_some_and(|ft| ft.is_dir());
 
         if is_dir {
             subfolder_count += 1;
@@ -220,12 +223,13 @@ pub fn inspect_folder_preview(dir: &Path, show_hidden: bool) -> io::Result<Folde
                 .map(str::to_ascii_lowercase)
                 .filter(|s| !s.is_empty())
         };
-        let size = if is_dir {
+        let size = if is_dir || is_symlink {
             None
         } else {
             metadata.as_ref().map(fs::Metadata::len)
         };
-        let is_exec_bit = !is_dir && ext.is_none() && is_executable_metadata(metadata.as_ref());
+        let is_exec_bit =
+            !is_dir && !is_symlink && ext.is_none() && is_executable_metadata(metadata.as_ref());
         let kind = classify_item_kind(&name, ext.as_deref(), is_dir, is_exec_bit);
 
         candidates.push(FolderPreviewItem {

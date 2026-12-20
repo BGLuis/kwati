@@ -395,3 +395,56 @@ fn all_item_kinds_render_without_panicking_in_both_themes() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_not_followed_or_thumbnailed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("symlinks");
+    let target_dir = dir.path.join("real_dir");
+    fs::create_dir(&target_dir).unwrap();
+    let target_png = dir.path.join("real.png");
+    write_tiny_png(&target_png, [20, 180, 90, 255]);
+
+    symlink(
+        dir.path.join("missing_target"),
+        dir.path.join("broken_link"),
+    )
+    .unwrap();
+    symlink(&target_dir, dir.path.join("dir_link")).unwrap();
+    symlink(&target_png, dir.path.join("img_link.png")).unwrap();
+
+    let summary = inspect_folder_preview(&dir.path, false).expect("inspect with symlinks");
+    assert_eq!(summary.total_items, 5);
+    assert_eq!(summary.subfolder_count, 1);
+    assert_eq!(summary.file_count, 4);
+
+    let broken = summary
+        .items
+        .iter()
+        .find(|i| i.name == "broken_link")
+        .expect("broken link present");
+    assert!(!broken.is_dir);
+    assert_eq!(broken.size, None);
+    assert_eq!(broken.kind, FolderPreviewItemKind::Other);
+
+    let dir_link = summary
+        .items
+        .iter()
+        .find(|i| i.name == "dir_link")
+        .expect("dir link present");
+    assert!(!dir_link.is_dir);
+    assert_eq!(dir_link.size, None);
+
+    let img_link = summary
+        .items
+        .iter()
+        .find(|i| i.name == "img_link.png")
+        .expect("image symlink present");
+    assert_eq!(img_link.size, None);
+
+    let thumbs = load_folder_preview_thumbnails(&summary, 64);
+    assert!(thumbs.contains_key(&target_png));
+    assert!(!thumbs.contains_key(&dir.path.join("img_link.png")));
+}
