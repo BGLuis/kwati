@@ -317,6 +317,69 @@ pub fn animated_icon(name: IconName, motion: IconMotion, color: impl Into<Hsla>)
     animated_icon_sized(name, motion, size::ICON, color)
 }
 
+/// Converts a 16×16 viewBox distance to pixels scaled proportionally to `icon_size`.
+#[inline]
+pub fn icon_unit_scale(icon_size: Pixels) -> f32 {
+    icon_size / px(16.0)
+}
+
+/// Scales a 16×16 viewBox offset `(dx, dy)` proportionally to `icon_size`.
+#[inline]
+pub fn proportional_icon_offset(icon_size: Pixels, dx: f32, dy: f32) -> Point<Pixels> {
+    let unit = icon_unit_scale(icon_size);
+    point(px(dx * unit), px(dy * unit))
+}
+
+/// Triangle vertices `(hinge_top, tip, hinge_right)` in 16×16 viewBox space for the animated
+/// page dog-ear flap. Both hinge vertices stay pinned to `FileBody`'s diagonal edge
+/// `(8.75, 1.75) -> (11.75, 4.75)` across the full animation.
+#[inline]
+pub fn file_dog_ear_triangle(f: f32) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let t = f.clamp(0.0, 1.0);
+    let hinge_top = (8.75, 1.75);
+    let hinge_right = (11.75, 4.75);
+    let tip = (8.75 + (11.65 - 8.75) * t, 4.75 + (1.85 - 4.75) * t);
+    (hinge_top, tip, hinge_right)
+}
+
+/// Key coordinates in 16×16 viewBox space for the bottom-anchored animated folder flap.
+/// The bottom edge stays pinned at `y = 13.25` across every animation progress and icon size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FolderFlapGeometry {
+    pub top_y: f32,
+    pub bottom_y: f32,
+    pub top_left_x: f32,
+    pub top_right_x: f32,
+    pub bottom_left_x: f32,
+    pub bottom_right_x: f32,
+    pub mark_scale_x: f32,
+    pub mark_scale_y: f32,
+    pub mark_translate_y: f32,
+}
+
+#[inline]
+pub fn folder_flap_geometry(f: f32) -> FolderFlapGeometry {
+    let t = f.clamp(0.0, 1.0);
+    let top_y = 6.5 + 1.55 * t;
+    let bottom_y = 13.25;
+    let flare = 0.75 * t;
+    let mark_scale_y = (bottom_y - top_y) / (bottom_y - 6.5);
+    let mark_scale_x = 1.0 + 0.04 * t;
+    // GPUI scales SVG parts around the viewBox center (y = 8.0); shift down so y = 13.25 stays pinned.
+    let mark_translate_y = (bottom_y - 8.0) * (1.0 - mark_scale_y);
+    FolderFlapGeometry {
+        top_y,
+        bottom_y,
+        top_left_x: 1.75 - flare,
+        top_right_x: 14.25 + flare,
+        bottom_left_x: 1.75,
+        bottom_right_x: 14.25,
+        mark_scale_x,
+        mark_scale_y,
+        mark_translate_y,
+    }
+}
+
 /// Renders an icon driven by `motion` at an explicit square size using `color`.
 pub fn animated_icon_sized(
     name: IconName,
@@ -333,19 +396,19 @@ pub fn animated_icon_sized(
             name,
             icon_size,
             color,
-            Transformation::translate(point(px(-3.0 * f), px(0.0))),
+            Transformation::translate(proportional_icon_offset(icon_size, -3.0 * f, 0.0)),
         ),
         IconName::ArrowRight if f.abs() > 1e-3 => transformed_svg(
             name,
             icon_size,
             color,
-            Transformation::translate(point(px(3.0 * f), px(0.0))),
+            Transformation::translate(proportional_icon_offset(icon_size, 3.0 * f, 0.0)),
         ),
         IconName::ArrowUp if f.abs() > 1e-3 => transformed_svg(
             name,
             icon_size,
             color,
-            Transformation::translate(point(px(0.0), px(-3.0 * f))),
+            Transformation::translate(proportional_icon_offset(icon_size, 0.0, -3.0 * f)),
         ),
         IconName::Refresh if t > 1e-3 && t < 0.999 => transformed_svg(
             name,
@@ -359,61 +422,13 @@ pub fn animated_icon_sized(
             color,
             Transformation::rotate(radians(-0.28 * f)),
         ),
-        IconName::Folder if f.abs() > 1e-3 => layered_parts(
-            icon_size,
-            color,
-            [
-                (IconPart::FolderBack, Transformation::default()),
-                (
-                    IconPart::FolderFlap,
-                    Transformation::scale(Size::new(1.0, (1.0 - 0.24 * f).max(0.6)))
-                        .with_translation(point(px(0.0), px(1.1 * f))),
-                ),
-            ],
-        ),
+        IconName::Folder if f.abs() > 1e-3 => layered_folder_animated(name, icon_size, color, f),
         name if name.folder_mark_part().is_some() && f.abs() > 1e-3 => {
-            let mark = name.folder_mark_part().expect("checked above");
-            layered_parts(
-                icon_size,
-                color,
-                [
-                    (IconPart::FolderBack, Transformation::default()),
-                    (
-                        IconPart::FolderFlap,
-                        Transformation::scale(Size::new(1.0, (1.0 - 0.24 * f).max(0.6)))
-                            .with_translation(point(px(0.0), px(1.1 * f))),
-                    ),
-                    (mark, Transformation::default()),
-                ],
-            )
+            layered_folder_animated(name, icon_size, color, f)
         }
-        IconName::File if f.abs() > 1e-3 => layered_parts(
-            icon_size,
-            color,
-            [
-                (IconPart::FileBody, Transformation::default()),
-                (
-                    IconPart::FileCorner,
-                    Transformation::scale(Size::new(1.0 + 0.1 * f, 1.0 + 0.1 * f))
-                        .with_translation(point(px(0.8 * f), px(-0.8 * f))),
-                ),
-            ],
-        ),
+        IconName::File if f.abs() > 1e-3 => layered_file_animated(name, icon_size, color, f),
         name if name.file_mark_part().is_some() && f.abs() > 1e-3 => {
-            let mark = name.file_mark_part().expect("checked above");
-            layered_parts(
-                icon_size,
-                color,
-                [
-                    (IconPart::FileBody, Transformation::default()),
-                    (
-                        IconPart::FileCorner,
-                        Transformation::scale(Size::new(1.0 + 0.1 * f, 1.0 + 0.1 * f))
-                            .with_translation(point(px(0.8 * f), px(-0.8 * f))),
-                    ),
-                    (mark, Transformation::default()),
-                ],
-            )
+            layered_file_animated(name, icon_size, color, f)
         }
         IconName::Trash if f.abs() > 1e-3 => layered_parts(
             icon_size,
@@ -423,7 +438,7 @@ pub fn animated_icon_sized(
                 (
                     IconPart::TrashLid,
                     Transformation::rotate(radians(-0.24 * f))
-                        .with_translation(point(px(0.0), px(-1.75 * f))),
+                        .with_translation(proportional_icon_offset(icon_size, 0.0, -1.75 * f)),
                 ),
             ],
         ),
@@ -433,11 +448,11 @@ pub fn animated_icon_sized(
             [
                 (
                     IconPart::CopyBack,
-                    Transformation::translate(point(px(-f), px(-f))),
+                    Transformation::translate(proportional_icon_offset(icon_size, -f, -f)),
                 ),
                 (
                     IconPart::CopyFront,
-                    Transformation::translate(point(px(f), px(f))),
+                    Transformation::translate(proportional_icon_offset(icon_size, f, f)),
                 ),
             ],
         ),
@@ -448,7 +463,7 @@ pub fn animated_icon_sized(
                 (IconPart::EjectBar, Transformation::default()),
                 (
                     IconPart::EjectTriangle,
-                    Transformation::translate(point(px(0.0), px(-2.4 * f))),
+                    Transformation::translate(proportional_icon_offset(icon_size, 0.0, -2.4 * f)),
                 ),
             ],
         ),
@@ -465,6 +480,159 @@ pub fn animated_icon_sized(
             .flex_none()
             .text_color(color)
             .into_any_element(),
+    }
+}
+
+/// Renders Kwatí's two-tone warm rust folder at compact sizes (`16 px..24 px`) with a solid
+/// darker back tab, a lighter bottom-anchored front flap, and an optional debossed mark.
+pub fn render_duotone_folder_icon(
+    name: IconName,
+    icon_size: Pixels,
+    open_t: f32,
+    theme: &Theme,
+) -> AnyElement {
+    let t = open_t.clamp(0.0, 1.0);
+    let geom = folder_flap_geometry(t);
+    let (back_color, front_color, mark_color) = duotone_folder_colors(theme);
+    let paper_color = {
+        let mut c: Hsla = theme.on_accent.into();
+        c.a = 0.88;
+        c
+    };
+    let highlight_color = {
+        let mut c: Hsla = theme.on_accent.into();
+        c.a = 0.24;
+        c
+    };
+
+    let mut container = div().relative().size(icon_size).flex_none().child(
+        canvas(
+            move |_, _, _| {},
+            move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                let mut back = PathBuilder::fill();
+                back.move_to(map_pt(bounds, 1.75, 4.25));
+                back.cubic_bezier_to(
+                    map_pt(bounds, 3.25, 2.75),
+                    map_pt(bounds, 1.75, 3.42),
+                    map_pt(bounds, 2.42, 2.75),
+                );
+                back.line_to(map_pt(bounds, 6.15, 2.75));
+                back.line_to(map_pt(bounds, 7.75, 4.5));
+                back.line_to(map_pt(bounds, 12.75, 4.5));
+                back.cubic_bezier_to(
+                    map_pt(bounds, 14.25, 6.0),
+                    map_pt(bounds, 13.58, 4.5),
+                    map_pt(bounds, 14.25, 5.17),
+                );
+                back.line_to(map_pt(bounds, 14.25, 11.75));
+                back.cubic_bezier_to(
+                    map_pt(bounds, 12.75, 13.25),
+                    map_pt(bounds, 14.25, 12.58),
+                    map_pt(bounds, 13.58, 13.25),
+                );
+                back.line_to(map_pt(bounds, 3.25, 13.25));
+                back.cubic_bezier_to(
+                    map_pt(bounds, 1.75, 11.75),
+                    map_pt(bounds, 2.42, 13.25),
+                    map_pt(bounds, 1.75, 12.58),
+                );
+                back.close();
+                if let Ok(path) = back.build() {
+                    window.paint_path(path, back_color);
+                }
+
+                if t > 0.02 {
+                    let mut paper = PathBuilder::fill();
+                    let inset_top = 6.2 - 0.55 * t;
+                    let paper_bottom = geom.top_y + 1.0;
+                    paper.move_to(map_pt(bounds, 3.0, inset_top));
+                    paper.line_to(map_pt(bounds, 13.0, inset_top));
+                    paper.line_to(map_pt(bounds, 13.0, paper_bottom));
+                    paper.line_to(map_pt(bounds, 3.0, paper_bottom));
+                    paper.close();
+                    if let Ok(path) = paper.build() {
+                        window.paint_path(path, paper_color);
+                    }
+                }
+
+                let mut flap = PathBuilder::fill();
+                append_folder_flap_path(&mut flap, bounds, geom);
+                if let Ok(path) = flap.build() {
+                    window.paint_path(path, front_color);
+                }
+
+                let mut lip = PathBuilder::stroke(bounds.size.width * (0.65 / 16.0));
+                lip.move_to(map_pt(bounds, geom.top_left_x + 0.5, geom.top_y + 0.35));
+                lip.line_to(map_pt(bounds, geom.top_right_x - 0.5, geom.top_y + 0.35));
+                if let Ok(path) = lip.build() {
+                    window.paint_path(path, highlight_color);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size(icon_size),
+    );
+
+    if let Some(mark) = name.folder_mark_part() {
+        container = container.child(
+            svg()
+                .path(svg_path_for_size(mark.path(), icon_size))
+                .absolute()
+                .inset_0()
+                .size(icon_size)
+                .text_color(mark_color)
+                .with_transformation(
+                    Transformation::scale(Size::new(geom.mark_scale_x, geom.mark_scale_y))
+                        .with_translation(proportional_icon_offset(
+                            icon_size,
+                            0.0,
+                            geom.mark_translate_y,
+                        )),
+                ),
+        );
+    }
+
+    container.into_any_element()
+}
+
+fn duotone_folder_colors(theme: &Theme) -> (Hsla, Hsla, Hsla) {
+    let base: Hsla = theme.accent.into();
+    if theme.is_dark() {
+        let back = Hsla {
+            l: (base.l - 0.14).clamp(0.08, 0.92),
+            s: (base.s * 0.95).clamp(0.0, 1.0),
+            ..base
+        };
+        let front = Hsla {
+            l: (base.l + 0.02).clamp(0.12, 0.94),
+            ..base
+        };
+        let mark = Hsla {
+            l: (base.l - 0.34).clamp(0.06, 0.45),
+            s: (base.s * 0.7).clamp(0.0, 1.0),
+            a: 0.78,
+            ..base
+        };
+        (back, front, mark)
+    } else {
+        let back = Hsla {
+            l: (base.l - 0.08).clamp(0.08, 0.92),
+            s: (base.s * 0.96).clamp(0.0, 1.0),
+            ..base
+        };
+        let front = Hsla {
+            l: (base.l + 0.11).clamp(0.12, 0.92),
+            s: (base.s * 0.98).clamp(0.0, 1.0),
+            ..base
+        };
+        let mark = Hsla {
+            l: (base.l - 0.20).clamp(0.06, 0.45),
+            s: (base.s * 0.75).clamp(0.0, 1.0),
+            a: 0.72,
+            ..base
+        };
+        (back, front, mark)
     }
 }
 
@@ -539,6 +707,195 @@ fn scaled_stroke(bounds: Bounds<Pixels>) -> Pixels {
         Some(stroke) => bounds.size.width * (stroke / 16.0),
         None => bounds.size.width * (BASE_STROKE_WIDTH / 16.0),
     }
+}
+
+fn layered_file_animated(name: IconName, icon_size: Pixels, color: Hsla, f: f32) -> AnyElement {
+    let mut container = div().relative().size(icon_size).flex_none().child(
+        svg()
+            .path(svg_path_for_size(IconPart::FileBody.path(), icon_size))
+            .absolute()
+            .inset_0()
+            .size(icon_size)
+            .text_color(color),
+    );
+    if let Some(mark) = name.file_mark_part() {
+        container = container.child(
+            svg()
+                .path(svg_path_for_size(mark.path(), icon_size))
+                .absolute()
+                .inset_0()
+                .size(icon_size)
+                .text_color(color),
+        );
+    }
+    container
+        .child(draw_file_corner_canvas(icon_size, color, f))
+        .into_any_element()
+}
+
+fn draw_file_corner_canvas(icon_size: Pixels, color: Hsla, f: f32) -> AnyElement {
+    let t = f.clamp(0.0, 1.0);
+    let (h0, tip, h1) = file_dog_ear_triangle(t);
+    let fill_color = Hsla {
+        a: color.a * (0.14 + 0.10 * t),
+        ..color
+    };
+    let tri_area = ((tip.0 - h0.0) * (h1.1 - h0.1) - (tip.1 - h0.1) * (h1.0 - h0.0)).abs();
+
+    canvas(
+        move |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let p0 = map_pt(bounds, h0.0, h0.1);
+            let p_tip = map_pt(bounds, tip.0, tip.1);
+            let p1 = map_pt(bounds, h1.0, h1.1);
+
+            if tri_area > 0.05 {
+                let mut fill = PathBuilder::fill();
+                fill.move_to(p0);
+                fill.line_to(p_tip);
+                fill.line_to(p1);
+                fill.close();
+                if let Ok(path) = fill.build() {
+                    window.paint_path(path, fill_color);
+                }
+            }
+
+            let mut stroke = PathBuilder::stroke(scaled_stroke(bounds));
+            stroke.move_to(p0);
+            stroke.line_to(p_tip);
+            stroke.line_to(p1);
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size(icon_size)
+    .into_any_element()
+}
+
+fn layered_folder_animated(name: IconName, icon_size: Pixels, color: Hsla, f: f32) -> AnyElement {
+    let t = f.clamp(0.0, 1.0);
+    let geom = folder_flap_geometry(t);
+    let mut container = div()
+        .relative()
+        .size(icon_size)
+        .flex_none()
+        .child(
+            svg()
+                .path(svg_path_for_size(IconPart::FolderBack.path(), icon_size))
+                .absolute()
+                .inset_0()
+                .size(icon_size)
+                .text_color(color),
+        )
+        .child(draw_folder_flap_canvas(icon_size, color, t, geom));
+
+    if let Some(mark) = name.folder_mark_part() {
+        container = container.child(
+            svg()
+                .path(svg_path_for_size(mark.path(), icon_size))
+                .absolute()
+                .inset_0()
+                .size(icon_size)
+                .text_color(color)
+                .with_transformation(
+                    Transformation::scale(Size::new(geom.mark_scale_x, geom.mark_scale_y))
+                        .with_translation(proportional_icon_offset(
+                            icon_size,
+                            0.0,
+                            geom.mark_translate_y,
+                        )),
+                ),
+        );
+    }
+
+    container.into_any_element()
+}
+
+fn append_folder_flap_path(
+    builder: &mut PathBuilder,
+    bounds: Bounds<Pixels>,
+    geom: FolderFlapGeometry,
+) {
+    builder.move_to(map_pt(bounds, geom.top_left_x, geom.top_y));
+    builder.line_to(map_pt(bounds, geom.top_right_x, geom.top_y));
+    builder.line_to(map_pt(bounds, geom.bottom_right_x, geom.bottom_y - 1.5));
+    builder.cubic_bezier_to(
+        map_pt(bounds, geom.bottom_right_x - 1.5, geom.bottom_y),
+        map_pt(bounds, geom.bottom_right_x, geom.bottom_y - 0.67),
+        map_pt(bounds, geom.bottom_right_x - 0.67, geom.bottom_y),
+    );
+    builder.line_to(map_pt(bounds, geom.bottom_left_x + 1.5, geom.bottom_y));
+    builder.cubic_bezier_to(
+        map_pt(bounds, geom.bottom_left_x, geom.bottom_y - 1.5),
+        map_pt(bounds, geom.bottom_left_x + 0.67, geom.bottom_y),
+        map_pt(bounds, geom.bottom_left_x, geom.bottom_y - 0.67),
+    );
+    builder.close();
+}
+
+fn draw_folder_flap_canvas(
+    icon_size: Pixels,
+    color: Hsla,
+    t: f32,
+    geom: FolderFlapGeometry,
+) -> AnyElement {
+    let pocket_fill = Hsla {
+        a: color.a * (0.06 * t),
+        ..color
+    };
+    let flap_fill = Hsla {
+        a: color.a * (0.10 + 0.08 * t),
+        ..color
+    };
+
+    canvas(
+        move |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let stroke_w = scaled_stroke(bounds);
+
+            // Subtle inner shadow across the revealed gap between the back tab and flared flap.
+            if geom.top_y > 6.51 {
+                let mut pocket = PathBuilder::fill();
+                pocket.move_to(map_pt(bounds, geom.bottom_left_x, 6.5));
+                pocket.line_to(map_pt(bounds, geom.bottom_right_x, 6.5));
+                pocket.line_to(map_pt(bounds, geom.bottom_right_x, geom.top_y));
+                pocket.line_to(map_pt(bounds, geom.bottom_left_x, geom.top_y));
+                pocket.close();
+                if let Ok(path) = pocket.build() {
+                    window.paint_path(path, pocket_fill);
+                }
+
+                // Extend back side walls down to the flap's top edge so no gap ever opens.
+                let mut walls = PathBuilder::stroke(stroke_w);
+                walls.move_to(map_pt(bounds, geom.bottom_left_x, 6.5));
+                walls.line_to(map_pt(bounds, geom.bottom_left_x, geom.top_y));
+                walls.move_to(map_pt(bounds, geom.bottom_right_x, 6.5));
+                walls.line_to(map_pt(bounds, geom.bottom_right_x, geom.top_y));
+                if let Ok(path) = walls.build() {
+                    window.paint_path(path, color);
+                }
+            }
+
+            let mut fill = PathBuilder::fill();
+            append_folder_flap_path(&mut fill, bounds, geom);
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, flap_fill);
+            }
+
+            let mut stroke = PathBuilder::stroke(stroke_w);
+            append_folder_flap_path(&mut stroke, bounds, geom);
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size(icon_size)
+    .into_any_element()
 }
 
 fn draw_check_canvas(icon_size: Pixels, color: Hsla, progress: f32) -> AnyElement {
