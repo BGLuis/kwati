@@ -662,10 +662,9 @@ impl MainView {
     }
 
     fn open_rename_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok([location]) = <[Location; 1]>::try_from(self.selected_locations(cx)) else {
-            return;
-        };
-        self.open_dialog(window, cx, |dialogs, cx| dialogs.open_rename(location, cx));
+        self.list.update(cx, |list, cx| {
+            list.begin_rename_selected(window, cx);
+        });
     }
 
     fn on_new_folder(

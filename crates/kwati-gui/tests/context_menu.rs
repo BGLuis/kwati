@@ -488,15 +488,21 @@ fn shift_f10_and_escape_toggle_context_menu_and_keyboard_runs_action(cx: &mut Te
     cx.simulate_keystrokes("escape");
     assert!(!is_menu_open(&main, cx));
 
-    // Menu key also opens it; Down moves focus to Rename, Enter opens the Rename dialog.
+    // Menu key also opens it; Down moves focus to Rename, Enter starts inline rename.
     cx.simulate_keystrokes("menu");
     assert!(is_menu_open(&main, cx));
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
 
     assert!(!is_menu_open(&main, cx));
-    let dialog = main.read_with(cx, |main, cx| main.dialogs.read(cx).current_dialog.clone());
-    assert!(matches!(dialog, DialogKind::Rename { .. }));
+    let (dialog, is_renaming) = main.read_with(cx, |main, cx| {
+        (
+            main.dialogs.read(cx).current_dialog.clone(),
+            main.list.read(cx).is_renaming(),
+        )
+    });
+    assert_eq!(dialog, DialogKind::None);
+    assert!(is_renaming);
 
     let _ = fs::remove_dir_all(&root);
 }

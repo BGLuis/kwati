@@ -299,9 +299,11 @@ fn a_large_directory_answers_every_interaction_within_budget(cx: &mut TestAppCon
     });
 
     select(&main, cx, "notes.txt");
-    timings.push(("f2 (rename dialog)", timed(cx, "f2")));
-    assert!(matches!(dialog(&main, cx), DialogKind::Rename { .. }));
-    timings.push(("escape (close dialog)", timed(cx, "escape")));
+    timings.push(("f2 (inline rename)", timed(cx, "f2")));
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    assert!(main.read_with(cx, |main, cx| main.list.read(cx).is_renaming()));
+    timings.push(("escape (cancel rename)", timed(cx, "escape")));
+    assert!(!main.read_with(cx, |main, cx| main.list.read(cx).is_renaming()));
     assert_eq!(dialog(&main, cx), DialogKind::None);
 
     timings.push(("enter (open file)", timed(cx, "enter")));

@@ -101,6 +101,8 @@ pub struct TextInput {
     pub is_selecting: bool,
     /// Shows a bullet per character and refuses copy and cut, for passwords.
     pub masked: bool,
+    /// Uses compact padding and fills the parent's height for inline editing (e.g. file rename).
+    pub inline: bool,
     focus_anim: ScalarTransition,
     shake_started_at: Option<Instant>,
     invalid_border: bool,
@@ -122,9 +124,18 @@ impl TextInput {
             scroll_x: px(0.),
             is_selecting: false,
             masked: false,
+            inline: false,
             focus_anim: ScalarTransition::settled(0.0, MotionKind::OpacityOrColor),
             shake_started_at: None,
             invalid_border: false,
+        }
+    }
+
+    /// A single-line field sized for inline editing over an existing label.
+    pub fn inline(cx: &mut Context<Self>) -> Self {
+        Self {
+            inline: true,
+            ..Self::new(cx)
         }
     }
 
@@ -171,6 +182,32 @@ impl TextInput {
         self.selected_range = self.content.len()..self.content.len();
         self.marked_range = None;
         self.invalid_border = false;
+        cx.notify();
+    }
+
+    /// Replaces the text and selects the byte range `selection` (clamped to valid UTF-8 boundaries).
+    pub fn set_text_with_selection(
+        &mut self,
+        text: impl Into<SharedString>,
+        selection: Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = text.into();
+        let len = self.content.len();
+        let clamp_boundary = |idx: usize| {
+            let mut idx = idx.min(len);
+            while idx > 0 && !self.content.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            idx
+        };
+        let start = clamp_boundary(selection.start);
+        let end = clamp_boundary(selection.end).max(start);
+        self.selected_range = start..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.invalid_border = false;
+        self.scroll_x = px(0.);
         cx.notify();
     }
 
@@ -937,11 +974,14 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
-            .h(size::CONTROL)
-            .px(space::S8)
+            .when(self.inline, |el| {
+                el.h_full().px(space::S4).rounded(radius::PART)
+            })
+            .when(!self.inline, |el| {
+                el.h(size::CONTROL).px(space::S8).rounded(radius::CONTROL)
+            })
             .items_center()
             .overflow_hidden()
-            .rounded(radius::CONTROL)
             .bg(theme.surface)
             .border_1()
             .border_color(border_col)

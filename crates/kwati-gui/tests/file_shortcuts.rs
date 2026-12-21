@@ -113,7 +113,14 @@ fn f2_renames_the_selected_entry_from_the_keyboard(cx: &mut TestAppContext) {
     select(&main, cx, "notes.txt");
 
     cx.simulate_keystrokes("f2");
-    assert!(matches!(dialog(&main, cx), DialogKind::Rename { .. }));
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(list.is_renaming());
+        let input = list.rename_input().read(cx);
+        assert_eq!(input.text(), "notes.txt");
+        assert_eq!(&input.text()[input.selected_range.clone()], "notes");
+    });
 
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("renamed.txt");
@@ -121,9 +128,54 @@ fn f2_renames_the_selected_entry_from_the_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert_eq!(dialog(&main, cx), DialogKind::None);
+    main.read_with(cx, |main, cx| {
+        assert!(!main.list.read(cx).is_renaming());
+    });
     assert!(root.join("renamed.txt").exists());
     assert!(!root.join("notes.txt").exists());
     assert_eq!(selected_names(&main, cx), ["renamed.txt"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn f2_inline_rename_works_across_views_and_preserves_extension(cx: &mut TestAppContext) {
+    let root = fixture("rename_views");
+    fs::create_dir(root.join("docs")).unwrap();
+    let (main, cx) = open_window(cx, &root);
+
+    // File in Grid mode: typing immediately replaces only the stem.
+    cx.simulate_keystrokes("ctrl-2");
+    select(&main, cx, "notes.txt");
+    cx.simulate_keystrokes("f2");
+    cx.simulate_input("draft");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    assert!(root.join("draft.txt").exists());
+    assert!(!root.join("notes.txt").exists());
+
+    // Folder in Grid mode: full name selected inline inside the folder card.
+    select(&main, cx, "docs");
+    cx.simulate_keystrokes("f2");
+    main.read_with(cx, |main, cx| {
+        let input = main.list.read(cx).rename_input().read(cx);
+        assert_eq!(&input.text()[input.selected_range.clone()], "docs");
+    });
+    cx.simulate_input("archive");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(root.join("archive").is_dir());
+
+    // Compact mode inline rename.
+    cx.simulate_keystrokes("ctrl-3");
+    select(&main, cx, "draft.txt");
+    cx.simulate_keystrokes("f2 ctrl-a");
+    cx.simulate_input("final.md");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(root.join("final.md").exists());
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -138,18 +190,25 @@ fn renaming_onto_an_existing_name_reports_and_changes_nothing(cx: &mut TestAppCo
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    let DialogKind::Rename { error, .. } = dialog(&main, cx) else {
-        panic!("the rename dialog stays open to show the error");
-    };
-    assert!(error.is_some());
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(list.is_renaming(), "inline rename stays open on error");
+        assert!(list.rename_input().read(cx).is_shaking());
+    });
+    assert!(!status(&main, cx).is_empty());
     assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "notes");
     assert_eq!(fs::read_to_string(root.join("other.txt")).unwrap(), "other");
 
-    // Escape closes it and the list takes the keyboard back.
+    // Escape cancels inline rename and the list takes the keyboard back.
     cx.simulate_keystrokes("escape");
-    assert_eq!(dialog(&main, cx), DialogKind::None);
+    main.read_with(cx, |main, cx| {
+        assert!(!main.list.read(cx).is_renaming());
+    });
     cx.simulate_keystrokes("f2");
-    assert!(matches!(dialog(&main, cx), DialogKind::Rename { .. }));
+    main.read_with(cx, |main, cx| {
+        assert!(main.list.read(cx).is_renaming());
+    });
     let _ = fs::remove_dir_all(&root);
 }
 

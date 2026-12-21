@@ -44,9 +44,12 @@ use crate::actions::open_with::{
     executable_kind, launch_application, launch_executable, menu_applications_for, AppInfo,
     ExecutableKind,
 };
-use crate::actions::operations::cut_location_set;
+use crate::actions::operations::{
+    apply_rename_result, cut_location_set, rename_location_on_backend, validate_entry_name,
+};
 use crate::components::icon::render_duotone_folder_icon;
 use crate::components::interactive::focus_ring_color;
+use crate::components::text_input::TextInput;
 use crate::components::thumbnails::{
     global_thumbnail_pool, render_image_from_rgba, FolderPreviewCache, FolderPreviewData,
     FolderPreviewJob, FolderPreviewKey, ThumbnailCache, ThumbnailJob, ThumbnailKey,
@@ -327,6 +330,24 @@ impl GroupedGridLayout {
     }
 }
 
+struct InlineRenameState {
+    source: Location,
+    original_name: String,
+    pending: bool,
+    generation: u64,
+}
+
+/// Selects the filename stem without its extension (or the full name for folders and dotfiles).
+fn rename_initial_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
+    if is_dir {
+        return 0..name.len();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => 0..dot,
+        _ => 0..name.len(),
+    }
+}
+
 /// Events emitted by [`ListView`] to [`super::MainView`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListViewEvent {
@@ -399,6 +420,10 @@ pub struct ListView {
     thumbnail_notify_task: Option<Task<()>>,
     cached_theme: Option<Theme>,
     cached_grid_font: Option<SharedString>,
+    rename_input: Entity<TextInput>,
+    rename_state: Option<InlineRenameState>,
+    rename_generation: u64,
+    restore_focus_after_rename: bool,
     requested_frame_in_render: bool,
     animation_frame_requests: usize,
     last_frame_requested_view: Option<gpui::EntityId>,
@@ -506,6 +531,10 @@ impl ListView {
             thumbnail_notify_task: None,
             cached_theme: None,
             cached_grid_font: None,
+            rename_input: cx.new(TextInput::inline),
+            rename_state: None,
+            rename_generation: 0,
+            restore_focus_after_rename: false,
             requested_frame_in_render: false,
             animation_frame_requests: 0,
             last_frame_requested_view: None,
@@ -520,6 +549,164 @@ impl ListView {
     /// Returns the entry currently held in a pressed visual state, if any.
     pub fn pressed_location(&self) -> Option<&Location> {
         self.pressed_location.as_ref()
+    }
+
+    /// Returns `true` while an inline rename input is active in the file list.
+    pub fn is_renaming(&self) -> bool {
+        self.rename_state.is_some()
+    }
+
+    /// Location currently being renamed inline, if any.
+    pub fn renaming_location(&self) -> Option<&Location> {
+        self.rename_state.as_ref().map(|r| &r.source)
+    }
+
+    /// Inline rename text input entity (for focus and selection inspection).
+    pub fn rename_input(&self) -> &Entity<TextInput> {
+        &self.rename_input
+    }
+
+    fn is_renaming_location(&self, loc: &Location) -> bool {
+        self.rename_state.as_ref().is_some_and(|r| r.source == *loc)
+    }
+
+    /// Starts inline renaming for the currently selected single entry, if any.
+    pub fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let target = {
+            let state = self.app_state.read(cx);
+            let selected = state.selected_locations();
+            let [loc] = selected.as_slice() else {
+                return false;
+            };
+            let ix = state.entry_index_of(loc.path());
+            let entry = ix.and_then(|i| state.entries.get(i));
+            match (ix, entry) {
+                (Some(ix), Some(entry)) => Some((
+                    ix,
+                    loc.clone(),
+                    entry.name.to_string_lossy().into_owned(),
+                    entry.is_dir(),
+                )),
+                _ => None,
+            }
+        };
+        let Some((ix, source, name, is_dir)) = target else {
+            return false;
+        };
+        self.scroll_to_item(ix);
+        let selection = rename_initial_selection(&name, is_dir);
+        self.rename_generation = self.rename_generation.wrapping_add(1);
+        self.rename_state = Some(InlineRenameState {
+            source,
+            original_name: name.clone(),
+            pending: false,
+            generation: self.rename_generation,
+        });
+        self.restore_focus_after_rename = false;
+        self.rename_input.update(cx, |input, cx| {
+            input.set_text_with_selection(name, selection, cx);
+        });
+        self.rename_input.read(cx).focus_handle.focus(window);
+        cx.notify();
+        true
+    }
+
+    /// Validates and submits the active inline rename asynchronously on the background executor.
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.rename_state.as_ref() else {
+            return;
+        };
+        if active.pending {
+            return;
+        }
+        let source = active.source.clone();
+        let original_name = active.original_name.clone();
+        let raw_text = self.rename_input.read(cx).text().to_string();
+
+        let valid_name = match validate_entry_name(&raw_text) {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                self.app_state.update(cx, |state, _| state.set_status(err));
+                self.rename_input.update(cx, |input, cx| {
+                    input.trigger_shake(cx);
+                });
+                self.rename_input.read(cx).focus_handle.focus(window);
+                cx.notify();
+                return;
+            }
+        };
+
+        if valid_name == original_name {
+            self.cancel_rename(window, cx);
+            return;
+        }
+
+        let Some(backend) = self.app_state.read(cx).backend_for(&source) else {
+            self.app_state.update(cx, |state, _| {
+                state.set_status("Servidor não está conectado")
+            });
+            self.rename_input.update(cx, |input, cx| {
+                input.trigger_shake(cx);
+            });
+            self.rename_input.read(cx).focus_handle.focus(window);
+            cx.notify();
+            return;
+        };
+
+        self.rename_generation = self.rename_generation.wrapping_add(1);
+        let gen = self.rename_generation;
+        if let Some(state) = self.rename_state.as_mut() {
+            state.pending = true;
+            state.generation = gen;
+        }
+        let source_bg = source.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { rename_location_on_backend(&*backend, &source_bg, &valid_name) },
+                )
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.rename_generation != gen {
+                    return;
+                }
+                match result {
+                    Ok(target) => {
+                        this.rename_state = None;
+                        this.restore_focus_after_rename = true;
+                        this.app_state.update(cx, |state, _| {
+                            apply_rename_result(state, &source, &target);
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if let Some(state) = this.rename_state.as_mut() {
+                            state.pending = false;
+                        }
+                        this.app_state.update(cx, |state, _| state.set_status(err));
+                        this.rename_input.update(cx, |input, cx| {
+                            input.trigger_shake(cx);
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Cancels inline renaming without modifying the entry and restores focus to the list.
+    pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_state.take().is_some() {
+            self.rename_generation = self.rename_generation.wrapping_add(1);
+            self.restore_focus_after_rename = false;
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
     }
 
     /// Records the list viewport width derived from the shell layout so grid columns reflow
@@ -901,6 +1088,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         cx.stop_propagation();
 
@@ -951,6 +1139,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         cx.stop_propagation();
 
@@ -972,6 +1161,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         let (entry_count, view_mode, grouped) = {
             let state = self.app_state.read(cx);
@@ -1235,6 +1425,7 @@ impl ListView {
         {
             return;
         }
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         let base_selection = if event.modifiers.secondary() {
             Some(Arc::new(
@@ -3020,6 +3211,7 @@ fn build_folder_card(
     folder_preview: Option<&FolderPreviewData>,
     grid_metrics: GridMetrics,
     theme: &Theme,
+    rename_input: Option<gpui::AnyElement>,
 ) -> gpui::Div {
     let colors = folder_card_colors(theme, select_t, is_selected);
     let palette = if theme.is_dark() {
@@ -3201,8 +3393,15 @@ fn build_folder_card(
                                 ),
                         )
                     })
-                    .child(
-                        div()
+                    .child(match rename_input {
+                        Some(input) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(input)
+                            .into_any_element(),
+                        None => div()
                             .flex_1()
                             .min_w_0()
                             .h(px(16.))
@@ -3211,8 +3410,9 @@ fn build_folder_card(
                             .text_size(px(12.))
                             .ellipsize()
                             .text_color(text_col)
-                            .child(name),
-                    ),
+                            .child(name)
+                            .into_any_element(),
+                    }),
             )
             .when_some(count_label, |col, label| {
                 col.child(
@@ -3291,6 +3491,7 @@ impl Render for DragEntriesPreview {
                                 self.folder_preview.as_ref(),
                                 gm,
                                 &theme,
+                                None,
                             )),
                     )
             } else {
@@ -4397,6 +4598,45 @@ impl ListView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_inline_rename_input(
+        &self,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id("inline-rename-input")
+            .w_full()
+            .min_w_0()
+            .h(height)
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.commit_rename(window, cx);
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.cancel_rename(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .child(self.rename_input.clone())
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_details_row(
         &mut self,
         ix: usize,
@@ -4411,6 +4651,8 @@ impl ListView {
         fonts: &Fonts,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, size_str, date_str) = self.cached_row_text(ix, entry);
         let secondary_col: Hsla = if is_selected {
             theme.text.into()
@@ -4439,12 +4681,23 @@ impl ListView {
             .text_body()
             .text_color(vis.text_col);
 
+        let name_el = if is_renaming {
+            let input_h = (self.row_height - px(2.)).max(px(20.));
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.render_inline_rename_input(input_h, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().ellipsize().child(name).into_any_element()
+        };
+
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .when(!is_renaming, |el| el.overflow_hidden())
                     .flex()
                     .items_center()
                     .gap(space::S8)
@@ -4472,7 +4725,7 @@ impl ListView {
                             vis.glyph_col,
                         ),
                     })
-                    .child(div().flex_1().ellipsize().child(name)),
+                    .child(name_el),
             )
             .child(
                 div()
@@ -4506,6 +4759,8 @@ impl ListView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
         let base = div()
             .id(entry_element_id(&loc))
@@ -4527,6 +4782,17 @@ impl ListView {
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
+
+        let name_el = if is_renaming {
+            let input_h = (self.row_height - px(2.)).max(px(20.));
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.render_inline_rename_input(input_h, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().ellipsize().child(name).into_any_element()
+        };
 
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(match thumbnail {
@@ -4551,7 +4817,7 @@ impl ListView {
                     vis.glyph_col,
                 ),
             })
-            .child(div().flex_1().ellipsize().child(name))
+            .child(name_el)
             .into_any_element()
     }
 
@@ -4569,6 +4835,8 @@ impl ListView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
 
         let base = div()
@@ -4588,11 +4856,12 @@ impl ListView {
             .border_color(vis.border_col)
             .bg(vis.bg)
             .opacity(vis.opacity)
-            .overflow_hidden()
+            .when(!is_renaming, |el| el.overflow_hidden())
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
 
+        let rename_input = is_renaming.then(|| self.render_inline_rename_input(px(20.), cx));
         let card = build_folder_card(
             name,
             vis.glyph,
@@ -4604,6 +4873,7 @@ impl ListView {
             folder_preview.as_ref(),
             grid_metrics,
             theme,
+            rename_input,
         );
 
         self.attach_entry_interactions(base, ix, loc, true, drag_entries, cx)
@@ -4642,6 +4912,8 @@ impl ListView {
                 cx,
             );
         }
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
         let (line1, line2) = self.cached_grid_label(ix, &name, font(fonts.sans.clone()), window);
         let base = div()
@@ -4663,10 +4935,49 @@ impl ListView {
             .border_color(vis.border_col)
             .bg(vis.bg)
             .opacity(vis.opacity)
-            .overflow_hidden()
+            .when(!is_renaming, |el| el.overflow_hidden())
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
+
+        let label_el = if is_renaming {
+            div()
+                .w_full()
+                .min_w_0()
+                .child(self.render_inline_rename_input(px(22.), cx))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(16.))
+                        .line_height(px(16.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_center()
+                        .child(line1),
+                )
+                .when_some(line2, |col, second| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .h(px(16.))
+                            .line_height(px(16.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_center()
+                            .child(second),
+                    )
+                })
+                .into_any_element()
+        };
 
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(
@@ -4690,37 +5001,7 @@ impl ListView {
                         ),
                     }),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(16.))
-                            .line_height(px(16.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_center()
-                            .child(line1),
-                    )
-                    .when_some(line2, |col, second| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .h(px(16.))
-                                .line_height(px(16.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_center()
-                                .child(second),
-                        )
-                    }),
-            )
+            .child(label_el)
             .into_any_element()
     }
 
@@ -4752,6 +5033,15 @@ impl ListView {
         self.grid_label_cache.clear();
         if dir_changed {
             self.cancel_pending_thumbnails();
+            self.rename_state = None;
+            self.rename_generation = self.rename_generation.wrapping_add(1);
+            self.restore_focus_after_rename = false;
+        } else if let Some(active) = self.rename_state.as_ref() {
+            if !active.pending && state.entry_index_of(active.source.path()).is_none() {
+                self.rename_state = None;
+                self.rename_generation = self.rename_generation.wrapping_add(1);
+                self.restore_focus_after_rename = true;
+            }
         }
 
         let new_entries: Vec<(Location, Entry)> = state
@@ -4918,6 +5208,10 @@ impl ListView {
 
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.restore_focus_after_rename {
+            self.restore_focus_after_rename = false;
+            self.focus_handle.focus(window);
+        }
         if !cx.has_active_drag() && !self.dragging_locations.is_empty() {
             self.dragging_locations = Arc::new(HashSet::new());
             cx.set_pending_file_drag(Vec::new(), None);
@@ -5353,45 +5647,101 @@ impl Render for ListView {
             .size_full()
             .key_context("ListView")
             .track_focus(&self.focus_handle(cx))
-            .on_action(cx.listener(|this, _: &SelectAll, _window, cx| this.select_all(cx)))
-            .on_action(
-                cx.listener(|this, _: &ClearSelection, _window, cx| this.clear_selection(cx)),
-            )
-            .on_action(cx.listener(|this, _: &OpenContextMenu, _window, cx| {
-                this.open_context_menu_from_keyboard(cx)
+            .on_action(cx.listener(|this, _: &SelectAll, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_all(cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &SelectNext, _window, cx| this.select_next(cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectPrevious, _window, cx| this.select_previous(cx)),
-            )
-            .on_action(cx.listener(|this, _: &SelectFirst, _window, cx| this.select_first(cx)))
-            .on_action(cx.listener(|this, _: &SelectLast, _window, cx| this.select_last(cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _window, cx| this.select_page_up(cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _window, cx| this.select_page_down(cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _window, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &GoUp, _window, cx| this.go_up(cx)))
+            .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                if this.is_renaming() {
+                    this.cancel_rename(window, cx);
+                    return;
+                }
+                this.clear_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenContextMenu, _window, cx| {
+                if !this.is_renaming() {
+                    this.open_context_menu_from_keyboard(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_previous(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectFirst, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_first(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_last(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_page_up(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_page_down(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+                if this.is_renaming() {
+                    this.commit_rename(window, cx);
+                    return;
+                }
+                this.open_selected(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoUp, _window, cx| {
+                if !this.is_renaming() {
+                    this.go_up(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &GoBack, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.go_back();
                 });
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &GoForward, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.go_forward();
                 });
                 cx.notify();
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleHidden, _window, cx| this.on_toggle_hidden_click(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleHidden, _window, cx| {
+                if !this.is_renaming() {
+                    this.on_toggle_hidden_click(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.reload_entries();
                 });
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 let shift = event.keystroke.modifiers.shift;
                 match event.keystroke.key.as_str() {
                     "down" if shift => this.shift_extend_selection("down", cx),
