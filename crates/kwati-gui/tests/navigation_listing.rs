@@ -1264,3 +1264,42 @@ fn folders_and_unknown_values_read_as_a_dash(cx: &mut TestAppContext) {
     let on_disk = MetadataSummary::from_path(&std::env::temp_dir(), false);
     assert_eq!(on_disk.size_text(), "—");
 }
+
+#[gpui::test]
+fn pasting_with_ctrl_v_in_address_bar_replaces_selected_path(cx: &mut TestAppContext) {
+    let root = fixture("paste_addr", "a/b");
+    let target = root.join("a/b");
+    let (main, cx) = open_window(cx, Location::Local(root.clone()), |_| {});
+
+    // Trailing line break (common when copying from terminals) is stripped on paste.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
+        "{}\n",
+        target.to_string_lossy()
+    )));
+
+    click_free_area(cx);
+    assert_whole_address_selected(&main, cx, &root);
+
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert_eq!(address_text(&main, cx), target.to_string_lossy());
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(location(&main, cx), Location::Local(target.clone()));
+
+    // Ctrl+Shift+V with a quoted path also works.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!(
+        "\"{}\"",
+        root.to_string_lossy()
+    )));
+    cx.simulate_keystrokes("ctrl-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-v");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(location(&main, cx), Location::Local(root.clone()));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

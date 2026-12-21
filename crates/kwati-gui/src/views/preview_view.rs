@@ -18,7 +18,7 @@ use kwati_core::folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
     FolderPreviewPalette, FolderPreviewSummary,
 };
-use kwati_core::preview::{preview_from_reader, read_preview, Preview};
+use kwati_core::preview::{preview_from_reader_bounded, read_preview_bounded, Preview};
 use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
     file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
@@ -43,6 +43,10 @@ const MAX_PREVIEW_ICON_PX: u32 = 256;
 const FOLDER_PILE_WIDTH: u32 = 220;
 const FOLDER_PILE_HEIGHT: u32 = 152;
 const FOLDER_PILE_THUMB_PX: u32 = 128;
+/// Maximum bytes read from disk or remote server for a text preview snippet.
+pub const MAX_PREVIEW_TEXT_BYTES: usize = 8 * 1024;
+/// Maximum visual lines prepared and rendered in the text preview pane.
+pub const MAX_PREVIEW_LINES: usize = 80;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
@@ -238,22 +242,129 @@ impl MetadataSummary {
     }
 }
 
-/// Splits preview text into bounded visual lines so GPUI only shapes visible rows.
-pub fn prepare_preview_lines(text: &str) -> Vec<SharedString> {
-    if text.is_empty() {
-        return Vec::new();
+/// Bounded visual lines prepared for the text preview pane, plus whether the file was cut short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPreviewText {
+    pub lines: Vec<SharedString>,
+    pub truncated: bool,
+}
+
+/// Strips ANSI/VT escape sequences (CSI/OSC/2-byte ESC), expands tabs, and removes remaining
+/// control characters so terminal logs like `nohup.out` never trigger cosmic-text font-fallback
+/// storms for unmapped control glyphs (`U+001B`, etc.) on the GPUI UI thread.
+fn sanitize_preview_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let needs_clean =
+        line.bytes().any(|b| b < 0x20 || b == 0x7f) || line.chars().any(char::is_control);
+    if !needs_clean {
+        return std::borrow::Cow::Borrowed(line);
     }
 
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
-    let mut lines = Vec::new();
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            // ESC sequence
+            if let Some(&next) = bytes.get(i + 1) {
+                if next == b'[' {
+                    // CSI: ESC [ <0x30..=0x3F>* <0x20..=0x2F>* <0x40..=0x7E>
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    continue;
+                } else if next == b']' {
+                    // OSC: ESC ] ... (BEL | ST)
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                } else if (0x20..=0x2f).contains(&next) {
+                    // nF escape sequence: ESC <0x20..=0x2F>+ <0x30..=0x7E>
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    continue;
+                } else if (0x30..=0x7e).contains(&next) {
+                    // 2-byte ESC sequence (e.g. ESC c, ESC M, ESC =, ESC >)
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\t' {
+            out.push_str("    ");
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        // Valid UTF-8 scalar from `line`
+        let ch = line[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if !ch.is_control() {
+            out.push(ch);
+        }
+        i += ch_len;
+    }
 
-    for raw_line in trimmed.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let expanded: std::borrow::Cow<'_, str> = if line.contains('\t') {
-            std::borrow::Cow::Owned(line.replace('\t', "    "))
-        } else {
-            std::borrow::Cow::Borrowed(line)
+    std::borrow::Cow::Owned(out)
+}
+
+/// Splits preview text into at most [`MAX_PREVIEW_LINES`] bounded visual lines (and at most
+/// [`MAX_PREVIEW_TEXT_BYTES`] bytes) so huge text files never stall shaping or layout.
+pub fn prepare_preview_text(text: &str, total_file_bytes: Option<u64>) -> PreparedPreviewText {
+    let mut truncated = total_file_bytes.is_some_and(|total| total > text.len() as u64);
+    if text.is_empty() {
+        return PreparedPreviewText {
+            lines: Vec::new(),
+            truncated,
         };
+    }
+
+    let capped_text = if text.len() > MAX_PREVIEW_TEXT_BYTES {
+        truncated = true;
+        let mut end = MAX_PREVIEW_TEXT_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
+    let trimmed = capped_text.strip_suffix('\n').unwrap_or(capped_text);
+    let mut lines = Vec::with_capacity(MAX_PREVIEW_LINES.min(64));
+
+    'outer: for raw_line in trimmed.split('\n') {
+        if lines.len() >= MAX_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let expanded = sanitize_preview_line(line);
 
         if expanded.is_empty() {
             lines.push(SharedString::from(""));
@@ -264,6 +375,10 @@ pub fn prepare_preview_lines(text: &str) -> Vec<SharedString> {
         let mut char_count = 0;
         for (byte_idx, _) in expanded.char_indices() {
             if char_count == MAX_PREVIEW_LINE_CHARS {
+                if lines.len() >= MAX_PREVIEW_LINES {
+                    truncated = true;
+                    break 'outer;
+                }
                 lines.push(SharedString::from(
                     expanded[chunk_start..byte_idx].to_owned(),
                 ));
@@ -272,10 +387,32 @@ pub fn prepare_preview_lines(text: &str) -> Vec<SharedString> {
             }
             char_count += 1;
         }
+        if lines.len() >= MAX_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
         lines.push(SharedString::from(expanded[chunk_start..].to_owned()));
     }
 
+    PreparedPreviewText { lines, truncated }
+}
+
+/// Splits preview text into bounded visual lines so GPUI only shapes visible rows.
+pub fn prepare_preview_lines(text: &str) -> Vec<SharedString> {
+    prepare_preview_text(text, None).lines
+}
+
+fn clip_lines_to_max_chars(lines: &[SharedString], max_chars: usize) -> Vec<SharedString> {
     lines
+        .iter()
+        .map(|line| {
+            let s = line.as_ref();
+            match s.char_indices().nth(max_chars) {
+                Some((cut_idx, _)) => SharedString::from(s[..cut_idx].to_owned()),
+                None => line.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Computes the preview data and metadata summary for a given path.
@@ -344,7 +481,7 @@ pub fn generate_preview_for_with_options(
         );
     }
 
-    match read_preview(path) {
+    match read_preview_bounded(path, MAX_PREVIEW_TEXT_BYTES) {
         Ok(Preview::Text(text)) => {
             let summary = MetadataSummary::from_metadata(path, meta.as_ref(), false);
             (
@@ -492,7 +629,7 @@ pub fn generate_remote_preview_for(
     let preview = backend
         .open_read(location)
         .ok()
-        .and_then(|reader| preview_from_reader(reader).ok());
+        .and_then(|reader| preview_from_reader_bounded(reader, MAX_PREVIEW_TEXT_BYTES).ok());
     match preview {
         Some(Preview::Text(text)) => {
             let summary = build_summary(false);
@@ -579,6 +716,8 @@ pub struct PreviewView {
     open_with_handle: FocusHandle,
     text_lines: Arc<Vec<SharedString>>,
     text_lines_path: Option<PathBuf>,
+    text_truncated: bool,
+    clipped_text_cache: Option<(PathBuf, usize, Arc<Vec<SharedString>>)>,
     decoded_image: Option<(PathBuf, Arc<RenderImage>)>,
     decoded_folder_is_dark: Option<bool>,
     decoded_image_failed_path: Option<PathBuf>,
@@ -627,6 +766,8 @@ impl PreviewView {
             open_with_handle: cx.focus_handle(),
             text_lines: Arc::new(Vec::new()),
             text_lines_path: None,
+            text_truncated: false,
+            clipped_text_cache: None,
             decoded_image: None,
             decoded_folder_is_dark: None,
             decoded_image_failed_path: None,
@@ -678,6 +819,38 @@ impl PreviewView {
             self.text_lines = Arc::new(Vec::new());
         }
         self.text_lines_path = None;
+        self.text_truncated = false;
+        self.clipped_text_cache = None;
+    }
+
+    pub fn is_text_truncated(&self) -> bool {
+        self.text_truncated
+    }
+
+    pub fn cached_text_line_count(&self) -> usize {
+        self.text_lines.len()
+    }
+
+    fn visible_text_lines_for_width(
+        &mut self,
+        path: &Path,
+        preview_width_px: f32,
+    ) -> Arc<Vec<SharedString>> {
+        // Quantize to 16-char buckets so resizing the preview pane does not rebuild on every pixel.
+        let approx_chars = ((preview_width_px - 40.0).max(120.0) / 6.5).ceil() as usize + 8;
+        let bucket = approx_chars.div_ceil(16) * 16;
+        let max_chars = bucket.clamp(48, MAX_PREVIEW_LINE_CHARS);
+        if max_chars >= MAX_PREVIEW_LINE_CHARS {
+            return Arc::clone(&self.text_lines);
+        }
+        if let Some((cached_path, cached_max, cached_lines)) = &self.clipped_text_cache {
+            if cached_path == path && *cached_max == max_chars {
+                return Arc::clone(cached_lines);
+            }
+        }
+        let clipped = Arc::new(clip_lines_to_max_chars(&self.text_lines, max_chars));
+        self.clipped_text_cache = Some((path.to_path_buf(), max_chars, Arc::clone(&clipped)));
+        clipped
     }
 
     fn clear_image_cache(&mut self, cx: &mut Context<Self>) {
@@ -804,15 +977,18 @@ impl PreviewView {
                 return;
             }
 
-            let (preview_data, summary, lines) = cx
+            let (preview_data, summary, prepared_text) = cx
                 .background_executor()
                 .spawn(async move {
                     let (preview_data, summary) = compute();
-                    let lines = match &preview_data.kind {
-                        PreviewKind::Text(text) => prepare_preview_lines(text),
-                        _ => Vec::new(),
+                    let prepared_text = match &preview_data.kind {
+                        PreviewKind::Text(text) => prepare_preview_text(text, summary.size),
+                        _ => PreparedPreviewText {
+                            lines: Vec::new(),
+                            truncated: false,
+                        },
                     };
-                    (preview_data, summary, lines)
+                    (preview_data, summary, prepared_text)
                 })
                 .await;
 
@@ -904,8 +1080,10 @@ impl PreviewView {
                 // A remote file of unknown size is a link or could not be reached.
                 let wants_date = summary.modified.is_none() && summary.size.is_some();
                 view.set_metadata(Some(summary));
-                view.text_lines = Arc::new(lines);
+                view.text_lines = Arc::new(prepared_text.lines);
                 view.text_lines_path = Some(target_path.clone());
+                view.text_truncated = prepared_text.truncated;
+                view.clipped_text_cache = None;
                 view.clear_image_cache(cx);
                 match &preview_data.kind {
                     PreviewKind::Image(img_path) => match decoded_image {
@@ -1268,11 +1446,30 @@ impl Render for PreviewView {
         let body = match body_or_uncached {
             Ok(body) => body,
             Err((path, text)) => {
-                let lines = Arc::new(prepare_preview_lines(&text));
+                let prepared =
+                    prepare_preview_text(&text, self.metadata.as_ref().and_then(|m| m.size));
+                let lines = Arc::new(prepared.lines);
                 self.text_lines = lines.clone();
                 self.text_lines_path = Some(path);
+                self.text_truncated = prepared.truncated;
+                self.clipped_text_cache = None;
                 RenderPreviewBody::Text(lines)
             }
+        };
+
+        let preview_pane_width = self
+            .app_state
+            .read(cx)
+            .panels
+            .resolve(window.viewport_size().width)
+            .preview
+            .map_or(280.0, |w| w / px(1.));
+        let body = match body {
+            RenderPreviewBody::Text(_) => {
+                let clipped = self.visible_text_lines_for_width(&preview_path, preview_pane_width);
+                RenderPreviewBody::Text(clipped)
+            }
+            other => other,
         };
 
         let file_name = preview_path
@@ -1365,38 +1562,70 @@ impl Render for PreviewView {
                     let line_count = lines.len();
                     let line_color = theme.text;
                     let mono_font = fonts.mono.clone();
-                    content.child(
-                        uniform_list(
-                            "preview_text_lines",
-                            line_count,
-                            cx.processor(
-                                move |_this: &mut PreviewView,
-                                      range: std::ops::Range<usize>,
-                                      _window,
-                                      _cx| {
-                                    range
-                                        .filter_map(|ix| {
-                                            lines.get(ix).map(|line| {
-                                                div()
-                                                    .id(ix)
-                                                    .w_full()
-                                                    .h(PREVIEW_LINE_HEIGHT)
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(DATA_SIZE)
-                                                    .text_color(line_color)
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .child(line.clone())
-                                                    .into_any_element()
-                                            })
-                                        })
-                                        .collect()
-                                },
+                    let truncation_notice = self.text_truncated.then(|| {
+                        let line_word = if line_count == 1 { "linha" } else { "linhas" };
+                        match self.metadata.as_ref().and_then(|m| m.size) {
+                            Some(total) => format!(
+                                "Prévia parcial ({line_count} {line_word} de {}) · Abra para ver completo",
+                                format_size(Some(total))
+                            ),
+                            None => format!(
+                                "Prévia parcial ({line_count} {line_word}) · Abra para ver completo"
+                            ),
+                        }
+                    });
+                    content
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(
+                            div().flex_1().min_h_0().w_full().child(
+                                uniform_list(
+                                    "preview_text_lines",
+                                    line_count,
+                                    cx.processor(
+                                        move |_this: &mut PreviewView,
+                                              range: std::ops::Range<usize>,
+                                              _window,
+                                              _cx| {
+                                            range
+                                                .filter_map(|ix| {
+                                                    lines.get(ix).map(|line| {
+                                                        div()
+                                                            .id(ix)
+                                                            .w_full()
+                                                            .h(PREVIEW_LINE_HEIGHT)
+                                                            .font_family(mono_font.clone())
+                                                            .text_size(DATA_SIZE)
+                                                            .text_color(line_color)
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .child(line.clone())
+                                                            .into_any_element()
+                                                    })
+                                                })
+                                                .collect()
+                                        },
+                                    ),
+                                )
+                                .track_scroll(self.text_scroll_handle.clone())
+                                .size_full(),
                             ),
                         )
-                        .track_scroll(self.text_scroll_handle.clone())
-                        .size_full(),
-                    )
+                        .when_some(truncation_notice, |card, notice| {
+                            card.child(
+                                div()
+                                    .debug_selector(|| "preview-text-truncated".into())
+                                    .flex_none()
+                                    .pt(space::S4)
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .ellipsize()
+                                    .child(notice),
+                            )
+                        })
                 }
                 RenderPreviewBody::Image(image) => centered(content).child(
                     img(image)

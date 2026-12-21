@@ -518,6 +518,54 @@ fn remote_create_folder_and_rename_via_dialogs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn remote_create_file_and_conflict(cx: &mut TestAppContext) {
+    let remote = MemBackend::new(TrashMode::Unavailable);
+    remote.insert_dir("/workspace");
+    remote.insert_file("/workspace/existing.txt", b"old".to_vec());
+
+    let root = Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from("/workspace"),
+    };
+    let (state, dialogs, vcx) =
+        open_dialogs_harness(cx, root.clone(), vec![("srv", remote.clone())]);
+
+    // Refuses overwriting existing remote file
+    dialogs.update_in(vcx, |dialogs, window, cx| {
+        dialogs.open_new_file(root.clone(), cx);
+        dialogs.focus(window, cx);
+    });
+    vcx.simulate_input("existing.txt");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    assert!(matches!(
+        dialogs.read_with(vcx, |d, _| d.current_dialog.clone()),
+        DialogKind::NewFile { error: Some(_), .. }
+    ));
+    assert_eq!(remote.read_file("/workspace/existing.txt").unwrap(), b"old");
+
+    // Creates empty remote file without recording local undo
+    vcx.simulate_keystrokes("ctrl-a");
+    vcx.simulate_input("notes.txt");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        dialogs.read_with(vcx, |d, _| d.current_dialog.clone()),
+        DialogKind::None
+    );
+    assert_eq!(remote.read_file("/workspace/notes.txt").unwrap(), b"");
+    state.read_with(vcx, |st, _| {
+        assert!(st
+            .entries
+            .iter()
+            .any(|e| e.name == "notes.txt" && !e.is_dir));
+        assert!(st.undo_stack.is_empty());
+    });
+}
+
+#[gpui::test]
 fn trash_unavailable_falls_back_to_confirm_delete_and_only_button_confirms(
     cx: &mut TestAppContext,
 ) {

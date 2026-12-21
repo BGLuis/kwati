@@ -19,6 +19,7 @@ actions!(
     kwati,
     [
         OpenSettings,
+        OpenProperties,
         ReconnectRemote,
         DisconnectRemote,
         RefreshListing,
@@ -60,12 +61,12 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-g", navigation::ToggleGroupItems, None),
         KeyBinding::new("cmd-g", navigation::ToggleGroupItems, None),
         // File operations
-        KeyBinding::new("ctrl-c", operations::Copy, None),
-        KeyBinding::new("cmd-c", operations::Copy, None),
-        KeyBinding::new("ctrl-x", operations::Cut, None),
-        KeyBinding::new("cmd-x", operations::Cut, None),
-        KeyBinding::new("ctrl-v", operations::Paste, None),
-        KeyBinding::new("cmd-v", operations::Paste, None),
+        KeyBinding::new("ctrl-c", operations::Copy, Some("ListView")),
+        KeyBinding::new("cmd-c", operations::Copy, Some("ListView")),
+        KeyBinding::new("ctrl-x", operations::Cut, Some("ListView")),
+        KeyBinding::new("cmd-x", operations::Cut, Some("ListView")),
+        KeyBinding::new("ctrl-v", operations::Paste, Some("ListView")),
+        KeyBinding::new("cmd-v", operations::Paste, Some("ListView")),
         KeyBinding::new("ctrl-z", operations::Undo, None),
         KeyBinding::new("cmd-z", operations::Undo, None),
         KeyBinding::new("delete", operations::Trash, None),
@@ -76,6 +77,8 @@ pub fn register_keybindings(cx: &mut App) {
         // Settings & remote
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("alt-enter", OpenProperties, None),
+        KeyBinding::new("cmd-i", OpenProperties, None),
     ]);
     crate::views::search_view::register_search_keybindings(cx);
 }

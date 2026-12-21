@@ -56,6 +56,10 @@ macro_rules! icons {
                     $(IconName::$variant => include_bytes!(concat!("../../assets/icons/", $file, ".svg"))),+
                 }
             }
+
+            pub fn svg_bytes(self) -> &'static [u8] {
+                self.svg()
+            }
         }
     };
 }
@@ -138,6 +142,7 @@ icons! {
     FolderVideos => "folder-videos",
     Home => "home",
     Image => "image",
+    Info => "info",
     Network => "network",
     OpenWith => "open-with",
     PanelLeft => "panel-left",

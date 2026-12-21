@@ -30,11 +30,12 @@ use crate::actions::open_with::{
     MimeResolution,
 };
 use crate::actions::operations::{
-    apply_create_folder_result, apply_delete_report, apply_empty_trash_result, apply_rename_result,
-    apply_trash_report, check_paste_conflict_at, create_folder_on_backend,
-    delete_locations_permanently_with_backends, format_restore_conflict_message,
-    location_display_name, purge_trash_items_op, rename_location_on_backend, start_transfer,
-    trash_locations_on_backends, validate_entry_name, Transfer, TrashOutcome,
+    apply_create_file_result, apply_create_folder_result, apply_delete_report,
+    apply_empty_trash_result, apply_rename_result, apply_trash_report, check_paste_conflict_at,
+    create_file_on_backend, create_folder_on_backend, delete_locations_permanently_with_backends,
+    format_restore_conflict_message, location_display_name, purge_trash_items_op,
+    rename_location_on_backend, start_transfer, trash_locations_on_backends, validate_entry_name,
+    Transfer, TrashOutcome,
 };
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
@@ -53,6 +54,10 @@ use crate::tokens::{radius, size, space, Fonts, TextRole};
 pub enum DialogKind {
     None,
     NewFolder {
+        parent: Location,
+        error: Option<String>,
+    },
+    NewFile {
         parent: Location,
         error: Option<String>,
     },
@@ -476,6 +481,7 @@ impl DialogsView {
         match self.current_dialog {
             DialogKind::None => {}
             DialogKind::NewFolder { .. }
+            | DialogKind::NewFile { .. }
             | DialogKind::Rename { .. }
             | DialogKind::Compress { .. } => self.input.read(cx).focus_handle.focus(window),
             DialogKind::ArchivePassword { .. } => {
@@ -666,6 +672,21 @@ impl DialogsView {
         });
         self.show(
             DialogKind::NewFolder {
+                parent: parent.into(),
+                error: None,
+            },
+            cx,
+        );
+    }
+
+    /// Opens the New File dialog under `parent` (local or remote).
+    pub fn open_new_file(&mut self, parent: impl Into<Location>, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder("nome-do-arquivo.txt", cx);
+            input.set_text("", cx);
+        });
+        self.show(
+            DialogKind::NewFile {
                 parent: parent.into(),
                 error: None,
             },
@@ -1286,7 +1307,6 @@ impl DialogsView {
         }
 
         let confirmed = Confirmed::user_confirmed();
-        let purged_ids: Vec<_> = targets.iter().map(|item| item.id.clone()).collect();
 
         self.pending_op = true;
         self.op_generation = self.op_generation.wrapping_add(1);
@@ -1294,7 +1314,7 @@ impl DialogsView {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let report = cx
                 .background_executor()
                 .spawn(async move { purge_trash_items_op(&targets, confirmed) })
                 .await;
@@ -1305,7 +1325,7 @@ impl DialogsView {
                 }
                 this.pending_op = false;
                 this.app_state.update(cx, |state, _| {
-                    let _ = apply_empty_trash_result(state, &purged_ids, result);
+                    let _ = apply_empty_trash_result(state, report);
                 });
                 this.close(cx);
             });
@@ -1380,6 +1400,74 @@ impl DialogsView {
                                 this.app_state
                                     .update(cx, |state, _| state.set_status(err.clone()));
                                 this.current_dialog = DialogKind::NewFolder {
+                                    parent,
+                                    error: Some(err),
+                                };
+                                this.input.update(cx, |input, cx| input.trigger_shake(cx));
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            DialogKind::NewFile { parent, .. } => {
+                let parent = parent.clone();
+                if let Err(err) = validate_entry_name(&input_text) {
+                    self.app_state
+                        .update(cx, |state, _| state.set_status(err.clone()));
+                    self.current_dialog = DialogKind::NewFile {
+                        parent,
+                        error: Some(err),
+                    };
+                    self.input.update(cx, |input, cx| input.trigger_shake(cx));
+                    cx.notify();
+                    return;
+                }
+
+                let Some(backend) = self.app_state.read(cx).backend_for(&parent) else {
+                    let err = "Servidor não está conectado".to_string();
+                    self.app_state
+                        .update(cx, |state, _| state.set_status(err.clone()));
+                    self.current_dialog = DialogKind::NewFile {
+                        parent,
+                        error: Some(err),
+                    };
+                    self.input.update(cx, |input, cx| input.trigger_shake(cx));
+                    cx.notify();
+                    return;
+                };
+
+                self.pending_op = true;
+                self.op_generation = self.op_generation.wrapping_add(1);
+                let gen = self.op_generation;
+                let parent_bg = parent.clone();
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let result =
+                        cx.background_executor()
+                            .spawn(async move {
+                                create_file_on_backend(&*backend, &parent_bg, &input_text)
+                            })
+                            .await;
+
+                    let _ = this.update(cx, |this, cx| {
+                        if this.op_generation != gen {
+                            return;
+                        }
+                        this.pending_op = false;
+                        match result {
+                            Ok(target) => {
+                                this.app_state.update(cx, |state, _| {
+                                    apply_create_file_result(state, &parent, &target);
+                                });
+                                this.close(cx);
+                            }
+                            Err(err) => {
+                                this.app_state
+                                    .update(cx, |state, _| state.set_status(err.clone()));
+                                this.current_dialog = DialogKind::NewFile {
                                     parent,
                                     error: Some(err),
                                 };
@@ -1790,6 +1878,7 @@ impl Render for DialogsView {
 
         let (title, error_msg, is_input_dialog, prompt_text) = match &self.current_dialog {
             DialogKind::NewFolder { error, .. } => ("Nova pasta", error.clone(), true, None),
+            DialogKind::NewFile { error, .. } => ("Novo arquivo", error.clone(), true, None),
             DialogKind::Rename { error, .. } => ("Renomear item", error.clone(), true, None),
             DialogKind::ConfirmTrash { locations } => {
                 let msg = format!(

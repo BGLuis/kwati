@@ -49,11 +49,25 @@ pub enum ContextMenuAction {
     Paste,
     Remove,
     NewFolder,
+    NewFile,
     Undo,
     Refresh,
+    Properties,
     SidebarOpen(usize),
     SidebarRename(usize),
     SidebarRemove(usize),
+    SidebarPlaceProperties(usize),
+    DriveOpen(usize),
+    DriveCopyLocation(usize),
+    DrivePin(usize),
+    DriveEject(usize),
+    DriveProperties(usize),
+    UnmountedDriveMount(usize),
+    UnmountedDriveCopyDevice(usize),
+    UnmountedDriveProperties(usize),
+    NetworkShareOpen(usize),
+    NetworkShareCopyLocation(usize),
+    NetworkShareProperties(usize),
     OpenPathSegment(usize),
     SetViewMode(ViewMode),
     SetSortColumn(SortColumn),
@@ -182,6 +196,7 @@ fn localize_undo_label(label: Option<&'static str>) -> &'static str {
     match label {
         Some("Undo rename") => "Desfazer renomeação",
         Some("Undo new folder") => "Desfazer nova pasta",
+        Some("Undo new file") => "Desfazer novo arquivo",
         Some("Undo copy") => "Desfazer cópia",
         Some("Undo move") => "Desfazer movimentação",
         Some("Undo trash") => "Desfazer envio à lixeira",
@@ -194,6 +209,12 @@ const UNDO_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "Cmd+Z"
 } else {
     "Ctrl+Z"
+};
+
+const PROPERTIES_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "Cmd+I"
+} else {
+    "Alt+Enter"
 };
 
 fn build_multi_selection_menu_entries(
@@ -245,6 +266,14 @@ fn build_multi_selection_menu_entries(
         true,
         true,
     ));
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(menu_item(
+        ContextMenuAction::Properties,
+        "Propriedades",
+        Some(PROPERTIES_SHORTCUT),
+        true,
+        false,
+    ));
     entries
 }
 
@@ -282,7 +311,7 @@ fn build_context_menu_entries_with_executable(
 ) -> Vec<ContextMenuEntry> {
     if selected.is_empty() {
         let (asc_label, desc_label) = direction_labels_for_column(folder_state.sort_column);
-        return vec![
+        let mut entries = vec![
             menu_item(
                 ContextMenuAction::Paste,
                 "Colar",
@@ -294,6 +323,13 @@ fn build_context_menu_entries_with_executable(
                 ContextMenuAction::NewFolder,
                 "Nova pasta",
                 Some("Ctrl+Shift+N"),
+                true,
+                false,
+            ),
+            menu_item(
+                ContextMenuAction::NewFile,
+                "Novo arquivo",
+                None,
                 true,
                 false,
             ),
@@ -434,14 +470,47 @@ fn build_context_menu_entries_with_executable(
                 false,
             ),
             ContextMenuEntry::Separator,
-            menu_item(
-                ContextMenuAction::Refresh,
-                "Atualizar",
-                Some("F5"),
-                true,
-                false,
-            ),
         ];
+        if let Some(apps) = open_with_apps {
+            entries.push(submenu(
+                IconName::OpenWith,
+                "Abrir com",
+                build_open_with_submenu_items(apps),
+            ));
+        }
+        if let Some(bookmarked) = folder_bookmarked {
+            entries.push(menu_item(
+                ContextMenuAction::Bookmark,
+                "Adicionar aos Locais",
+                None,
+                !bookmarked,
+                false,
+            ));
+        }
+        entries.push(menu_item(
+            ContextMenuAction::CopyLocation,
+            "Copiar localização",
+            None,
+            true,
+            false,
+        ));
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::Refresh,
+            "Atualizar",
+            Some("F5"),
+            true,
+            false,
+        ));
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::Properties,
+            "Propriedades",
+            Some(PROPERTIES_SHORTCUT),
+            true,
+            false,
+        ));
+        return entries;
     }
 
     let local_paths: Vec<&Path> = selected
@@ -572,6 +641,14 @@ fn build_context_menu_entries_with_executable(
                 true,
                 true,
             ),
+            ContextMenuEntry::Separator,
+            menu_item(
+                ContextMenuAction::Properties,
+                "Propriedades",
+                Some(PROPERTIES_SHORTCUT),
+                true,
+                false,
+            ),
         ]);
         entries
     } else {
@@ -621,7 +698,7 @@ fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
 }
 
 /// Builds the context menu entries for a sidebar Places item at `index`.
-/// Trash can be opened, while folders can be opened, renamed, or removed from Places.
+/// Trash can be opened, while folders can be opened, renamed, removed from Places, or inspected.
 pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<ContextMenuEntry> {
     if is_trash {
         return vec![menu_item(
@@ -651,6 +728,126 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
         menu_item(
             ContextMenuAction::SidebarRemove(index),
             "Remover dos Locais",
+            None,
+            true,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::SidebarPlaceProperties(index),
+            "Propriedades",
+            None,
+            true,
+            false,
+        ),
+    ]
+}
+
+/// Builds the context menu entries for a mounted storage drive in the sidebar.
+pub fn build_drive_menu_entries(
+    index: usize,
+    is_mounted: bool,
+    is_removable: bool,
+    is_ejecting: bool,
+    is_pinned: bool,
+) -> Vec<ContextMenuEntry> {
+    let mut entries = vec![
+        menu_item(
+            ContextMenuAction::DriveOpen(index),
+            "Abrir",
+            None,
+            is_mounted,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::DriveCopyLocation(index),
+            "Copiar localização",
+            None,
+            is_mounted,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::DrivePin(index),
+            "Adicionar aos Locais",
+            None,
+            is_mounted && !is_pinned,
+            false,
+        ),
+    ];
+    if is_removable && is_mounted {
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::DriveEject(index),
+            if is_ejecting { "Ejetando…" } else { "Ejetar" },
+            None,
+            !is_ejecting,
+            false,
+        ));
+    }
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(menu_item(
+        ContextMenuAction::DriveProperties(index),
+        "Propriedades",
+        None,
+        true,
+        false,
+    ));
+    entries
+}
+
+/// Builds the context menu entries for an unmounted removable drive in the sidebar.
+pub fn build_unmounted_drive_menu_entries(
+    index: usize,
+    is_mounting: bool,
+    has_device: bool,
+) -> Vec<ContextMenuEntry> {
+    vec![
+        menu_item(
+            ContextMenuAction::UnmountedDriveMount(index),
+            if is_mounting { "Montando…" } else { "Montar" },
+            None,
+            !is_mounting,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::UnmountedDriveCopyDevice(index),
+            "Copiar dispositivo",
+            None,
+            has_device,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::UnmountedDriveProperties(index),
+            "Propriedades",
+            None,
+            true,
+            false,
+        ),
+    ]
+}
+
+/// Builds the context menu entries for a mounted network share in the sidebar.
+pub fn build_network_share_menu_entries(index: usize) -> Vec<ContextMenuEntry> {
+    vec![
+        menu_item(
+            ContextMenuAction::NetworkShareOpen(index),
+            "Abrir",
+            None,
+            true,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::NetworkShareCopyLocation(index),
+            "Copiar localização",
+            None,
+            true,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::NetworkShareProperties(index),
+            "Propriedades",
             None,
             true,
             false,
@@ -984,7 +1181,10 @@ impl ContextMenuView {
         self.cancel_pending_load();
 
         enum MenuSelectionKind {
-            Empty,
+            Empty {
+                folder_bookmarked: Option<bool>,
+                open_with_target: Option<PathBuf>,
+            },
             Single {
                 location: Location,
                 folder_bookmarked: Option<bool>,
@@ -998,8 +1198,18 @@ impl ContextMenuView {
 
         let (selection_kind, folder_state, undo_label) = {
             let state = self.app_state.read(cx);
+            let current_folder_targets = || match &state.current_location {
+                Location::Local(path) => (Some(state.is_place_pinned(path)), Some(path.clone())),
+                Location::Remote { .. } => (None, None),
+            };
             let selection_kind = match state.selection.len() {
-                0 => MenuSelectionKind::Empty,
+                0 => {
+                    let (folder_bookmarked, open_with_target) = current_folder_targets();
+                    MenuSelectionKind::Empty {
+                        folder_bookmarked,
+                        open_with_target,
+                    }
+                }
                 1 => match state.selected_entry() {
                     Some(entry) => {
                         let location = state.location_of(entry);
@@ -1017,7 +1227,13 @@ impl ContextMenuView {
                             open_with_target,
                         }
                     }
-                    None => MenuSelectionKind::Empty,
+                    None => {
+                        let (folder_bookmarked, open_with_target) = current_folder_targets();
+                        MenuSelectionKind::Empty {
+                            folder_bookmarked,
+                            open_with_target,
+                        }
+                    }
                 },
                 _ => {
                     let local_dir = match &state.current_location {
@@ -1050,17 +1266,48 @@ impl ContextMenuView {
         };
         let has_clipboard = can_paste(cx);
         match selection_kind {
-            MenuSelectionKind::Empty => {
-                self.open_with_target = None;
+            MenuSelectionKind::Empty {
+                folder_bookmarked,
+                open_with_target,
+            } => {
+                self.open_with_target = open_with_target.clone();
                 self.open_with_apps.clear();
                 self.entries = build_context_menu_entries(
                     &[],
                     has_clipboard,
-                    None,
-                    None,
+                    folder_bookmarked,
+                    self.open_with_target.as_ref().map(|_| [].as_slice()),
                     folder_state,
                     undo_label,
                 );
+                if let Some(target_path) = open_with_target {
+                    let generation = self.load_generation;
+                    self.load_task = Some(cx.spawn(async move |this, cx| {
+                        let apps = cx
+                            .background_executor()
+                            .spawn(async move { menu_applications_for(&target_path) })
+                            .await;
+                        let _ = this.update(cx, |menu, cx| {
+                            if !menu.is_open || menu.load_generation != generation {
+                                return;
+                            }
+                            menu.load_task = None;
+                            let icon_refs = apps.iter().map(|app| app.icon_name.clone()).collect();
+                            menu.open_with_apps = apps;
+                            menu.entries = build_context_menu_entries(
+                                &[],
+                                has_clipboard,
+                                folder_bookmarked,
+                                Some(menu.open_with_apps.as_slice()),
+                                folder_state,
+                                undo_label,
+                            );
+                            menu.clamp_focus_indices();
+                            menu.schedule_app_icons(icon_refs, cx);
+                            cx.notify();
+                        });
+                    }));
+                }
             }
             MenuSelectionKind::Single {
                 location,
@@ -1170,6 +1417,61 @@ impl ContextMenuView {
     ) {
         self.open_entries(
             build_sidebar_place_menu_entries(index, is_trash),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` for a mounted drive in the sidebar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_drive_at(
+        &mut self,
+        index: usize,
+        is_mounted: bool,
+        is_removable: bool,
+        is_ejecting: bool,
+        is_pinned: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_drive_menu_entries(index, is_mounted, is_removable, is_ejecting, is_pinned),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` for an unmounted drive in the sidebar.
+    pub fn open_for_unmounted_drive_at(
+        &mut self,
+        index: usize,
+        is_mounting: bool,
+        has_device: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_unmounted_drive_menu_entries(index, is_mounting, has_device),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` for a mounted network share in the sidebar.
+    pub fn open_for_network_share_at(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_network_share_menu_entries(index),
             position,
             window,
             cx,
@@ -1429,13 +1731,28 @@ impl ContextMenuView {
 /// The leading icon of `action`, or `None` for an option that shows a check mark in its place.
 pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
-        ContextMenuAction::Open | ContextMenuAction::OpenPathSegment(_) => Some(IconName::Folder),
+        ContextMenuAction::Open
+        | ContextMenuAction::OpenPathSegment(_)
+        | ContextMenuAction::DriveOpen(_)
+        | ContextMenuAction::NetworkShareOpen(_) => Some(IconName::Folder),
         ContextMenuAction::RunExecutable => Some(IconName::FileBinary),
         ContextMenuAction::RunExecutableInTerminal => Some(IconName::FileScript),
-        ContextMenuAction::Copy | ContextMenuAction::CopyLocation => Some(IconName::Copy),
+        ContextMenuAction::Copy
+        | ContextMenuAction::CopyLocation
+        | ContextMenuAction::DriveCopyLocation(_)
+        | ContextMenuAction::UnmountedDriveCopyDevice(_)
+        | ContextMenuAction::NetworkShareCopyLocation(_) => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
+        ContextMenuAction::NewFile => Some(IconName::File),
         ContextMenuAction::Refresh => Some(IconName::Refresh),
+        ContextMenuAction::Properties
+        | ContextMenuAction::SidebarPlaceProperties(_)
+        | ContextMenuAction::DriveProperties(_)
+        | ContextMenuAction::UnmountedDriveProperties(_)
+        | ContextMenuAction::NetworkShareProperties(_) => Some(IconName::Info),
+        ContextMenuAction::DriveEject(_) => Some(IconName::Eject),
+        ContextMenuAction::UnmountedDriveMount(_) => Some(IconName::Drive),
         ContextMenuAction::SidebarRemove(_) => Some(IconName::Close),
         ContextMenuAction::OpenWithApp(_)
         | ContextMenuAction::OpenWithDialog
@@ -1443,7 +1760,7 @@ pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         ContextMenuAction::ExtractHere | ContextMenuAction::Compress => Some(IconName::FileArchive),
         ContextMenuAction::ExtractToSubdir => Some(IconName::Folder),
         ContextMenuAction::Rename | ContextMenuAction::SidebarRename(_) => Some(IconName::Rename),
-        ContextMenuAction::Bookmark => Some(IconName::Bookmark),
+        ContextMenuAction::Bookmark | ContextMenuAction::DrivePin(_) => Some(IconName::Bookmark),
         ContextMenuAction::Cut => Some(IconName::Cut),
         ContextMenuAction::Paste => Some(IconName::Paste),
         ContextMenuAction::Undo => Some(IconName::Undo),

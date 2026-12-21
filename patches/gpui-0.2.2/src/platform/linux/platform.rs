@@ -71,6 +71,13 @@ pub trait LinuxClient {
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn clipboard_has_external_paths(&self) -> bool;
+    fn start_file_drag(&self, _paths: Vec<PathBuf>, _move_action: bool) -> bool {
+        false
+    }
+    fn set_pending_file_drag(&self, _paths: Vec<PathBuf>, _icon: Option<crate::DragIconBuffer>) {}
+    fn has_active_file_drag(&self) -> bool {
+        false
+    }
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>>;
     fn run(&self);
@@ -592,6 +599,18 @@ impl<P: LinuxClient + 'static> Platform for P {
 
     fn clipboard_has_external_paths(&self) -> bool {
         self.clipboard_has_external_paths()
+    }
+
+    fn start_file_drag(&self, paths: Vec<PathBuf>, move_action: bool) -> bool {
+        self.start_file_drag(paths, move_action)
+    }
+
+    fn set_pending_file_drag(&self, paths: Vec<PathBuf>, icon: Option<crate::DragIconBuffer>) {
+        self.set_pending_file_drag(paths, icon)
+    }
+
+    fn has_active_file_drag(&self) -> bool {
+        self.has_active_file_drag()
     }
 
     fn add_recent_document(&self, _path: &Path) {}

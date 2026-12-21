@@ -351,6 +351,10 @@ impl WaylandWindowStatePtr {
         self.state.borrow().surface.clone()
     }
 
+    pub fn size(&self) -> Size<Pixels> {
+        self.state.borrow().bounds.size
+    }
+
     pub fn toplevel(&self) -> xdg_toplevel::XdgToplevel {
         self.state.borrow().toplevel.clone()
     }
@@ -394,6 +398,7 @@ impl WaylandWindowStatePtr {
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
+                    let tiling_changed = state.tiling != configure.tiling;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
@@ -416,9 +421,14 @@ impl WaylandWindowStatePtr {
                             };
                         }
                     }
+                    let size_changed =
+                        configure.size.is_some_and(|size| size != state.bounds.size);
                     drop(state);
                     if let Some(size) = configure.size {
                         self.resize(size);
+                    }
+                    if tiling_changed && !size_changed {
+                        update_surface_regions(&mut self.state.borrow_mut());
                     }
                 }
             }
@@ -696,6 +706,7 @@ impl WaylandWindowStatePtr {
             }
             let device_bounds = state.bounds.to_device_pixels(state.scale);
             state.renderer.update_drawable_size(device_bounds.size);
+            update_surface_regions(&mut state);
             (state.bounds.size, state.scale)
         };
 
@@ -1118,18 +1129,30 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     let opaque = !state.is_transparent();
 
     state.renderer.update_transparency(!opaque);
-    let mut opaque_area = state.window_bounds.map(|v| v.0 as i32);
-    opaque_area.inset(state.inset().0 as i32);
+    update_surface_regions(&mut state);
+}
+
+fn update_surface_regions(state: &mut WaylandWindowState) {
+    // Use the active surface bounds (not `window_bounds`, which stays at the
+    // unmaximized size) so blur and opaque regions track maximize, fullscreen,
+    // and tiling resizes.
+    let region_bounds = inset_by_tiling(
+        state.bounds.map_origin(|_| px(0.0)),
+        state.inset(),
+        state.tiling,
+    )
+    .map(|v| v.0 as i32)
+    .map_size(|v| v.max(0));
 
     let region = state
         .globals
         .compositor
         .create_region(&state.globals.qh, ());
     region.add(
-        opaque_area.origin.x,
-        opaque_area.origin.y,
-        opaque_area.size.width,
-        opaque_area.size.height,
+        region_bounds.origin.x,
+        region_bounds.origin.y,
+        region_bounds.size.width,
+        region_bounds.size.height,
     );
 
     // Note that rounded corners make this rectangle API hard to work with.

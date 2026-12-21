@@ -208,6 +208,33 @@ pub struct Output {
     pub bounds: Bounds<DevicePixels>,
 }
 
+struct DragIconSurface {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+    _file: std::fs::File,
+}
+
+impl Drop for DragIconSurface {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        self.surface.destroy();
+    }
+}
+
+struct PendingFileDrag {
+    paths: Vec<PathBuf>,
+    icon: Option<crate::DragIconBuffer>,
+}
+
+struct ActiveDragSource {
+    source: wl_data_source::WlDataSource,
+    paths: Vec<PathBuf>,
+    is_cut: bool,
+    _icon: Option<DragIconSurface>,
+}
+
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
@@ -217,6 +244,9 @@ pub(crate) struct WaylandClientState {
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
+    active_drag_source: Option<ActiveDragSource>,
+    pending_file_drag: Option<PendingFileDrag>,
+    last_mouse_press_window: Option<WaylandWindowStatePtr>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
@@ -577,6 +607,9 @@ impl WaylandClient {
             wl_keyboard: None,
             cursor_shape_device: None,
             data_device,
+            active_drag_source: None,
+            pending_file_drag: None,
+            last_mouse_press_window: None,
             primary_selection,
             text_input: None,
             pre_edit_text: None,
@@ -882,6 +915,28 @@ impl LinuxClient for WaylandClient {
         self.0.borrow().clipboard.has_external_paths()
     }
 
+    fn start_file_drag(&self, paths: Vec<PathBuf>, _move_action: bool) -> bool {
+        let mut state = self.0.borrow_mut();
+        let pending = match state.pending_file_drag.take() {
+            Some(mut pending) if !paths.is_empty() => {
+                pending.paths = paths;
+                pending
+            }
+            Some(pending) => pending,
+            None => PendingFileDrag { paths, icon: None },
+        };
+        start_file_drag_state(&mut state, pending)
+    }
+
+    fn set_pending_file_drag(&self, paths: Vec<PathBuf>, icon: Option<crate::DragIconBuffer>) {
+        let mut state = self.0.borrow_mut();
+        state.pending_file_drag = (!paths.is_empty()).then_some(PendingFileDrag { paths, icon });
+    }
+
+    fn has_active_file_drag(&self) -> bool {
+        self.0.borrow().active_drag_source.is_some()
+    }
+
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()
@@ -1050,6 +1105,122 @@ fn get_window(
     surface_id: &ObjectId,
 ) -> Option<WaylandWindowStatePtr> {
     state.windows.get(surface_id).cloned()
+}
+
+fn create_memfd_file(bytes: &[u8]) -> Option<std::fs::File> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    let name = c"kwati-drag-icon";
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.set_len(bytes.len() as u64).ok()?;
+    file.write_all(bytes).ok()?;
+    Some(file)
+}
+
+fn create_drag_icon_surface(
+    state: &WaylandClientState,
+    icon: &crate::DragIconBuffer,
+) -> Option<DragIconSurface> {
+    use std::os::fd::AsFd;
+
+    let expected = (icon.width as usize)
+        .checked_mul(icon.height as usize)?
+        .checked_mul(4)?;
+    if icon.width == 0 || icon.height == 0 || icon.bgra_premul.len() != expected {
+        return None;
+    }
+    let scale = icon.scale_factor.max(1) as i32;
+    let file = create_memfd_file(&icon.bgra_premul)?;
+    let pool = state.globals.shm.create_pool(
+        file.as_fd(),
+        icon.bgra_premul.len() as i32,
+        &state.globals.qh,
+        (),
+    );
+    let buffer = pool.create_buffer(
+        0,
+        icon.width as i32,
+        icon.height as i32,
+        (icon.width * 4) as i32,
+        wl_shm::Format::Argb8888,
+        &state.globals.qh,
+        (),
+    );
+    let surface = state.globals.compositor.create_surface(&state.globals.qh, ());
+    if scale > 1 && surface.version() >= wl_surface::REQ_SET_BUFFER_SCALE_SINCE {
+        surface.set_buffer_scale(scale);
+    }
+    if surface.version() >= wl_surface::REQ_OFFSET_SINCE {
+        surface.attach(Some(&buffer), 0, 0);
+        surface.offset(icon.offset_x, icon.offset_y);
+    } else {
+        surface.attach(Some(&buffer), icon.offset_x, icon.offset_y);
+    }
+    surface.damage_buffer(0, 0, icon.width as i32, icon.height as i32);
+    surface.commit();
+    Some(DragIconSurface {
+        surface,
+        buffer,
+        pool,
+        _file: file,
+    })
+}
+
+fn start_file_drag_state(state: &mut WaylandClientState, pending: PendingFileDrag) -> bool {
+    if pending.paths.is_empty() || state.active_drag_source.is_some() {
+        return false;
+    }
+    let (Some(data_device_manager), Some(data_device), Some(origin_window)) = (
+        state.globals.data_device_manager.clone(),
+        state.data_device.clone(),
+        state
+            .mouse_focused_window
+            .clone()
+            .or_else(|| state.last_mouse_press_window.clone()),
+    ) else {
+        log::debug!("wayland start_file_drag skipped: missing data_device or origin window");
+        return false;
+    };
+    let serial = state.serial_tracker.get(SerialKind::MousePress);
+    if serial == 0 {
+        log::debug!("wayland start_file_drag skipped: missing MousePress serial");
+        return false;
+    }
+    let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+    for mime_type in FILE_MIME_TYPES {
+        data_source.offer(mime_type.to_string());
+    }
+    if data_source.version() >= 3 {
+        data_source.set_actions(DndAction::Copy | DndAction::Move);
+    }
+    let icon = pending
+        .icon
+        .as_ref()
+        .and_then(|buf| create_drag_icon_surface(state, buf));
+    let origin_surface = origin_window.surface();
+    let count = pending.paths.len();
+    data_device.start_drag(
+        Some(&data_source),
+        &origin_surface,
+        icon.as_ref().map(|i| &i.surface),
+        serial,
+    );
+    // Offer copy payload by default so external drop targets never unexpectedly delete files.
+    state.active_drag_source = Some(ActiveDragSource {
+        source: data_source,
+        paths: pending.paths,
+        is_cut: false,
+        _icon: icon,
+    });
+    state.pending_file_drag = None;
+    state.clipboard.flush();
+    log::debug!("wayland start_file_drag started: {count} path(s), serial={serial}");
+    true
 }
 
 impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
@@ -1632,6 +1803,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
+                if state.button_pressed == Some(MouseButton::Left)
+                    && let Some(pending) = state.pending_file_drag.take()
+                {
+                    start_file_drag_state(&mut state, pending);
+                }
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -1655,9 +1831,33 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.mouse_focused_window.is_none() {
                     return;
                 }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                let pos = point(px(surface_x as f32), px(surface_y as f32));
+                state.mouse_location = Some(pos);
 
                 if let Some(window) = state.mouse_focused_window.clone() {
+                    if state.button_pressed == Some(MouseButton::Left)
+                        && state.active_drag_source.is_none()
+                        && state.pending_file_drag.is_some()
+                    {
+                        let win_size = window.size();
+                        let edge = px(4.);
+                        let at_edge = pos.x <= edge
+                            || pos.y <= edge
+                            || pos.x >= win_size.width - edge
+                            || pos.y >= win_size.height - edge;
+                        if at_edge && let Some(pending) = state.pending_file_drag.take() {
+                            if start_file_drag_state(&mut state, pending) {
+                                let input = PlatformInput::MouseExited(MouseExitEvent {
+                                    position: pos,
+                                    pressed_button: state.button_pressed,
+                                    modifiers: state.modifiers,
+                                });
+                                drop(state);
+                                window.handle_input(input);
+                                return;
+                            }
+                        }
+                    }
                     if state
                         .keyboard_focused_window
                         .as_ref()
@@ -1666,7 +1866,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.enter_token = None;
                     }
                     let input = PlatformInput::MouseMove(MouseMoveEvent {
-                        position: state.mouse_location.unwrap(),
+                        position: pos,
                         pressed_button: state.button_pressed,
                         modifiers: state.modifiers,
                     });
@@ -1680,7 +1880,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 state: WEnum::Value(button_state),
                 ..
             } => {
-                state.serial_tracker.update(SerialKind::MousePress, serial);
                 let button = linux_button_to_gpui(button);
                 let Some(button) = button else { return };
                 if state.mouse_focused_window.is_none() {
@@ -1688,6 +1887,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
+                        state.serial_tracker.update(SerialKind::MousePress, serial);
+                        state.last_mouse_press_window = state.mouse_focused_window.clone();
+                        state.active_drag_source = None;
+                        state.pending_file_drag = None;
                         if let Some(window) = state.keyboard_focused_window.clone() {
                             if state.composing && state.text_input.is_some() {
                                 drop(state);
@@ -1742,6 +1945,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     wl_pointer::ButtonState::Released => {
                         state.button_pressed = None;
+                        state.pending_file_drag = None;
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
@@ -1953,11 +2157,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             }
             wl_data_device::Event::Selection { id: data_offer } => {
                 if let Some(offer) = data_offer {
+                    // Take ownership of the selected offer out of `data_offers` so later drag
+                    // offers trimming `data_offers` can never destroy the active clipboard offer.
                     let offer = state
                         .data_offers
                         .iter()
-                        .find(|wrapper| wrapper.inner.id() == offer.id());
-                    let offer = offer.cloned();
+                        .position(|wrapper| wrapper.inner.id() == offer.id())
+                        .map(|idx| state.data_offers.remove(idx));
                     state.clipboard.set_offer(offer);
                 } else {
                     state.clipboard.set_offer(None);
@@ -2134,10 +2340,28 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
 
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                state.clipboard.send(mime_type, fd);
+                if let Some(drag) = state
+                    .active_drag_source
+                    .as_ref()
+                    .filter(|d| d.source.id() == data_source.id())
+                {
+                    let paths = drag.paths.clone();
+                    let is_cut = drag.is_cut;
+                    state.clipboard.send_paths(mime_type, fd, &paths, is_cut);
+                } else {
+                    state.clipboard.send(mime_type, fd);
+                }
             }
-            wl_data_source::Event::Cancelled => {
-                state.clipboard.source_cancelled(data_source);
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
+                if state
+                    .active_drag_source
+                    .as_ref()
+                    .is_some_and(|d| d.source.id() == data_source.id())
+                {
+                    state.active_drag_source = None;
+                } else {
+                    state.clipboard.source_cancelled(data_source);
+                }
                 data_source.destroy();
             }
             _ => {}

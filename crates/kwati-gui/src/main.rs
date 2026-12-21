@@ -1,9 +1,8 @@
 use std::env;
-use std::path::PathBuf;
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 use kwati_core::Location;
-use kwati_gui::actions::{register_keybindings, resolve_typed_path};
+use kwati_gui::actions::{register_keybindings, resolve_initial_path};
 use kwati_gui::components::{register_text_input_keybindings, Assets};
 use kwati_gui::layout::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 use kwati_gui::state::AppState;
@@ -14,12 +13,8 @@ use kwati_gui::views::MainView;
 actions!(app, [Quit]);
 
 fn main() {
-    let initial_path = env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    let initial_location = Location::Local(resolve_typed_path(&initial_path));
+    let path_arg = env::args_os().nth(1);
+    let initial_location = Location::Local(resolve_initial_path(path_arg.as_deref()));
 
     Application::new()
         .with_assets(Assets)

@@ -5,6 +5,8 @@ pub mod chunking;
 mod connection;
 mod copy;
 mod delete;
+pub mod drag_preview;
+pub mod drive_health;
 pub mod drives;
 pub mod folder_preview;
 mod format;
@@ -16,6 +18,7 @@ pub mod open_with;
 pub mod places;
 pub mod prefetch;
 mod profiles;
+pub mod properties;
 mod remote;
 mod remote_edit;
 pub mod remote_poll;
@@ -52,6 +55,11 @@ pub use copy::{
     copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress, DEFAULT_CHUNK_SIZE,
 };
 pub use delete::{delete_permanently, Confirmed};
+pub use drive_health::{
+    format_iops, format_mb_s, format_temp_c, inspect_drive_health, resolve_benchmark_dir,
+    run_drive_benchmark, BenchmarkProgress, BenchmarkReport, BenchmarkRowKind, BenchmarkRowResult,
+    BenchmarkSize, DriveHealthReport, DriveHealthStatus, SmartAttrStatus, SmartAttribute,
+};
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
 pub use folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
@@ -88,6 +96,15 @@ pub use profiles::{
     default_path as profiles_path, AuthMethod, ConnectionProfile, ConnectionProfiles,
     PendingSecret, Protocol,
 };
+pub use properties::{
+    apply_unix_permissions, apply_windows_readonly, compute_dir_stats, compute_file_hashes,
+    describe_file_type, format_bytes_exact, format_count_pt, format_date_full,
+    format_size_with_bytes, inspect_content_details, inspect_mount_properties,
+    inspect_mounted_drive_properties, inspect_path_properties, inspect_unmounted_drive_properties,
+    match_expected_hash, DetailRow, DetailSection, DirSizeStats, DriveHardwareInfo,
+    DriveProperties, FileHashes, FileProperties, HashProgress, InodeInfo, MountProperties,
+    UnixPermissionsInfo, WindowsAttributesInfo,
+};
 pub use remote::connect_profile;
 pub use remote_edit::{
     content_digest, PrepareOutcome, RemoteEditWatcher, RemoteFileCache, SyncOutcome,
@@ -114,8 +131,9 @@ pub use stream::{
 pub use transfer::{copy_between, move_between};
 pub use trash::{
     empty_trash, is_restore_conflict, is_trash_browsing_supported, is_trash_unavailable,
-    list_trash, purge_trash_items, restore_conflict, restore_trash_items, trash, trash_with,
-    RestoreConflict, TrashItem, TrashUnavailable,
+    list_trash, purge_trash_items, purge_trash_items_report, restore_conflict, restore_trash_items,
+    trash, trash_with, PurgeTrashFailure, PurgeTrashReport, RestoreConflict, TrashItem,
+    TrashUnavailable,
 };
 pub use undo::{
     is_undo_refused, CopiedEntry, MovedEntry, PathSnapshot, TrashedTarget, UndoAction, UndoRefused,
@@ -684,6 +702,26 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     fs::create_dir(path)
 }
 
+/// Creates a new empty file at the given path.
+///
+/// Refuses to create or truncate the file if an entry already exists at the target path.
+pub fn create_file(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = path.as_ref();
+
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path cannot be empty",
+        ));
+    }
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    Ok(())
+}
+
 /// Identifies a target location to be browsed or operated on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Location {
@@ -958,6 +996,23 @@ pub trait Backend: Send + Sync {
         Err(BackendError::Unsupported)
     }
 
+    /// Creates a new empty file, refusing to overwrite an existing entry.
+    fn create_file(&self, location: &Location) -> Result<(), BackendError> {
+        match self.stat(location) {
+            Ok(_) => {
+                return Err(
+                    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists").into(),
+                );
+            }
+            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(BackendError::Unsupported) => {}
+            Err(err) => return Err(err),
+        }
+        let mut file = self.open_write(location)?;
+        file.flush()?;
+        Ok(())
+    }
+
     /// Deletes a file, a symlink (never followed) or a folder with its contents.
     fn delete_permanently(
         &self,
@@ -1088,6 +1143,10 @@ impl Backend for LocalBackend {
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         Ok(create_dir(local_path(location)?)?)
+    }
+
+    fn create_file(&self, location: &Location) -> Result<(), BackendError> {
+        Ok(create_file(local_path(location)?)?)
     }
 
     fn delete_permanently(

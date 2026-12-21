@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items,
+    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items_report,
     restore_conflict, restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy,
-    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, TrashItem, UndoAction,
-    UndoStack,
+    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, PurgeTrashFailure,
+    PurgeTrashReport, TrashItem, UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -946,6 +946,42 @@ pub fn execute_create_folder(
     Ok(target.path().to_path_buf())
 }
 
+/// Creates a new empty file named `name` inside `parent` via `backend`, refusing existing targets.
+pub fn create_file_on_backend(
+    backend: &dyn Backend,
+    parent: &Location,
+    name: &str,
+) -> Result<Location, String> {
+    let valid_name = validate_entry_name(name)?;
+    let target = parent.join(OsStr::new(valid_name));
+
+    if backend_exists(backend, &target)
+        .map_err(|err| format!("Failed to create file: {}", describe_backend_error(&err)))?
+    {
+        return Err(format!("Target already exists: {}", valid_name));
+    }
+
+    backend
+        .create_file(&target)
+        .map_err(|err| format!("Failed to create file: {}", describe_backend_error(&err)))?;
+    Ok(target)
+}
+
+/// Applies the result of a completed file creation to `state`.
+pub fn apply_create_file_result(state: &mut AppState, parent: &Location, target: &Location) {
+    if let Location::Local(path) = target {
+        state.undo_stack.record_create_file(path);
+    }
+
+    if parent == &state.current_location {
+        state.mark_highlighted_insert(target.clone());
+        state.reload_entries();
+    }
+
+    state.select_location(target.clone());
+    state.set_completion_status(format!("Created file '{}'", location_display_name(target)));
+}
+
 /// Result of attempting to trash locations off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashReport {
@@ -1220,43 +1256,65 @@ pub fn apply_restore_trash_outcome(
     }
 }
 
-/// Permanently deletes `items` from the system trash using explicit [`Confirmed`] proof.
-pub fn purge_trash_items_op(items: &[TrashItem], confirmed: Confirmed) -> Result<usize, String> {
-    if items.is_empty() {
-        return Ok(0);
+/// Permanently deletes `items` from the system trash using explicit [`Confirmed`] proof,
+/// continuing past individual failures so removable items are still purged.
+pub fn purge_trash_items_op(items: &[TrashItem], confirmed: Confirmed) -> PurgeTrashReport {
+    purge_trash_items_report(items, confirmed)
+}
+
+fn summarize_failed_trash_items(failed: &[PurgeTrashFailure]) -> String {
+    const MAX_SHOWN: usize = 2;
+    let shown: Vec<String> = failed
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|entry| entry.item.display_name())
+        .collect();
+    if failed.len() > MAX_SHOWN {
+        format!("{}, +{} more", shown.join(", "), failed.len() - MAX_SHOWN)
+    } else {
+        shown.join(", ")
     }
-    purge_trash_items(items, confirmed)
-        .map(|()| items.len())
-        .map_err(|err| err.to_string())
 }
 
 /// Applies the result of emptying/purging trash items to `state`.
 pub fn apply_empty_trash_result(
     state: &mut AppState,
-    purged_ids: &[OsString],
-    result: Result<usize, String>,
+    report: PurgeTrashReport,
 ) -> Result<usize, String> {
-    match result {
-        Ok(count) => {
-            let purged_set: HashSet<&OsString> = purged_ids.iter().collect();
-            let remaining: Vec<TrashItem> = state
-                .trash_items
-                .iter()
-                .filter(|item| !purged_set.contains(&item.id))
-                .cloned()
-                .collect();
-            state.set_trash_items(remaining);
-            state.set_completion_status(format!("Permanently deleted {count} item(s) from trash"));
-            if state.trash_active {
-                state.reload_trash();
-            }
-            Ok(count)
-        }
-        Err(err) => {
-            let msg = format!("Failed to empty trash: {err}");
-            state.set_status(msg.clone());
-            Err(msg)
-        }
+    let purged_count = report.purged_ids.len();
+    if purged_count > 0 {
+        let purged_set: HashSet<&OsString> = report.purged_ids.iter().collect();
+        let remaining: Vec<TrashItem> = state
+            .trash_items
+            .iter()
+            .filter(|item| !purged_set.contains(&item.id))
+            .cloned()
+            .collect();
+        state.set_trash_items(remaining);
+    }
+
+    if state.trash_active {
+        state.reload_trash();
+    }
+
+    if report.failed.is_empty() {
+        state.set_completion_status(format!(
+            "Permanently deleted {purged_count} item(s) from trash"
+        ));
+        Ok(purged_count)
+    } else {
+        let names = summarize_failed_trash_items(&report.failed);
+        let reason = &report.failed[0].message;
+        let msg = if purged_count > 0 {
+            format!(
+                "Deleted {purged_count} item(s) from trash; could not delete {} ({names}): {reason}",
+                report.failed.len()
+            )
+        } else {
+            format!("Failed to empty trash ({names}): {reason}")
+        };
+        state.set_status(msg.clone());
+        Err(msg)
     }
 }
 
@@ -1308,6 +1366,19 @@ fn apply_undone_action(state: &mut AppState, action: &UndoAction) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let msg = format!("Undid create folder '{name}'");
+            state.set_completion_status(&msg);
+            msg
+        }
+        UndoAction::CreateFile { path } => {
+            let loc = Location::Local(path.clone());
+            state.selection.deselect(&loc);
+            state.reload_entries();
+
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let msg = format!("Undid create file '{name}'");
             state.set_completion_status(&msg);
             msg
         }

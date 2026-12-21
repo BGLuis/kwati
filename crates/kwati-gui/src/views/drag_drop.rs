@@ -33,9 +33,9 @@ impl DropRejection {
         match self {
             Self::Empty => None,
             Self::IntoSelfOrSubfolder => {
-                Some("Cannot drop a folder into itself or one of its subfolders")
+                Some("Não é possível soltar uma pasta dentro dela mesma ou de uma subpasta")
             }
-            Self::AlreadyInFolder => Some("The items are already in this folder"),
+            Self::AlreadyInFolder => Some("Os itens já estão nesta pasta"),
         }
     }
 }
@@ -247,6 +247,9 @@ pub fn validate_external_drop_fast(
         if path == dst_path || dst_path.starts_with(path) {
             return Err(DropRejection::IntoSelfOrSubfolder);
         }
+    }
+    if paths.iter().all(|p| p.parent() == Some(dst_path.as_path())) {
+        return Err(DropRejection::AlreadyInFolder);
     }
     Ok(())
 }
@@ -551,6 +554,16 @@ pub fn validate_external_drop(paths: &[PathBuf], dest_dir: &Location) -> Result<
         let is_dir = path.is_dir();
         if is_self_or_subfolder(&src, is_dir, dest_dir) {
             return Err(DropRejection::IntoSelfOrSubfolder);
+        }
+    }
+    if let Location::Local(dst_path) = dest_dir {
+        let dst_norm = normalize_path(dst_path);
+        let all_already_in = paths.iter().all(|path| {
+            path.parent() == Some(dst_path.as_path())
+                || normalize_path(path).parent() == Some(dst_norm.as_path())
+        });
+        if all_already_in {
+            return Err(DropRejection::AlreadyInFolder);
         }
     }
     Ok(())

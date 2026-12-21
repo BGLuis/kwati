@@ -427,6 +427,44 @@ fn trash_sorting_and_selection_work_in_app_state() {
     assert!(state.trash_selection.is_empty());
 }
 
+#[test]
+fn apply_empty_trash_result_removes_purged_items_and_reports_partial_failures() {
+    use kwati_core::{PurgeTrashFailure, PurgeTrashReport};
+    use kwati_gui::actions::apply_empty_trash_result;
+
+    let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
+    let locked = TrashItem {
+        id: "locked".into(),
+        name: "tucaVR-180".into(),
+        original_parent: PathBuf::from("/home/user"),
+        time_deleted: 300,
+    };
+    let removable = TrashItem {
+        id: "ok".into(),
+        name: "notes.txt".into(),
+        original_parent: PathBuf::from("/home/user"),
+        time_deleted: 200,
+    };
+    state.set_trash_items(vec![locked.clone(), removable.clone()]);
+
+    let report = PurgeTrashReport {
+        purged_ids: vec![removable.id.clone()],
+        failed: vec![PurgeTrashFailure {
+            item: locked.clone(),
+            message: "Permission denied (os error 13)".to_string(),
+            kind: std::io::ErrorKind::PermissionDenied,
+        }],
+    };
+
+    let err = apply_empty_trash_result(&mut state, report).unwrap_err();
+    assert!(err.contains("Deleted 1 item(s) from trash"));
+    assert!(err.contains("tucaVR-180"));
+    assert!(err.contains("Permission denied"));
+    assert_eq!(state.trash_items.len(), 1);
+    assert_eq!(state.trash_items[0].id, locked.id);
+    assert_eq!(state.status_message.as_deref(), Some(err.as_str()));
+}
+
 #[cfg(any(
     target_os = "windows",
     all(

@@ -35,8 +35,9 @@ pub(crate) const FILE_MIME_TYPES: [&str; 3] = [
     KDE_CUT_SELECTION_MIME_TYPE,
 ];
 
-/// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+/// Text mime types that we'll accept from other programs, in preference order.
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] =
+    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -135,11 +136,10 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> anyhow::Result<Option<ClipboardItem>> {
-        let Some(mime_type) = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        }) else {
+        let Some(&mime_type) = ALLOWED_TEXT_MIME_TYPES
+            .iter()
+            .find(|&&allowed| self.has_mime_type(allowed))
+        else {
             return Ok(None);
         };
         let bytes = self.read_bytes(connection, mime_type)?;
@@ -211,6 +211,7 @@ impl Clipboard {
     }
 
     pub fn set(&mut self, item: ClipboardItem, source: WlDataSource) {
+        self.cached_read = None;
         self.contents = Some(item);
         self.source = Some(source);
     }
@@ -238,7 +239,16 @@ impl Clipboard {
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
-        self.current_offer = data_offer;
+        let old = std::mem::replace(&mut self.current_offer, data_offer);
+        if let Some(old) = old {
+            let same = self
+                .current_offer
+                .as_ref()
+                .is_some_and(|cur| cur.inner == old.inner);
+            if !same {
+                old.inner.destroy();
+            }
+        }
     }
 
     pub fn set_primary_offer(&mut self, data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>) {
@@ -270,6 +280,28 @@ impl Clipboard {
         }
     }
 
+    pub fn flush(&self) {
+        let _ = self.connection.flush();
+    }
+
+    pub fn send_paths(
+        &self,
+        mime_type: String,
+        fd: OwnedFd,
+        paths: &[std::path::PathBuf],
+        is_cut: bool,
+    ) {
+        let data = match mime_type.as_str() {
+            URI_LIST_MIME_TYPE => Some(encode_uri_list(paths)),
+            GNOME_COPIED_FILES_MIME_TYPE => Some(encode_gnome_copied_files(paths, is_cut)),
+            KDE_CUT_SELECTION_MIME_TYPE => Some(encode_kde_cut_selection(is_cut).to_string()),
+            _ => None,
+        };
+        if let Some(data) = data {
+            self.send_internal(fd, data.into_bytes());
+        }
+    }
+
     pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
         if let Some(text) = self
             .primary_contents
@@ -281,6 +313,12 @@ impl Clipboard {
     }
 
     pub fn read(&mut self) -> Option<ClipboardItem> {
+        // When this app still owns the selection (`source` has not been cancelled by another
+        // client), return our in-memory item directly instead of racing on the compositor's
+        // Selection echo or reading a stale cached external offer.
+        if self.source.is_some() {
+            return self.contents.clone();
+        }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -300,6 +338,12 @@ impl Clipboard {
     }
 
     pub fn has_external_paths(&self) -> bool {
+        if self.source.is_some() {
+            return self
+                .contents
+                .as_ref()
+                .is_some_and(|contents| contents.external_paths().is_some());
+        }
         let Some(offer) = self.current_offer.as_ref() else {
             return false;
         };

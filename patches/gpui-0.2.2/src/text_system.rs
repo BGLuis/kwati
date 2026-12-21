@@ -306,7 +306,7 @@ impl TextSystem {
     }
 
     /// Get the rasterized size and location of a specific, rendered glyph.
-    pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+    pub fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let raster_bounds = self.raster_bounds.upgradable_read();
         if let Some(bounds) = raster_bounds.get(params) {
             Ok(*bounds)
@@ -318,7 +318,8 @@ impl TextSystem {
         }
     }
 
-    pub(crate) fn rasterize_glyph(
+    /// Rasterizes the glyph identified by `params` and returns its pixel dimensions and coverage bitmap.
+    pub fn rasterize_glyph(
         &self,
         params: &RenderGlyphParams,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
@@ -759,14 +760,21 @@ impl TextRun {
 #[repr(C)]
 pub struct GlyphId(pub(crate) u32);
 
+/// Parameters identifying a rasterized glyph cached by [`TextSystem`].
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RenderGlyphParams {
-    pub(crate) font_id: FontId,
-    pub(crate) glyph_id: GlyphId,
-    pub(crate) font_size: Pixels,
-    pub(crate) subpixel_variant: Point<u8>,
-    pub(crate) scale_factor: f32,
-    pub(crate) is_emoji: bool,
+pub struct RenderGlyphParams {
+    /// Font face identifier.
+    pub font_id: FontId,
+    /// Glyph identifier within the font face.
+    pub glyph_id: GlyphId,
+    /// Logical font size in pixels.
+    pub font_size: Pixels,
+    /// Subpixel positioning variant `(x, y)`.
+    pub subpixel_variant: Point<u8>,
+    /// Display scale factor used during rasterization.
+    pub scale_factor: f32,
+    /// Whether the glyph should be rasterized as a color emoji.
+    pub is_emoji: bool,
 }
 
 impl Eq for RenderGlyphParams {}

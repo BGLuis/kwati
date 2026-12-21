@@ -13,12 +13,15 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, font, img, list, point, prelude::*, px, svg, transparent_black, uniform_list,
-    Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Font, FontWeight, HitboxBehavior, Hsla, KeyDownEvent,
-    LineFragment, LineWrapper, ListAlignment, ListOffset, ListState, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point,
-    RenderImage, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful, Task,
-    UniformListScrollHandle, Window,
+    Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Div, DragIconBuffer, Entity,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, FontWeight, HitboxBehavior, Hsla,
+    KeyDownEvent, LineFragment, LineWrapper, ListAlignment, ListOffset, ListState, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels,
+    Point, RenderGlyphParams, RenderImage, Rgba, ScrollDelta, ScrollStrategy, ScrollWheelEvent,
+    SharedString, Stateful, Task, TextRun, UniformListScrollHandle, Window,
+};
+use kwati_core::drag_preview::{
+    render_drag_preview, DragPreviewLayout, DragPreviewTheme, ImageSlice, TextBitmap,
 };
 use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
 use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
@@ -41,9 +44,12 @@ use crate::actions::open_with::{
     executable_kind, launch_application, launch_executable, menu_applications_for, AppInfo,
     ExecutableKind,
 };
-use crate::actions::operations::cut_location_set;
+use crate::actions::operations::{
+    apply_rename_result, cut_location_set, rename_location_on_backend, validate_entry_name,
+};
 use crate::components::icon::render_duotone_folder_icon;
 use crate::components::interactive::focus_ring_color;
+use crate::components::text_input::TextInput;
 use crate::components::thumbnails::{
     global_thumbnail_pool, render_image_from_rgba, FolderPreviewCache, FolderPreviewData,
     FolderPreviewJob, FolderPreviewKey, ThumbnailCache, ThumbnailJob, ThumbnailKey,
@@ -324,6 +330,24 @@ impl GroupedGridLayout {
     }
 }
 
+struct InlineRenameState {
+    source: Location,
+    original_name: String,
+    pending: bool,
+    generation: u64,
+}
+
+/// Selects the filename stem without its extension (or the full name for folders and dotfiles).
+fn rename_initial_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
+    if is_dir {
+        return 0..name.len();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => 0..dot,
+        _ => 0..name.len(),
+    }
+}
+
 /// Events emitted by [`ListView`] to [`super::MainView`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ListViewEvent {
@@ -357,6 +381,8 @@ pub struct ListView {
     pub row_height: Pixels,
     grid_metrics: GridMetrics,
     grid_columns: usize,
+    pending_list_width: Option<Pixels>,
+    last_expected_list_width: Option<Pixels>,
     last_view_mode: ViewMode,
     last_grouped_grid: bool,
     ctrl_scroll_accum_y: f32,
@@ -394,6 +420,10 @@ pub struct ListView {
     thumbnail_notify_task: Option<Task<()>>,
     cached_theme: Option<Theme>,
     cached_grid_font: Option<SharedString>,
+    rename_input: Entity<TextInput>,
+    rename_state: Option<InlineRenameState>,
+    rename_generation: u64,
+    restore_focus_after_rename: bool,
     requested_frame_in_render: bool,
     animation_frame_requests: usize,
     last_frame_requested_view: Option<gpui::EntityId>,
@@ -462,6 +492,8 @@ impl ListView {
             row_height: initial_row_height,
             grid_metrics: initial_grid_metrics,
             grid_columns: DEFAULT_GRID_COLUMNS,
+            pending_list_width: None,
+            last_expected_list_width: None,
             last_view_mode: initial_mode,
             last_grouped_grid: initial_grouped,
             ctrl_scroll_accum_y: 0.0,
@@ -499,6 +531,10 @@ impl ListView {
             thumbnail_notify_task: None,
             cached_theme: None,
             cached_grid_font: None,
+            rename_input: cx.new(TextInput::inline),
+            rename_state: None,
+            rename_generation: 0,
+            restore_focus_after_rename: false,
             requested_frame_in_render: false,
             animation_frame_requests: 0,
             last_frame_requested_view: None,
@@ -508,6 +544,179 @@ impl ListView {
     /// Active column count when rendering in [`ViewMode::Grid`].
     pub fn grid_columns(&self) -> usize {
         self.grid_columns
+    }
+
+    /// Returns the entry currently held in a pressed visual state, if any.
+    pub fn pressed_location(&self) -> Option<&Location> {
+        self.pressed_location.as_ref()
+    }
+
+    /// Returns `true` while an inline rename input is active in the file list.
+    pub fn is_renaming(&self) -> bool {
+        self.rename_state.is_some()
+    }
+
+    /// Location currently being renamed inline, if any.
+    pub fn renaming_location(&self) -> Option<&Location> {
+        self.rename_state.as_ref().map(|r| &r.source)
+    }
+
+    /// Inline rename text input entity (for focus and selection inspection).
+    pub fn rename_input(&self) -> &Entity<TextInput> {
+        &self.rename_input
+    }
+
+    fn is_renaming_location(&self, loc: &Location) -> bool {
+        self.rename_state.as_ref().is_some_and(|r| r.source == *loc)
+    }
+
+    /// Starts inline renaming for the currently selected single entry, if any.
+    pub fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let target = {
+            let state = self.app_state.read(cx);
+            let selected = state.selected_locations();
+            let [loc] = selected.as_slice() else {
+                return false;
+            };
+            let ix = state.entry_index_of(loc.path());
+            let entry = ix.and_then(|i| state.entries.get(i));
+            match (ix, entry) {
+                (Some(ix), Some(entry)) => Some((
+                    ix,
+                    loc.clone(),
+                    entry.name.to_string_lossy().into_owned(),
+                    entry.is_dir(),
+                )),
+                _ => None,
+            }
+        };
+        let Some((ix, source, name, is_dir)) = target else {
+            return false;
+        };
+        self.scroll_to_item(ix);
+        let selection = rename_initial_selection(&name, is_dir);
+        self.rename_generation = self.rename_generation.wrapping_add(1);
+        self.rename_state = Some(InlineRenameState {
+            source,
+            original_name: name.clone(),
+            pending: false,
+            generation: self.rename_generation,
+        });
+        self.restore_focus_after_rename = false;
+        self.rename_input.update(cx, |input, cx| {
+            input.set_text_with_selection(name, selection, cx);
+        });
+        self.rename_input.read(cx).focus_handle.focus(window);
+        cx.notify();
+        true
+    }
+
+    /// Validates and submits the active inline rename asynchronously on the background executor.
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.rename_state.as_ref() else {
+            return;
+        };
+        if active.pending {
+            return;
+        }
+        let source = active.source.clone();
+        let original_name = active.original_name.clone();
+        let raw_text = self.rename_input.read(cx).text().to_string();
+
+        let valid_name = match validate_entry_name(&raw_text) {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                self.app_state.update(cx, |state, _| state.set_status(err));
+                self.rename_input.update(cx, |input, cx| {
+                    input.trigger_shake(cx);
+                });
+                self.rename_input.read(cx).focus_handle.focus(window);
+                cx.notify();
+                return;
+            }
+        };
+
+        if valid_name == original_name {
+            self.cancel_rename(window, cx);
+            return;
+        }
+
+        let Some(backend) = self.app_state.read(cx).backend_for(&source) else {
+            self.app_state.update(cx, |state, _| {
+                state.set_status("Servidor não está conectado")
+            });
+            self.rename_input.update(cx, |input, cx| {
+                input.trigger_shake(cx);
+            });
+            self.rename_input.read(cx).focus_handle.focus(window);
+            cx.notify();
+            return;
+        };
+
+        self.rename_generation = self.rename_generation.wrapping_add(1);
+        let gen = self.rename_generation;
+        if let Some(state) = self.rename_state.as_mut() {
+            state.pending = true;
+            state.generation = gen;
+        }
+        let source_bg = source.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { rename_location_on_backend(&*backend, &source_bg, &valid_name) },
+                )
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.rename_generation != gen {
+                    return;
+                }
+                match result {
+                    Ok(target) => {
+                        this.rename_state = None;
+                        this.restore_focus_after_rename = true;
+                        this.app_state.update(cx, |state, _| {
+                            apply_rename_result(state, &source, &target);
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if let Some(state) = this.rename_state.as_mut() {
+                            state.pending = false;
+                        }
+                        this.app_state.update(cx, |state, _| state.set_status(err));
+                        this.rename_input.update(cx, |input, cx| {
+                            input.trigger_shake(cx);
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Cancels inline renaming without modifying the entry and restores focus to the list.
+    pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_state.take().is_some() {
+            self.rename_generation = self.rename_generation.wrapping_add(1);
+            self.restore_focus_after_rename = false;
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// Records the list viewport width derived from the shell layout so grid columns reflow
+    /// in the same frame as a window or pane resize instead of lagging behind painted bounds.
+    pub(crate) fn set_expected_list_width(&mut self, width: Pixels) {
+        let width = width.max(px(0.));
+        if self.last_expected_list_width != Some(width) {
+            self.last_expected_list_width = Some(width);
+            self.pending_list_width = Some(width);
+        }
     }
 
     /// Group section headings currently built for grouped grid mode.
@@ -879,6 +1088,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         cx.stop_propagation();
 
@@ -929,6 +1139,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         cx.stop_propagation();
 
@@ -950,6 +1161,7 @@ impl ListView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         let (entry_count, view_mode, grouped) = {
             let state = self.app_state.read(cx);
@@ -1213,6 +1425,7 @@ impl ListView {
         {
             return;
         }
+        self.cancel_rename(window, cx);
         self.focus_handle.focus(window);
         let base_selection = if event.modifiers.secondary() {
             Some(Arc::new(
@@ -2575,7 +2788,13 @@ impl DragEntries {
         }
     }
 
-    pub(crate) fn resolve_on_drag_start(&self, state: &AppState) {
+    pub(crate) fn resolve_on_drag_start(
+        &self,
+        state: &AppState,
+        entry_icon_cache: &[Option<IconName>],
+        special_folders: &SpecialFolders,
+    ) {
+        let is_remote = matches!(state.current_location, Location::Remote { .. });
         self.payload.get_or_init(|| {
             if let Some(single) = &self.pending_single {
                 DragEntriesPayload::from_items(vec![single.clone()])
@@ -2583,15 +2802,21 @@ impl DragEntries {
                 let items = state
                     .selected_entries()
                     .into_iter()
-                    .map(|e| DraggedEntry {
-                        location: state.location_of(e),
-                        is_dir: e.is_dir(),
-                        name: e.display_name().to_string(),
-                        icon: if e.is_dir() {
-                            IconName::Folder
-                        } else {
-                            IconName::File
-                        },
+                    .map(|e| {
+                        let location = state.location_of(e);
+                        let is_dir = e.is_dir();
+                        let icon = state
+                            .entry_index_of(&e.path)
+                            .and_then(|ix| entry_icon_cache.get(ix).copied().flatten())
+                            .unwrap_or_else(|| {
+                                fast_icon_for_entry(&e.path, is_dir, is_remote, special_folders).0
+                            });
+                        DraggedEntry {
+                            location,
+                            is_dir,
+                            name: e.display_name().to_string(),
+                            icon,
+                        }
                     })
                     .collect();
                 DragEntriesPayload::from_items(items)
@@ -2659,51 +2884,799 @@ impl DragEntries {
     }
 }
 
-struct DragEntriesPreview {
-    label: String,
+fn rgba_u8(c: impl Into<Rgba>) -> [u8; 4] {
+    let c: Rgba = c.into();
+    [
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn rasterize_line_alpha(
+    window: &Window,
+    text: &str,
+    font: Font,
+    font_size: Pixels,
+    max_width: Option<Pixels>,
+    scale: f32,
+) -> Option<TextBitmap> {
+    if text.is_empty() {
+        return None;
+    }
+    let ts = window.text_system();
+    let (display, mut runs) = if let Some(max_w) = max_width {
+        let mut wrapper = ts.line_wrapper(font.clone(), font_size);
+        let mut runs = vec![TextRun {
+            len: text.len(),
+            font,
+            color: Rgba::default().into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let truncated =
+            wrapper.truncate_line(SharedString::from(text.to_string()), max_w, "…", &mut runs);
+        (truncated, runs)
+    } else {
+        (
+            SharedString::from(text.to_string()),
+            vec![TextRun {
+                len: text.len(),
+                font,
+                color: Rgba::default().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+        )
+    };
+    if display.is_empty() {
+        return None;
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    let line = ts.shape_line(display, font_size, &runs, None);
+    let _ = &mut runs;
+    let line_h = (line.ascent + line.descent).max(font_size);
+    let width = ((line.width * scale) / px(1.)).ceil().max(1.0) as usize;
+    let height = ((line_h * scale) / px(1.)).ceil().max(1.0) as usize;
+    let mut alpha = vec![0u8; width * height];
+    let baseline_y = (line.ascent * scale) / px(1.);
+
+    for shaped_run in &line.runs {
+        for glyph in &shaped_run.glyphs {
+            if glyph.is_emoji {
+                continue;
+            }
+            let gx = (glyph.position.x * scale) / px(1.);
+            let gy = baseline_y + (glyph.position.y * scale) / px(1.);
+            let params = RenderGlyphParams {
+                font_id: shaped_run.font_id,
+                glyph_id: glyph.id,
+                font_size,
+                subpixel_variant: point(0, 0),
+                scale_factor: scale,
+                is_emoji: false,
+            };
+            let Ok(bounds) = ts.raster_bounds(&params) else {
+                continue;
+            };
+            if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+                continue;
+            }
+            let Ok((size, bytes)) = ts.rasterize_glyph(&params) else {
+                continue;
+            };
+            let gw = size.width.0.max(0) as usize;
+            let gh = size.height.0.max(0) as usize;
+            if gw == 0 || gh == 0 || bytes.len() < gw * gh {
+                continue;
+            }
+            let ox = gx.floor() as i32 + bounds.origin.x.0;
+            let oy = gy.floor() as i32 + bounds.origin.y.0;
+            for sy in 0..gh {
+                let dy = oy + sy as i32;
+                if dy < 0 || dy >= height as i32 {
+                    continue;
+                }
+                for sx in 0..gw {
+                    let dx = ox + sx as i32;
+                    if dx < 0 || dx >= width as i32 {
+                        continue;
+                    }
+                    let src_a = bytes[sy * gw + sx];
+                    let dst = &mut alpha[dy as usize * width + dx as usize];
+                    if src_a > *dst {
+                        *dst = src_a;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(TextBitmap {
+        width: width as u32,
+        height: height as u32,
+        alpha,
+    })
+}
+
+fn image_slice_of(image: &RenderImage) -> Option<ImageSlice<'_>> {
+    let bytes = image.as_bytes(0)?;
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    Some(ImageSlice {
+        width,
+        height,
+        bgra: bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wayland_drag_icon(
+    window: &Window,
+    cx: &gpui::App,
+    view_mode: ViewMode,
+    grid_metrics: GridMetrics,
+    list_icon_size: Pixels,
+    row_height: Pixels,
+    is_dir: bool,
     icon: IconName,
+    icon_color: Hsla,
+    name: &str,
+    label: &str,
+    line1: &str,
+    line2: Option<&str>,
+    extra_count: usize,
+    thumbnail: Option<&RenderImage>,
+    folder_preview: Option<&FolderPreviewData>,
+    theme: &Theme,
+) -> Option<DragIconBuffer> {
+    let scale_f = window.scale_factor().clamp(1.0, 3.0);
+    let scale_u32 = scale_f.round().clamp(1.0, 3.0) as u32;
+    let scale = scale_u32 as f32;
+    let fonts = Fonts::get(cx);
+    let body_font = font(fonts.sans.clone());
+    let mut medium_font = font(fonts.sans.clone());
+    medium_font.weight = FontWeight::MEDIUM;
+    let copy_mode = is_copy_modifier(window.modifiers());
+
+    let folder_colors = folder_card_colors(theme, 1.0, true);
+    let dp_theme = DragPreviewTheme {
+        surface_raised: rgba_u8(theme.surface_raised),
+        accent: rgba_u8(theme.accent),
+        on_accent: rgba_u8(theme.on_accent),
+        text: rgba_u8(theme.text),
+        text_muted: rgba_u8(theme.text_muted),
+        shadow: rgba_u8(
+            theme
+                .floating_shadow()
+                .first()
+                .map(|s| s.color)
+                .unwrap_or_default(),
+        ),
+        tab_fill: rgba_u8(folder_colors.tab_fill),
+        back_fill: rgba_u8(folder_colors.back_fill),
+        back_border: rgba_u8(folder_colors.back_border),
+        pocket_fill: rgba_u8(folder_colors.pocket_fill),
+        pocket_border: rgba_u8(folder_colors.pocket_border),
+        pocket_highlight: rgba_u8(folder_colors.pocket_highlight),
+        pill_bg: rgba_u8(folder_colors.pill_bg),
+        pill_fg: rgba_u8(folder_colors.pill_fg),
+    };
+
+    let copy_badge = copy_mode
+        .then(|| rasterize_line_alpha(window, "Copiar", body_font.clone(), px(11.), None, scale))
+        .flatten();
+    let extra_badge = (extra_count > 0)
+        .then(|| {
+            rasterize_line_alpha(
+                window,
+                &format!("+{extra_count}"),
+                body_font.clone(),
+                px(11.),
+                None,
+                scale,
+            )
+        })
+        .flatten();
+
+    let bmp = if view_mode == ViewMode::Grid && is_dir {
+        let tile_w = grid_metrics.tile_width / px(1.);
+        let tile_h = grid_metrics.tile_height / px(1.);
+        let card_w = (tile_w - 10.0).max(60.0);
+        let has_special = is_special_folder_icon(icon);
+        let name_max = px((card_w - 12.0 - if has_special { 20.0 } else { 0.0 }).max(12.0));
+        let summary = folder_preview.map(|d| &d.summary);
+        let is_empty = summary.is_some_and(|s| s.total_items == 0 && !s.truncated);
+        let count_str = folder_item_count_label(summary);
+        let name_bmp =
+            rasterize_line_alpha(window, name, medium_font, px(12.), Some(name_max), scale);
+        let count_bmp = count_str.as_deref().and_then(|c| {
+            rasterize_line_alpha(
+                window,
+                c,
+                body_font.clone(),
+                px(11.),
+                Some(px((card_w - 12.0).max(12.0))),
+                scale,
+            )
+        });
+        let pile_image = folder_preview
+            .and_then(|d| d.pile_image.as_deref())
+            .and_then(image_slice_of);
+        render_drag_preview(
+            DragPreviewLayout::GridFolder {
+                tile_w,
+                tile_h,
+                pile_image,
+                is_empty,
+                name: name_bmp,
+                count: count_bmp,
+                special_svg: has_special.then(|| icon.svg_bytes()),
+                extra_badge,
+                copy_badge,
+            },
+            &dp_theme,
+            scale_u32,
+        )?
+    } else if view_mode == ViewMode::Grid {
+        let tile_w = grid_metrics.tile_width / px(1.);
+        let tile_h = grid_metrics.tile_height / px(1.);
+        let max_text = px((tile_w - 12.0).max(20.0));
+        let l1 = rasterize_line_alpha(
+            window,
+            line1,
+            body_font.clone(),
+            BODY_SIZE,
+            Some(max_text),
+            scale,
+        );
+        let l2 = line2.and_then(|s| {
+            rasterize_line_alpha(
+                window,
+                s,
+                body_font.clone(),
+                BODY_SIZE,
+                Some(max_text),
+                scale,
+            )
+        });
+        render_drag_preview(
+            DragPreviewLayout::GridFile {
+                tile_w,
+                tile_h,
+                icon_size: grid_metrics.icon_size / px(1.),
+                thumbnail: thumbnail.and_then(image_slice_of),
+                svg: Some(icon.svg_bytes()),
+                icon_color: rgba_u8(icon_color),
+                line1: l1,
+                line2: l2,
+                extra_badge,
+                copy_badge,
+            },
+            &dp_theme,
+            scale_u32,
+        )?
+    } else {
+        let icon_px = list_icon_size.max(size::ICON) / px(1.);
+        let row_px = row_height / px(1.);
+        let label_bmp =
+            rasterize_line_alpha(window, label, body_font, BODY_SIZE, Some(px(280.)), scale);
+        render_drag_preview(
+            DragPreviewLayout::ListRow {
+                row_height: row_px,
+                icon_size: icon_px,
+                thumbnail: thumbnail.and_then(image_slice_of),
+                svg: Some(icon.svg_bytes()),
+                icon_color: rgba_u8(icon_color),
+                label: label_bmp,
+                copy_badge,
+            },
+            &dp_theme,
+            scale_u32,
+        )?
+    };
+
+    Some(DragIconBuffer {
+        width: bmp.width,
+        height: bmp.height,
+        offset_x: bmp.offset_x,
+        offset_y: bmp.offset_y,
+        scale_factor: bmp.scale_factor,
+        bgra_premul: bmp.bgra_premul,
+    })
+}
+
+fn entry_element_id(loc: &Location) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    loc.hash(&mut hasher);
+    hasher.finish() as usize
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_folder_card(
+    name: SharedString,
+    glyph: IconName,
+    is_selected: bool,
+    select_t: f32,
+    hover_t: f32,
+    folder_open_t: f32,
+    text_col: Hsla,
+    folder_preview: Option<&FolderPreviewData>,
+    grid_metrics: GridMetrics,
+    theme: &Theme,
+    rename_input: Option<gpui::AnyElement>,
+) -> gpui::Div {
+    let colors = folder_card_colors(theme, select_t, is_selected);
+    let palette = if theme.is_dark() {
+        FolderPreviewPalette::dark()
+    } else {
+        FolderPreviewPalette::light()
+    };
+
+    let card_w = ((grid_metrics.tile_width - px(10.)) / px(1.)).max(60.0);
+    let card_h = ((grid_metrics.tile_height - px(10.)) / px(1.)).max(56.0);
+    let tab_h = (card_h * 0.11).clamp(8.0, 14.0);
+    let tab_w = (card_w * 0.36).clamp(30.0, 62.0);
+    let back_top = tab_h - 3.0;
+    let back_h = card_h - back_top;
+    let pocket_base_h = (card_h * 0.44).clamp(39.0, 64.0);
+    let open_visual = folder_open_t.clamp(0.0, 1.15);
+    let pocket_drop = (card_h * 0.045).clamp(3.0, 6.0) * open_visual;
+    let pocket_h = (pocket_base_h - pocket_drop).max(35.0);
+    let pile_h = (card_h - pocket_base_h + 14.0).clamp(44.0, card_h * 0.76);
+    let has_special_pill = is_special_folder_icon(glyph);
+
+    let summary = folder_preview.map(|d| &d.summary);
+    let is_empty = summary.is_some_and(|s| s.total_items == 0 && !s.truncated);
+    let has_items = summary.is_some_and(|s| !s.items.is_empty());
+    let pile_image = folder_preview.and_then(|d| d.pile_image.clone());
+    let item_images = folder_preview.map(|d| &d.item_images);
+    let count_label = folder_item_count_label(summary);
+    let count_col: Hsla = if is_selected {
+        theme.text.into()
+    } else {
+        theme.text_muted.into()
+    };
+
+    let pile_opacity = (1.0 - hover_t).clamp(0.0, 1.0);
+    let neat_opacity = hover_t.clamp(0.0, 1.0);
+    let neat_bottom = pocket_base_h - 4.0 + 4.0 * open_visual;
+    let neat_max_h = (card_h - pocket_base_h - 2.0).max(24.0);
+
+    let mut card = div()
+        .relative()
+        .w(px(card_w))
+        .h(px(card_h))
+        .flex_none()
+        // Top-left folder tab
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(0.))
+                .w(px(tab_w))
+                .h(px(tab_h))
+                .rounded_t(px(5.))
+                .bg(colors.tab_fill)
+                .border_t_1()
+                .border_l_1()
+                .border_r_1()
+                .border_color(colors.back_border),
+        )
+        // Warm earthy back plate
+        .child(
+            div()
+                .absolute()
+                .top(px(back_top))
+                .left_0()
+                .w(px(card_w))
+                .h(px(back_h))
+                .rounded(radius::CONTROL)
+                .bg(colors.back_fill)
+                .border_1()
+                .border_color(colors.back_border),
+        );
+
+    if is_empty {
+        let empty_w = (card_w * 0.44).clamp(32.0, 58.0);
+        let empty_h = (card_h - pocket_base_h - 4.0).clamp(24.0, 52.0);
+        card = card.child(
+            div()
+                .absolute()
+                .bottom(px(pocket_base_h - 2.0))
+                .left_0()
+                .w(px(card_w))
+                .flex()
+                .justify_center()
+                .child(render_empty_folder_card(empty_w, empty_h, theme)),
+        );
+    } else {
+        if let Some(image) = pile_image {
+            if pile_opacity > 0.01 {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(2.))
+                        .w(px((card_w - 4.0).max(20.0)))
+                        .h(px(pile_h))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(pile_opacity)
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                );
+            }
+        }
+        if has_items && neat_opacity > 0.01 {
+            if let Some(summary) = summary {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .bottom(px(neat_bottom))
+                        .left_0()
+                        .w(px(card_w))
+                        .flex()
+                        .justify_center()
+                        .opacity(neat_opacity)
+                        .child(render_neat_folder_row(
+                            summary,
+                            item_images,
+                            card_w,
+                            neat_max_h,
+                            &palette,
+                        )),
+                );
+            }
+        }
+    }
+
+    // Semi-opaque vellum front pocket
+    card.child(
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w(px(card_w))
+            .h(px(pocket_h))
+            .rounded(radius::CONTROL)
+            .bg(colors.pocket_fill)
+            .border_1()
+            .border_color(colors.pocket_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .px(px(6.))
+            .py(px(3.))
+            .gap(px(1.))
+            // Crisp 1 px top highlight rim
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(4.))
+                    .right(px(4.))
+                    .h(px(1.))
+                    .bg(colors.pocket_highlight),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(has_special_pill, |row| {
+                        row.child(
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .rounded(radius::PART)
+                                .bg(colors.pill_bg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(glyph.path())
+                                        .size(px(11.))
+                                        .text_color(colors.pill_fg),
+                                ),
+                        )
+                    })
+                    .child(match rename_input {
+                        Some(input) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(input)
+                            .into_any_element(),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(16.))
+                            .line_height(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(12.))
+                            .ellipsize()
+                            .text_color(text_col)
+                            .child(name)
+                            .into_any_element(),
+                    }),
+            )
+            .when_some(count_label, |col, label| {
+                col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(14.))
+                        .line_height(px(14.))
+                        .text_label()
+                        .text_color(count_col)
+                        .ellipsize()
+                        .child(label),
+                )
+            }),
+    )
+}
+
+struct DragEntriesPreview {
+    name: SharedString,
+    label: String,
+    line1: SharedString,
+    line2: Option<SharedString>,
+    extra_count: usize,
+    view_mode: ViewMode,
+    grid_metrics: GridMetrics,
+    list_icon_size: Pixels,
+    row_height: Pixels,
+    icon: IconName,
+    is_dir: bool,
     resolved_icon: ResolvedIcon,
     icon_color: Hsla,
+    thumbnail: Option<Arc<RenderImage>>,
+    folder_preview: Option<FolderPreviewData>,
+    cursor_offset: Point<Pixels>,
 }
 
 impl Render for DragEntriesPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.label.is_empty() {
+            return div().into_any_element();
+        }
         let theme = Theme::get(cx);
         let copy_mode = is_copy_modifier(window.modifiers());
 
-        div()
-            .h(size::ROW)
-            .px(space::S8)
-            .rounded(radius::CONTROL)
-            .bg(theme.surface_raised)
-            .border_1()
-            .border_color(theme.accent)
-            .shadow(theme.floating_shadow())
-            .opacity(0.92)
-            .flex()
-            .items_center()
-            .gap(space::S8)
-            .text_body()
-            .text_color(theme.text)
-            .child(render_resolved_icon(
+        if self.view_mode == ViewMode::Grid {
+            let gm = self.grid_metrics;
+            let left = self.cursor_offset.x - gm.tile_width / 2.0;
+            let top = self.cursor_offset.y - gm.tile_height / 2.0;
+            let content = if self.is_dir {
+                div()
+                    .debug_selector(|| "drag-entries-preview".into())
+                    .relative()
+                    .w(gm.tile_width)
+                    .h(gm.tile_height)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(space::S4)
+                    .rounded(radius::CONTROL)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .shadow(theme.floating_shadow())
+                    .opacity(0.92)
+                    .child(
+                        div()
+                            .debug_selector(|| "drag-entries-preview-icon".into())
+                            .flex_none()
+                            .child(build_folder_card(
+                                self.name.clone(),
+                                self.icon,
+                                true,
+                                1.0,
+                                0.0,
+                                0.0,
+                                theme.text.into(),
+                                self.folder_preview.as_ref(),
+                                gm,
+                                &theme,
+                                None,
+                            )),
+                    )
+            } else {
+                let icon_el = if let Some(image) = self.thumbnail.clone() {
+                    img(image)
+                        .size(gm.icon_size)
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    render_resolved_icon(
+                        &self.resolved_icon,
+                        self.icon,
+                        IconMotion::Rest,
+                        gm.icon_size,
+                        self.icon_color,
+                    )
+                };
+                div()
+                    .debug_selector(|| "drag-entries-preview".into())
+                    .relative()
+                    .w(gm.tile_width)
+                    .h(gm.tile_height)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_start()
+                    .p(space::S4)
+                    .gap(space::S4)
+                    .rounded(radius::CONTROL)
+                    .bg(theme.surface_raised)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .shadow(theme.floating_shadow())
+                    .opacity(0.92)
+                    .overflow_hidden()
+                    .text_body()
+                    .text_color(theme.text)
+                    .child(
+                        div()
+                            .debug_selector(|| "drag-entries-preview-icon".into())
+                            .size(gm.icon_size)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(16.))
+                                    .line_height(px(16.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_center()
+                                    .child(self.line1.clone()),
+                            )
+                            .when_some(self.line2.clone(), |col, second| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(16.))
+                                        .line_height(px(16.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_center()
+                                        .child(second),
+                                )
+                            }),
+                    )
+            };
+
+            let card = content
+                .when(self.extra_count > 0, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(space::S4)
+                            .right(space::S4)
+                            .px(space::S4)
+                            .rounded(radius::PART)
+                            .bg(theme.accent)
+                            .text_label()
+                            .text_color(theme.on_accent)
+                            .whitespace_nowrap()
+                            .child(format!("+{}", self.extra_count)),
+                    )
+                })
+                .when(copy_mode, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(space::S4)
+                            .left(space::S4)
+                            .px(space::S4)
+                            .rounded(radius::PART)
+                            .bg(theme.accent)
+                            .text_label()
+                            .text_color(theme.on_accent)
+                            .whitespace_nowrap()
+                            .child("Copiar"),
+                    )
+                });
+
+            return div()
+                .child(div().relative().left(left).top(top).child(card))
+                .into_any_element();
+        }
+
+        let preview_icon_size = self.list_icon_size.max(size::ICON);
+        let preview_height = self.row_height.max(preview_icon_size + space::S8);
+        let icon_el = if let Some(image) = self.thumbnail.clone() {
+            img(image)
+                .size(preview_icon_size)
+                .rounded(px(2.))
+                .flex_none()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if self.is_dir && matches!(self.resolved_icon, ResolvedIcon::BuiltIn) {
+            render_duotone_folder_icon(self.icon, preview_icon_size, 0.0, &theme)
+        } else {
+            render_resolved_icon(
                 &self.resolved_icon,
                 self.icon,
                 IconMotion::Rest,
-                size::ICON,
+                preview_icon_size,
                 self.icon_color,
-            ))
-            .child(self.label.clone())
-            .when(copy_mode, |preview| {
-                preview.child(
-                    div()
-                        .px(space::S4)
-                        .rounded(radius::PART)
-                        .bg(theme.accent)
-                        .text_label()
-                        .text_color(theme.on_accent)
-                        .child("Copiar"),
-                )
-            })
+            )
+        };
+
+        div()
+            .child(
+                div()
+                    .relative()
+                    .left(self.cursor_offset.x + px(12.))
+                    .top(self.cursor_offset.y - preview_height / 2.0)
+                    .debug_selector(|| "drag-entries-preview".into())
+                    .h(preview_height)
+                    .px(space::S8)
+                    .rounded(radius::CONTROL)
+                    .bg(theme.surface_raised)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .shadow(theme.floating_shadow())
+                    .opacity(0.96)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(space::S8)
+                    .text_body()
+                    .text_color(theme.text)
+                    .child(
+                        div()
+                            .debug_selector(|| "drag-entries-preview-icon".into())
+                            .size(preview_icon_size)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el),
+                    )
+                    .child(div().whitespace_nowrap().child(self.label.clone()))
+                    .when(copy_mode, |preview| {
+                        preview.child(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .px(space::S4)
+                                .rounded(radius::PART)
+                                .bg(theme.accent)
+                                .text_label()
+                                .text_color(theme.on_accent)
+                                .child("Copiar"),
+                        )
+                    }),
+            )
+            .into_any_element()
     }
 }
 
@@ -3298,6 +4271,7 @@ impl ListView {
                     operation: DropOperation::Copy,
                 });
             }
+            Err(DropRejection::AlreadyInFolder) => {}
             Err(reason) => {
                 if let Some(msg) = reason.status_message() {
                     self.app_state.update(cx, |state, _| state.set_status(msg));
@@ -3347,44 +4321,187 @@ impl ListView {
                 }
             }))
             .when_some(drag_entries, |el, drag_entries| {
-                el.on_drag(drag_entries, move |dragged, _, _, cx| {
+                el.on_drag(drag_entries, move |dragged, cursor_offset, window, cx| {
+                    let theme = Theme::get(cx);
+                    let is_dark = theme.is_dark();
+                    let snapshot = list_handle
+                        .update(cx, |this, cx| {
+                            let state = this.app_state.read(cx);
+                            dragged.resolve_on_drag_start(
+                                state,
+                                &this.entry_icon_cache,
+                                &this.special_folders,
+                            );
+                            this.dragging_locations =
+                                dragged.locations_set().unwrap_or_else(|| {
+                                    Arc::new(dragged.locations().into_iter().collect())
+                                });
+                            this.pressed_location = None;
+                            let view_mode = state.view_mode;
+                            let grid_metrics = this.grid_metrics;
+                            let list_icon_size = px(state.settings.list_icon_size as f32);
+                            let row_height = this.row_height;
+                            let is_remote =
+                                matches!(state.current_location, Location::Remote { .. });
+                            let show_hidden = state.show_hidden;
+                            let (thumbnail, folder_preview, line1, line2) = dragged
+                                .items()
+                                .first()
+                                .map(|first| {
+                                    let entry_opt = state.entry_by_path(first.location.path());
+                                    let entry_ix = state.entry_index_of(first.location.path());
+                                    let thumb = if !first.is_dir {
+                                        entry_opt.and_then(|entry| {
+                                            this.thumbnails.get_cached(&ThumbnailKey::for_entry(
+                                                first.location.clone(),
+                                                entry,
+                                            ))
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let fp = if first.is_dir
+                                        && !is_remote
+                                        && view_mode == ViewMode::Grid
+                                    {
+                                        entry_opt.and_then(|entry| {
+                                            this.folder_previews.get_cached(
+                                                &FolderPreviewKey::for_entry(
+                                                    first.location.clone(),
+                                                    entry,
+                                                    show_hidden,
+                                                    is_dark,
+                                                ),
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let (l1, l2) = entry_ix
+                                        .and_then(|i| {
+                                            this.grid_label_cache.get(i).cloned().flatten()
+                                        })
+                                        .unwrap_or_else(|| {
+                                            (SharedString::from(first.name.clone()), None)
+                                        });
+                                    (thumb, fp, l1, l2)
+                                })
+                                .unwrap_or_else(|| (None, None, SharedString::default(), None));
+                            cx.notify();
+                            (
+                                view_mode,
+                                grid_metrics,
+                                list_icon_size,
+                                row_height,
+                                thumbnail,
+                                folder_preview,
+                                line1,
+                                line2,
+                            )
+                        })
+                        .ok();
+                    let (
+                        view_mode,
+                        grid_metrics,
+                        list_icon_size,
+                        row_height,
+                        thumbnail,
+                        folder_preview,
+                        line1,
+                        line2,
+                    ) = snapshot.unwrap_or_else(|| {
+                        (
+                            ViewMode::Details,
+                            GridMetrics::for_icon_px(DEFAULT_GRID_ICON_SIZE),
+                            size::ICON,
+                            size::ROW,
+                            None,
+                            None,
+                            SharedString::default(),
+                            None,
+                        )
+                    });
                     let (icon_prefs, icon_resolver) = {
                         let state = app_state_for_drag.read(cx);
-                        dragged.resolve_on_drag_start(state);
                         (
                             state.icon_config.active.clone(),
                             state.icon_resolver.clone(),
                         )
                     };
-                    let _ = list_handle.update(cx, |this, cx| {
-                        this.dragging_locations = dragged
-                            .locations_set()
-                            .unwrap_or_else(|| Arc::new(dragged.locations().into_iter().collect()));
-                        cx.notify();
-                    });
                     let items = dragged.items();
+                    let local_paths: Vec<PathBuf> = items
+                        .iter()
+                        .filter_map(|item| match &item.location {
+                            Location::Local(p) => Some(p.clone()),
+                            Location::Remote { .. } => None,
+                        })
+                        .collect();
+                    let extra_count = items.len().saturating_sub(1);
                     let label = match items {
                         [only] => only.name.clone(),
-                        [first, ..] => format!("{} (+{})", first.name, items.len() - 1),
+                        [first, ..] => format!("{} (+{})", first.name, extra_count),
                         [] => String::new(),
                     };
-                    let icon = items.first().map(|i| i.icon).unwrap_or(IconName::File);
-                    let theme = Theme::get(cx);
-                    let icon_color = if icon.is_folder() {
-                        resolve_icon_color(icon.key_name(), &icon_prefs, &theme)
+                    let first = items.first();
+                    let name = first
+                        .map(|i| SharedString::from(i.name.clone()))
+                        .unwrap_or_default();
+                    let line1 = if line1.is_empty() {
+                        name.clone()
                     } else {
-                        theme.text.into()
+                        line1
                     };
-                    let resolved_icon = icon_resolver.resolve(
-                        &icon_prefs,
-                        icon.key_name(),
-                        (size::ICON / px(1.0)).round().max(1.0) as u16,
-                    );
+                    let icon = first.map(|i| i.icon).unwrap_or(IconName::File);
+                    let is_dir = first.is_some_and(|i| i.is_dir);
+                    let icon_color = resolve_icon_color(icon.key_name(), &icon_prefs, &theme);
+                    let wayland_icon = if !local_paths.is_empty() {
+                        build_wayland_drag_icon(
+                            window,
+                            cx,
+                            view_mode,
+                            grid_metrics,
+                            list_icon_size,
+                            row_height,
+                            is_dir,
+                            icon,
+                            icon_color,
+                            &name,
+                            &label,
+                            &line1,
+                            line2.as_deref().map(|v| &**v),
+                            extra_count,
+                            thumbnail.as_deref(),
+                            folder_preview.as_ref(),
+                            &theme,
+                        )
+                    } else {
+                        None
+                    };
+                    cx.set_pending_file_drag(local_paths, wayland_icon);
+                    let resolve_size_px = if view_mode == ViewMode::Grid {
+                        (grid_metrics.icon_size / px(1.0)).round().max(1.0) as u16
+                    } else {
+                        (list_icon_size.max(size::ICON) / px(1.0)).round().max(1.0) as u16
+                    };
+                    let resolved_icon =
+                        icon_resolver.resolve(&icon_prefs, icon.key_name(), resolve_size_px);
                     cx.new(|_| DragEntriesPreview {
+                        name,
                         label,
+                        line1,
+                        line2,
+                        extra_count,
+                        view_mode,
+                        grid_metrics,
+                        list_icon_size,
+                        row_height,
                         icon,
+                        is_dir,
                         resolved_icon,
                         icon_color,
+                        thumbnail,
+                        folder_preview,
+                        cursor_offset,
                     })
                 })
             })
@@ -3457,6 +4574,7 @@ impl ListView {
                 }
             })
             .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                this.pressed_location = None;
                 this.handle_entries_drop(dragged, dest_drop.clone(), window.modifiers(), true, cx);
             }))
             .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
@@ -3471,11 +4589,51 @@ impl ListView {
                 }
             })
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                this.pressed_location = None;
                 this.handle_external_paths_drop(paths.paths(), dest_ext_drop.clone(), cx);
             }))
         } else {
             el
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inline_rename_input(
+        &self,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        div()
+            .id("inline-rename-input")
+            .w_full()
+            .min_w_0()
+            .h(height)
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "enter" => {
+                        cx.stop_propagation();
+                        this.commit_rename(window, cx);
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.cancel_rename(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .child(self.rename_input.clone())
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3493,6 +4651,8 @@ impl ListView {
         fonts: &Fonts,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, size_str, date_str) = self.cached_row_text(ix, entry);
         let secondary_col: Hsla = if is_selected {
             theme.text.into()
@@ -3501,7 +4661,7 @@ impl ListView {
         };
 
         let base = div()
-            .id(ix)
+            .id(entry_element_id(&loc))
             .relative()
             .left(px(vis.x_offset))
             .top(px(vis.y_offset))
@@ -3521,12 +4681,23 @@ impl ListView {
             .text_body()
             .text_color(vis.text_col);
 
+        let name_el = if is_renaming {
+            let input_h = (self.row_height - px(2.)).max(px(20.));
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.render_inline_rename_input(input_h, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().ellipsize().child(name).into_any_element()
+        };
+
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .when(!is_renaming, |el| el.overflow_hidden())
                     .flex()
                     .items_center()
                     .gap(space::S8)
@@ -3554,7 +4725,7 @@ impl ListView {
                             vis.glyph_col,
                         ),
                     })
-                    .child(div().flex_1().ellipsize().child(name)),
+                    .child(name_el),
             )
             .child(
                 div()
@@ -3588,9 +4759,11 @@ impl ListView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
         let base = div()
-            .id(ix)
+            .id(entry_element_id(&loc))
             .relative()
             .left(px(vis.x_offset))
             .top(px(vis.y_offset))
@@ -3609,6 +4782,17 @@ impl ListView {
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
+
+        let name_el = if is_renaming {
+            let input_h = (self.row_height - px(2.)).max(px(20.));
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.render_inline_rename_input(input_h, cx))
+                .into_any_element()
+        } else {
+            div().flex_1().ellipsize().child(name).into_any_element()
+        };
 
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(match thumbnail {
@@ -3633,7 +4817,7 @@ impl ListView {
                     vis.glyph_col,
                 ),
             })
-            .child(div().flex_1().ellipsize().child(name))
+            .child(name_el)
             .into_any_element()
     }
 
@@ -3651,46 +4835,12 @@ impl ListView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
-        let colors = folder_card_colors(theme, vis.select_t, is_selected);
-        let palette = if theme.is_dark() {
-            FolderPreviewPalette::dark()
-        } else {
-            FolderPreviewPalette::light()
-        };
-
-        let card_w = ((grid_metrics.tile_width - px(10.)) / px(1.)).max(60.0);
-        let card_h = ((grid_metrics.tile_height - px(10.)) / px(1.)).max(56.0);
-        let tab_h = (card_h * 0.11).clamp(8.0, 14.0);
-        let tab_w = (card_w * 0.36).clamp(30.0, 62.0);
-        let back_top = tab_h - 3.0;
-        let back_h = card_h - back_top;
-        let pocket_base_h = (card_h * 0.44).clamp(39.0, 64.0);
-        let open_visual = vis.folder_open_t.clamp(0.0, 1.15);
-        let pocket_drop = (card_h * 0.045).clamp(3.0, 6.0) * open_visual;
-        let pocket_h = (pocket_base_h - pocket_drop).max(35.0);
-        let pile_h = (card_h - pocket_base_h + 14.0).clamp(44.0, card_h * 0.76);
-        let has_special_pill = is_special_folder_icon(vis.glyph);
-
-        let summary = folder_preview.as_ref().map(|d| &d.summary);
-        let is_empty = summary.is_some_and(|s| s.total_items == 0 && !s.truncated);
-        let has_items = summary.is_some_and(|s| !s.items.is_empty());
-        let pile_image = folder_preview.as_ref().and_then(|d| d.pile_image.clone());
-        let item_images = folder_preview.as_ref().map(|d| &d.item_images);
-        let count_label = folder_item_count_label(summary);
-        let count_col: Hsla = if is_selected {
-            theme.text.into()
-        } else {
-            theme.text_muted.into()
-        };
-
-        let pile_opacity = (1.0 - vis.hover_t).clamp(0.0, 1.0);
-        let neat_opacity = vis.hover_t.clamp(0.0, 1.0);
-        let neat_bottom = pocket_base_h - 4.0 + 4.0 * open_visual;
-        let neat_max_h = (card_h - pocket_base_h - 2.0).max(24.0);
 
         let base = div()
-            .id(ix)
+            .id(entry_element_id(&loc))
             .relative()
             .left(px(vis.x_offset))
             .top(px(vis.y_offset))
@@ -3706,180 +4856,24 @@ impl ListView {
             .border_color(vis.border_col)
             .bg(vis.bg)
             .opacity(vis.opacity)
-            .overflow_hidden()
+            .when(!is_renaming, |el| el.overflow_hidden())
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
 
-        let mut card = div()
-            .relative()
-            .w(px(card_w))
-            .h(px(card_h))
-            .flex_none()
-            // Top-left folder tab
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(px(0.))
-                    .w(px(tab_w))
-                    .h(px(tab_h))
-                    .rounded_t(px(5.))
-                    .bg(colors.tab_fill)
-                    .border_t_1()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(colors.back_border),
-            )
-            // Warm earthy back plate
-            .child(
-                div()
-                    .absolute()
-                    .top(px(back_top))
-                    .left_0()
-                    .w(px(card_w))
-                    .h(px(back_h))
-                    .rounded(radius::CONTROL)
-                    .bg(colors.back_fill)
-                    .border_1()
-                    .border_color(colors.back_border),
-            );
-
-        if is_empty {
-            let empty_w = (card_w * 0.44).clamp(32.0, 58.0);
-            let empty_h = (card_h - pocket_base_h - 4.0).clamp(24.0, 52.0);
-            card = card.child(
-                div()
-                    .absolute()
-                    .bottom(px(pocket_base_h - 2.0))
-                    .left_0()
-                    .w(px(card_w))
-                    .flex()
-                    .justify_center()
-                    .child(render_empty_folder_card(empty_w, empty_h, theme)),
-            );
-        } else {
-            if let Some(image) = pile_image {
-                if pile_opacity > 0.01 {
-                    card = card.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(2.))
-                            .w(px((card_w - 4.0).max(20.0)))
-                            .h(px(pile_h))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .opacity(pile_opacity)
-                            .child(img(image).size_full().object_fit(ObjectFit::Contain)),
-                    );
-                }
-            }
-            if has_items && neat_opacity > 0.01 {
-                if let Some(summary) = summary {
-                    card = card.child(
-                        div()
-                            .absolute()
-                            .bottom(px(neat_bottom))
-                            .left_0()
-                            .w(px(card_w))
-                            .flex()
-                            .justify_center()
-                            .opacity(neat_opacity)
-                            .child(render_neat_folder_row(
-                                summary,
-                                item_images,
-                                card_w,
-                                neat_max_h,
-                                &palette,
-                            )),
-                    );
-                }
-            }
-        }
-
-        // Semi-opaque vellum front pocket
-        card = card.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w(px(card_w))
-                .h(px(pocket_h))
-                .rounded(radius::CONTROL)
-                .bg(colors.pocket_fill)
-                .border_1()
-                .border_color(colors.pocket_border)
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .px(px(6.))
-                .py(px(3.))
-                .gap(px(1.))
-                // Crisp 1 px top highlight rim
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .h(px(1.))
-                        .bg(colors.pocket_highlight),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(has_special_pill, |row| {
-                            row.child(
-                                div()
-                                    .size(px(16.))
-                                    .flex_none()
-                                    .rounded(radius::PART)
-                                    .bg(colors.pill_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        svg()
-                                            .path(vis.glyph.path())
-                                            .size(px(11.))
-                                            .text_color(colors.pill_fg),
-                                    ),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(16.))
-                                .line_height(px(16.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(12.))
-                                .ellipsize()
-                                .text_color(vis.text_col)
-                                .child(name),
-                        ),
-                )
-                .when_some(count_label, |col, label| {
-                    col.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(14.))
-                            .line_height(px(14.))
-                            .text_label()
-                            .text_color(count_col)
-                            .ellipsize()
-                            .child(label),
-                    )
-                }),
+        let rename_input = is_renaming.then(|| self.render_inline_rename_input(px(20.), cx));
+        let card = build_folder_card(
+            name,
+            vis.glyph,
+            is_selected,
+            vis.select_t,
+            vis.hover_t,
+            vis.folder_open_t,
+            vis.text_col,
+            folder_preview.as_ref(),
+            grid_metrics,
+            theme,
+            rename_input,
         );
 
         self.attach_entry_interactions(base, ix, loc, true, drag_entries, cx)
@@ -3918,10 +4912,12 @@ impl ListView {
                 cx,
             );
         }
+        let is_renaming = self.is_renaming_location(&loc);
+        let drag_entries = if is_renaming { None } else { drag_entries };
         let (name, _, _) = self.cached_row_text(ix, entry);
         let (line1, line2) = self.cached_grid_label(ix, &name, font(fonts.sans.clone()), window);
         let base = div()
-            .id(ix)
+            .id(entry_element_id(&loc))
             .relative()
             .left(px(vis.x_offset))
             .top(px(vis.y_offset))
@@ -3939,10 +4935,49 @@ impl ListView {
             .border_color(vis.border_col)
             .bg(vis.bg)
             .opacity(vis.opacity)
-            .overflow_hidden()
+            .when(!is_renaming, |el| el.overflow_hidden())
             .cursor_pointer()
             .text_body()
             .text_color(vis.text_col);
+
+        let label_el = if is_renaming {
+            div()
+                .w_full()
+                .min_w_0()
+                .child(self.render_inline_rename_input(px(22.), cx))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(16.))
+                        .line_height(px(16.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_center()
+                        .child(line1),
+                )
+                .when_some(line2, |col, second| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .h(px(16.))
+                            .line_height(px(16.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_center()
+                            .child(second),
+                    )
+                })
+                .into_any_element()
+        };
 
         self.attach_entry_interactions(base, ix, loc, entry.is_dir(), drag_entries, cx)
             .child(
@@ -3966,37 +5001,7 @@ impl ListView {
                         ),
                     }),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(16.))
-                            .line_height(px(16.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_center()
-                            .child(line1),
-                    )
-                    .when_some(line2, |col, second| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .h(px(16.))
-                                .line_height(px(16.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_center()
-                                .child(second),
-                        )
-                    }),
-            )
+            .child(label_el)
             .into_any_element()
     }
 
@@ -4028,6 +5033,15 @@ impl ListView {
         self.grid_label_cache.clear();
         if dir_changed {
             self.cancel_pending_thumbnails();
+            self.rename_state = None;
+            self.rename_generation = self.rename_generation.wrapping_add(1);
+            self.restore_focus_after_rename = false;
+        } else if let Some(active) = self.rename_state.as_ref() {
+            if !active.pending && state.entry_index_of(active.source.path()).is_none() {
+                self.rename_state = None;
+                self.rename_generation = self.rename_generation.wrapping_add(1);
+                self.restore_focus_after_rename = true;
+            }
         }
 
         let new_entries: Vec<(Location, Entry)> = state
@@ -4194,8 +5208,13 @@ impl ListView {
 
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.restore_focus_after_rename {
+            self.restore_focus_after_rename = false;
+            self.focus_handle.focus(window);
+        }
         if !cx.has_active_drag() && !self.dragging_locations.is_empty() {
             self.dragging_locations = Arc::new(HashSet::new());
+            cx.set_pending_file_drag(Vec::new(), None);
         }
         let has_active_drag = cx.has_active_drag();
         let theme = Theme::get(cx);
@@ -4225,7 +5244,13 @@ impl Render for ListView {
             self.grid_label_cache.clear();
         }
         self.grid_metrics = grid_metrics;
-        let cols = self.active_grid_columns(is_grouped_grid);
+        let pending_width = self.pending_list_width.take();
+        let cols = match pending_width {
+            Some(width) if width > px(0.) => {
+                grid_columns_for_width_with_tile(width, self.grid_metrics.tile_width)
+            }
+            _ => self.active_grid_columns(is_grouped_grid),
+        };
         self.grid_columns = cols;
 
         let mode_changed =
@@ -4546,8 +5571,25 @@ impl Render for ListView {
 
         let show_empty_state = entries_clone.is_empty() && exiting_elements.is_empty();
         let scroll_zoom_entity = cx.entity();
+        let resize_sync_entity = cx.entity_id();
+        let is_grid = view_mode == ViewMode::Grid;
+        let rendered_cols = cols;
+        let rendered_tile_width = grid_metrics.tile_width;
         let scroll_zoom_capture = canvas(
-            |bounds, window, _cx| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |bounds, window, _cx| {
+                // Re-render on the next frame if actual painted bounds yield a different column
+                // count (for example, when ListView is resized outside MainView).
+                if is_grid && bounds.size.width > px(0.) {
+                    let actual_cols =
+                        grid_columns_for_width_with_tile(bounds.size.width, rendered_tile_width);
+                    if actual_cols != rendered_cols {
+                        window.on_next_frame(move |_, cx| {
+                            cx.notify(resize_sync_entity);
+                        });
+                    }
+                }
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
             move |_bounds, hitbox, window, _cx| {
                 let entity = scroll_zoom_entity.clone();
                 // Capture phase runs before `list`/`uniform_list` bubble handlers so Ctrl+Scroll
@@ -4605,45 +5647,101 @@ impl Render for ListView {
             .size_full()
             .key_context("ListView")
             .track_focus(&self.focus_handle(cx))
-            .on_action(cx.listener(|this, _: &SelectAll, _window, cx| this.select_all(cx)))
-            .on_action(
-                cx.listener(|this, _: &ClearSelection, _window, cx| this.clear_selection(cx)),
-            )
-            .on_action(cx.listener(|this, _: &OpenContextMenu, _window, cx| {
-                this.open_context_menu_from_keyboard(cx)
+            .on_action(cx.listener(|this, _: &SelectAll, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_all(cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &SelectNext, _window, cx| this.select_next(cx)))
-            .on_action(
-                cx.listener(|this, _: &SelectPrevious, _window, cx| this.select_previous(cx)),
-            )
-            .on_action(cx.listener(|this, _: &SelectFirst, _window, cx| this.select_first(cx)))
-            .on_action(cx.listener(|this, _: &SelectLast, _window, cx| this.select_last(cx)))
-            .on_action(cx.listener(|this, _: &PageUp, _window, cx| this.select_page_up(cx)))
-            .on_action(cx.listener(|this, _: &PageDown, _window, cx| this.select_page_down(cx)))
-            .on_action(cx.listener(|this, _: &OpenSelected, _window, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &GoUp, _window, cx| this.go_up(cx)))
+            .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                if this.is_renaming() {
+                    this.cancel_rename(window, cx);
+                    return;
+                }
+                this.clear_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenContextMenu, _window, cx| {
+                if !this.is_renaming() {
+                    this.open_context_menu_from_keyboard(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_next(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_previous(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectFirst, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_first(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectLast, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_last(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_page_up(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _window, cx| {
+                if !this.is_renaming() {
+                    this.select_page_down(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+                if this.is_renaming() {
+                    this.commit_rename(window, cx);
+                    return;
+                }
+                this.open_selected(cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoUp, _window, cx| {
+                if !this.is_renaming() {
+                    this.go_up(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &GoBack, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.go_back();
                 });
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &GoForward, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.go_forward();
                 });
                 cx.notify();
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleHidden, _window, cx| this.on_toggle_hidden_click(cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleHidden, _window, cx| {
+                if !this.is_renaming() {
+                    this.on_toggle_hidden_click(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 this.app_state.update(cx, |state, _cx| {
                     state.reload_entries();
                 });
                 cx.notify();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if this.is_renaming() {
+                    return;
+                }
                 let shift = event.keystroke.modifiers.shift;
                 match event.keystroke.key.as_str() {
                     "down" if shift => this.shift_extend_selection("down", cx),

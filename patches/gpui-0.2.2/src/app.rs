@@ -1060,6 +1060,22 @@ impl App {
         self.platform.clipboard_has_external_paths()
     }
 
+    /// Starts a native OS drag operation carrying local file paths when supported by the platform.
+    /// Returns `true` if a native drag was started.
+    pub fn start_file_drag(&self, paths: Vec<std::path::PathBuf>, move_action: bool) -> bool {
+        self.platform.start_file_drag(paths, move_action)
+    }
+
+    /// Registers local file paths for the active drag so backends (e.g. Wayland) can hand off to
+    /// a native OS drag with an icon surface when the pointer leaves the window.
+    pub fn set_pending_file_drag(
+        &self,
+        paths: Vec<std::path::PathBuf>,
+        icon: Option<crate::DragIconBuffer>,
+    ) {
+        self.platform.set_pending_file_drag(paths, icon)
+    }
+
     /// Writes credentials to the platform keychain.
     pub fn write_credentials(
         &self,

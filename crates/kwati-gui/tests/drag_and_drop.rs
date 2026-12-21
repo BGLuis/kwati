@@ -584,7 +584,7 @@ fn drop_folder_onto_itself_or_subfolder_is_refused_and_nothing_moves(cx: &mut Te
     });
     assert_eq!(
         status.as_deref(),
-        Some("Cannot drop a folder into itself or one of its subfolders")
+        Some("Não é possível soltar uma pasta dentro dela mesma ou de uma subpasta")
     );
 
     // 2. Dragging `parent` onto its own subfolder pinned in Places is refused (even with copy modifier).
@@ -779,7 +779,50 @@ fn external_file_drop_copies_into_current_folder_and_refuses_self(cx: &mut TestA
     );
     assert!(ext_place_file.exists());
 
-    // 5. External drop of a folder onto itself or its subfolder is refused.
+    // 5. External/self drop of a file back into its own folder cancels silently (no copy/conflict).
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.clear_status();
+        });
+    });
+    let own_file = workspace.join("already_here.txt");
+    std::fs::write(&own_file, "same dir").unwrap();
+    assert_eq!(
+        validate_external_drop(
+            std::slice::from_ref(&own_file),
+            &Location::Local(workspace.clone())
+        ),
+        Err(DropRejection::AlreadyInFolder)
+    );
+    assert_eq!(
+        validate_external_drop_fast(
+            std::slice::from_ref(&own_file),
+            &Location::Local(workspace.clone())
+        ),
+        Err(DropRejection::AlreadyInFolder)
+    );
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.handle_external_paths_drop(
+                std::slice::from_ref(&own_file),
+                Location::Local(workspace.clone()),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&own_file).unwrap(), "same dir");
+    assert!(main.read_with(cx, |main, cx| main
+        .app_state
+        .read(cx)
+        .status_message
+        .is_none()));
+    assert!(main.read_with(cx, |main, cx| matches!(
+        main.dialogs.read(cx).current_dialog,
+        DialogKind::None
+    )));
+
+    // 6. External drop of a folder onto itself or its subfolder is refused.
     main.update(cx, |main, cx| {
         main.list.update(cx, |list, cx| {
             list.handle_external_paths_drop(
@@ -796,7 +839,7 @@ fn external_file_drop_copies_into_current_folder_and_refuses_self(cx: &mut TestA
     });
     assert_eq!(
         status.as_deref(),
-        Some("Cannot drop a folder into itself or one of its subfolders")
+        Some("Não é possível soltar uma pasta dentro dela mesma ou de uma subpasta")
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1028,4 +1071,343 @@ fn large_multi_selection_drag_and_drop_policy_and_child_mount_checks() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn small_pointer_jitter_does_not_start_drag_and_collapses_multi_selection(cx: &mut TestAppContext) {
+    let dir = temp_dir("jitter_click");
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file_a = dir.join("alpha.txt");
+    let file_b = dir.join("beta.txt");
+    std::fs::write(&file_a, "a").unwrap();
+    std::fs::write(&file_b, "b").unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    // A 4 px jitter on a folder must stay a click (no drag, no self-drop status error).
+    let folder_pos = list_row_center(&main, cx, "folder");
+    cx.simulate_mouse_move(folder_pos, None, Modifiers::none());
+    cx.simulate_mouse_down(folder_pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(folder_pos.x + px(4.), folder_pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(cx.debug_bounds("drag-entries-preview").is_none());
+    cx.simulate_mouse_up(
+        point(folder_pos.x + px(4.), folder_pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let status = main.read_with(cx, |main, cx| {
+        main.app_state.read(cx).status_message.clone()
+    });
+    assert!(
+        status.is_none(),
+        "unexpected status after jitter click: {status:?}"
+    );
+
+    // With two files selected, a 4 px jitter click on one of them collapses the selection.
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.selection.select_only(Location::Local(file_a.clone()));
+            state.selection.toggle(Location::Local(file_b.clone()));
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let a_pos = list_row_center(&main, cx, "alpha.txt");
+    cx.simulate_mouse_move(a_pos, None, Modifiers::none());
+    cx.simulate_mouse_down(a_pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        point(a_pos.x + px(4.), a_pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        point(a_pos.x + px(4.), a_pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    let selected_count = main.read_with(cx, |main, cx| main.app_state.read(cx).selection.len());
+    assert_eq!(selected_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn dropping_folder_on_itself_clears_pressed_location(cx: &mut TestAppContext) {
+    let dir = temp_dir("pressed_reset");
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let from = list_row_center(&main, cx, "folder");
+    let to = point(from.x + px(14.), from.y);
+    pointer_drag_with_modifiers(cx, from, to, Modifiers::none());
+
+    let pressed = main.read_with(cx, |main, cx| {
+        main.list.read(cx).pressed_location().cloned()
+    });
+    assert!(
+        pressed.is_none(),
+        "pressed_location remained stuck after self-drop: {pressed:?}"
+    );
+    let status = main.read_with(cx, |main, cx| {
+        main.app_state.read(cx).status_message.clone()
+    });
+    assert_eq!(
+        status.as_deref(),
+        Some("Não é possível soltar uma pasta dentro dela mesma ou de uma subpasta")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn double_click_followed_by_drag_motion_does_not_start_phantom_drag(cx: &mut TestAppContext) {
+    let dir = temp_dir("dblclick_drag");
+    let target = dir.join("sub");
+    std::fs::create_dir_all(&target).unwrap();
+    let inside = target.join("inside.txt");
+    std::fs::write(&inside, "hello").unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let pos = list_row_center(&main, cx, "sub");
+    cx.simulate_mouse_move(pos, None, Modifiers::none());
+    cx.simulate_mouse_down(pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: pos,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_move(
+        point(pos.x + px(24.), pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("drag-entries-preview").is_none(),
+        "double-click + drag motion must not start a phantom drag"
+    );
+    cx.simulate_mouse_up(
+        point(pos.x + px(24.), pos.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn drag_preview_renders_icon_near_cursor_for_files_and_folders(cx: &mut TestAppContext) {
+    let dir = temp_dir("preview_icon");
+    let folder = dir.join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let note = dir.join("note.txt");
+    std::fs::write(&note, "hello").unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    let from = list_row_center(&main, cx, "note.txt");
+    let moved = point(from.x + px(180.), from.y);
+    cx.simulate_mouse_move(from, None, Modifiers::none());
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    let preview = cx
+        .debug_bounds("drag-entries-preview")
+        .expect("drag-entries-preview should be rendered while dragging");
+    let icon = cx
+        .debug_bounds("drag-entries-preview-icon")
+        .expect("drag-entries-preview-icon should be rendered while dragging");
+    assert!(icon.size.width >= px(16.) && icon.size.height >= px(16.));
+    assert!(preview.contains(&icon.center()));
+    assert!(
+        (preview.left() - moved.x).abs() < px(32.),
+        "drag preview should stay anchored near cursor; preview={preview:?}, moved={moved:?}"
+    );
+
+    cx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    // Same check for a folder card in Grid mode.
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    let folder_pos = list_row_center(&main, cx, "docs");
+    let folder_moved = point(folder_pos.x + px(40.), folder_pos.y + px(40.));
+    cx.simulate_mouse_move(folder_pos, None, Modifiers::none());
+    cx.simulate_mouse_down(folder_pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(folder_moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    let preview = cx
+        .debug_bounds("drag-entries-preview")
+        .expect("folder drag preview should be rendered");
+    let icon = cx
+        .debug_bounds("drag-entries-preview-icon")
+        .expect("folder drag preview icon should be rendered");
+    assert!(
+        preview.size.height >= px(80.) && preview.size.width >= px(80.),
+        "Grid folder drag preview should preserve grid card size; preview={preview:?}"
+    );
+    assert!(icon.size.width >= px(60.) && icon.size.height >= px(56.));
+    assert!(preview.contains(&icon.center()));
+    assert!(
+        (preview.center().x - folder_moved.x).abs() < px(8.)
+            && (preview.center().y - folder_moved.y).abs() < px(8.),
+        "Grid drag preview should stay centered on cursor; preview={preview:?}, moved={folder_moved:?}"
+    );
+
+    cx.simulate_mouse_up(folder_moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    // Same check for a file tile in Grid mode.
+    let file_pos = list_row_center(&main, cx, "note.txt");
+    let file_moved = point(file_pos.x + px(40.), file_pos.y + px(40.));
+    cx.simulate_mouse_move(file_pos, None, Modifiers::none());
+    cx.simulate_mouse_down(file_pos, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(file_moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    let preview = cx
+        .debug_bounds("drag-entries-preview")
+        .expect("file drag preview should be rendered in grid");
+    let icon = cx
+        .debug_bounds("drag-entries-preview-icon")
+        .expect("file drag preview icon should be rendered in grid");
+    assert!(
+        preview.size.height >= px(80.) && preview.size.width >= px(80.),
+        "Grid file drag preview should preserve grid tile size; preview={preview:?}"
+    );
+    assert!(icon.size.width >= px(40.) && icon.size.height >= px(40.));
+    assert!(preview.contains(&icon.center()));
+    assert!(
+        (preview.center().x - file_moved.x).abs() < px(8.)
+            && (preview.center().y - file_moved.y).abs() < px(8.),
+        "Grid file drag preview should stay centered on cursor; preview={preview:?}, moved={file_moved:?}"
+    );
+
+    cx.simulate_mouse_up(file_moved, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grouped_grid_drag_moves_file_into_folder(cx: &mut TestAppContext) {
+    let dir = temp_dir("grouped_grid_dnd");
+    let dest = dir.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let file = dir.join("item.txt");
+    std::fs::write(&file, "grouped").unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut s = AppState::new(Location::Local(dir.clone()));
+            s.set_volume_mounts_for_test(vec![dir.clone()]);
+            s.attach(cx);
+            s.set_view_mode(ViewMode::Grid);
+            s.set_group_items(true);
+            s.reload_entries();
+            s
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        assert!(main.app_state.read(cx).is_grouped_grid());
+    });
+
+    // Confirm drag_over / handle_entries_drop works cleanly with grouped grid active.
+    let dragged = DragEntries::from_items(vec![DraggedEntry {
+        location: Location::Local(file.clone()),
+        is_dir: false,
+        name: "item.txt".into(),
+        icon: IconName::FileText,
+    }]);
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.handle_entries_drop(
+                &dragged,
+                Location::Local(dest.clone()),
+                Modifiers::none(),
+                true,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    assert!(dest.join("item.txt").exists());
+    assert!(!file.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

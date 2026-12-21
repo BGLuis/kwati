@@ -227,6 +227,76 @@ fn trash_purge() {
     assert!(remaining.iter().any(|item| item.id == spared_item.id));
 }
 
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+#[test]
+fn trash_purge_removes_readonly_user_subdirectory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("trash_purge_readonly_dir");
+    let outer = dir.path.join("outer");
+    let ro_sub = outer.join("readonly_sub");
+    std::fs::create_dir_all(&ro_sub).unwrap();
+    std::fs::write(ro_sub.join("inside.txt"), b"locked").unwrap();
+    std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    trash(&outer).unwrap();
+    let item = find_trashed(&outer).expect("outer dir should be in trash");
+
+    let res = purge_trash_items(std::slice::from_ref(&item), Confirmed::user_confirmed());
+
+    // Restore permissions in trash if the purge failed so Drop can clean up cleanly.
+    if res.is_err() {
+        let info_path = PathBuf::from(&item.id);
+        if let (Some(trash_dir), Some(stem)) = (
+            info_path.parent().and_then(Path::parent),
+            info_path.file_stem(),
+        ) {
+            let trashed_sub = trash_dir.join("files").join(stem).join("readonly_sub");
+            let _ = std::fs::set_permissions(&trashed_sub, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    res.expect("purging a user-owned read-only subdirectory should succeed");
+    assert!(
+        !list_trash().unwrap().into_iter().any(|i| i.id == item.id),
+        "purged read-only directory should leave the trash"
+    );
+}
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+#[test]
+fn trash_purge_removes_symlink_to_directory_without_touching_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new("trash_purge_dir_symlink");
+    let target_dir = dir.path.join("real_target");
+    let target_file = target_dir.join("keep.txt");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(&target_file, b"precious").unwrap();
+
+    let link = dir.path.join("link_to_dir");
+    symlink(&target_dir, &link).unwrap();
+
+    trash(&link).unwrap();
+    let item = find_trashed(&link).expect("symlink should be in trash");
+
+    purge_trash_items(std::slice::from_ref(&item), Confirmed::user_confirmed())
+        .expect("purging a symlink to a directory should succeed");
+
+    assert!(!list_trash().unwrap().into_iter().any(|i| i.id == item.id));
+    assert_eq!(std::fs::read(&target_file).unwrap(), b"precious");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn trash_list_macos() {
