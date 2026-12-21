@@ -6,6 +6,7 @@
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1550,12 +1551,16 @@ struct TempBenchFile {
 }
 
 impl TempBenchFile {
-    fn new(dir: &Path) -> Self {
-        let seq = BENCH_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".kwati-bench-{}-{seq}.tmp", std::process::id());
-        Self {
-            path: dir.join(name),
-        }
+    /// `dir` may be writable by other users: an existing file or symlink is never reused, and
+    /// the random name keeps them from blocking the benchmark by creating it first.
+    fn create(dir: &Path) -> io::Result<Self> {
+        let random = RandomState::new().build_hasher().finish();
+        let path = dir.join(format!(".kwati-bench-{random:016x}.tmp"));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self { path })
     }
 
     fn path(&self) -> &Path {
@@ -1634,12 +1639,8 @@ pub fn resolve_benchmark_dir(mount_point: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-fn open_bench_file(
-    path: &Path,
-    write: bool,
-    create: bool,
-    try_direct: bool,
-) -> io::Result<(File, bool)> {
+/// Opens the file made by [`TempBenchFile::create`], refusing a symlink put in its place since.
+fn open_bench_file(path: &Path, write: bool, try_direct: bool) -> io::Result<(File, bool)> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1647,14 +1648,13 @@ fn open_bench_file(
             let mut opts = OpenOptions::new();
             opts.read(true)
                 .write(write)
-                .create(create)
-                .custom_flags(libc::O_DIRECT);
+                .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW);
             if let Ok(file) = opts.open(path) {
                 return Ok((file, true));
             }
         }
         let mut opts = OpenOptions::new();
-        opts.read(true).write(write).create(create);
+        opts.read(true).write(write).custom_flags(libc::O_NOFOLLOW);
         let file = opts.open(path)?;
         Ok((file, false))
     }
@@ -1664,27 +1664,31 @@ fn open_bench_file(
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        // Opens a symlink itself instead of its target.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         if try_direct {
             let mut opts = OpenOptions::new();
-            opts.read(true)
-                .write(write)
-                .create(create)
-                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
+            opts.read(true).write(write).custom_flags(
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT,
+            );
             if let Ok(file) = opts.open(path) {
                 return Ok((file, true));
             }
         }
         let mut opts = OpenOptions::new();
-        opts.read(true).write(write).create(create);
+        opts.read(true)
+            .write(write)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = opts.open(path)?;
         Ok((file, false))
     }
 
     #[cfg(target_os = "macos")]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let mut opts = OpenOptions::new();
-        opts.read(true).write(write).create(create);
+        opts.read(true).write(write).custom_flags(libc::O_NOFOLLOW);
         let file = opts.open(path)?;
         if try_direct {
             // SAFETY: `F_NOCACHE` is a standard macOS fcntl taking an integer flag.
@@ -1698,7 +1702,7 @@ fn open_bench_file(
     {
         let _ = try_direct;
         let mut opts = OpenOptions::new();
-        opts.read(true).write(write).create(create);
+        opts.read(true).write(write);
         let file = opts.open(path)?;
         Ok((file, false))
     }
@@ -1722,7 +1726,7 @@ fn drop_page_cache(file: &File) {
 /// Prepares the temporary file with incompressible data so random/read passes hit real allocated
 /// extents (avoiding sparse-file zero reads).
 fn prepare_test_file(path: &Path, total_bytes: u64, cancel: &AtomicBool) -> io::Result<bool> {
-    let (mut file, direct_io) = open_bench_file(path, true, true, true)?;
+    let (mut file, direct_io) = open_bench_file(path, true, true)?;
     let mut buf = AlignedBuf::new(SEQ_BLOCK_BYTES)?;
     buf.fill_incompressible(0xA5A5_5A5A_1234_5678);
 
@@ -1767,7 +1771,7 @@ fn run_seq_pass(
         };
 
         handles.push(std::thread::spawn(move || -> io::Result<u64> {
-            let (mut file, used_direct) = open_bench_file(&path, is_write, false, direct_io)?;
+            let (mut file, used_direct) = open_bench_file(&path, is_write, direct_io)?;
             if !is_write && !used_direct {
                 drop_page_cache(&file);
             }
@@ -1838,7 +1842,7 @@ fn run_rnd4k_pass(
         let path = path.to_path_buf();
         let cancel = Arc::clone(cancel);
         handles.push(std::thread::spawn(move || -> io::Result<u64> {
-            let (mut file, used_direct) = open_bench_file(&path, is_write, false, direct_io)?;
+            let (mut file, used_direct) = open_bench_file(&path, is_write, direct_io)?;
             if !is_write && !used_direct {
                 drop_page_cache(&file);
             }
@@ -1934,7 +1938,7 @@ where
         }
     }
 
-    let bench_file = TempBenchFile::new(&target_dir);
+    let bench_file = TempBenchFile::create(&target_dir)?;
     let mut rows: Vec<BenchmarkRowResult> = BenchmarkRowKind::ALL
         .into_iter()
         .map(BenchmarkRowResult::empty)
@@ -2123,6 +2127,28 @@ mod tests {
         assert_eq!(report.model.as_deref(), Some("KINGSTON SKC3000S1024G"));
         assert_eq!(report.firmware.as_deref(), Some("EIFK31.6"));
         assert!(!report.attributes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn benchmark_file_does_not_follow_a_symlink_put_in_its_place() {
+        let dir = std::env::temp_dir().join(format!("kwati_bench_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep").unwrap();
+
+        let bench = TempBenchFile::create(&dir).unwrap();
+        assert!(open_bench_file(bench.path(), true, true).is_ok());
+        fs::remove_file(bench.path()).unwrap();
+        std::os::unix::fs::symlink(&victim, bench.path()).unwrap();
+        for try_direct in [true, false] {
+            assert!(open_bench_file(bench.path(), true, try_direct).is_err());
+        }
+        drop(bench);
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
