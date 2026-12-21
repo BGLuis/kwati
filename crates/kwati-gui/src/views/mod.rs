@@ -687,6 +687,11 @@ impl MainView {
         });
     }
 
+    fn open_new_file_in_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.current_location(cx);
+        self.open_dialog(window, cx, |dialogs, cx| dialogs.open_new_file(parent, cx));
+    }
+
     fn on_open_with_picker(
         &mut self,
         _: &OpenWithPicker,
@@ -989,6 +994,7 @@ impl MainView {
             }
             ContextMenuAction::Remove => self.ask_to_remove_selection(window, cx),
             ContextMenuAction::NewFolder => self.open_new_folder_in_current(window, cx),
+            ContextMenuAction::NewFile => self.open_new_file_in_current(window, cx),
             ContextMenuAction::Undo => {
                 self.trigger_undo(cx);
                 self.list.read(cx).focus_handle.focus(window);

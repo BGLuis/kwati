@@ -142,6 +142,9 @@ pub enum UndoAction {
     CreateDir {
         path: PathBuf,
     },
+    CreateFile {
+        path: PathBuf,
+    },
     Copy {
         entries: Vec<CopiedEntry>,
     },
@@ -159,6 +162,7 @@ impl UndoAction {
         match self {
             UndoAction::Rename { .. } => "Undo rename",
             UndoAction::CreateDir { .. } => "Undo new folder",
+            UndoAction::CreateFile { .. } => "Undo new file",
             UndoAction::Copy { .. } => "Undo copy",
             UndoAction::Move { .. } => "Undo move",
             UndoAction::Trash { .. } => "Undo trash",
@@ -260,6 +264,21 @@ impl UndoStack {
     /// Records an already-created empty directory at `path`.
     pub fn record_create_dir(&mut self, path: impl AsRef<Path>) {
         self.push(UndoAction::CreateDir {
+            path: path.as_ref().to_path_buf(),
+        });
+    }
+
+    /// Creates a new empty file at `path` and records the operation on success.
+    pub fn create_file_and_record(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        crate::create_file(path)?;
+        self.record_create_file(path);
+        Ok(())
+    }
+
+    /// Records an already-created empty file at `path`.
+    pub fn record_create_file(&mut self, path: impl AsRef<Path>) {
+        self.push(UndoAction::CreateFile {
             path: path.as_ref().to_path_buf(),
         });
     }
@@ -462,6 +481,7 @@ fn execute_undo(action: &UndoAction) -> io::Result<()> {
     match action {
         UndoAction::Rename { from, to, snapshot } => undo_rename(from, to, snapshot),
         UndoAction::CreateDir { path } => undo_create_dir(path),
+        UndoAction::CreateFile { path } => undo_create_file(path),
         UndoAction::Copy { entries } => undo_copy_with(entries, volume_kind),
         UndoAction::Move { entries } => undo_move(entries),
         UndoAction::Trash { targets } => undo_trash(targets),
@@ -517,6 +537,34 @@ fn undo_create_dir(path: &Path) -> io::Result<()> {
         ));
     }
     fs::remove_dir(path)
+}
+
+fn undo_create_file(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        UndoRefused::error(
+            err.kind(),
+            format!("cannot undo file creation {}: {err}", path.display()),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(UndoRefused::error(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot undo file creation: {} is no longer a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() != 0 {
+        return Err(UndoRefused::error(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot undo file creation: {} is no longer empty",
+                path.display()
+            ),
+        ));
+    }
+    fs::remove_file(path)
 }
 
 fn undo_copy_with(entries: &[CopiedEntry], kind: impl Fn(&Path) -> VolumeKind) -> io::Result<()> {

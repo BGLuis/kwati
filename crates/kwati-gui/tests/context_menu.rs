@@ -262,6 +262,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
         [
             ContextMenuAction::Paste,
             ContextMenuAction::NewFolder,
+            ContextMenuAction::NewFile,
             ContextMenuAction::Undo,
             ContextMenuAction::ToggleShowHidden,
             ContextMenuAction::ApplyFolderSettingsToAll,
@@ -678,7 +679,7 @@ fn submenu_follows_its_parent_row_when_the_menu_scrolls(cx: &mut TestAppContext)
 fn submenu_closes_when_its_parent_row_scrolls_out_of_view(cx: &mut TestAppContext) {
     let root = fixture("parent_gone");
     let _clipboard = clipboard();
-    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 150.);
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 180.);
 
     let ix = hover_submenu_row(&main, cx);
     let row = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
@@ -715,10 +716,10 @@ fn a_menu_taller_than_the_window_scrolls_to_the_focused_row(cx: &mut TestAppCont
     open_menu_at(&main, cx, 1023., 199.);
     assert_in_card(cx, "context-menu-card", "context-menu-item-0");
 
-    // Entry 3 is a separator, which must not be squeezed to make the rows fit.
+    // Entry 4 is a separator, which must not be squeezed to make the rows fit.
     let gap_around_separator = |cx: &mut VisualTestContext| {
-        let above = element_bounds(cx, "context-menu-item-2");
-        element_bounds(cx, "context-menu-item-4").top() - above.bottom()
+        let above = element_bounds(cx, "context-menu-item-3");
+        element_bounds(cx, "context-menu-item-5").top() - above.bottom()
     };
     let overflowing = gap_around_separator(cx);
     cx.simulate_resize(size(px(1024.), px(720.)));
@@ -896,7 +897,7 @@ fn the_pointer_does_not_take_the_keyboard_out_of_the_submenu_it_opened(cx: &mut 
     let ix = hover_submenu_row(&main, cx);
     let pointer = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
     scroll_wheel(cx, pointer, -5.);
-    cx.simulate_keystrokes("down right");
+    cx.simulate_keystrokes("down down right");
     cx.run_until_parked();
     hover(cx, pointer + point(px(1.), px(0.)));
 
@@ -939,11 +940,11 @@ fn a_submenu_shows_its_first_row_when_it_is_entered(cx: &mut TestAppContext) {
 fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppContext) {
     let root = fixture("hidden_focus");
     let _clipboard = clipboard();
-    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 150.);
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 180.);
     let over_menu = element_bounds(cx, "context-menu-card").center();
 
     let ix = submenu_rows(&main, cx)[0];
-    cx.simulate_keystrokes("down");
+    cx.simulate_keystrokes("down down");
     scroll_wheel(cx, over_menu, -500.);
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
@@ -954,7 +955,7 @@ fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppCo
     assert_eq!(open_submenu(&main, cx), Some(ix));
 
     // "Nova pasta", the first enabled row, would open a dialog.
-    cx.simulate_keystrokes("left up");
+    cx.simulate_keystrokes("left up up");
     scroll_wheel(cx, over_menu, -500.);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -966,8 +967,8 @@ fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppCo
 
     // The same holds for a row of the submenu.
     cx.simulate_keystrokes("escape");
-    open_menu_at(&main, cx, 1023., 149.);
-    cx.simulate_keystrokes("down right");
+    open_menu_at(&main, cx, 1023., 179.);
+    cx.simulate_keystrokes("down down right");
     cx.run_until_parked();
     let over_submenu = element_bounds(cx, "context-submenu-card").center();
     scroll_wheel(cx, over_submenu, -500.);
@@ -983,8 +984,8 @@ fn a_key_shows_a_focused_row_out_of_view_before_it_acts_on_it(cx: &mut TestAppCo
     assert!(!is_menu_open(&main, cx));
 
     // A submenu that closes because its parent row left gives the keyboard back to that row.
-    open_menu_at(&main, cx, 1023., 149.);
-    cx.simulate_keystrokes("down right");
+    open_menu_at(&main, cx, 1023., 179.);
+    cx.simulate_keystrokes("down down right");
     cx.run_until_parked();
     assert_eq!(open_submenu(&main, cx), Some(ix));
     let over_menu = element_bounds(cx, "context-menu-card").center();
@@ -1024,7 +1025,7 @@ fn the_pointer_leaves_no_hover_or_submenu_behind(cx: &mut TestAppContext) {
     assert_eq!(hovered_rows(&main, cx), (None, None));
 
     // The keyboard was in the submenu that the pointer closes.
-    cx.simulate_keystrokes("down right");
+    cx.simulate_keystrokes("down down right");
     cx.run_until_parked();
     let opened = open_submenu(&main, cx);
     assert!(opened.is_some());
@@ -1041,7 +1042,7 @@ fn the_pointer_leaves_no_hover_or_submenu_behind(cx: &mut TestAppContext) {
 fn a_submenu_stays_open_while_part_of_its_parent_row_is_in_view(cx: &mut TestAppContext) {
     let root = fixture("parent_cut");
     let _clipboard = clipboard();
-    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 150.);
+    let (main, cx) = open_menu_in_corner(cx, &root, 1024., 180.);
 
     let first = element_bounds(cx, "context-menu-item-0");
     let ix = hover_submenu_row(&main, cx);
@@ -1150,7 +1151,8 @@ fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
         Cut => Paste,
         Paste => Remove,
         Remove => NewFolder,
-        NewFolder => Undo,
+        NewFolder => NewFile,
+        NewFile => Undo,
         Undo => Refresh,
         Refresh => SidebarOpen(0),
         SidebarOpen(_) => SidebarRename(0),
@@ -1256,16 +1258,16 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
         });
     });
 
-    // Open empty-space context menu and hover "View" submenu (entry index 4), click "Grid" (subitem 1).
+    // Open empty-space context menu and hover "View" submenu (entry index 5), click "Grid" (subitem 1).
     let empty = point(px(500.), px(400.));
     right_click(cx, empty);
     assert!(is_menu_open(&main, cx));
-    let view_row = menu_item_bounds(cx, "context-menu-item-4");
+    let view_row = menu_item_bounds(cx, "context-menu-item-5");
     cx.simulate_mouse_move(view_row, None, Modifiers::none());
     cx.run_until_parked();
     assert_eq!(
         main.read_with(cx, |m, cx| m.context_menu.read(cx).open_submenu()),
-        Some(4)
+        Some(5)
     );
     let grid_item = menu_item_bounds(cx, "context-menu-subitem-1");
     left_click(cx, grid_item, Modifiers::none());
@@ -1279,17 +1281,17 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
     // Open via Shift+F10 with no selection and use keyboard into "Sort by" -> "Size" -> "Descending".
     cx.simulate_keystrokes("shift-f10");
     assert!(is_menu_open(&main, cx));
-    // Items: Paste(0, disabled), New Folder(1), Undo(2, disabled), View(4), Sort by(5), Show Hidden(6).
-    // Initial focus is on New Folder(1). Down -> View(4), Down -> Sort by(5), Right -> Name(0), Down -> Size(1), Enter.
-    cx.simulate_keystrokes("down down right down enter");
+    // Items: Paste(0, disabled), New Folder(1), New File(2), Undo(3, disabled), View(5), Sort by(6), Show Hidden(7).
+    // Initial focus is on New Folder(1). Down -> New File(2), Down -> View(5), Down -> Sort by(6), Right -> Name(0), Down -> Size(1), Enter.
+    cx.simulate_keystrokes("down down down right down enter");
     cx.run_until_parked();
     main.read_with(cx, |m, cx| {
         assert_eq!(m.app_state.read(cx).sort_column, SortColumn::Size);
     });
 
     cx.simulate_keystrokes("shift-f10");
-    // Open Sort by(5) -> Down x7 -> Descending(8) -> Enter.
-    cx.simulate_keystrokes("down down right down down down down down down down enter");
+    // Open Sort by(6) -> Down x7 -> Descending(8) -> Enter.
+    cx.simulate_keystrokes("down down down right down down down down down down down enter");
     cx.run_until_parked();
     main.read_with(cx, |m, cx| {
         assert_eq!(
@@ -1314,14 +1316,14 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
 
     // Toggle "Folders First" off and "Hidden Files Last" on via Sort by submenu.
     right_click(cx, empty);
-    let sort_row = menu_item_bounds(cx, "context-menu-item-5");
+    let sort_row = menu_item_bounds(cx, "context-menu-item-6");
     cx.simulate_mouse_move(sort_row, None, Modifiers::none());
     cx.run_until_parked();
     let folders_first_item = menu_item_bounds(cx, "context-menu-subitem-10");
     left_click(cx, folders_first_item, Modifiers::none());
 
     right_click(cx, empty);
-    let sort_row = menu_item_bounds(cx, "context-menu-item-5");
+    let sort_row = menu_item_bounds(cx, "context-menu-item-6");
     cx.simulate_mouse_move(sort_row, None, Modifiers::none());
     cx.run_until_parked();
     let hidden_last_item = menu_item_bounds(cx, "context-menu-subitem-11");
@@ -1337,7 +1339,7 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
 
     // Toggle "Show Hidden Files" from context menu.
     right_click(cx, empty);
-    let hidden_row = menu_item_bounds(cx, "context-menu-item-6");
+    let hidden_row = menu_item_bounds(cx, "context-menu-item-7");
     left_click(cx, hidden_row, Modifiers::none());
     main.read_with(cx, |m, cx| {
         let s = m.app_state.read(cx);
@@ -1383,9 +1385,9 @@ fn empty_space_context_menu_submenus_apply_per_folder_and_persist(cx: &mut TestA
     assert_eq!(reloaded.sort_direction, SortDirection::Descending);
     assert!(reloaded.show_hidden);
 
-    // Clicking "Apply to All Folders" (index 7) in folder_a applies settings globally.
+    // Clicking "Apply to All Folders" (index 8) in folder_a applies settings globally.
     right_click(cx, empty);
-    let apply_all_row = menu_item_bounds(cx, "context-menu-item-7");
+    let apply_all_row = menu_item_bounds(cx, "context-menu-item-8");
     left_click(cx, apply_all_row, Modifiers::none());
     let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
     assert!(warnings.is_empty());
@@ -1437,7 +1439,7 @@ fn settings_scope_all_folders_applies_context_menu_changes_globally(cx: &mut Tes
 
     let empty = point(px(500.), px(400.));
     right_click(cx, empty);
-    let view_row = menu_item_bounds(cx, "context-menu-item-4");
+    let view_row = menu_item_bounds(cx, "context-menu-item-5");
     cx.simulate_mouse_move(view_row, None, Modifiers::none());
     cx.run_until_parked();
     let compact_item = menu_item_bounds(cx, "context-menu-subitem-2");
@@ -1500,8 +1502,8 @@ fn empty_space_context_menu_undo_names_operation_and_restores_rename(cx: &mut Te
     });
     assert_eq!(undo_item, Some(("Desfazer renomeação".to_string(), true)));
 
-    // Navigate down from New Folder to Undo rename and press Enter.
-    cx.simulate_keystrokes("down enter");
+    // Navigate down from New Folder past New File to Undo rename and press Enter.
+    cx.simulate_keystrokes("down down enter");
     cx.run_until_parked();
 
     assert!(!is_menu_open(&main, cx));
@@ -2071,6 +2073,7 @@ fn context_menu_open_at_handles_large_multi_selection_without_open_with(cx: &mut
     assert!(is_menu_open(&main, cx));
     assert!(menu_actions(&main, cx).contains(&ContextMenuAction::Paste));
     assert!(menu_actions(&main, cx).contains(&ContextMenuAction::NewFolder));
+    assert!(menu_actions(&main, cx).contains(&ContextMenuAction::NewFile));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2424,6 +2427,86 @@ fn empty_space_context_menu_current_folder_actions(cx: &mut TestAppContext) {
             ..
         }
     )));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn background_menu_creates_new_file_refuses_overwrite_and_offers_undo(cx: &mut TestAppContext) {
+    let _clipboard = clipboard();
+    let root = fixture("bg_new_file");
+    let existing = root.join("existing.txt");
+    fs::write(&existing, "keep me").unwrap();
+    let (main, cx) = open_window(cx, &root);
+
+    let empty = point(px(500.), px(400.));
+    right_click(cx, empty);
+    assert!(is_menu_open(&main, cx));
+
+    let new_file_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::NewFile,
+                        ..
+                    }
+                )
+            })
+            .expect("NewFile item missing from background menu")
+    });
+    let pos = menu_item_bounds(cx, &format!("context-menu-item-{new_file_ix}"));
+    left_click(cx, pos, Modifiers::none());
+
+    assert!(matches!(
+        main.read_with(cx, |m, cx| m.dialogs.read(cx).current_dialog.clone()),
+        DialogKind::NewFile { .. }
+    ));
+
+    // Trying to overwrite an existing file stays open with an error and preserves content.
+    cx.simulate_input("existing.txt");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        main.read_with(cx, |m, cx| m.dialogs.read(cx).current_dialog.clone()),
+        DialogKind::NewFile { error: Some(_), .. }
+    ));
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me");
+
+    // Creating a new file succeeds, closes the dialog, and enables localized undo.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("notas.txt");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        main.read_with(cx, |m, cx| m.dialogs.read(cx).current_dialog.clone()),
+        DialogKind::None
+    );
+    let created = root.join("notas.txt");
+    assert!(created.is_file());
+    assert_eq!(fs::read(&created).unwrap(), b"");
+
+    right_click(cx, empty);
+    let undo_item = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                ContextMenuEntry::Item {
+                    action: ContextMenuAction::Undo,
+                    label,
+                    enabled,
+                    ..
+                } => Some((label.to_string(), *enabled)),
+                _ => None,
+            })
+    });
+    assert_eq!(undo_item, Some(("Desfazer novo arquivo".to_string(), true)));
 
     let _ = fs::remove_dir_all(&root);
 }

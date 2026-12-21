@@ -294,3 +294,42 @@ fn undo_skips_permanent() {
     assert!(!folder.exists());
     assert!(stack.is_empty());
 }
+
+#[test]
+fn create_file_and_undo_only_removes_empty_regular_file() {
+    let dir = TestDir::new("undo_create_file");
+    let created = dir.path.join("notes.txt");
+    let existing = dir.path.join("existing.txt");
+    std::fs::write(&existing, b"keep").unwrap();
+
+    let mut stack = UndoStack::new();
+    let err = stack.create_file_and_record(&existing).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    assert!(stack.is_empty());
+
+    stack.create_file_and_record(&created).unwrap();
+    assert_eq!(std::fs::read(&created).unwrap(), b"");
+    assert_eq!(stack.undo_label(), Some("Undo new file"));
+    assert_eq!(
+        stack.peek(),
+        Some(&UndoAction::CreateFile {
+            path: created.clone()
+        })
+    );
+
+    // Refuse undo once the user has written content to the file.
+    std::fs::write(&created, b"edited").unwrap();
+    assert!(stack.undo().is_err());
+    assert_eq!(std::fs::read(&created).unwrap(), b"edited");
+    assert_eq!(stack.len(), 1);
+
+    // Succeed once empty again.
+    std::fs::write(&created, b"").unwrap();
+    assert!(matches!(
+        stack.undo().unwrap(),
+        UndoAction::CreateFile { .. }
+    ));
+    assert!(!created.exists());
+    assert!(stack.is_empty());
+}

@@ -946,6 +946,42 @@ pub fn execute_create_folder(
     Ok(target.path().to_path_buf())
 }
 
+/// Creates a new empty file named `name` inside `parent` via `backend`, refusing existing targets.
+pub fn create_file_on_backend(
+    backend: &dyn Backend,
+    parent: &Location,
+    name: &str,
+) -> Result<Location, String> {
+    let valid_name = validate_entry_name(name)?;
+    let target = parent.join(OsStr::new(valid_name));
+
+    if backend_exists(backend, &target)
+        .map_err(|err| format!("Failed to create file: {}", describe_backend_error(&err)))?
+    {
+        return Err(format!("Target already exists: {}", valid_name));
+    }
+
+    backend
+        .create_file(&target)
+        .map_err(|err| format!("Failed to create file: {}", describe_backend_error(&err)))?;
+    Ok(target)
+}
+
+/// Applies the result of a completed file creation to `state`.
+pub fn apply_create_file_result(state: &mut AppState, parent: &Location, target: &Location) {
+    if let Location::Local(path) = target {
+        state.undo_stack.record_create_file(path);
+    }
+
+    if parent == &state.current_location {
+        state.mark_highlighted_insert(target.clone());
+        state.reload_entries();
+    }
+
+    state.select_location(target.clone());
+    state.set_completion_status(format!("Created file '{}'", location_display_name(target)));
+}
+
 /// Result of attempting to trash locations off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashReport {
@@ -1308,6 +1344,19 @@ fn apply_undone_action(state: &mut AppState, action: &UndoAction) -> String {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let msg = format!("Undid create folder '{name}'");
+            state.set_completion_status(&msg);
+            msg
+        }
+        UndoAction::CreateFile { path } => {
+            let loc = Location::Local(path.clone());
+            state.selection.deselect(&loc);
+            state.reload_entries();
+
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let msg = format!("Undid create file '{name}'");
             state.set_completion_status(&msg);
             msg
         }

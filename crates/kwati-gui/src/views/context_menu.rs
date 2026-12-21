@@ -49,6 +49,7 @@ pub enum ContextMenuAction {
     Paste,
     Remove,
     NewFolder,
+    NewFile,
     Undo,
     Refresh,
     SidebarOpen(usize),
@@ -182,6 +183,7 @@ fn localize_undo_label(label: Option<&'static str>) -> &'static str {
     match label {
         Some("Undo rename") => "Desfazer renomeação",
         Some("Undo new folder") => "Desfazer nova pasta",
+        Some("Undo new file") => "Desfazer novo arquivo",
         Some("Undo copy") => "Desfazer cópia",
         Some("Undo move") => "Desfazer movimentação",
         Some("Undo trash") => "Desfazer envio à lixeira",
@@ -294,6 +296,13 @@ fn build_context_menu_entries_with_executable(
                 ContextMenuAction::NewFolder,
                 "Nova pasta",
                 Some("Ctrl+Shift+N"),
+                true,
+                false,
+            ),
+            menu_item(
+                ContextMenuAction::NewFile,
+                "Novo arquivo",
+                None,
                 true,
                 false,
             ),
@@ -1510,6 +1519,7 @@ pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         ContextMenuAction::Copy | ContextMenuAction::CopyLocation => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
+        ContextMenuAction::NewFile => Some(IconName::File),
         ContextMenuAction::Refresh => Some(IconName::Refresh),
         ContextMenuAction::SidebarRemove(_) => Some(IconName::Close),
         ContextMenuAction::OpenWithApp(_)

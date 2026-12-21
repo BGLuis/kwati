@@ -685,6 +685,26 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     fs::create_dir(path)
 }
 
+/// Creates a new empty file at the given path.
+///
+/// Refuses to create or truncate the file if an entry already exists at the target path.
+pub fn create_file(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = path.as_ref();
+
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path cannot be empty",
+        ));
+    }
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    Ok(())
+}
+
 /// Identifies a target location to be browsed or operated on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Location {
@@ -959,6 +979,23 @@ pub trait Backend: Send + Sync {
         Err(BackendError::Unsupported)
     }
 
+    /// Creates a new empty file, refusing to overwrite an existing entry.
+    fn create_file(&self, location: &Location) -> Result<(), BackendError> {
+        match self.stat(location) {
+            Ok(_) => {
+                return Err(
+                    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists").into(),
+                );
+            }
+            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(BackendError::Unsupported) => {}
+            Err(err) => return Err(err),
+        }
+        let mut file = self.open_write(location)?;
+        file.flush()?;
+        Ok(())
+    }
+
     /// Deletes a file, a symlink (never followed) or a folder with its contents.
     fn delete_permanently(
         &self,
@@ -1089,6 +1126,10 @@ impl Backend for LocalBackend {
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         Ok(create_dir(local_path(location)?)?)
+    }
+
+    fn create_file(&self, location: &Location) -> Result<(), BackendError> {
+        Ok(create_file(local_path(location)?)?)
     }
 
     fn delete_permanently(
