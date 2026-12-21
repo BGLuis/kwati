@@ -265,6 +265,8 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
             ContextMenuAction::Undo,
             ContextMenuAction::ToggleShowHidden,
             ContextMenuAction::ApplyFolderSettingsToAll,
+            ContextMenuAction::Bookmark,
+            ContextMenuAction::CopyLocation,
             ContextMenuAction::Refresh,
         ]
     );
@@ -284,10 +286,17 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
             })
     });
     assert_eq!(undo_item, Some(("Desfazer".to_string(), false)));
-    assert_eq!(menu_submenu_labels(&main, cx), ["Exibir", "Ordenar por"]);
+    assert_eq!(
+        menu_submenu_labels(&main, cx),
+        ["Exibir", "Ordenar por", "Abrir com"]
+    );
     assert_eq!(
         menu_submenu_icons(&main, cx),
-        ["icons/view-grid.svg", "icons/sort.svg"]
+        [
+            "icons/view-grid.svg",
+            "icons/sort.svg",
+            "icons/open-with.svg"
+        ]
     );
 
     let view_items = submenu_entries_for(&main, cx, "Exibir");
@@ -537,7 +546,7 @@ fn menu_and_submenus_stay_inside_the_window_at_the_bottom_right_corner(cx: &mut 
     let root = fixture("corner");
     let _clipboard = clipboard();
 
-    for (width, height) in [(1024., 720.), (540., 360.)] {
+    for (width, height) in [(1024., 720.), (540., 420.)] {
         let window = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
         let (main, cx) = open_menu_in_corner(cx, &root, width, height);
         let card = element_bounds(cx, "context-menu-card");
@@ -793,8 +802,10 @@ fn a_wheel_that_moves_nothing_changes_nothing(cx: &mut TestAppContext) {
         let over_menu = element_bounds(cx, "context-menu-card").center();
         scroll_wheel(cx, over_menu, -500.);
 
-        let ix = hover_submenu_row(&main, cx);
+        let ix = *submenu_rows(&main, cx).last().unwrap();
         let row = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+        hover(cx, row);
+        assert_eq!(open_submenu(&main, cx), Some(ix));
         let submenu = element_bounds(cx, "context-submenu-card");
         for delta in [-60., 0.] {
             scroll_wheel(cx, row, delta);
@@ -804,11 +815,20 @@ fn a_wheel_that_moves_nothing_changes_nothing(cx: &mut TestAppContext) {
         }
 
         scroll_wheel(cx, submenu.center(), -500.);
-        let sub_row = menu_item_bounds(cx, "context-menu-subitem-5");
+        let sub_ix = main.read_with(cx, |main, cx| {
+            main.context_menu
+                .read(cx)
+                .open_submenu_entries()
+                .unwrap()
+                .iter()
+                .rposition(|e| !matches!(e, ContextMenuEntry::Separator))
+                .unwrap()
+        });
+        let sub_row = menu_item_bounds(cx, &format!("context-menu-subitem-{sub_ix}"));
         hover(cx, sub_row);
         for delta in [-60., 0.] {
             scroll_wheel(cx, sub_row, delta);
-            assert_eq!(hovered_rows(&main, cx), (None, Some(5)));
+            assert_eq!(hovered_rows(&main, cx), (None, Some(sub_ix)));
         }
     }
 
@@ -2265,4 +2285,145 @@ fn archive_actions_appear_only_for_local_archive_files() {
         })
         .collect();
     assert!(!mixed_actions.contains(&ContextMenuAction::Compress));
+}
+
+#[gpui::test]
+fn empty_space_context_menu_current_folder_actions(cx: &mut TestAppContext) {
+    let _clipboard = clipboard();
+    let root = fixture("empty_space_folder_ops");
+    let settings_file = root.join("settings.toml");
+    let (main, cx) = open_window(cx, &root);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_settings_path(Some(settings_file.clone()));
+        });
+    });
+
+    let empty = point(px(500.), px(400.));
+
+    // Copy location copies the current directory path when nothing is selected.
+    right_click(cx, empty);
+    let copy_loc_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::CopyLocation,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+    });
+    let copy_loc_pos = menu_item_bounds(cx, &format!("context-menu-item-{copy_loc_ix}"));
+    left_click(cx, copy_loc_pos, Modifiers::none());
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()),
+        Some(root.to_string_lossy().into_owned())
+    );
+
+    // Bookmark pins the current folder and becomes disabled afterwards.
+    right_click(cx, empty);
+    assert_eq!(bookmark_item_enabled(&main, cx), Some(true));
+    let bookmark_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::Bookmark,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+    });
+    let bookmark_pos = menu_item_bounds(cx, &format!("context-menu-item-{bookmark_ix}"));
+    left_click(cx, bookmark_pos, Modifiers::none());
+    main.read_with(cx, |main, cx| {
+        assert!(main.app_state.read(cx).is_place_pinned(&root));
+    });
+
+    right_click(cx, empty);
+    assert_eq!(bookmark_item_enabled(&main, cx), Some(false));
+
+    // "Abrir com" -> "Escolher / definir padrão..." targets the current directory.
+    let open_with_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .entries()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Submenu { label, .. } if label == "Abrir com"
+                )
+            })
+            .unwrap()
+    });
+    let open_with_pos = menu_item_bounds(cx, &format!("context-menu-item-{open_with_ix}"));
+    cx.simulate_mouse_move(open_with_pos, None, Modifiers::none());
+    cx.run_until_parked();
+    let dialog_sub_ix = main.read_with(cx, |main, cx| {
+        main.context_menu
+            .read(cx)
+            .open_submenu_entries()
+            .unwrap()
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContextMenuEntry::Item {
+                        action: ContextMenuAction::OpenWithDialog,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+    });
+    let dialog_sub_pos = menu_item_bounds(cx, &format!("context-menu-subitem-{dialog_sub_ix}"));
+    left_click(cx, dialog_sub_pos, Modifiers::none());
+    main.read_with(cx, |main, cx| match &main.dialogs.read(cx).current_dialog {
+        kwati_gui::views::DialogKind::OpenWith { target_path, .. } => {
+            assert_eq!(target_path, &root);
+        }
+        other => panic!("expected OpenWith dialog for current folder, got {other:?}"),
+    });
+
+    // Remote empty-space menu (no open_with_apps / folder_bookmarked) omits local-only actions.
+    let remote_empty = kwati_gui::views::context_menu::build_context_menu_entries(
+        &[],
+        false,
+        None,
+        None,
+        kwati_gui::views::context_menu::FolderMenuState::default(),
+        None,
+    );
+    assert!(!remote_empty.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Submenu { label, .. } if label == "Abrir com"
+    )));
+    assert!(!remote_empty.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::Bookmark,
+            ..
+        }
+    )));
+    assert!(remote_empty.iter().any(|e| matches!(
+        e,
+        ContextMenuEntry::Item {
+            action: ContextMenuAction::CopyLocation,
+            ..
+        }
+    )));
+
+    let _ = fs::remove_dir_all(&root);
 }

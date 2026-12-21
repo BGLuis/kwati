@@ -282,7 +282,7 @@ fn build_context_menu_entries_with_executable(
 ) -> Vec<ContextMenuEntry> {
     if selected.is_empty() {
         let (asc_label, desc_label) = direction_labels_for_column(folder_state.sort_column);
-        return vec![
+        let mut entries = vec![
             menu_item(
                 ContextMenuAction::Paste,
                 "Colar",
@@ -434,14 +434,39 @@ fn build_context_menu_entries_with_executable(
                 false,
             ),
             ContextMenuEntry::Separator,
-            menu_item(
-                ContextMenuAction::Refresh,
-                "Atualizar",
-                Some("F5"),
-                true,
-                false,
-            ),
         ];
+        if let Some(apps) = open_with_apps {
+            entries.push(submenu(
+                IconName::OpenWith,
+                "Abrir com",
+                build_open_with_submenu_items(apps),
+            ));
+        }
+        if let Some(bookmarked) = folder_bookmarked {
+            entries.push(menu_item(
+                ContextMenuAction::Bookmark,
+                "Adicionar aos Locais",
+                None,
+                !bookmarked,
+                false,
+            ));
+        }
+        entries.push(menu_item(
+            ContextMenuAction::CopyLocation,
+            "Copiar localização",
+            None,
+            true,
+            false,
+        ));
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::Refresh,
+            "Atualizar",
+            Some("F5"),
+            true,
+            false,
+        ));
+        return entries;
     }
 
     let local_paths: Vec<&Path> = selected
@@ -984,7 +1009,10 @@ impl ContextMenuView {
         self.cancel_pending_load();
 
         enum MenuSelectionKind {
-            Empty,
+            Empty {
+                folder_bookmarked: Option<bool>,
+                open_with_target: Option<PathBuf>,
+            },
             Single {
                 location: Location,
                 folder_bookmarked: Option<bool>,
@@ -998,8 +1026,18 @@ impl ContextMenuView {
 
         let (selection_kind, folder_state, undo_label) = {
             let state = self.app_state.read(cx);
+            let current_folder_targets = || match &state.current_location {
+                Location::Local(path) => (Some(state.is_place_pinned(path)), Some(path.clone())),
+                Location::Remote { .. } => (None, None),
+            };
             let selection_kind = match state.selection.len() {
-                0 => MenuSelectionKind::Empty,
+                0 => {
+                    let (folder_bookmarked, open_with_target) = current_folder_targets();
+                    MenuSelectionKind::Empty {
+                        folder_bookmarked,
+                        open_with_target,
+                    }
+                }
                 1 => match state.selected_entry() {
                     Some(entry) => {
                         let location = state.location_of(entry);
@@ -1017,7 +1055,13 @@ impl ContextMenuView {
                             open_with_target,
                         }
                     }
-                    None => MenuSelectionKind::Empty,
+                    None => {
+                        let (folder_bookmarked, open_with_target) = current_folder_targets();
+                        MenuSelectionKind::Empty {
+                            folder_bookmarked,
+                            open_with_target,
+                        }
+                    }
                 },
                 _ => {
                     let local_dir = match &state.current_location {
@@ -1050,17 +1094,48 @@ impl ContextMenuView {
         };
         let has_clipboard = can_paste(cx);
         match selection_kind {
-            MenuSelectionKind::Empty => {
-                self.open_with_target = None;
+            MenuSelectionKind::Empty {
+                folder_bookmarked,
+                open_with_target,
+            } => {
+                self.open_with_target = open_with_target.clone();
                 self.open_with_apps.clear();
                 self.entries = build_context_menu_entries(
                     &[],
                     has_clipboard,
-                    None,
-                    None,
+                    folder_bookmarked,
+                    self.open_with_target.as_ref().map(|_| [].as_slice()),
                     folder_state,
                     undo_label,
                 );
+                if let Some(target_path) = open_with_target {
+                    let generation = self.load_generation;
+                    self.load_task = Some(cx.spawn(async move |this, cx| {
+                        let apps = cx
+                            .background_executor()
+                            .spawn(async move { menu_applications_for(&target_path) })
+                            .await;
+                        let _ = this.update(cx, |menu, cx| {
+                            if !menu.is_open || menu.load_generation != generation {
+                                return;
+                            }
+                            menu.load_task = None;
+                            let icon_refs = apps.iter().map(|app| app.icon_name.clone()).collect();
+                            menu.open_with_apps = apps;
+                            menu.entries = build_context_menu_entries(
+                                &[],
+                                has_clipboard,
+                                folder_bookmarked,
+                                Some(menu.open_with_apps.as_slice()),
+                                folder_state,
+                                undo_label,
+                            );
+                            menu.clamp_focus_indices();
+                            menu.schedule_app_icons(icon_refs, cx);
+                            cx.notify();
+                        });
+                    }));
+                }
             }
             MenuSelectionKind::Single {
                 location,

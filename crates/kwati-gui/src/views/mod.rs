@@ -770,7 +770,11 @@ impl MainView {
                 self.launch_context_menu_executable(true, window, cx);
             }
             ContextMenuAction::OpenWithDialog => {
-                self.open_with_for_selection(window, cx);
+                if let Some(target) = self.context_menu.read(cx).open_with_target().cloned() {
+                    self.open_dialog(window, cx, |dialogs, cx| dialogs.open_open_with(target, cx));
+                } else {
+                    self.open_with_for_selection(window, cx);
+                }
             }
             ContextMenuAction::OpenWithApp(index) => {
                 let (target, app) = {
@@ -932,8 +936,15 @@ impl MainView {
             }
             ContextMenuAction::Rename => self.open_rename_for_selection(window, cx),
             ContextMenuAction::Bookmark => {
-                if let [Location::Local(path)] = self.selected_locations(cx).as_slice() {
-                    let path = path.clone();
+                let target = match self.selected_locations(cx).as_slice() {
+                    [Location::Local(path)] => Some(path.clone()),
+                    [] => match &self.app_state.read(cx).current_location {
+                        Location::Local(path) => Some(path.clone()),
+                        Location::Remote { .. } => None,
+                    },
+                    _ => None,
+                };
+                if let Some(path) = target {
                     let res = self
                         .sidebar
                         .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
@@ -949,18 +960,21 @@ impl MainView {
             }
             ContextMenuAction::CopyLocation => {
                 let locations = self.selected_locations(cx);
-                if !locations.is_empty() {
-                    let text =
-                        gpui::file_clipboard::paths_as_text(locations.iter().map(Location::path));
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                    let msg = if locations.len() == 1 {
-                        "Localização copiada"
-                    } else {
-                        "Localizações copiadas"
-                    };
-                    self.app_state
-                        .update(cx, |state, _| state.set_completion_status(msg));
-                }
+                let locations = if locations.is_empty() {
+                    vec![self.current_location(cx)]
+                } else {
+                    locations
+                };
+                let text =
+                    gpui::file_clipboard::paths_as_text(locations.iter().map(Location::path));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                let msg = if locations.len() == 1 {
+                    "Localização copiada"
+                } else {
+                    "Localizações copiadas"
+                };
+                self.app_state
+                    .update(cx, |state, _| state.set_completion_status(msg));
                 self.list.read(cx).focus_handle.focus(window);
             }
             ContextMenuAction::Cut => {
