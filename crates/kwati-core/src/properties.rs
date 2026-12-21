@@ -26,7 +26,7 @@ use crate::format::{format_date_long, format_size};
 use crate::open_with::{
     applications_for, executable_kind, resolve_mime_info, AppInfo, ExecutableKind,
 };
-use crate::thumbnail::untrusted_svg_options;
+use crate::thumbnail::parse_untrusted_svg;
 use crate::{file_access, is_hidden_entry, FileAccess};
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
@@ -1573,7 +1573,7 @@ fn inspect_svg_details(path: &Path, file_len: u64) -> Option<DetailSection> {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    let tree = usvg::Tree::from_data(&bytes, &untrusted_svg_options()).ok()?;
+    let tree = parse_untrusted_svg(&bytes).ok()?;
     let size = tree.size();
     let (nodes, filters) = count_svg_nodes(tree.root());
     let mut rows = vec![
@@ -1595,7 +1595,7 @@ fn inspect_svg_details(path: &Path, file_len: u64) -> Option<DetailSection> {
     })
 }
 
-fn count_svg_nodes(group: &usvg::Group) -> (usize, usize) {
+pub(crate) fn count_svg_nodes(group: &usvg::Group) -> (usize, usize) {
     let mut nodes = 0usize;
     let mut filters = group.filters().len();
     for child in group.children() {

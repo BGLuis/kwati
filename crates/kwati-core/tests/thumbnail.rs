@@ -816,3 +816,59 @@ fn svg_embedded_images_are_drawn_only_within_the_decode_limits() {
         assert!(thumbnail(&format!("{definition}{}", user.repeat(7))).is_err());
     }
 }
+
+// resvg takes the size of its bitmaps from the file, and one that cannot be allocated aborts the
+// whole app instead of failing the thumbnail.
+#[test]
+fn svg_that_needs_huge_bitmaps_is_rejected() {
+    let dir = TestDir::new("thumb_svg_bitmaps");
+    let svg_file = dir.file("bitmaps.svg");
+    let thumbnail = |body: &str| {
+        std::fs::write(
+            &svg_file,
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#),
+        )
+        .unwrap();
+        generate_thumbnail(&svg_file, 256)
+    };
+    let tile = |side: u32| {
+        format!(
+            r##"<pattern id="p" width="{side}" height="{side}" patternUnits="userSpaceOnUse"><rect width="{side}" height="{side}" fill="#ffffff"/></pattern><rect width="8" height="8" fill="url(#p)"/>"##
+        )
+    };
+    let layers = |depth: usize| {
+        format!(
+            r##"{}<rect x="-99" y="-99" width="200" height="200" fill="#ffffff"/>{}"##,
+            r#"<g opacity="0.9"><path d="M0 0h1v1z"/>"#.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+
+    assert_eq!(thumbnail(&tile(4)).unwrap().get_pixel(99, 99).0, [255; 4]);
+    assert!(thumbnail(&tile(12_000)).is_err());
+    assert!(thumbnail(&layers(3)).is_ok());
+    assert!(thumbnail(&layers(60)).is_err());
+}
+
+#[test]
+fn svg_that_copies_an_embedded_image_too_often_is_rejected_while_parsing() {
+    let dir = TestDir::new("thumb_svg_uses");
+    let svg_file = dir.file("uses.svg");
+    let comment = "20".repeat(200_000).replace("20", "%20");
+    let write = |uses: usize| {
+        let nested = format!("%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E{comment}%3Crect width='1' height='1'/%3E%3C/svg%3E");
+        std::fs::write(
+            &svg_file,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><image id="i" width="8" height="8" href="data:image/svg+xml,{nested}"/></defs>{}</svg>"##,
+                r##"<use href="#i"/>"##.repeat(uses)
+            ),
+        )
+        .unwrap();
+    };
+    write(2);
+    assert!(generate_thumbnail(&svg_file, 8).is_ok());
+    write(300);
+    let error = generate_thumbnail(&svg_file, 8).unwrap_err();
+    assert_eq!(error.to_string(), "SVG embeds too much data");
+}
