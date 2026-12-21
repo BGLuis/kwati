@@ -866,8 +866,20 @@ fn rows_that_scroll_drop_the_hover_until_the_pointer_moves(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(hovered_rows(&main, cx).0, None, "menu, key");
 
-    let parent = *submenu_rows(&main, cx).last().unwrap();
-    let parent = menu_item_bounds(cx, &format!("context-menu-item-{parent}"));
+    // Not the last submenu: "Abrir com" is as long as the installed apps, and may not scroll.
+    let parent = main.read_with(cx, |main, cx| {
+        let mut entries = main.context_menu.read(cx).entries().iter();
+        entries
+            .position(|entry| {
+                matches!(entry, ContextMenuEntry::Submenu { label, .. } if label == "Ordenar por")
+            })
+            .unwrap()
+    });
+    let parent = format!("context-menu-item-{parent}");
+    let view = element_bounds(cx, "context-menu-card").center();
+    let into_view = view.y - menu_item_bounds(cx, &parent).y;
+    scroll_wheel(cx, view, into_view.into());
+    let parent = menu_item_bounds(cx, &parent);
     left_click(cx, parent, Modifiers::none());
     let pointer = menu_item_bounds(cx, "context-menu-subitem-1");
     hover(cx, pointer);
