@@ -1307,7 +1307,6 @@ impl DialogsView {
         }
 
         let confirmed = Confirmed::user_confirmed();
-        let purged_ids: Vec<_> = targets.iter().map(|item| item.id.clone()).collect();
 
         self.pending_op = true;
         self.op_generation = self.op_generation.wrapping_add(1);
@@ -1315,7 +1314,7 @@ impl DialogsView {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let report = cx
                 .background_executor()
                 .spawn(async move { purge_trash_items_op(&targets, confirmed) })
                 .await;
@@ -1326,7 +1325,7 @@ impl DialogsView {
                 }
                 this.pending_op = false;
                 this.app_state.update(cx, |state, _| {
-                    let _ = apply_empty_trash_result(state, &purged_ids, result);
+                    let _ = apply_empty_trash_result(state, report);
                 });
                 this.close(cx);
             });

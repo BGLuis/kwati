@@ -125,8 +125,9 @@ pub use stream::{
 pub use transfer::{copy_between, move_between};
 pub use trash::{
     empty_trash, is_restore_conflict, is_trash_browsing_supported, is_trash_unavailable,
-    list_trash, purge_trash_items, restore_conflict, restore_trash_items, trash, trash_with,
-    RestoreConflict, TrashItem, TrashUnavailable,
+    list_trash, purge_trash_items, purge_trash_items_report, restore_conflict, restore_trash_items,
+    trash, trash_with, PurgeTrashFailure, PurgeTrashReport, RestoreConflict, TrashItem,
+    TrashUnavailable,
 };
 pub use undo::{
     is_undo_refused, CopiedEntry, MovedEntry, PathSnapshot, TrashedTarget, UndoAction, UndoRefused,

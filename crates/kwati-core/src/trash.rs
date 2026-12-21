@@ -78,6 +78,24 @@ pub struct TrashItem {
     pub time_deleted: i64,
 }
 
+/// Failure recorded for a single item when purging from the system trash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeTrashFailure {
+    pub item: TrashItem,
+    pub message: String,
+    pub kind: io::ErrorKind,
+}
+
+/// Summary of permanently deleting a batch of items from the system trash.
+///
+/// Purging continues past individual failures so one unremovable entry (for example, a folder
+/// containing files owned by another user) does not block removing the rest of the trash.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PurgeTrashReport {
+    pub purged_ids: Vec<OsString>,
+    pub failed: Vec<PurgeTrashFailure>,
+}
+
 impl TrashItem {
     /// Full path where the item lived before being moved to the trash.
     pub fn original_path(&self) -> PathBuf {
@@ -199,13 +217,77 @@ mod platform {
         })
     }
 
-    pub fn purge_trash_items(items: &[TrashItem]) -> io::Result<()> {
-        if items.is_empty() {
-            return Ok(());
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    fn make_owned_dirs_writable_from_info(info_file: &std::ffi::OsStr) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let info_path = Path::new(info_file);
+        let (Some(trash_dir), Some(name_in_trash)) = (
+            info_path.parent().and_then(Path::parent),
+            info_path.file_stem(),
+        ) else {
+            return;
+        };
+        let root = trash_dir.join("files").join(name_in_trash);
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ =
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
         }
-        let converted: Vec<::trash::TrashItem> = items.iter().map(to_crate_item).collect();
-        ::trash::os_limited::purge_all(converted)
-            .map_err(|err| io::Error::other(format!("cannot purge trash items: {err}")))
+    }
+
+    fn format_trash_error(err: ::trash::Error) -> (io::ErrorKind, String) {
+        match err {
+            ::trash::Error::FileSystem { source, .. } => (source.kind(), source.to_string()),
+            other => (io::ErrorKind::Other, other.to_string()),
+        }
+    }
+
+    fn purge_single_item(item: &TrashItem) -> Result<(), (io::ErrorKind, String)> {
+        let first = ::trash::os_limited::purge_all(std::iter::once(to_crate_item(item)));
+        match first {
+            Ok(()) => Ok(()),
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
+            Err(::trash::Error::FileSystem { ref source, .. })
+                if source.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                make_owned_dirs_writable_from_info(&item.id);
+                ::trash::os_limited::purge_all(std::iter::once(to_crate_item(item)))
+                    .map_err(format_trash_error)
+            }
+            Err(err) => Err(format_trash_error(err)),
+        }
+    }
+
+    pub fn purge_trash_items_report(items: &[TrashItem]) -> PurgeTrashReport {
+        purge_trash_items_report_with(items, purge_single_item)
     }
 }
 
@@ -235,12 +317,37 @@ mod platform {
         ))
     }
 
-    pub fn purge_trash_items(_items: &[TrashItem]) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "purging trash items is not supported on this platform",
-        ))
+    pub fn purge_trash_items_report(items: &[TrashItem]) -> PurgeTrashReport {
+        PurgeTrashReport {
+            purged_ids: Vec::new(),
+            failed: items
+                .iter()
+                .map(|item| PurgeTrashFailure {
+                    item: item.clone(),
+                    message: "purging trash items is not supported on this platform".to_string(),
+                    kind: io::ErrorKind::Unsupported,
+                })
+                .collect(),
+        }
     }
+}
+
+fn purge_trash_items_report_with(
+    items: &[TrashItem],
+    mut purge_one: impl FnMut(&TrashItem) -> Result<(), (io::ErrorKind, String)>,
+) -> PurgeTrashReport {
+    let mut report = PurgeTrashReport::default();
+    for item in items {
+        match purge_one(item) {
+            Ok(()) => report.purged_ids.push(item.id.clone()),
+            Err((kind, message)) => report.failed.push(PurgeTrashFailure {
+                item: item.clone(),
+                message,
+                kind,
+            }),
+        }
+    }
+    report
 }
 
 /// Lists all items currently in the system trash.
@@ -260,9 +367,29 @@ pub fn restore_trash_items(items: &[TrashItem]) -> io::Result<()> {
     platform::restore_trash_items(items)
 }
 
+/// Permanently deletes `items` from the system trash, continuing past individual failures and
+/// reporting both succeeded IDs and per-item failures.
+pub fn purge_trash_items_report(items: &[TrashItem], _confirmed: Confirmed) -> PurgeTrashReport {
+    if items.is_empty() {
+        return PurgeTrashReport::default();
+    }
+    platform::purge_trash_items_report(items)
+}
+
 /// Permanently deletes `items` from the system trash.
-pub fn purge_trash_items(items: &[TrashItem], _confirmed: Confirmed) -> io::Result<()> {
-    platform::purge_trash_items(items)
+pub fn purge_trash_items(items: &[TrashItem], confirmed: Confirmed) -> io::Result<()> {
+    let report = purge_trash_items_report(items, confirmed);
+    if let Some(first) = report.failed.first() {
+        return Err(io::Error::new(
+            first.kind,
+            format!(
+                "cannot purge trash item '{}': {}",
+                first.item.display_name(),
+                first.message
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Permanently deletes every item currently in the system trash.
@@ -299,4 +426,45 @@ pub fn trash_with(path: &Path, kind: impl Fn(&Path) -> VolumeKind) -> io::Result
     }
     ::trash::delete(path)
         .map_err(|err| io::Error::other(format!("cannot trash {}: {err}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item(id: &str, name: &str) -> TrashItem {
+        TrashItem {
+            id: id.into(),
+            name: name.into(),
+            original_parent: PathBuf::from("/tmp"),
+            time_deleted: 100,
+        }
+    }
+
+    #[test]
+    fn purge_report_continues_after_individual_item_failure() {
+        let items = vec![
+            sample_item("1", "root-owned"),
+            sample_item("2", "normal-a.txt"),
+            sample_item("3", "also-locked"),
+            sample_item("4", "normal-b.txt"),
+        ];
+
+        let report = purge_trash_items_report_with(&items, |item| {
+            if item.id == "1" || item.id == "3" {
+                Err((io::ErrorKind::PermissionDenied, "Permission denied".into()))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(
+            report.purged_ids,
+            vec![OsString::from("2"), OsString::from("4")]
+        );
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].item.name, "root-owned");
+        assert_eq!(report.failed[0].kind, io::ErrorKind::PermissionDenied);
+        assert_eq!(report.failed[1].item.name, "also-locked");
+    }
 }

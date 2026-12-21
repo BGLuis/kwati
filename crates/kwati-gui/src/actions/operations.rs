@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items,
+    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items_report,
     restore_conflict, restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy,
-    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, TrashItem, UndoAction,
-    UndoStack,
+    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, PurgeTrashFailure,
+    PurgeTrashReport, TrashItem, UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -1256,43 +1256,65 @@ pub fn apply_restore_trash_outcome(
     }
 }
 
-/// Permanently deletes `items` from the system trash using explicit [`Confirmed`] proof.
-pub fn purge_trash_items_op(items: &[TrashItem], confirmed: Confirmed) -> Result<usize, String> {
-    if items.is_empty() {
-        return Ok(0);
+/// Permanently deletes `items` from the system trash using explicit [`Confirmed`] proof,
+/// continuing past individual failures so removable items are still purged.
+pub fn purge_trash_items_op(items: &[TrashItem], confirmed: Confirmed) -> PurgeTrashReport {
+    purge_trash_items_report(items, confirmed)
+}
+
+fn summarize_failed_trash_items(failed: &[PurgeTrashFailure]) -> String {
+    const MAX_SHOWN: usize = 2;
+    let shown: Vec<String> = failed
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|entry| entry.item.display_name())
+        .collect();
+    if failed.len() > MAX_SHOWN {
+        format!("{}, +{} more", shown.join(", "), failed.len() - MAX_SHOWN)
+    } else {
+        shown.join(", ")
     }
-    purge_trash_items(items, confirmed)
-        .map(|()| items.len())
-        .map_err(|err| err.to_string())
 }
 
 /// Applies the result of emptying/purging trash items to `state`.
 pub fn apply_empty_trash_result(
     state: &mut AppState,
-    purged_ids: &[OsString],
-    result: Result<usize, String>,
+    report: PurgeTrashReport,
 ) -> Result<usize, String> {
-    match result {
-        Ok(count) => {
-            let purged_set: HashSet<&OsString> = purged_ids.iter().collect();
-            let remaining: Vec<TrashItem> = state
-                .trash_items
-                .iter()
-                .filter(|item| !purged_set.contains(&item.id))
-                .cloned()
-                .collect();
-            state.set_trash_items(remaining);
-            state.set_completion_status(format!("Permanently deleted {count} item(s) from trash"));
-            if state.trash_active {
-                state.reload_trash();
-            }
-            Ok(count)
-        }
-        Err(err) => {
-            let msg = format!("Failed to empty trash: {err}");
-            state.set_status(msg.clone());
-            Err(msg)
-        }
+    let purged_count = report.purged_ids.len();
+    if purged_count > 0 {
+        let purged_set: HashSet<&OsString> = report.purged_ids.iter().collect();
+        let remaining: Vec<TrashItem> = state
+            .trash_items
+            .iter()
+            .filter(|item| !purged_set.contains(&item.id))
+            .cloned()
+            .collect();
+        state.set_trash_items(remaining);
+    }
+
+    if state.trash_active {
+        state.reload_trash();
+    }
+
+    if report.failed.is_empty() {
+        state.set_completion_status(format!(
+            "Permanently deleted {purged_count} item(s) from trash"
+        ));
+        Ok(purged_count)
+    } else {
+        let names = summarize_failed_trash_items(&report.failed);
+        let reason = &report.failed[0].message;
+        let msg = if purged_count > 0 {
+            format!(
+                "Deleted {purged_count} item(s) from trash; could not delete {} ({names}): {reason}",
+                report.failed.len()
+            )
+        } else {
+            format!("Failed to empty trash ({names}): {reason}")
+        };
+        state.set_status(msg.clone());
+        Err(msg)
     }
 }
 
