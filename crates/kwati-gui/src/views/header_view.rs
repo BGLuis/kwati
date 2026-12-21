@@ -3,7 +3,7 @@
 //! Provides navigation buttons (Back, Forward, Up) and the interactive address bar.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gpui::{
@@ -283,7 +283,25 @@ impl HeaderView {
             self.sync_address_input(cx);
             cx.emit(HeaderViewEvent::AddressClosed);
         } else {
-            let target_path = resolve_typed_path(Path::new(&typed));
+            let unquoted = typed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| typed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(&typed);
+            let expanded = if unquoted == "~" {
+                self.home.clone().unwrap_or_else(|| PathBuf::from(unquoted))
+            } else if let Some(rest) = unquoted
+                .strip_prefix("~/")
+                .or_else(|| unquoted.strip_prefix("~\\"))
+            {
+                self.home
+                    .as_ref()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| PathBuf::from(unquoted))
+            } else {
+                PathBuf::from(unquoted)
+            };
+            let target_path = resolve_typed_path(&expanded);
             if target_path.exists() && target_path.is_dir() {
                 self.app_state.update(cx, |state, _cx| {
                     state.navigate_to(target_path.clone().into());

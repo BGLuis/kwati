@@ -76,6 +76,7 @@ pub fn register_text_input_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
         KeyBinding::new("cmd-a", SelectAll, Some("TextInput")),
         KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
+        KeyBinding::new("ctrl-shift-v", Paste, Some("TextInput")),
         KeyBinding::new("cmd-v", Paste, Some("TextInput")),
         KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
         KeyBinding::new("cmd-c", Copy, Some("TextInput")),
@@ -401,7 +402,10 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            let clean = text
+                .trim_end_matches(['\r', '\n'])
+                .replace(['\r', '\n'], " ");
+            self.replace_text_in_range(None, &clean, window, cx);
         }
     }
 

@@ -2157,11 +2157,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             }
             wl_data_device::Event::Selection { id: data_offer } => {
                 if let Some(offer) = data_offer {
+                    // Take ownership of the selected offer out of `data_offers` so later drag
+                    // offers trimming `data_offers` can never destroy the active clipboard offer.
                     let offer = state
                         .data_offers
                         .iter()
-                        .find(|wrapper| wrapper.inner.id() == offer.id());
-                    let offer = offer.cloned();
+                        .position(|wrapper| wrapper.inner.id() == offer.id())
+                        .map(|idx| state.data_offers.remove(idx));
                     state.clipboard.set_offer(offer);
                 } else {
                     state.clipboard.set_offer(None);
