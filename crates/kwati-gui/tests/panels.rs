@@ -150,9 +150,10 @@ fn drag(cx: &mut VisualTestContext, from: Pixels, to: Pixels) {
     let y = px(300.);
     cx.simulate_mouse_move(point(from, y), None, Modifiers::none());
     cx.simulate_mouse_down(point(from, y), MouseButton::Left, Modifiers::none());
-    // gpui starts the drag on the first move and reports positions from the next one.
+    // gpui starts the drag on the first move past its 6 px threshold and reports positions
+    // from the next one.
     cx.simulate_mouse_move(
-        point(from + px(5.), y),
+        point(from + px(7.), y),
         MouseButton::Left,
         Modifiers::none(),
     );

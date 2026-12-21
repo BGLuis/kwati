@@ -735,3 +735,219 @@ fn desktop_thumbnail_resolves_desktop_entry_icon_and_ignores_actions() {
     .unwrap();
     assert!(generate_thumbnail(&recursive, 32).is_err());
 }
+
+// A downloaded SVG must not make the app read other files, or reach a network share on Windows,
+// just because its folder was opened.
+#[test]
+fn svg_does_not_load_files_it_references() {
+    let dir = TestDir::new("thumb_svg_external");
+    let secret = dir.file("secret.png");
+    RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]))
+        .save(&secret)
+        .unwrap();
+    let svg = dir.file("evil.svg");
+    std::fs::write(
+        &svg,
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0000ff"/><image href="{}" width="8" height="8"/></svg>"##,
+            secret.display()
+        ),
+    )
+    .unwrap();
+
+    let thumb = generate_thumbnail(&svg, 8).unwrap();
+    assert_eq!(thumb.get_pixel(4, 4).0, [0, 0, 255, 255]);
+}
+
+#[test]
+fn svg_embedded_images_are_drawn_only_within_the_decode_limits() {
+    let dir = TestDir::new("thumb_svg_embedded");
+    let svg_file = dir.file("embedded.svg");
+    let thumbnail = |body: &str| {
+        std::fs::write(
+            &svg_file,
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#),
+        )
+        .unwrap();
+        generate_thumbnail(&svg_file, 8)
+    };
+    let image = |mime: &str, data: &[u8]| {
+        let encoded: String = data.iter().map(|b| format!("%{b:02X}")).collect();
+        format!(r#"<image href="data:{mime},{encoded}" width="8" height="8"/>"#)
+    };
+    let png = |side: u32| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(side, side, image::Luma([255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        image("image/png", &bytes.into_inner())
+    };
+    let rect = r##"<rect width="8" height="8" fill="#ffffff"/>"##;
+    let nested = |rects: usize| {
+        let body = rect.repeat(rects);
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#);
+        image("image/svg+xml", svg.as_bytes())
+    };
+    let is_white = |body: &str| thumbnail(body).unwrap().get_pixel(4, 4).0 == [255; 4];
+
+    assert!(is_white(&png(8)));
+    assert!(is_white(&nested(1)));
+    // Small files that would decode to more than 96 MiB of RGBA, or draw too many nodes.
+    assert!(thumbnail(&png(5100)).is_err());
+    assert!(thumbnail(&nested(10_001)).is_err());
+
+    // The header says 1x1, but the first frame is 6000x6000.
+    let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0".to_vec();
+    gif.extend([6000u16.to_le_bytes(), 6000u16.to_le_bytes()].concat());
+    gif.extend(b"\0\x02\x02\x44\x01\0\x3b");
+    assert!(thumbnail(&image("image/gif", &gif)).is_err());
+
+    // One 16 MB image, decoded again for each element that uses it.
+    let shared = png(2000);
+    let pattern = format!(
+        r#"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">{shared}</pattern>"#
+    );
+    let mask = format!(r#"<mask id="m">{shared}</mask>"#);
+    let filled = r#"<rect width="8" height="8" fill="url(#p)"/>"#;
+    let masked = r##"<rect width="8" height="8" fill="#ffffff" mask="url(#m)"/>"##;
+    for (definition, user) in [(&pattern, filled), (&mask, masked)] {
+        assert!(is_white(&format!("{definition}{user}")));
+        assert!(thumbnail(&format!("{definition}{}", user.repeat(7))).is_err());
+    }
+}
+
+// resvg takes the size of its bitmaps from the file, and one that cannot be allocated aborts the
+// whole app instead of failing the thumbnail.
+#[test]
+fn svg_that_needs_huge_bitmaps_is_rejected() {
+    let dir = TestDir::new("thumb_svg_bitmaps");
+    let svg_file = dir.file("bitmaps.svg");
+    let thumbnail = |body: &str| {
+        std::fs::write(
+            &svg_file,
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#),
+        )
+        .unwrap();
+        generate_thumbnail(&svg_file, 256)
+    };
+    let tile = |side: u32| {
+        format!(
+            r##"<pattern id="p" width="{side}" height="{side}" patternUnits="userSpaceOnUse"><rect width="{side}" height="{side}" fill="#ffffff"/></pattern><rect width="8" height="8" fill="url(#p)"/>"##
+        )
+    };
+    let layers = |depth: usize| {
+        format!(
+            r##"{}<rect x="-99" y="-99" width="200" height="200" fill="#ffffff"/>{}"##,
+            r#"<g opacity="0.9"><path d="M0 0h1v1z"/>"#.repeat(depth),
+            "</g>".repeat(depth)
+        )
+    };
+
+    assert_eq!(thumbnail(&tile(4)).unwrap().get_pixel(99, 99).0, [255; 4]);
+    assert!(thumbnail(&tile(12_000)).is_err());
+    assert!(thumbnail(&layers(3)).is_ok());
+    assert!(thumbnail(&layers(60)).is_err());
+
+    let filter = |side: u32, primitives: &str| {
+        format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{side}" height="{side}">{primitives}</filter><g filter="url(#f)"><rect width="8" height="8"/></g>"##
+        )
+    };
+    let flood = r##"<feFlood flood-color="#ffffff"/>"##;
+    let merge = format!(
+        "{flood}<feMerge>{}</feMerge>",
+        "<feMergeNode/>".repeat(20_000)
+    );
+    assert!(thumbnail(&filter(8, flood)).is_ok());
+    assert!(thumbnail(&filter(60_000, flood)).is_err());
+    assert!(thumbnail(&filter(8, &merge)).is_err());
+    // The second region is tiny, but its inputs still copy the layer, as large as the first.
+    let copies = "<feColorMatrix in=\"SourceGraphic\"/>".repeat(2_000);
+    let two_filters = format!(
+        r##"<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="40">{flood}</filter><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">{copies}</filter><g filter="url(#a) url(#b)"><rect width="8" height="8"/></g>"##
+    );
+    assert!(thumbnail(&two_filters).is_err());
+    let noise =
+        |octaves: u32| format!(r#"<feTurbulence baseFrequency="0.1" numOctaves="{octaves}"/>"#);
+    assert!(thumbnail(&filter(8, &noise(4))).is_ok());
+    assert!(thumbnail(&filter(8, &noise(1_000_000))).is_err());
+
+    let clips = |depth: usize| {
+        let nested: String = (1..=depth)
+            .map(|i| {
+                format!(
+                    r##"<clipPath id="c{i}"><path clip-path="url(#c{})" d="M0 0h8v8H0z"/></clipPath>"##,
+                    i - 1
+                )
+            })
+            .collect();
+        format!(
+            r##"<clipPath id="c0"><path d="M0 0h8v8H0z"/></clipPath>{nested}<rect width="8" height="8" clip-path="url(#c{depth})"/>"##
+        )
+    };
+    assert!(thumbnail(&clips(2)).is_ok());
+    assert!(thumbnail(&clips(300)).is_err());
+}
+
+#[test]
+fn svg_that_copies_an_embedded_image_too_often_is_rejected_while_parsing() {
+    let dir = TestDir::new("thumb_svg_uses");
+    let svg_file = dir.file("uses.svg");
+    let comment = "20".repeat(200_000).replace("20", "%20");
+    let write = |uses: usize| {
+        let nested = format!("%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'%3E{comment}%3Crect width='1' height='1'/%3E%3C/svg%3E");
+        std::fs::write(
+            &svg_file,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><defs><image id="i" width="8" height="8" href="data:image/svg+xml,{nested}"/></defs>{}</svg>"##,
+                r##"<use href="#i"/>"##.repeat(uses)
+            ),
+        )
+        .unwrap();
+    };
+    write(2);
+    assert!(generate_thumbnail(&svg_file, 8).is_ok());
+    write(300);
+    let error = generate_thumbnail(&svg_file, 8).unwrap_err();
+    assert_eq!(error.to_string(), "SVG embeds too much data");
+}
+
+#[test]
+fn svg_that_expands_while_parsing_is_rejected() {
+    use std::io::Write;
+    let dir = TestDir::new("thumb_svg_expansion");
+    let svg_file = dir.file("expansion.svg");
+    let gzip = |data: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    };
+    let thumbnail = |data: &[u8]| {
+        std::fs::write(&svg_file, data).unwrap();
+        generate_thumbnail(&svg_file, 8)
+    };
+    let padded = |spaces: usize| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}<rect width="8" height="8"/></svg>"##,
+            " ".repeat(spaces)
+        )
+    };
+    assert!(thumbnail(&gzip(padded(10).as_bytes())).is_ok());
+    let bomb = gzip(padded(5_000_000).as_bytes());
+    assert!(thumbnail(&bomb).is_err());
+    assert!(thumbnail(&gzip(&bomb)).is_err());
+
+    // Old Illustrator exports declare their namespaces as entities.
+    let entities = |length: usize, references: usize| {
+        format!(
+            r##"<!DOCTYPE svg [<!ENTITY a "{}">]><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><desc>{}</desc><rect width="8" height="8"/></svg>"##,
+            "x".repeat(length),
+            "&a;".repeat(references)
+        )
+    };
+    assert!(thumbnail(entities(30, 20).as_bytes()).is_ok());
+    assert!(thumbnail(entities(1_000_000, 100_000).as_bytes()).is_err());
+    let nested = entities(30, 1).replace("<!ENTITY a", "<!ENTITY b '&a;&a;'><!ENTITY a");
+    assert!(thumbnail(nested.as_bytes()).is_err());
+}

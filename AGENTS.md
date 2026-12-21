@@ -19,7 +19,7 @@ When modifying or extending grid thumbnails (`crates/kwati-core/src/thumbnail.rs
 
 2. **Unbounded SVG CPU Rasterization & Missing Zero-Size Guard**
    - *Cause:* Unbounded `fs::read` + `usvg`/`resvg` without node/filter caps, and dividing `max_px / size.width().max(size.height())` without verifying `width > 0.0 && height > 0.0`.
-   - *Implemented Guardrail & Rule:* `svg_thumbnail` (`crates/kwati-core/src/thumbnail.rs`) validates `MAX_SVG_BYTES = 4 MiB` before reading, positive finite SVG dimensions before scaling, and `validate_svg_complexity` (`MAX_SVG_NODES = 10_000`, `MAX_SVG_FILTERS = 32`), clamping output dimensions to `1..=max_px`. Always preserve positive finite checks and complexity caps.
+   - *Implemented Guardrail & Rule:* `svg_thumbnail` (`crates/kwati-core/src/thumbnail.rs`) validates `MAX_SVG_BYTES = 4 MiB` before reading, positive finite SVG dimensions before scaling, and `SvgCost` (`MAX_SVG_NODES = 10_000`, `MAX_SVG_FILTERS = 32`, embedded images, layers, and pattern tiles within byte budgets, all counted per use, because an oversized allocation inside `resvg` aborts the process). It clamps output dimensions to `1..=max_px`. Parse untrusted SVGs only through `parse_untrusted_svg`, which also bounds gzip, XML entity, and embedded image expansion. Always preserve positive finite checks and complexity caps.
 
 3. **Full-Resolution Raster Decoding & Concurrent RAM Spikes**
    - *Cause:* Decoding full-res rasters with `MAX_DECODE_ALLOC = 256 MiB` across `4` workers spiked RAM to **1 GiB+**, causing allocator contention and swapping.

@@ -260,6 +260,12 @@ mod platform {
 
     fn format_trash_error(err: ::trash::Error) -> (io::ErrorKind, String) {
         match err {
+            #[cfg(all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            ))]
             ::trash::Error::FileSystem { source, .. } => (source.kind(), source.to_string()),
             other => (io::ErrorKind::Other, other.to_string()),
         }

@@ -3947,6 +3947,7 @@ dependencies = [
  "dirs 7.0.0",
  "flate2",
  "freedesktop-icons",
+ "gif 0.13.3",
  "hayro",
  "ignore",
  "image",

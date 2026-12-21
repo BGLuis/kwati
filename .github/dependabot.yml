@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Keeps the SHA pins in .github/workflows current; the cooldown keeps a release published
+  # (or hijacked) today out of the PR until it has been public for a week.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

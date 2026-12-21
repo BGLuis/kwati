@@ -2,6 +2,8 @@
 //! permission updates, and streaming checksum computation.
 
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
@@ -24,6 +26,7 @@ use crate::format::{format_date_long, format_size};
 use crate::open_with::{
     applications_for, executable_kind, resolve_mime_info, AppInfo, ExecutableKind,
 };
+use crate::thumbnail::parse_untrusted_svg;
 use crate::{file_access, is_hidden_entry, FileAccess};
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
@@ -947,39 +950,114 @@ pub fn apply_unix_permissions(
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     let mut updated = 1u64;
 
-    if !recursive || !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+    if !recursive {
         return Ok(updated);
     }
+    let Ok(root) = open_dir_nofollow(path) else {
+        return Ok(updated);
+    };
 
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    // Each directory stays open while its subtree is processed, so nobody can swap one for a
+    // symlink and redirect the change outside `path`. Depth first keeps one descriptor per level.
+    let subdirs = chmod_dir_entries(&root, path, mode, cancel, &mut updated);
+    let mut stack = vec![(root, path.to_path_buf(), subdirs)];
+    while let Some((dir, dir_path, subdirs)) = stack.last_mut() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(read_dir) = fs::read_dir(&dir) else {
+        let Some(name) = subdirs.pop() else {
+            stack.pop();
             continue;
         };
-        for item in read_dir.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let entry_path = item.path();
-            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if fs::set_permissions(&entry_path, fs::Permissions::from_mode(mode)).is_ok() {
-                updated += 1;
-            }
-            if meta.is_dir() {
-                stack.push(entry_path);
-            }
-        }
+        let Ok(child) = open_subdir_nofollow(dir, &name) else {
+            continue;
+        };
+        let child_path = dir_path.join(&name);
+        let child_subdirs = chmod_dir_entries(&child, &child_path, mode, cancel, &mut updated);
+        stack.push((child, child_path, child_subdirs));
     }
 
     Ok(updated)
+}
+
+/// Changes the entries of the open directory `dir`, except symlinks, and returns the names of its
+/// subdirectories. `path` only supplies the names: every change goes through `dir`.
+#[cfg(unix)]
+fn chmod_dir_entries(
+    dir: &File,
+    path: &Path,
+    mode: u32,
+    cancel: &AtomicBool,
+    updated: &mut u64,
+) -> Vec<OsString> {
+    let mut subdirs = Vec::new();
+    let Ok(read_dir) = fs::read_dir(path) else {
+        return subdirs;
+    };
+    for item in read_dir.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if chmod_at_nofollow(dir, &item.file_name(), mode).is_ok() {
+            *updated += 1;
+        }
+        if file_type.is_dir() {
+            subdirs.push(item.file_name());
+        }
+    }
+    subdirs
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn open_subdir_nofollow(dir: &File, name: &OsStr) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(name.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both alive here.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` just returned this descriptor and nothing else owns it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Unlike `open` + `fchmod`, this also works on files the user owns but cannot read.
+#[cfg(unix)]
+fn chmod_at_nofollow(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated string, both alive here.
+    let rc = unsafe {
+        libc::fchmodat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(not(unix))]
@@ -1495,7 +1573,7 @@ fn inspect_svg_details(path: &Path, file_len: u64) -> Option<DetailSection> {
         return None;
     }
     let bytes = fs::read(path).ok()?;
-    let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).ok()?;
+    let tree = parse_untrusted_svg(&bytes).ok()?;
     let size = tree.size();
     let (nodes, filters) = count_svg_nodes(tree.root());
     let mut rows = vec![
@@ -1517,7 +1595,7 @@ fn inspect_svg_details(path: &Path, file_len: u64) -> Option<DetailSection> {
     })
 }
 
-fn count_svg_nodes(group: &usvg::Group) -> (usize, usize) {
+pub(crate) fn count_svg_nodes(group: &usvg::Group) -> (usize, usize) {
     let mut nodes = 0usize;
     let mut filters = group.filters().len();
     for child in group.children() {
@@ -1566,8 +1644,10 @@ fn inspect_pdf_details(path: &Path, file_len: u64) -> Vec<DetailSection> {
         }
         let text = if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 4 {
             let units: Vec<u16> = raw[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         } else {
@@ -1871,14 +1951,18 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
         1 => {
             if payload.starts_with(&[0xFF, 0xFE]) {
                 let u16s: Vec<u16> = payload[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else if payload.starts_with(&[0xFE, 0xFF]) {
                 let u16s: Vec<u16> = payload[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else {
@@ -1887,8 +1971,10 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
         }
         2 => {
             let u16s: Vec<u16> = payload
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&u16s)
         }
@@ -2149,14 +2235,18 @@ fn inspect_text_details(path: &Path, file_len: u64) -> Option<DetailSection> {
         )
     } else if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         ("UTF-16 LE", String::from_utf16(&u16s).ok()?)
     } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         ("UTF-16 BE", String::from_utf16(&u16s).ok()?)
     } else {
@@ -2823,6 +2913,37 @@ fn inspect_mount_windows(path: &Path) -> Option<MountProperties> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The swap a recursive chmod races against, made deterministic: the directory is replaced by
+    // a symlink after it was opened.
+    #[cfg(unix)]
+    #[test]
+    fn chmod_stays_in_the_opened_directory_when_its_path_is_swapped() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("kwati_chmod_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (tree, outside) = (base.join("tree"), base.join("outside"));
+        for dir in [&tree, &outside] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("file"), "x").unwrap();
+            fs::set_permissions(dir.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let opened = open_dir_nofollow(&tree).unwrap();
+        fs::rename(&tree, base.join("moved")).unwrap();
+        symlink(&outside, &tree).unwrap();
+        let cancel = AtomicBool::new(false);
+        chmod_dir_entries(&opened, &tree, 0o777, &cancel, &mut 0);
+
+        assert_eq!(mode_of(&outside.join("file")), 0o600);
+        assert_eq!(mode_of(&base.join("moved/file")), 0o777);
+        let parent = open_dir_nofollow(&base).unwrap();
+        assert!(open_subdir_nofollow(&parent, OsStr::new("tree")).is_err());
+        assert!(open_dir_nofollow(&tree).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn formats_counts_and_exact_bytes_in_pt_br() {

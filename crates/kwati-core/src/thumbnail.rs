@@ -4,7 +4,9 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use flate2::read::GzDecoder;
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -13,6 +15,7 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use resvg::{tiny_skia, usvg};
 
+use crate::properties::count_svg_nodes;
 use crate::Settings;
 
 /// Extensions a thumbnail can be built for: the raster formats `image` decodes with its default
@@ -66,6 +69,14 @@ const MAX_SVG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SVG_NODES: usize = 10_000;
 /// Maximum SVG filter primitives/chains tolerated before aborting CPU rasterization.
 const MAX_SVG_FILTERS: usize = 32;
+/// Maximum bytes of embedded images kept while parsing an SVG, counting each `<use>` of one.
+const MAX_SVG_EMBEDDED_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum bytes an SVG's XML entities may expand to.
+const MAX_SVG_ENTITY_BYTES: u64 = 32 * 1024 * 1024;
+const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
+/// Maximum bytes of layers, pattern tiles, and filter passes computed over a whole SVG, which
+/// bounds the time.
+const MAX_SVG_TOTAL_BITMAP_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
 /// Hard safety cap on frame background image file bytes read into memory.
 pub const MAX_FRAME_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum width or height (in pixels) for the decoded frame background texture.
@@ -286,25 +297,353 @@ fn raster_image_bounded(path: &Path, max_px: u32, allow_upscale: bool) -> io::Re
     Ok(image.thumbnail(max_px, max_px).into_rgba8())
 }
 
-fn validate_svg_complexity(
-    group: &usvg::Group,
-    nodes: &mut usize,
-    filters: &mut usize,
-) -> io::Result<()> {
-    *filters = filters.saturating_add(group.filters().len());
-    if *filters > MAX_SVG_FILTERS {
-        return Err(invalid_data("SVG has too many filters"));
+/// Parses an untrusted SVG. By default usvg reads any file an `<image>` points to; only embedded
+/// `data:` images are resolved here.
+pub(crate) fn parse_untrusted_svg(data: &[u8]) -> io::Result<usvg::Tree> {
+    let mut inflated = Vec::new();
+    let data = if data.starts_with(GZIP_MAGIC) {
+        // usvg would inflate it without a limit.
+        GzDecoder::new(data)
+            .take(MAX_SVG_BYTES + 1)
+            .read_to_end(&mut inflated)?;
+        if inflated.len() as u64 > MAX_SVG_BYTES {
+            return Err(invalid_data("SVG too large"));
+        }
+        inflated.as_slice()
+    } else {
+        data
+    };
+    check_svg_entities(data)?;
+    let text = std::str::from_utf8(data).map_err(invalid_data)?;
+
+    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+    let embedded = Mutex::new((0u64, 0usize));
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, options| {
+                if data.starts_with(GZIP_MAGIC) || check_svg_entities(&data).is_err() {
+                    return None;
+                }
+                let mut embedded = embedded.lock().ok()?;
+                let (bytes, nodes) = &mut *embedded;
+                *bytes += data.len() as u64;
+                let image = (*bytes <= MAX_SVG_EMBEDDED_BYTES)
+                    .then(|| resolve_data(mime, data, options))
+                    .flatten();
+                if let Some(usvg::ImageKind::SVG(tree)) = &image {
+                    *nodes += count_svg_nodes(tree.root()).0;
+                }
+                if *bytes > MAX_SVG_EMBEDDED_BYTES || *nodes > MAX_SVG_NODES {
+                    // usvg copies an image again for each `<use>` and offers no way to stop it.
+                    // Unlike `panic!`, this does not run the panic hook.
+                    panic::resume_unwind(Box::new("SVG embeds too much data"));
+                }
+                image
+            }),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Default::default()
+    };
+    panic::catch_unwind(AssertUnwindSafe(|| usvg::Tree::from_str(text, &options)))
+        .map_err(|_| invalid_data("SVG embeds too much data"))?
+        .map_err(invalid_data)
+}
+
+/// The XML parser copies an entity's text for each reference to it, without a limit on the total.
+fn check_svg_entities(data: &[u8]) -> io::Result<()> {
+    const DECLARATION: &[u8] = b"<!ENTITY";
+    let mut longest = 0;
+    for (start, _) in data
+        .windows(DECLARATION.len())
+        .enumerate()
+        .filter(|(_, window)| *window == DECLARATION)
+    {
+        let rest = &data[start..];
+        let Some(open) = rest.iter().position(|b| matches!(b, b'"' | b'\'')) else {
+            continue;
+        };
+        let value = rest[open + 1..].split(|&b| b == rest[open]).next();
+        let value = value.unwrap_or_default();
+        // Nested references multiply; real files only name XML namespaces.
+        if value.contains(&b'&') {
+            return Err(invalid_data("SVG entities refer to other entities"));
+        }
+        longest = longest.max(value.len() as u64);
     }
-    for child in group.children() {
-        *nodes += 1;
-        if *nodes > MAX_SVG_NODES {
-            return Err(invalid_data("SVG has too many nodes"));
-        }
-        if let usvg::Node::Group(subgroup) = child {
-            validate_svg_complexity(subgroup, nodes, filters)?;
-        }
+    let references = data.iter().filter(|&&byte| byte == b'&').count() as u64;
+    if longest.saturating_mul(references) > MAX_SVG_ENTITY_BYTES {
+        return Err(invalid_data("SVG entities expand too much"));
     }
     Ok(())
+}
+
+/// Where resvg is drawing: the transform so far, the bitmap being drawn on, and the canvas whose
+/// size limits the layers.
+#[derive(Clone, Copy)]
+struct SvgScope {
+    transform: tiny_skia::Transform,
+    target: (f32, f32),
+    canvas: (f32, f32),
+}
+
+/// The work resvg needs to draw an SVG, found by following the same steps without drawing.
+///
+/// resvg allocates a bitmap for each layer and pattern tile, of a size the file chooses, and a
+/// failed allocation aborts the process. It also draws a shared pattern, mask or clip path, and
+/// decodes the images in it, again for each element that uses it, so each use counts.
+struct SvgCost {
+    nodes: usize,
+    filters: usize,
+    decoded_bytes: u64,
+    live_bitmap_bytes: f64,
+    total_bitmap_bytes: f64,
+    max_live_bitmap_bytes: f64,
+}
+
+impl SvgCost {
+    fn check(
+        tree: &usvg::Tree,
+        transform: tiny_skia::Transform,
+        width: u32,
+        height: u32,
+    ) -> io::Result<()> {
+        let canvas = (width as f32, height as f32);
+        let mut cost = Self {
+            nodes: 0,
+            filters: 0,
+            decoded_bytes: 0,
+            live_bitmap_bytes: 0.0,
+            total_bitmap_bytes: 0.0,
+            // Large frame backgrounds need room for a few full-size layers.
+            max_live_bitmap_bytes: (16.0 * bitmap_bytes(canvas)).max(MAX_DECODE_ALLOC as f64),
+        };
+        let scope = SvgScope {
+            transform,
+            target: canvas,
+            canvas,
+        };
+        cost.add_children(tree.root(), scope)
+    }
+
+    fn add_group(&mut self, group: &usvg::Group, mut scope: SvgScope) -> io::Result<()> {
+        self.add_node()?;
+        scope.transform = scope.transform.pre_concat(group.transform());
+        if !group.should_isolate() {
+            return self.add_children(group, scope);
+        }
+        let Some(bounds) = group.layer_bounding_box().transform(scope.transform) else {
+            return Ok(()); // resvg does not draw it either
+        };
+        // resvg adds 2 px on each side and cuts layers to 5 times the canvas.
+        scope.target = (
+            (bounds.width().ceil() + 4.0).min(scope.canvas.0 * 5.0),
+            (bounds.height().ceil() + 4.0).min(scope.canvas.1 * 5.0),
+        );
+
+        self.filters = self.filters.saturating_add(group.filters().len());
+        if self.filters > MAX_SVG_FILTERS {
+            return Err(invalid_data("SVG has too many filters"));
+        }
+
+        let clips = clip_chain(group.clip_path());
+        let masks = std::iter::successors(group.mask(), |mask| mask.mask());
+        let bitmaps = 1 + clips.clone().count() + masks.clone().count();
+        let bytes = bitmaps as f64 * bitmap_bytes(scope.target);
+        self.with_bitmap(bytes, |cost| {
+            for filter in group.filters() {
+                cost.add_filter(filter, scope)?;
+            }
+            for clip in clips {
+                cost.add_clip_children(clip.root(), scope.target)?;
+            }
+            for mask in masks {
+                cost.add_group(mask.root(), scope)?;
+            }
+            cost.add_children(group, scope)
+        })
+    }
+
+    fn add_filter(&mut self, filter: &usvg::filter::Filter, scope: SvgScope) -> io::Result<()> {
+        // Unlike a layer, the region is not cut to the canvas.
+        let Some(region) = filter.rect().transform(scope.transform) else {
+            return Ok(());
+        };
+        let target = (region.width().ceil() + 1.0, region.height().ceil() + 1.0);
+        // An input taken from the layer keeps the layer's size.
+        let bytes = bitmap_bytes(target).max(bitmap_bytes(scope.target));
+        // resvg keeps the result of every primitive, and needs up to two more bitmaps for one.
+        let results = filter.primitives().len() + 2;
+        let (sx, sy) = scope.transform.get_scale();
+        self.with_bitmap(results as f64 * bytes, |cost| {
+            for primitive in filter.primitives() {
+                // How many times each pixel is computed.
+                let passes = match primitive.kind() {
+                    usvg::filter::Kind::Image(image) => {
+                        let content = SvgScope {
+                            transform: tiny_skia::Transform::from_scale(sx, sy),
+                            target,
+                            canvas: target,
+                        };
+                        cost.add_children(image.root(), content)?;
+                        1.0
+                    }
+                    usvg::filter::Kind::Merge(merge) => merge.inputs().len() as f64,
+                    // Noise takes far longer than copying a pixel.
+                    usvg::filter::Kind::Turbulence(noise) => 8.0 * f64::from(noise.num_octaves()),
+                    usvg::filter::Kind::ConvolveMatrix(convolve) => {
+                        f64::from(convolve.matrix().columns()) * f64::from(convolve.matrix().rows())
+                    }
+                    usvg::filter::Kind::Morphology(shape) => {
+                        let window = |radius: f32, scale: f32, side: f32| {
+                            f64::from(((radius * scale).ceil() * 2.0).clamp(1.0, side.max(1.0)))
+                        };
+                        window(shape.radius_x().get(), sx, target.0)
+                            * window(shape.radius_y().get(), sy, target.1)
+                    }
+                    // The rest take a constant time per pixel.
+                    _ => 1.0,
+                };
+                cost.spend(passes * bytes)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Clip paths are drawn differently: only a group that is itself clipped gets a bitmap, as
+    /// large as the one it is drawn on.
+    fn add_clip_children(&mut self, group: &usvg::Group, target: (f32, f32)) -> io::Result<()> {
+        for child in group.children() {
+            self.add_node()?;
+            match child {
+                usvg::Node::Group(subgroup) => {
+                    let clips = clip_chain(subgroup.clip_path());
+                    let bitmaps = match clips.clone().count() {
+                        0 => 0,
+                        clips => 1 + clips,
+                    };
+                    self.with_bitmap(bitmaps as f64 * bitmap_bytes(target), |cost| {
+                        for clip in clips {
+                            cost.add_clip_children(clip.root(), target)?;
+                        }
+                        cost.add_clip_children(subgroup, target)
+                    })?;
+                }
+                usvg::Node::Text(text) => self.add_clip_children(text.flattened(), target)?,
+                usvg::Node::Path(_) | usvg::Node::Image(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn add_children(&mut self, group: &usvg::Group, scope: SvgScope) -> io::Result<()> {
+        for child in group.children() {
+            match child {
+                usvg::Node::Group(subgroup) => self.add_group(subgroup, scope)?,
+                usvg::Node::Text(text) => self.add_group(text.flattened(), scope)?,
+                usvg::Node::Image(image) => self.add_image(image.kind(), scope)?,
+                usvg::Node::Path(path) => {
+                    self.add_node()?;
+                    let fill = path.fill().map(|fill| fill.paint());
+                    let stroke = path.stroke().map(|stroke| stroke.paint());
+                    for paint in [fill, stroke].into_iter().flatten() {
+                        if let usvg::Paint::Pattern(pattern) = paint {
+                            self.add_pattern(pattern, scope)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_pattern(&mut self, pattern: &usvg::Pattern, scope: SvgScope) -> io::Result<()> {
+        let (sx, sy) = scope.transform.pre_concat(pattern.transform()).get_scale();
+        let rect = pattern.rect();
+        let tile = SvgScope {
+            transform: tiny_skia::Transform::from_scale(sx, sy),
+            target: ((rect.width() * sx).round(), (rect.height() * sy).round()),
+            canvas: scope.canvas,
+        };
+        self.with_bitmap(bitmap_bytes(tile.target), |cost| {
+            cost.add_children(pattern.root(), tile)
+        })
+    }
+
+    fn add_node(&mut self) -> io::Result<()> {
+        self.nodes += 1;
+        if self.nodes > MAX_SVG_NODES {
+            return Err(invalid_data("SVG has too many nodes"));
+        }
+        Ok(())
+    }
+
+    fn spend(&mut self, bytes: f64) -> io::Result<()> {
+        self.total_bitmap_bytes += bytes;
+        // The sum is NaN if any size was.
+        if self.total_bitmap_bytes.is_nan() || self.total_bitmap_bytes > MAX_SVG_TOTAL_BITMAP_BYTES
+        {
+            return Err(invalid_data("SVG takes too long to draw"));
+        }
+        Ok(())
+    }
+
+    fn with_bitmap(
+        &mut self,
+        bytes: f64,
+        contents: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.spend(bytes)?;
+        self.live_bitmap_bytes += bytes;
+        if self.live_bitmap_bytes > self.max_live_bitmap_bytes {
+            return Err(invalid_data("SVG needs too much memory"));
+        }
+        contents(self)?;
+        self.live_bitmap_bytes -= bytes;
+        Ok(())
+    }
+
+    fn add_image(&mut self, image: &usvg::ImageKind, scope: SvgScope) -> io::Result<()> {
+        use usvg::ImageKind::{GIF, JPEG, PNG, SVG, WEBP};
+        self.add_node()?;
+        let (width, height) = match image {
+            SVG(tree) => {
+                let nested = SvgScope {
+                    canvas: scope.target,
+                    ..scope
+                };
+                return self.with_bitmap(bitmap_bytes(scope.target), |cost| {
+                    cost.add_children(tree.root(), nested)
+                });
+            }
+            // resvg allocates the first frame, which may be larger than the size in the header.
+            GIF(data) => {
+                let mut decoder = gif::DecodeOptions::new()
+                    .read_info(data.as_slice())
+                    .map_err(invalid_data)?;
+                let frame = decoder.next_frame_info().map_err(invalid_data)?;
+                frame.map_or((0, 0), |f| (f.width.into(), f.height.into()))
+            }
+            JPEG(data) | PNG(data) | WEBP(data) => ImageReader::new(Cursor::new(data.as_slice()))
+                .with_guessed_format()?
+                .into_dimensions()
+                .map_err(invalid_data)?,
+        };
+        self.decoded_bytes = self
+            .decoded_bytes
+            .saturating_add(u64::from(width) * u64::from(height) * 4);
+        if width.max(height) > MAX_DECODE_DIMENSION || self.decoded_bytes > MAX_DECODE_ALLOC {
+            return Err(invalid_data("SVG has too much embedded image data"));
+        }
+        Ok(())
+    }
+}
+
+fn clip_chain(clip: Option<&usvg::ClipPath>) -> impl Iterator<Item = &usvg::ClipPath> + Clone + '_ {
+    std::iter::successors(clip, |clip| clip.clip_path())
+}
+
+fn bitmap_bytes((width, height): (f32, f32)) -> f64 {
+    f64::from(width) * f64::from(height) * 4.0
 }
 
 fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
@@ -313,7 +652,7 @@ fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
         return Err(invalid_data("SVG too large"));
     }
     let data = fs::read(path)?;
-    let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).map_err(invalid_data)?;
+    let tree = parse_untrusted_svg(&data)?;
     let size = tree.size();
     if !(size.width().is_finite()
         && size.height().is_finite()
@@ -322,20 +661,15 @@ fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
     {
         return Err(invalid_data("SVG has invalid dimensions"));
     }
-    let mut nodes = 0;
-    let mut filters = 0;
-    validate_svg_complexity(tree.root(), &mut nodes, &mut filters)?;
 
     let scale = max_px as f32 / size.width().max(size.height());
     let width = ((size.width() * scale).round() as u32).clamp(1, max_px);
     let height = ((size.height() * scale).round() as u32).clamp(1, max_px);
+    let transform = tiny_skia::Transform::from_scale(scale, scale);
+    SvgCost::check(&tree, transform, width, height)?;
     let mut pixmap =
         tiny_skia::Pixmap::new(width, height).ok_or_else(|| invalid_data("empty SVG canvas"))?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
     let rgba = pixmap
         .pixels()
         .iter()

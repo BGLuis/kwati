@@ -373,7 +373,8 @@ fn drive_properties_health_and_benchmark_tabs_work_end_to_end(cx: &mut TestAppCo
     });
 
     // Wait for off-thread SMART health inspection to resolve (even on tmpfs it returns a Loaded report).
-    for _ in 0..80 {
+    // Up to 30 s: on Windows it starts PowerShell, which takes seconds on a CI runner.
+    for _ in 0..2000 {
         cx.run_until_parked();
         let ready = main.read_with(cx, |main, cx| {
             main.properties.read(cx).drive_health().is_some()
@@ -401,7 +402,8 @@ fn drive_properties_health_and_benchmark_tabs_work_end_to_end(cx: &mut TestAppCo
         });
     });
 
-    for _ in 0..400 {
+    // Up to 60 s: the time caps of the benchmark passes alone add up to about 30 s.
+    for _ in 0..2400 {
         cx.run_until_parked();
         let done = main.read_with(cx, |main, cx| {
             main.properties.read(cx).benchmark_report().is_some()
