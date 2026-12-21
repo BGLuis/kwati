@@ -351,6 +351,10 @@ impl WaylandWindowStatePtr {
         self.state.borrow().surface.clone()
     }
 
+    pub fn size(&self) -> Size<Pixels> {
+        self.state.borrow().bounds.size
+    }
+
     pub fn toplevel(&self) -> xdg_toplevel::XdgToplevel {
         self.state.borrow().toplevel.clone()
     }

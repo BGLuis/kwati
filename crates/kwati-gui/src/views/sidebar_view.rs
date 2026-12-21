@@ -39,7 +39,7 @@ use crate::tokens::{radius, size, space, TextRole};
 use crate::views::drag_drop::{
     collect_volume_mounts, resolve_drop_operation, resolve_drop_operation_for_drag,
     validate_external_drop, validate_external_drop_fast, validate_internal_drop,
-    validate_internal_drop_fast, DropOperation,
+    validate_internal_drop_fast, DropOperation, DropRejection,
 };
 use crate::views::list_view::DragEntries;
 
@@ -1009,6 +1009,7 @@ impl SidebarView {
                     operation: DropOperation::Copy,
                 });
             }
+            Err(DropRejection::AlreadyInFolder) => {}
             Err(reason) => {
                 if let Some(msg) = reason.status_message() {
                     self.app_state.update(cx, |state, _| {
@@ -1580,17 +1581,18 @@ impl SidebarView {
             .when(vol.is_mounted, |s| {
                 s.drag_over::<DragEntries>(move |style, dragged, window, cx| {
                     let theme = Theme::get(cx);
-                    let mounts = app_state_drag.read(cx).volume_mounts.clone();
+                    let mounts = &app_state_drag.read(cx).volume_mounts;
                     style_drag_over_local_dir(
                         style,
                         dragged,
                         &path_drag_over,
                         window.modifiers(),
-                        &mounts,
+                        mounts,
                         &theme,
                     )
                 })
                 .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                    this.set_press(row_key, false, cx);
                     this.handle_local_dir_entries_drop(dragged, &path_drop, window.modifiers(), cx);
                 }))
                 .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
@@ -1598,6 +1600,7 @@ impl SidebarView {
                     style_drag_over_external_local_dir(style, paths, &path_ext_over, &theme)
                 })
                 .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.set_press(row_key, false, cx);
                     this.handle_external_paths_drop(paths.paths(), &path_ext_drop, cx);
                 }))
                 .on_mouse_down(
@@ -1915,13 +1918,14 @@ impl SidebarView {
                         }
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragSidebarPlace, _, cx| {
+                        this.set_press(key, false, cx);
                         if dragged.index != ix {
                             let _ = this.reorder_place_in_state(dragged.index, ix, cx);
                         }
                     }))
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
-                        let mounts = app_state_place_drag.read(cx).volume_mounts.clone();
+                        let mounts = &app_state_place_drag.read(cx).volume_mounts;
                         style_drag_over_place_entry(
                             style,
                             dragged,
@@ -1929,11 +1933,12 @@ impl SidebarView {
                             is_missing,
                             path_for_drag_over.as_deref(),
                             window.modifiers(),
-                            &mounts,
+                            mounts,
                             &theme,
                         )
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_place_entries_drop(
                             dragged,
                             is_trash,
@@ -1953,6 +1958,7 @@ impl SidebarView {
                             }
                         })
                         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.set_press(key, false, cx);
                             if let Some(dest) = path_for_ext_drop.as_deref() {
                                 this.handle_external_paths_drop(paths.paths(), dest, cx);
                             }
@@ -2058,17 +2064,18 @@ impl SidebarView {
                     .when(is_mounted, |s| {
                         s.drag_over::<DragEntries>(move |style, dragged, window, cx| {
                             let theme = Theme::get(cx);
-                            let mounts = app_state_drive_drag.read(cx).volume_mounts.clone();
+                            let mounts = &app_state_drive_drag.read(cx).volume_mounts;
                             style_drag_over_local_dir(
                                 style,
                                 dragged,
                                 &path_drag_over,
                                 window.modifiers(),
-                                &mounts,
+                                mounts,
                                 &theme,
                             )
                         })
                         .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                            this.set_press(key, false, cx);
                             this.handle_local_dir_entries_drop(
                                 dragged,
                                 &path_drop,
@@ -2081,6 +2088,7 @@ impl SidebarView {
                             style_drag_over_external_local_dir(style, paths, &path_ext_over, &theme)
                         })
                         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.set_press(key, false, cx);
                             this.handle_external_paths_drop(paths.paths(), &path_ext_drop, cx);
                         }))
                         .on_mouse_down(
@@ -2210,17 +2218,18 @@ impl SidebarView {
                     }))
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
-                        let mounts = app_state_share_drag.read(cx).volume_mounts.clone();
+                        let mounts = &app_state_share_drag.read(cx).volume_mounts;
                         style_drag_over_local_dir(
                             style,
                             dragged,
                             &path_drag_over,
                             window.modifiers(),
-                            &mounts,
+                            mounts,
                             &theme,
                         )
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_local_dir_entries_drop(
                             dragged,
                             &path_drop,
@@ -2233,6 +2242,7 @@ impl SidebarView {
                         style_drag_over_external_local_dir(style, paths, &path_ext_over, &theme)
                     })
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_external_paths_drop(paths.paths(), &path_ext_drop, cx);
                     }))
                     .on_mouse_down(
@@ -2632,13 +2642,14 @@ impl Render for SidebarView {
                         }
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragSidebarPlace, _, cx| {
+                        this.set_press(key, false, cx);
                         if dragged.index != ix {
                             let _ = this.reorder_place_in_state(dragged.index, ix, cx);
                         }
                     }))
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
-                        let mounts = app_state_place_drag.read(cx).volume_mounts.clone();
+                        let mounts = &app_state_place_drag.read(cx).volume_mounts;
                         style_drag_over_place_entry(
                             style,
                             dragged,
@@ -2646,11 +2657,12 @@ impl Render for SidebarView {
                             is_missing,
                             path_for_drag_over.as_deref(),
                             window.modifiers(),
-                            &mounts,
+                            mounts,
                             &theme,
                         )
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_place_entries_drop(
                             dragged,
                             is_trash,
@@ -2670,6 +2682,7 @@ impl Render for SidebarView {
                             }
                         })
                         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            this.set_press(key, false, cx);
                             if let Some(dest) = path_for_ext_drop.as_deref() {
                                 this.handle_external_paths_drop(paths.paths(), dest, cx);
                             }
@@ -2997,17 +3010,18 @@ impl Render for SidebarView {
                     }))
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
-                        let mounts = app_state_net_drag.read(cx).volume_mounts.clone();
+                        let mounts = &app_state_net_drag.read(cx).volume_mounts;
                         style_drag_over_local_dir(
                             style,
                             dragged,
                             &path_drag_over,
                             window.modifiers(),
-                            &mounts,
+                            mounts,
                             &theme,
                         )
                     })
                     .on_drop(cx.listener(move |this, dragged: &DragEntries, window, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_local_dir_entries_drop(
                             dragged,
                             &path_drop,
@@ -3020,6 +3034,7 @@ impl Render for SidebarView {
                         style_drag_over_external_local_dir(style, paths, &path_ext_over, &theme)
                     })
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                        this.set_press(key, false, cx);
                         this.handle_external_paths_drop(paths.paths(), &path_ext_drop, cx);
                     }))
                     .child(render_resolved_icon(

@@ -270,6 +270,28 @@ impl Clipboard {
         }
     }
 
+    pub fn flush(&self) {
+        let _ = self.connection.flush();
+    }
+
+    pub fn send_paths(
+        &self,
+        mime_type: String,
+        fd: OwnedFd,
+        paths: &[std::path::PathBuf],
+        is_cut: bool,
+    ) {
+        let data = match mime_type.as_str() {
+            URI_LIST_MIME_TYPE => Some(encode_uri_list(paths)),
+            GNOME_COPIED_FILES_MIME_TYPE => Some(encode_gnome_copied_files(paths, is_cut)),
+            KDE_CUT_SELECTION_MIME_TYPE => Some(encode_kde_cut_selection(is_cut).to_string()),
+            _ => None,
+        };
+        if let Some(data) = data {
+            self.send_internal(fd, data.into_bytes());
+        }
+    }
+
     pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
         if let Some(text) = self
             .primary_contents

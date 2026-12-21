@@ -22,7 +22,7 @@ pub use dialogs::{DialogKind, DialogsView};
 pub use drag_drop::{DropOperation, DropRejection};
 pub use header_view::{HeaderView, HeaderViewEvent};
 pub use jobs_view::JobsView;
-pub use list_view::{ListView, ListViewEvent};
+pub use list_view::{DragEntries, ListView, ListViewEvent};
 pub use network_view::NetworkView;
 pub use preview_view::{PreviewView, PreviewViewEvent};
 pub use remote_dialogs::{RemoteDialogKind, RemoteDialogsView};
@@ -483,6 +483,40 @@ impl MainView {
         let pointer = event.bounds.right() - event.event.position.x;
         let width = event.bounds.size.width;
         self.resize_panels(cx, |panels| panels.drag_preview(pointer, width));
+    }
+
+    fn on_entries_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DragEntries>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        let pos = event.event.position;
+        let edge = px(4.);
+        let near_or_outside = pos.x <= edge
+            || pos.y <= edge
+            || pos.x >= viewport.width - edge
+            || pos.y >= viewport.height - edge;
+        if !near_or_outside {
+            return;
+        }
+        let local_paths: Vec<std::path::PathBuf> = event
+            .drag(cx)
+            .items()
+            .iter()
+            .filter_map(|item| match &item.location {
+                Location::Local(p) => Some(p.clone()),
+                Location::Remote { .. } => None,
+            })
+            .collect();
+        if local_paths.is_empty() {
+            return;
+        }
+        let copy_mode = drag_drop::is_copy_modifier(event.event.modifiers);
+        if cx.start_file_drag(local_paths, !copy_mode) {
+            cx.stop_active_drag(window);
+        }
     }
 
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -1525,6 +1559,7 @@ impl Render for MainView {
                     .min_h_0()
                     .on_drag_move(cx.listener(Self::on_sidebar_edge_drag))
                     .on_drag_move(cx.listener(Self::on_preview_edge_drag))
+                    .on_drag_move(cx.listener(Self::on_entries_drag_move))
                     .child(
                         div()
                             .relative()

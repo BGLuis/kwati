@@ -269,6 +269,21 @@ pub(crate) trait Platform: 'static {
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn clipboard_has_external_paths(&self) -> bool;
 
+    /// Starts a native OS drag operation carrying local file paths when supported by the platform.
+    /// Returns `true` if a native drag was started.
+    fn start_file_drag(&self, _paths: Vec<PathBuf>, _move_action: bool) -> bool {
+        false
+    }
+
+    /// Registers local file paths for the active drag so backends (e.g. Wayland) can hand off to
+    /// a native OS drag with an icon surface on pointer leave before losing focus.
+    fn set_pending_file_drag(&self, _paths: Vec<PathBuf>, _icon: Option<DragIconBuffer>) {}
+
+    /// Returns `true` when the platform currently owns an active native file drag source.
+    fn has_active_file_drag(&self) -> bool {
+        false
+    }
+
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
     fn delete_credentials(&self, url: &str) -> Task<Result<()>>;
@@ -276,6 +291,23 @@ pub(crate) trait Platform: 'static {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout>;
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper>;
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
+}
+
+/// Premultiplied BGRA8888 drag-icon bitmap handed to platform backends (e.g. Wayland `wl_shm`).
+#[derive(Clone, Debug)]
+pub struct DragIconBuffer {
+    /// Width of the bitmap in physical pixels.
+    pub width: u32,
+    /// Height of the bitmap in physical pixels.
+    pub height: u32,
+    /// Horizontal offset from the pointer hotspot in logical surface coordinates.
+    pub offset_x: i32,
+    /// Vertical offset from the pointer hotspot in logical surface coordinates.
+    pub offset_y: i32,
+    /// Integer buffer scale factor (`>= 1`).
+    pub scale_factor: u32,
+    /// Premultiplied BGRA8888 pixels (`width * height * 4` bytes).
+    pub bgra_premul: Vec<u8>,
 }
 
 /// A handle to a platform's display, e.g. a monitor or laptop screen.

@@ -248,6 +248,14 @@ impl ThumbnailCache {
         self.prefs.max_px
     }
 
+    /// Returns the ready picture for `key` without queuing a new decode job.
+    pub fn get_cached(&self, key: &ThumbnailKey) -> Option<Arc<RenderImage>> {
+        match self.slots.get(key) {
+            Some(Slot::Ready(image)) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     /// The picture for `key` when it is ready; otherwise queues it once and returns `None`.
     pub fn get_or_request(&mut self, key: &ThumbnailKey) -> Option<Arc<RenderImage>> {
         match self.slots.get(key) {
@@ -465,6 +473,14 @@ impl FolderPreviewCache {
 
     pub fn height_px(&self) -> u32 {
         self.prefs.height_px
+    }
+
+    /// Returns cached folder preview data when ready without queuing a new load.
+    pub fn get_cached(&self, key: &FolderPreviewKey) -> Option<FolderPreviewData> {
+        match self.slots.get(key) {
+            Some(FolderSlot::Ready(data)) => Some(data.clone()),
+            _ => None,
+        }
     }
 
     /// Returns cached folder preview data when ready; otherwise queues it once and returns `None`.

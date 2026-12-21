@@ -3625,6 +3625,9 @@ impl Window {
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
+                if cx.platform.has_active_file_drag() && cx.active_drag.take().is_some() {
+                    self.refresh();
+                }
                 PlatformInput::MouseExited(mouse_exited)
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {

@@ -5,6 +5,7 @@ pub mod chunking;
 mod connection;
 mod copy;
 mod delete;
+pub mod drag_preview;
 pub mod drives;
 pub mod folder_preview;
 mod format;

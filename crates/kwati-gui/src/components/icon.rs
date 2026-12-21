@@ -56,6 +56,10 @@ macro_rules! icons {
                     $(IconName::$variant => include_bytes!(concat!("../../assets/icons/", $file, ".svg"))),+
                 }
             }
+
+            pub fn svg_bytes(self) -> &'static [u8] {
+                self.svg()
+            }
         }
     };
 }
