@@ -1546,8 +1546,20 @@ impl Drop for AlignedBuf {
 }
 
 /// RAII guard that guarantees the temporary benchmark file is deleted on exit, cancel, or panic.
-struct TempBenchFile {
+struct TempBenchFile(BenchPath);
+
+/// Where the benchmark file is and, on Unix, which file it is.
+#[derive(Clone)]
+struct BenchPath {
     path: PathBuf,
+    #[cfg(unix)]
+    id: (u64, u64),
+}
+
+#[cfg(unix)]
+fn file_id(file: &File) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|meta| (meta.dev(), meta.ino()))
 }
 
 impl TempBenchFile {
@@ -1556,21 +1568,25 @@ impl TempBenchFile {
     fn create(dir: &Path) -> io::Result<Self> {
         let random = RandomState::new().build_hasher().finish();
         let path = dir.join(format!(".kwati-bench-{random:016x}.tmp"));
-        OpenOptions::new()
+        let _file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        Ok(Self { path })
+        Ok(Self(BenchPath {
+            #[cfg(unix)]
+            id: file_id(&_file)?,
+            path,
+        }))
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn path(&self) -> &BenchPath {
+        &self.0
     }
 }
 
 impl Drop for TempBenchFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(&self.0.path);
     }
 }
 
@@ -1639,8 +1655,20 @@ pub fn resolve_benchmark_dir(mount_point: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-/// Opens the file made by [`TempBenchFile::create`], refusing a symlink put in its place since.
-fn open_bench_file(path: &Path, write: bool, try_direct: bool) -> io::Result<(File, bool)> {
+/// Opens the file made by [`TempBenchFile::create`], refusing anything put in its place since:
+/// a symlink, or on Unix also a hard link to another file.
+fn open_bench_file(bench: &BenchPath, write: bool, try_direct: bool) -> io::Result<(File, bool)> {
+    let opened = open_nofollow(&bench.path, write, try_direct)?;
+    #[cfg(unix)]
+    if file_id(&opened.0)? != bench.id {
+        return Err(io::Error::other(
+            "O arquivo temporário foi substituído durante o teste.",
+        ));
+    }
+    Ok(opened)
+}
+
+fn open_nofollow(path: &Path, write: bool, try_direct: bool) -> io::Result<(File, bool)> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1725,7 +1753,7 @@ fn drop_page_cache(file: &File) {
 
 /// Prepares the temporary file with incompressible data so random/read passes hit real allocated
 /// extents (avoiding sparse-file zero reads).
-fn prepare_test_file(path: &Path, total_bytes: u64, cancel: &AtomicBool) -> io::Result<bool> {
+fn prepare_test_file(path: &BenchPath, total_bytes: u64, cancel: &AtomicBool) -> io::Result<bool> {
     let (mut file, direct_io) = open_bench_file(path, true, true)?;
     let mut buf = AlignedBuf::new(SEQ_BLOCK_BYTES)?;
     buf.fill_incompressible(0xA5A5_5A5A_1234_5678);
@@ -1747,7 +1775,7 @@ fn prepare_test_file(path: &Path, total_bytes: u64, cancel: &AtomicBool) -> io::
 }
 
 fn run_seq_pass(
-    path: &Path,
+    path: &BenchPath,
     total_bytes: u64,
     threads: usize,
     is_write: bool,
@@ -1761,7 +1789,7 @@ fn run_seq_pass(
 
     let mut handles = Vec::with_capacity(threads);
     for tid in 0..threads {
-        let path = path.to_path_buf();
+        let path = path.clone();
         let cancel = Arc::clone(cancel);
         let start_block = (tid as u64) * blocks_per_thread;
         let end_block = if tid + 1 == threads {
@@ -1826,7 +1854,7 @@ fn run_seq_pass(
 }
 
 fn run_rnd4k_pass(
-    path: &Path,
+    path: &BenchPath,
     total_bytes: u64,
     threads: usize,
     is_write: bool,
@@ -1839,7 +1867,7 @@ fn run_rnd4k_pass(
 
     let mut handles = Vec::with_capacity(threads);
     for tid in 0..threads {
-        let path = path.to_path_buf();
+        let path = path.clone();
         let cancel = Arc::clone(cancel);
         handles.push(std::thread::spawn(move || -> io::Result<u64> {
             let (mut file, used_direct) = open_bench_file(&path, is_write, direct_io)?;
@@ -2131,7 +2159,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn benchmark_file_does_not_follow_a_symlink_put_in_its_place() {
+    fn benchmark_file_refuses_a_link_put_in_its_place() {
         let dir = std::env::temp_dir().join(format!("kwati_bench_link_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2140,10 +2168,17 @@ mod tests {
 
         let bench = TempBenchFile::create(&dir).unwrap();
         assert!(open_bench_file(bench.path(), true, true).is_ok());
-        fs::remove_file(bench.path()).unwrap();
-        std::os::unix::fs::symlink(&victim, bench.path()).unwrap();
-        for try_direct in [true, false] {
-            assert!(open_bench_file(bench.path(), true, try_direct).is_err());
+        let path = &bench.path().path;
+        for symbolic in [true, false] {
+            fs::remove_file(path).unwrap();
+            if symbolic {
+                std::os::unix::fs::symlink(&victim, path).unwrap();
+            } else {
+                fs::hard_link(&victim, path).unwrap();
+            }
+            for try_direct in [true, false] {
+                assert!(open_bench_file(bench.path(), true, try_direct).is_err());
+            }
         }
         drop(bench);
 
