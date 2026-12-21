@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -286,13 +287,48 @@ fn raster_image_bounded(path: &Path, max_px: u32, allow_upscale: bool) -> io::Re
     Ok(image.thumbnail(max_px, max_px).into_rgba8())
 }
 
-/// Options for untrusted SVGs. By default usvg reads any file an `<image>` points to, which
-/// would also skip the size limits here; embedded `data:` images still work.
+#[derive(Default)]
+struct EmbeddedImages {
+    decoded_bytes: u64,
+    nodes: usize,
+    filters: usize,
+}
+
+impl EmbeddedImages {
+    /// Adds `image` to the totals and returns whether they are still within the limits.
+    fn admit(&mut self, image: &usvg::ImageKind) -> bool {
+        use usvg::ImageKind::{GIF, JPEG, PNG, SVG, WEBP};
+        match image {
+            SVG(tree) => {
+                validate_svg_complexity(tree.root(), &mut self.nodes, &mut self.filters).is_ok()
+            }
+            JPEG(data) | PNG(data) | GIF(data) | WEBP(data) => {
+                let header = ImageReader::new(Cursor::new(data.as_slice())).with_guessed_format();
+                let Some((width, height)) = header.ok().and_then(|r| r.into_dimensions().ok())
+                else {
+                    return false;
+                };
+                self.decoded_bytes = self
+                    .decoded_bytes
+                    .saturating_add(u64::from(width) * u64::from(height) * 4);
+                width.max(height) <= MAX_DECODE_DIMENSION && self.decoded_bytes <= MAX_DECODE_ALLOC
+            }
+        }
+    }
+}
+
+/// Options for one untrusted SVG. By default usvg reads any file an `<image>` points to, and
+/// resvg decodes embedded `data:` images without a limit. Images refused here are not drawn.
 pub(crate) fn untrusted_svg_options() -> usvg::Options<'static> {
+    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+    let embedded = Mutex::new(EmbeddedImages::default());
     usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, options| {
+                let image = resolve_data(mime, data, options)?;
+                embedded.lock().ok()?.admit(&image).then_some(image)
+            }),
             resolve_string: Box::new(|_, _| None),
-            ..Default::default()
         },
         ..Default::default()
     }

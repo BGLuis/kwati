@@ -758,3 +758,42 @@ fn svg_does_not_load_files_it_references() {
     let thumb = generate_thumbnail(&svg, 8).unwrap();
     assert_eq!(thumb.get_pixel(4, 4).0, [0, 0, 255, 255]);
 }
+
+#[test]
+fn svg_draws_embedded_images_only_within_the_decode_limits() {
+    let dir = TestDir::new("thumb_svg_embedded");
+    let svg_file = dir.file("embedded.svg");
+    let center = |mime: &str, data: &[u8]| {
+        let encoded: String = data.iter().map(|b| format!("%{b:02X}")).collect();
+        std::fs::write(
+            &svg_file,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0000ff"/><image href="data:{mime},{encoded}" width="8" height="8"/></svg>"##
+            ),
+        )
+        .unwrap();
+        generate_thumbnail(&svg_file, 8).unwrap().get_pixel(4, 4).0
+    };
+    let png = |side: u32| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(side, side, image::Luma([255]))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let svg = |rects: usize| {
+        let rect = r##"<rect width="8" height="8" fill="#ffffff"/>"##;
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
+            rect.repeat(rects)
+        )
+    };
+    let (blue, white) = ([0, 0, 255, 255], [255; 4]);
+
+    assert_eq!(center("image/png", &png(8)), white);
+    assert_eq!(center("image/svg+xml", svg(1).as_bytes()), white);
+
+    // A small file that would decode to more than 96 MiB of RGBA.
+    assert_eq!(center("image/png", &png(5100)), blue);
+    assert_eq!(center("image/svg+xml", svg(10_001).as_bytes()), blue);
+}
