@@ -17,7 +17,8 @@ use kwati_gui::state::{AppState, PreviewKind};
 use kwati_gui::views::preview_info::{information_rows, SelectionTotals};
 use kwati_gui::views::preview_view::{
     file_kind_label, format_folder_preview_count, generate_preview_for,
-    generate_preview_for_with_options, is_image_path, prepare_preview_lines, MetadataSummary,
+    generate_preview_for_with_options, is_image_path, prepare_preview_lines, prepare_preview_text,
+    MetadataSummary, MAX_PREVIEW_LINES, MAX_PREVIEW_TEXT_BYTES,
 };
 use kwati_gui::views::MainView;
 
@@ -382,7 +383,7 @@ fn preview_text_file_bounded() {
     assert!(!summary.is_image);
     assert!(!summary.is_binary);
 
-    // Large file test: truncated to 65,536 bytes
+    // Large file test: truncated to MAX_PREVIEW_TEXT_BYTES (8 KiB) for fast UI preview
     let large_path = temp_dir.join("large.txt");
     let large_content = "A".repeat(100_000);
     let mut large_file = File::create(&large_path).unwrap();
@@ -391,7 +392,7 @@ fn preview_text_file_bounded() {
     let (large_preview, large_summary) = generate_preview_for(&large_path);
     match large_preview.kind {
         PreviewKind::Text(ref text) => {
-            assert_eq!(text.len(), 65_536);
+            assert_eq!(text.len(), MAX_PREVIEW_TEXT_BYTES);
         }
         other => panic!("expected PreviewKind::Text, got {:?}", other),
     }
@@ -845,6 +846,34 @@ fn prepare_preview_lines_wraps_long_lines_and_handles_tabs_and_crlf() {
     assert_eq!(wrapped[0].chars().count(), 200);
     assert_eq!(wrapped[1].chars().count(), 200);
     assert_eq!(wrapped[2].chars().count(), 50);
+
+    // Many-line text is capped at MAX_PREVIEW_LINES and flagged as truncated
+    let many_lines = (0..500)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prepared = prepare_preview_text(&many_lines, Some(many_lines.len() as u64));
+    assert_eq!(prepared.lines.len(), MAX_PREVIEW_LINES);
+    assert!(prepared.truncated);
+    assert_eq!(prepared.lines[0].as_ref(), "line 0");
+
+    // Small text is not flagged as truncated when file size matches
+    let small = prepare_preview_text("hello\nworld", Some(11));
+    assert_eq!(small.lines.len(), 2);
+    assert!(!small.truncated);
+
+    // File larger than the read snippet is flagged as truncated even with few lines
+    let partial = prepare_preview_text("short snippet", Some(10 * 1024 * 1024));
+    assert_eq!(partial.lines.len(), 1);
+    assert!(partial.truncated);
+
+    // ANSI escape sequences and stray control characters (e.g. nohup.out logs) are stripped
+    let ansi_log = "\x1b[37m[16:30:27.563] \x1b[32mINFO \x1b[0m - ok\x07\x7f\n\x1b]0;window title\x07second\u{0085}line\n";
+    let clean = prepare_preview_lines(ansi_log);
+    assert_eq!(clean.len(), 2);
+    assert_eq!(clean[0].as_ref(), "[16:30:27.563] INFO  - ok");
+    assert_eq!(clean[1].as_ref(), "secondline");
+    assert!(clean.iter().all(|line| !line.chars().any(char::is_control)));
 }
 
 #[gpui::test]

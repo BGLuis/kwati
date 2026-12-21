@@ -1,4 +1,6 @@
-use kwati_core::{classify_preview, read_preview, Preview, PREVIEW_BYTE_LIMIT};
+use kwati_core::{
+    classify_preview, read_preview, read_preview_bounded, Preview, PREVIEW_BYTE_LIMIT,
+};
 use std::path::PathBuf;
 
 struct TestDir {
@@ -223,5 +225,20 @@ fn preview_rejects_non_regular_files_without_blocking() {
         let fifo_err =
             read_preview(&fifo_path).expect_err("FIFO must be rejected without blocking");
         assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn preview_bounded_reads_custom_prefix_cleanly_at_utf8_boundary() {
+    let test_dir = TestDir::new("preview_custom_bound");
+    let path = test_dir.path().join("utf8.txt");
+    let mut data = vec![b'a'; 1023];
+    data.extend_from_slice("é".as_bytes()); // 2-byte char crossing 1024-byte cap
+    data.extend_from_slice(b"trailing");
+    std::fs::write(&path, &data).unwrap();
+
+    match read_preview_bounded(&path, 1024).unwrap() {
+        Preview::Text(text) => assert_eq!(text.len(), 1023),
+        Preview::Binary => panic!("expected Preview::Text"),
     }
 }
