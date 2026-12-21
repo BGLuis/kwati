@@ -760,40 +760,59 @@ fn svg_does_not_load_files_it_references() {
 }
 
 #[test]
-fn svg_draws_embedded_images_only_within_the_decode_limits() {
+fn svg_embedded_images_are_drawn_only_within_the_decode_limits() {
     let dir = TestDir::new("thumb_svg_embedded");
     let svg_file = dir.file("embedded.svg");
-    let center = |mime: &str, data: &[u8]| {
-        let encoded: String = data.iter().map(|b| format!("%{b:02X}")).collect();
+    let thumbnail = |body: &str| {
         std::fs::write(
             &svg_file,
-            format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0000ff"/><image href="data:{mime},{encoded}" width="8" height="8"/></svg>"##
-            ),
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#),
         )
         .unwrap();
-        generate_thumbnail(&svg_file, 8).unwrap().get_pixel(4, 4).0
+        generate_thumbnail(&svg_file, 8)
+    };
+    let image = |mime: &str, data: &[u8]| {
+        let encoded: String = data.iter().map(|b| format!("%{b:02X}")).collect();
+        format!(r#"<image href="data:{mime},{encoded}" width="8" height="8"/>"#)
     };
     let png = |side: u32| {
         let mut bytes = std::io::Cursor::new(Vec::new());
         image::GrayImage::from_pixel(side, side, image::Luma([255]))
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        bytes.into_inner()
+        image("image/png", &bytes.into_inner())
     };
-    let svg = |rects: usize| {
-        let rect = r##"<rect width="8" height="8" fill="#ffffff"/>"##;
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}</svg>"#,
-            rect.repeat(rects)
-        )
+    let rect = r##"<rect width="8" height="8" fill="#ffffff"/>"##;
+    let nested = |rects: usize| {
+        let body = rect.repeat(rects);
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{body}</svg>"#);
+        image("image/svg+xml", svg.as_bytes())
     };
-    let (blue, white) = ([0, 0, 255, 255], [255; 4]);
+    let is_white = |body: &str| thumbnail(body).unwrap().get_pixel(4, 4).0 == [255; 4];
 
-    assert_eq!(center("image/png", &png(8)), white);
-    assert_eq!(center("image/svg+xml", svg(1).as_bytes()), white);
+    assert!(is_white(&png(8)));
+    assert!(is_white(&nested(1)));
+    // Small files that would decode to more than 96 MiB of RGBA, or draw too many nodes.
+    assert!(thumbnail(&png(5100)).is_err());
+    assert!(thumbnail(&nested(10_001)).is_err());
 
-    // A small file that would decode to more than 96 MiB of RGBA.
-    assert_eq!(center("image/png", &png(5100)), blue);
-    assert_eq!(center("image/svg+xml", svg(10_001).as_bytes()), blue);
+    // The header says 1x1, but the first frame is 6000x6000.
+    let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x2c\0\0\0\0".to_vec();
+    gif.extend([6000u16.to_le_bytes(), 6000u16.to_le_bytes()].concat());
+    gif.extend(b"\0\x02\x02\x44\x01\0\x3b");
+    assert!(thumbnail(&image("image/gif", &gif)).is_err());
+
+    // One 16 MB image, decoded again for each element that uses it.
+    let shared = png(2000);
+    let pattern = format!(
+        r#"<pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse">{shared}</pattern>"#
+    );
+    let mask = format!(r#"<mask id="m">{shared}</mask>"#);
+    let filled = r#"<rect width="8" height="8" fill="url(#p)"/>"#;
+    let masked = r##"<rect width="8" height="8" fill="#ffffff" mask="url(#m)"/>"##;
+    for (definition, user) in [(&pattern, filled), (&mask, masked)] {
+        assert!(is_white(&format!("{definition}{user}")));
+        assert!(thumbnail(&format!("{definition}{}", user.repeat(7))).is_err());
+    }
 }

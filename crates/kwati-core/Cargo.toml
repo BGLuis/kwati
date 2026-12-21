@@ -13,6 +13,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 crc32fast = "1.5.5"
 dirs = "7.0.0"
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+gif = "0.13.3" # the version resvg decodes with
 hayro = "0.9.0"
 ignore = "0.4.34"
 image = "0.25.10"

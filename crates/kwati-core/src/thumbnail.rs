@@ -4,7 +4,6 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
@@ -287,72 +286,104 @@ fn raster_image_bounded(path: &Path, max_px: u32, allow_upscale: bool) -> io::Re
     Ok(image.thumbnail(max_px, max_px).into_rgba8())
 }
 
-#[derive(Default)]
-struct EmbeddedImages {
-    decoded_bytes: u64,
-    nodes: usize,
-    filters: usize,
-}
-
-impl EmbeddedImages {
-    /// Adds `image` to the totals and returns whether they are still within the limits.
-    fn admit(&mut self, image: &usvg::ImageKind) -> bool {
-        use usvg::ImageKind::{GIF, JPEG, PNG, SVG, WEBP};
-        match image {
-            SVG(tree) => {
-                validate_svg_complexity(tree.root(), &mut self.nodes, &mut self.filters).is_ok()
-            }
-            JPEG(data) | PNG(data) | GIF(data) | WEBP(data) => {
-                let header = ImageReader::new(Cursor::new(data.as_slice())).with_guessed_format();
-                let Some((width, height)) = header.ok().and_then(|r| r.into_dimensions().ok())
-                else {
-                    return false;
-                };
-                self.decoded_bytes = self
-                    .decoded_bytes
-                    .saturating_add(u64::from(width) * u64::from(height) * 4);
-                width.max(height) <= MAX_DECODE_DIMENSION && self.decoded_bytes <= MAX_DECODE_ALLOC
-            }
-        }
-    }
-}
-
-/// Options for one untrusted SVG. By default usvg reads any file an `<image>` points to, and
-/// resvg decodes embedded `data:` images without a limit. Images refused here are not drawn.
+/// Options for untrusted SVGs. By default usvg reads any file an `<image>` points to; embedded
+/// `data:` images still work, and [`SvgCost`] bounds them.
 pub(crate) fn untrusted_svg_options() -> usvg::Options<'static> {
-    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
-    let embedded = Mutex::new(EmbeddedImages::default());
     usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(move |mime, data, options| {
-                let image = resolve_data(mime, data, options)?;
-                embedded.lock().ok()?.admit(&image).then_some(image)
-            }),
             resolve_string: Box::new(|_, _| None),
+            ..Default::default()
         },
         ..Default::default()
     }
 }
 
-fn validate_svg_complexity(
-    group: &usvg::Group,
-    nodes: &mut usize,
-    filters: &mut usize,
-) -> io::Result<()> {
-    *filters = filters.saturating_add(group.filters().len());
-    if *filters > MAX_SVG_FILTERS {
-        return Err(invalid_data("SVG has too many filters"));
+/// The work needed to draw an SVG. resvg draws a shared pattern, mask or clip path, and decodes
+/// the images in it, again for each element that uses it, so each use counts here.
+#[derive(Default)]
+struct SvgCost {
+    nodes: usize,
+    filters: usize,
+    decoded_bytes: u64,
+}
+
+impl SvgCost {
+    fn add_group(&mut self, group: &usvg::Group) -> io::Result<()> {
+        self.add_node()?;
+        self.filters = self.filters.saturating_add(group.filters().len());
+        if self.filters > MAX_SVG_FILTERS {
+            return Err(invalid_data("SVG has too many filters"));
+        }
+        for primitive in group.filters().iter().flat_map(|f| f.primitives()) {
+            if let usvg::filter::Kind::Image(image) = primitive.kind() {
+                self.add_group(image.root())?;
+            }
+        }
+        // Not `Node::subroots`, which stops at the second link of these chains.
+        let mut clip_path = group.clip_path();
+        while let Some(clip) = clip_path {
+            self.add_group(clip.root())?;
+            clip_path = clip.clip_path();
+        }
+        let mut mask = group.mask();
+        while let Some(current) = mask {
+            self.add_group(current.root())?;
+            mask = current.mask();
+        }
+
+        for child in group.children() {
+            match child {
+                usvg::Node::Group(subgroup) => self.add_group(subgroup)?,
+                usvg::Node::Image(image) => self.add_image(image.kind())?,
+                usvg::Node::Path(_) | usvg::Node::Text(_) => {
+                    self.add_node()?;
+                    let mut result = Ok(());
+                    child.subroots(|root| {
+                        if result.is_ok() {
+                            result = self.add_group(root);
+                        }
+                    });
+                    result?;
+                }
+            }
+        }
+        Ok(())
     }
-    for child in group.children() {
-        *nodes += 1;
-        if *nodes > MAX_SVG_NODES {
+
+    fn add_node(&mut self) -> io::Result<()> {
+        self.nodes += 1;
+        if self.nodes > MAX_SVG_NODES {
             return Err(invalid_data("SVG has too many nodes"));
         }
-        if let usvg::Node::Group(subgroup) = child {
-            validate_svg_complexity(subgroup, nodes, filters)?;
-        }
+        Ok(())
     }
-    Ok(())
+
+    fn add_image(&mut self, image: &usvg::ImageKind) -> io::Result<()> {
+        use usvg::ImageKind::{GIF, JPEG, PNG, SVG, WEBP};
+        self.add_node()?;
+        let (width, height) = match image {
+            SVG(tree) => return self.add_group(tree.root()),
+            // resvg allocates the first frame, which may be larger than the size in the header.
+            GIF(data) => {
+                let mut decoder = gif::DecodeOptions::new()
+                    .read_info(data.as_slice())
+                    .map_err(invalid_data)?;
+                let frame = decoder.next_frame_info().map_err(invalid_data)?;
+                frame.map_or((0, 0), |f| (f.width.into(), f.height.into()))
+            }
+            JPEG(data) | PNG(data) | WEBP(data) => ImageReader::new(Cursor::new(data.as_slice()))
+                .with_guessed_format()?
+                .into_dimensions()
+                .map_err(invalid_data)?,
+        };
+        self.decoded_bytes = self
+            .decoded_bytes
+            .saturating_add(u64::from(width) * u64::from(height) * 4);
+        if width.max(height) > MAX_DECODE_DIMENSION || self.decoded_bytes > MAX_DECODE_ALLOC {
+            return Err(invalid_data("SVG has too much embedded image data"));
+        }
+        Ok(())
+    }
 }
 
 fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
@@ -370,9 +401,7 @@ fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
     {
         return Err(invalid_data("SVG has invalid dimensions"));
     }
-    let mut nodes = 0;
-    let mut filters = 0;
-    validate_svg_complexity(tree.root(), &mut nodes, &mut filters)?;
+    SvgCost::default().add_group(tree.root())?;
 
     let scale = max_px as f32 / size.width().max(size.height());
     let width = ((size.width() * scale).round() as u32).clamp(1, max_px);
