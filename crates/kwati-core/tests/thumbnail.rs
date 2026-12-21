@@ -735,3 +735,26 @@ fn desktop_thumbnail_resolves_desktop_entry_icon_and_ignores_actions() {
     .unwrap();
     assert!(generate_thumbnail(&recursive, 32).is_err());
 }
+
+// A downloaded SVG must not make the app read other files, or reach a network share on Windows,
+// just because its folder was opened.
+#[test]
+fn svg_does_not_load_files_it_references() {
+    let dir = TestDir::new("thumb_svg_external");
+    let secret = dir.file("secret.png");
+    RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]))
+        .save(&secret)
+        .unwrap();
+    let svg = dir.file("evil.svg");
+    std::fs::write(
+        &svg,
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0000ff"/><image href="{}" width="8" height="8"/></svg>"##,
+            secret.display()
+        ),
+    )
+    .unwrap();
+
+    let thumb = generate_thumbnail(&svg, 8).unwrap();
+    assert_eq!(thumb.get_pixel(4, 4).0, [0, 0, 255, 255]);
+}

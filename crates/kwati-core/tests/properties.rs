@@ -286,3 +286,29 @@ fn applies_unix_permissions_single_and_recursive() {
         0o750
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn recursive_permissions_reach_unreadable_files_but_not_symlink_targets() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new("chmod_links");
+    let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let outside = dir.path().join("outside");
+    fs::write(&outside, "x").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let tree = dir.path().join("tree");
+    let deep = tree.join("a/b");
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir_all(tree.join("c")).unwrap();
+    let locked = deep.join("locked");
+    fs::write(&locked, "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    symlink(&outside, tree.join("link")).unwrap();
+
+    let updated = apply_unix_permissions(&tree, 0o755, true, &AtomicBool::new(false)).unwrap();
+    assert_eq!(updated, 5, "tree, a, a/b, a/b/locked and c");
+    assert_eq!(mode_of(&locked), 0o755);
+    assert_eq!(mode_of(&outside), 0o600);
+}

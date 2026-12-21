@@ -286,6 +286,18 @@ fn raster_image_bounded(path: &Path, max_px: u32, allow_upscale: bool) -> io::Re
     Ok(image.thumbnail(max_px, max_px).into_rgba8())
 }
 
+/// Options for untrusted SVGs. By default usvg reads any file an `<image>` points to, which
+/// would also skip the size limits here; embedded `data:` images still work.
+pub(crate) fn untrusted_svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn validate_svg_complexity(
     group: &usvg::Group,
     nodes: &mut usize,
@@ -313,7 +325,7 @@ fn svg_thumbnail(path: &Path, max_px: u32) -> io::Result<RgbaImage> {
         return Err(invalid_data("SVG too large"));
     }
     let data = fs::read(path)?;
-    let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).map_err(invalid_data)?;
+    let tree = usvg::Tree::from_data(&data, &untrusted_svg_options()).map_err(invalid_data)?;
     let size = tree.size();
     if !(size.width().is_finite()
         && size.height().is_finite()
