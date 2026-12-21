@@ -11,6 +11,14 @@ build:
 run *args:
     cargo run -p kwati-gui --bin kwati --locked {{args}}
 
+# Build and install the `kwati` binary locally via Cargo
+install *args:
+    cargo install --path crates/kwati-gui --bin kwati --locked --force {{args}}
+
+# Uninstall the locally installed `kwati` binary
+uninstall:
+    cargo uninstall kwati-gui
+
 # Run the workspace tests; extra args go to cargo test
 test *args:
     cargo test --workspace --locked {{args}}
