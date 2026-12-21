@@ -848,6 +848,36 @@ fn svg_that_needs_huge_bitmaps_is_rejected() {
     assert!(thumbnail(&tile(12_000)).is_err());
     assert!(thumbnail(&layers(3)).is_ok());
     assert!(thumbnail(&layers(60)).is_err());
+
+    let filter = |side: u32, primitives: &str| {
+        format!(
+            r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="{side}" height="{side}">{primitives}</filter><g filter="url(#f)"><rect width="8" height="8"/></g>"##
+        )
+    };
+    let flood = r##"<feFlood flood-color="#ffffff"/>"##;
+    let merge = format!(
+        "{flood}<feMerge>{}</feMerge>",
+        "<feMergeNode/>".repeat(20_000)
+    );
+    assert!(thumbnail(&filter(8, flood)).is_ok());
+    assert!(thumbnail(&filter(60_000, flood)).is_err());
+    assert!(thumbnail(&filter(8, &merge)).is_err());
+
+    let clips = |depth: usize| {
+        let nested: String = (1..=depth)
+            .map(|i| {
+                format!(
+                    r##"<clipPath id="c{i}"><path clip-path="url(#c{})" d="M0 0h8v8H0z"/></clipPath>"##,
+                    i - 1
+                )
+            })
+            .collect();
+        format!(
+            r##"<clipPath id="c0"><path d="M0 0h8v8H0z"/></clipPath>{nested}<rect width="8" height="8" clip-path="url(#c{depth})"/>"##
+        )
+    };
+    assert!(thumbnail(&clips(2)).is_ok());
+    assert!(thumbnail(&clips(300)).is_err());
 }
 
 #[test]
@@ -871,4 +901,39 @@ fn svg_that_copies_an_embedded_image_too_often_is_rejected_while_parsing() {
     write(300);
     let error = generate_thumbnail(&svg_file, 8).unwrap_err();
     assert_eq!(error.to_string(), "SVG embeds too much data");
+}
+
+#[test]
+fn svg_that_expands_while_parsing_is_rejected() {
+    use std::io::Write;
+    let dir = TestDir::new("thumb_svg_expansion");
+    let svg_file = dir.file("expansion.svg");
+    let gzip = |text: &str| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    };
+    let thumbnail = |data: &[u8]| {
+        std::fs::write(&svg_file, data).unwrap();
+        generate_thumbnail(&svg_file, 8)
+    };
+    let padded = |spaces: usize| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">{}<rect width="8" height="8"/></svg>"##,
+            " ".repeat(spaces)
+        )
+    };
+    assert!(thumbnail(&gzip(&padded(10))).is_ok());
+    assert!(thumbnail(&gzip(&padded(5_000_000))).is_err());
+
+    // Old Illustrator exports declare their namespaces as entities.
+    let entities = |length: usize, references: usize| {
+        format!(
+            r##"<!DOCTYPE svg [<!ENTITY a "{}">]><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><desc>{}</desc><rect width="8" height="8"/></svg>"##,
+            "x".repeat(length),
+            "&a;".repeat(references)
+        )
+    };
+    assert!(thumbnail(entities(30, 20).as_bytes()).is_ok());
+    assert!(thumbnail(entities(1_000_000, 100_000).as_bytes()).is_err());
 }
