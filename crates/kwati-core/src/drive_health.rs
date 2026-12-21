@@ -1528,7 +1528,7 @@ impl AlignedBuf {
         } else {
             seed
         };
-        for chunk in self.as_mut_slice().chunks_exact_mut(8) {
+        for chunk in self.as_mut_slice().as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;

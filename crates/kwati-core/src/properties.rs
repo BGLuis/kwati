@@ -1566,8 +1566,10 @@ fn inspect_pdf_details(path: &Path, file_len: u64) -> Vec<DetailSection> {
         }
         let text = if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 4 {
             let units: Vec<u16> = raw[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         } else {
@@ -1871,14 +1873,18 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
         1 => {
             if payload.starts_with(&[0xFF, 0xFE]) {
                 let u16s: Vec<u16> = payload[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else if payload.starts_with(&[0xFE, 0xFF]) {
                 let u16s: Vec<u16> = payload[2..]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
                     .collect();
                 String::from_utf16_lossy(&u16s)
             } else {
@@ -1887,8 +1893,10 @@ fn decode_id3_text(body: &[u8]) -> Option<String> {
         }
         2 => {
             let u16s: Vec<u16> = payload
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&u16s)
         }
@@ -2149,14 +2157,18 @@ fn inspect_text_details(path: &Path, file_len: u64) -> Option<DetailSection> {
         )
     } else if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         ("UTF-16 LE", String::from_utf16(&u16s).ok()?)
     } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         ("UTF-16 BE", String::from_utf16(&u16s).ok()?)
     } else {

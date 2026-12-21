@@ -431,7 +431,7 @@ pub fn render_drag_preview(
     }
 
     let mut bgra_premul = pixmap.take();
-    for px in bgra_premul.chunks_exact_mut(4) {
+    for px in bgra_premul.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 
@@ -761,7 +761,7 @@ fn draw_bgra_image_contain(
         return;
     };
     let dst = src_pix.pixels_mut();
-    for (i, px) in image.bgra[..expected].chunks_exact(4).enumerate() {
+    for (i, px) in image.bgra[..expected].as_chunks::<4>().0.iter().enumerate() {
         let a = px[3] as u32;
         let r = ((px[2] as u32 * a + 127) / 255) as u8;
         let g = ((px[1] as u32 * a + 127) / 255) as u8;
