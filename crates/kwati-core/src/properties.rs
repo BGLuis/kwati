@@ -2689,29 +2689,63 @@ fn enrich_linux_udisks2(
         }
     }
 
-    if let Some(drive_path) = block_props
+    let resolved_drive_path = block_props
         .get("Drive")
         .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
-    {
-        if drive_path.as_str() != "/" {
-            if let Some(drive_ifaces) = objects.get(&drive_path) {
-                if let Some(drive_props) = drive_ifaces.get("org.freedesktop.UDisks2.Drive") {
-                    hw.vendor = prop_str(drive_props, "Vendor");
-                    hw.model = prop_str(drive_props, "Model");
-                    hw.serial = prop_str(drive_props, "Serial");
-                    hw.connection_bus =
-                        prop_str(drive_props, "ConnectionBus").map(|b| b.to_uppercase());
-                    hw.removable = hw.removable
-                        || prop_bool(drive_props, "Removable")
-                        || prop_bool(drive_props, "MediaRemovable");
-                    hw.ejectable = prop_bool(drive_props, "Ejectable");
-                    if let Some(rpm) = prop_i32(drive_props, "RotationRate") {
-                        if rpm == 0 {
-                            hw.disk_kind = Some("SSD".to_string());
-                        } else if rpm > 1 {
-                            hw.rotation_rate = Some(rpm as u32);
-                            hw.disk_kind = Some("HDD".to_string());
+        .filter(|p| p.as_str() != "/")
+        .or_else(|| {
+            // Mapped volumes (LVM/LUKS/RAID) expose Drive = "/"; follow sysfs slaves to the
+            // underlying physical partition/disk to populate hardware identity.
+            let dev_str = block_props
+                .get("Device")
+                .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
+                .map(|b| decode_cstr(&b))?;
+            for backing in crate::drive_health::resolve_linux_backing_devices(&dev_str) {
+                let backing_canon = fs::canonicalize(&backing).unwrap_or(backing);
+                for ifaces in objects.values() {
+                    let Some(bp) = ifaces.get("org.freedesktop.UDisks2.Block") else {
+                        continue;
+                    };
+                    let Some(bd) = bp
+                        .get("Device")
+                        .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())
+                        .map(|b| decode_cstr(&b))
+                    else {
+                        continue;
+                    };
+                    let bd_canon = fs::canonicalize(&bd).unwrap_or_else(|_| PathBuf::from(bd));
+                    if bd_canon == backing_canon {
+                        if let Some(dp) = bp
+                            .get("Drive")
+                            .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                            .filter(|p| p.as_str() != "/")
+                        {
+                            return Some(dp);
                         }
+                    }
+                }
+            }
+            None
+        });
+
+    if let Some(drive_path) = resolved_drive_path {
+        if let Some(drive_ifaces) = objects.get(&drive_path) {
+            if let Some(drive_props) = drive_ifaces.get("org.freedesktop.UDisks2.Drive") {
+                hw.vendor = prop_str(drive_props, "Vendor");
+                hw.model = prop_str(drive_props, "Model");
+                hw.serial = prop_str(drive_props, "Serial");
+                hw.connection_bus =
+                    prop_str(drive_props, "ConnectionBus").map(|b| b.to_uppercase());
+                hw.removable = hw.removable
+                    || prop_bool(drive_props, "Removable")
+                    || prop_bool(drive_props, "MediaRemovable");
+                hw.ejectable = prop_bool(drive_props, "Ejectable");
+                if let Some(rpm) = prop_i32(drive_props, "RotationRate") {
+                    if rpm == 0 {
+                        hw.disk_kind = Some("SSD".to_string());
+                    } else if rpm > 1 {
+                        hw.rotation_rate = Some(rpm as u32);
+                        hw.disk_kind = Some("HDD".to_string());
                     }
                 }
             }

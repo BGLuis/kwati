@@ -9,7 +9,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{Location, NetworkMount, UnmountedDrive, Volume};
+use kwati_core::{BenchmarkSize, Location, NetworkMount, UnmountedDrive, Volume};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
@@ -195,6 +195,8 @@ fn right_clicking_mounted_and_unmounted_drives_opens_context_menus_with_properti
                 PropertiesTab::General,
                 PropertiesTab::Permissions,
                 PropertiesTab::Details,
+                PropertiesTab::Health,
+                PropertiesTab::Benchmark,
             ]
         );
     });
@@ -226,7 +228,11 @@ fn right_clicking_mounted_and_unmounted_drives_opens_context_menus_with_properti
         assert!(matches!(props.target, PropertiesTarget::UnmountedDrive(_)));
         assert_eq!(
             props.available_tabs(),
-            vec![PropertiesTab::General, PropertiesTab::Details]
+            vec![
+                PropertiesTab::General,
+                PropertiesTab::Details,
+                PropertiesTab::Health,
+            ]
         );
         let drive = props.drive_properties().expect("drive properties loaded");
         assert!(!drive.is_mounted);
@@ -353,4 +359,70 @@ fn folder_properties_computes_recursive_size_and_supports_rename(cx: &mut TestAp
     let place_pos = point(px(500.), px(500.));
     right_click(cx, place_pos);
     assert!(menu_actions(&main, cx).contains(&ContextMenuAction::Properties));
+}
+
+#[gpui::test]
+fn drive_properties_health_and_benchmark_tabs_work_end_to_end(cx: &mut TestAppContext) {
+    let dir = TempDir::new("drive_health_bench");
+    let (main, cx) = open_window(cx, dir.path());
+
+    main.update(cx, |main, cx| {
+        main.properties.update(cx, |props, cx| {
+            props.open_mounted_drive(dir.path().to_path_buf(), "TesteSSD".into(), false, cx);
+        });
+    });
+
+    // Wait for off-thread SMART health inspection to resolve (even on tmpfs it returns a Loaded report).
+    for _ in 0..80 {
+        cx.run_until_parked();
+        let ready = main.read_with(cx, |main, cx| {
+            main.properties.read(cx).drive_health().is_some()
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    main.update(cx, |main, cx| {
+        main.properties.update(cx, |props, cx| {
+            assert!(props.drive_health().is_some());
+            props.set_tab(PropertiesTab::Health, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    // Switch to Benchmark tab, pick 64 MiB, and run the 4-profile CrystalDiskMark test.
+    main.update(cx, |main, cx| {
+        main.properties.update(cx, |props, cx| {
+            props.set_tab(PropertiesTab::Benchmark, cx);
+            props.set_benchmark_size(BenchmarkSize::MiB64, cx);
+            props.start_drive_benchmark(cx);
+        });
+    });
+
+    for _ in 0..400 {
+        cx.run_until_parked();
+        let done = main.read_with(cx, |main, cx| {
+            main.properties.read(cx).benchmark_report().is_some()
+        });
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    main.read_with(cx, |main, cx| {
+        let report = main
+            .properties
+            .read(cx)
+            .benchmark_report()
+            .expect("benchmark report should complete");
+        assert_eq!(report.size, BenchmarkSize::MiB64);
+        assert_eq!(report.rows.len(), 4);
+        for row in &report.rows {
+            assert!(row.read_mb_s.is_some_and(|v| v > 0.0));
+            assert!(row.write_mb_s.is_some_and(|v| v > 0.0));
+        }
+    });
 }

@@ -6,6 +6,7 @@ mod connection;
 mod copy;
 mod delete;
 pub mod drag_preview;
+pub mod drive_health;
 pub mod drives;
 pub mod folder_preview;
 mod format;
@@ -54,6 +55,11 @@ pub use copy::{
     copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress, DEFAULT_CHUNK_SIZE,
 };
 pub use delete::{delete_permanently, Confirmed};
+pub use drive_health::{
+    format_iops, format_mb_s, format_temp_c, inspect_drive_health, resolve_benchmark_dir,
+    run_drive_benchmark, BenchmarkProgress, BenchmarkReport, BenchmarkRowKind, BenchmarkRowResult,
+    BenchmarkSize, DriveHealthReport, DriveHealthStatus, SmartAttrStatus, SmartAttribute,
+};
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
 pub use folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,

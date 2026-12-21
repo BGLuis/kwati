@@ -16,11 +16,14 @@ use gpui::{
 };
 use kwati_core::{
     apply_unix_permissions, apply_windows_readonly, compute_dir_stats, compute_file_hashes,
-    format_count_pt, format_date_full, format_size, format_size_with_bytes,
-    inspect_content_details, inspect_mount_properties, inspect_mounted_drive_properties,
-    inspect_path_properties, inspect_unmounted_drive_properties, match_expected_hash, rename_entry,
-    DetailRow, DetailSection, DirSizeStats, DriveProperties, Entry, FileAccess, FileHashes,
-    FileProperties, HashProgress, Local, Location, MountProperties, UnmountedDrive,
+    format_count_pt, format_date_full, format_iops, format_mb_s, format_size,
+    format_size_with_bytes, format_temp_c, inspect_content_details, inspect_drive_health,
+    inspect_mount_properties, inspect_mounted_drive_properties, inspect_path_properties,
+    inspect_unmounted_drive_properties, match_expected_hash, rename_entry, run_drive_benchmark,
+    BenchmarkProgress, BenchmarkReport, BenchmarkRowKind, BenchmarkRowResult, BenchmarkSize,
+    DetailRow, DetailSection, DirSizeStats, DriveHealthReport, DriveHealthStatus, DriveProperties,
+    Entry, FileAccess, FileHashes, FileProperties, HashProgress, Local, Location, MountProperties,
+    SmartAttrStatus, UnmountedDrive,
 };
 
 use crate::actions::operations::validate_entry_name;
@@ -48,6 +51,8 @@ pub enum PropertiesTab {
     Permissions,
     Details,
     Checksums,
+    Health,
+    Benchmark,
 }
 
 impl PropertiesTab {
@@ -57,6 +62,8 @@ impl PropertiesTab {
             Self::Permissions => "Permissões",
             Self::Details => "Detalhes",
             Self::Checksums => "Verificação",
+            Self::Health => "Saúde",
+            Self::Benchmark => "Desempenho",
         }
     }
 }
@@ -118,6 +125,21 @@ enum HashState {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HealthState {
+    Idle,
+    Loading,
+    Loaded(Box<DriveHealthReport>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum BenchmarkState {
+    Idle,
+    Running(BenchmarkProgress),
+    Done(BenchmarkReport),
+    Error(String),
+}
+
 pub struct PropertiesView {
     app_state: Entity<AppState>,
     focus_handle: FocusHandle,
@@ -164,6 +186,16 @@ pub struct PropertiesView {
     hash_state: HashState,
     hash_cancel: Arc<AtomicBool>,
     hash_task: Option<Task<()>>,
+
+    // Drive Health (CrystalDiskInfo) tab
+    health_state: HealthState,
+    health_task: Option<Task<()>>,
+
+    // Drive Benchmark (CrystalDiskMark) tab
+    benchmark_size: BenchmarkSize,
+    benchmark_state: BenchmarkState,
+    benchmark_cancel: Arc<AtomicBool>,
+    benchmark_task: Option<Task<()>>,
 
     // Apply/save state & transient UI feedback
     saving: bool,
@@ -222,6 +254,12 @@ impl PropertiesView {
             hash_state: HashState::Idle,
             hash_cancel: Arc::new(AtomicBool::new(false)),
             hash_task: None,
+            health_state: HealthState::Idle,
+            health_task: None,
+            benchmark_size: BenchmarkSize::default(),
+            benchmark_state: BenchmarkState::Idle,
+            benchmark_cancel: Arc::new(AtomicBool::new(false)),
+            benchmark_task: None,
             saving: false,
             action_error: None,
             copied_hint: None,
@@ -264,6 +302,30 @@ impl PropertiesView {
         }
     }
 
+    pub fn drive_health(&self) -> Option<&DriveHealthReport> {
+        match &self.health_state {
+            HealthState::Loaded(report) => Some(report.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn benchmark_report(&self) -> Option<&BenchmarkReport> {
+        match &self.benchmark_state {
+            BenchmarkState::Done(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    pub fn set_benchmark_size(&mut self, size: BenchmarkSize, cx: &mut Context<Self>) {
+        if matches!(self.benchmark_state, BenchmarkState::Running(_)) {
+            return;
+        }
+        if self.benchmark_size != size {
+            self.benchmark_size = size;
+            cx.notify();
+        }
+    }
+
     pub fn available_tabs(&self) -> Vec<PropertiesTab> {
         match &self.target {
             PropertiesTarget::None => Vec::new(),
@@ -286,10 +348,14 @@ impl PropertiesView {
                 PropertiesTab::General,
                 PropertiesTab::Permissions,
                 PropertiesTab::Details,
+                PropertiesTab::Health,
+                PropertiesTab::Benchmark,
             ],
-            PropertiesTarget::UnmountedDrive(_) => {
-                vec![PropertiesTab::General, PropertiesTab::Details]
-            }
+            PropertiesTarget::UnmountedDrive(_) => vec![
+                PropertiesTab::General,
+                PropertiesTab::Details,
+                PropertiesTab::Health,
+            ],
             PropertiesTarget::MultiLocal(_) => vec![PropertiesTab::General],
             PropertiesTarget::Remote { .. } => vec![PropertiesTab::General, PropertiesTab::Details],
             PropertiesTarget::MultiRemote { .. } => vec![PropertiesTab::General],
@@ -300,6 +366,9 @@ impl PropertiesView {
         if self.available_tabs().contains(&tab) && self.active_tab != tab {
             self.active_tab = tab;
             self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+            if tab == PropertiesTab::Health && matches!(self.health_state, HealthState::Idle) {
+                self.refresh_drive_health(cx);
+            }
             cx.notify();
         }
     }
@@ -308,10 +377,13 @@ impl PropertiesView {
         self.size_cancel.store(true, Ordering::Relaxed);
         self.details_cancel.store(true, Ordering::Relaxed);
         self.hash_cancel.store(true, Ordering::Relaxed);
+        self.benchmark_cancel.store(true, Ordering::Relaxed);
         self.load_task = None;
         self.size_task = None;
         self.details_task = None;
         self.hash_task = None;
+        self.health_task = None;
+        self.benchmark_task = None;
         self.size_running = false;
         self.details_loading = false;
     }
@@ -326,6 +398,8 @@ impl PropertiesView {
         self.size_stats = None;
         self.content_details.clear();
         self.hash_state = HashState::Idle;
+        self.health_state = HealthState::Idle;
+        self.benchmark_state = BenchmarkState::Idle;
         self.load_error = None;
         self.action_error = None;
         self.saving = false;
@@ -487,6 +561,7 @@ impl PropertiesView {
                 }
                 this.drive_props = Some(drive);
                 this.file_props = path_props;
+                this.refresh_drive_health(cx);
                 cx.notify();
             });
         }));
@@ -510,6 +585,7 @@ impl PropertiesView {
                 this.original_name = props.name.clone();
                 this.can_rename = false;
                 this.drive_props = Some(props);
+                this.refresh_drive_health(cx);
                 cx.notify();
             });
         }));
@@ -594,6 +670,8 @@ impl PropertiesView {
         self.size_stats = None;
         self.content_details.clear();
         self.hash_state = HashState::Idle;
+        self.health_state = HealthState::Idle;
+        self.benchmark_state = BenchmarkState::Idle;
         self.saving = false;
         self.copied_hint = None;
         self.can_rename = false;
@@ -780,6 +858,134 @@ impl PropertiesView {
         self.hash_cancel.store(true, Ordering::Relaxed);
         if matches!(self.hash_state, HashState::Running(_)) {
             self.hash_state = HashState::Idle;
+        }
+        cx.notify();
+    }
+
+    /// Queries SMART / NVMe drive health off the UI thread (CrystalDiskInfo-style).
+    pub fn refresh_drive_health(&mut self, cx: &mut Context<Self>) {
+        let (mount_point, device) = match &self.target {
+            PropertiesTarget::MountedDrive { mount_point, .. } => (
+                Some(mount_point.clone()),
+                self.drive_props
+                    .as_ref()
+                    .and_then(|d| d.hardware.device.clone()),
+            ),
+            PropertiesTarget::UnmountedDrive(unmounted) => (
+                None,
+                (!unmounted.device.is_empty()).then(|| unmounted.device.clone()),
+            ),
+            _ => return,
+        };
+
+        self.health_state = HealthState::Loading;
+        let generation = self.generation;
+        let (tx, mut rx) = mpsc::unbounded::<DriveHealthReport>();
+
+        let _ = std::thread::Builder::new()
+            .name("kwati-drive-health".into())
+            .spawn(move || {
+                let report = inspect_drive_health(mount_point.as_deref(), device.as_deref());
+                let _ = tx.unbounded_send(report);
+            });
+
+        self.health_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(report) = rx.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.health_state = HealthState::Loaded(Box::new(report));
+                    this.health_task = None;
+                    cx.notify();
+                });
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Starts the cancellable CrystalDiskMark 8-style benchmark on a dedicated worker thread.
+    pub fn start_drive_benchmark(&mut self, cx: &mut Context<Self>) {
+        let PropertiesTarget::MountedDrive { mount_point, .. } = &self.target else {
+            return;
+        };
+        let mount_point = mount_point.clone();
+        let size = self.benchmark_size;
+
+        self.benchmark_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.benchmark_cancel = Arc::clone(&cancel);
+
+        let initial_rows = BenchmarkRowKind::ALL
+            .into_iter()
+            .map(BenchmarkRowResult::empty)
+            .collect();
+        self.benchmark_state = BenchmarkState::Running(BenchmarkProgress {
+            completed_steps: 0,
+            total_steps: 8,
+            current_label: format!("Preparando arquivo de teste ({})…", size.label()),
+            rows: initial_rows,
+            direct_io: false,
+        });
+
+        let generation = self.generation;
+        enum BenchMsg {
+            Progress(BenchmarkProgress),
+            Done(std::io::Result<Option<BenchmarkReport>>),
+        }
+        let (tx, mut rx) = mpsc::unbounded::<BenchMsg>();
+
+        let _ = std::thread::Builder::new()
+            .name("kwati-drive-bench".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let res = run_drive_benchmark(&mount_point, size, &cancel, move |p| {
+                    let _ = tx_prog.unbounded_send(BenchMsg::Progress(p));
+                });
+                let _ = tx.unbounded_send(BenchMsg::Done(res));
+            });
+
+        self.benchmark_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.next().await {
+                let stop = matches!(msg, BenchMsg::Done(_));
+                let ok = this
+                    .update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return;
+                        }
+                        match msg {
+                            BenchMsg::Progress(p) => {
+                                this.benchmark_state = BenchmarkState::Running(p);
+                            }
+                            BenchMsg::Done(Ok(Some(report))) => {
+                                this.benchmark_state = BenchmarkState::Done(report);
+                                this.benchmark_task = None;
+                            }
+                            BenchMsg::Done(Ok(None)) => {
+                                this.benchmark_state = BenchmarkState::Idle;
+                                this.benchmark_task = None;
+                            }
+                            BenchMsg::Done(Err(err)) => {
+                                this.benchmark_state = BenchmarkState::Error(err.to_string());
+                                this.benchmark_task = None;
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok || stop {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    /// Cancels an active benchmark run and deletes its temporary test file.
+    pub fn stop_drive_benchmark(&mut self, cx: &mut Context<Self>) {
+        self.benchmark_cancel.store(true, Ordering::Relaxed);
+        if matches!(self.benchmark_state, BenchmarkState::Running(_)) {
+            self.benchmark_state = BenchmarkState::Idle;
         }
         cx.notify();
     }
@@ -2999,6 +3205,871 @@ impl PropertiesView {
 
         body.into_any_element()
     }
+
+    fn render_health_tab(
+        &self,
+        theme: &Theme,
+        fonts: &Fonts,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.focus_handle.clone();
+        let this_refresh = cx.entity().clone();
+
+        match &self.health_state {
+            HealthState::Idle | HealthState::Loading => div()
+                .py(space::S24)
+                .flex()
+                .items_center()
+                .gap(space::S8)
+                .text_body()
+                .text_color(theme.text_muted)
+                .child(icon(IconName::Drive).text_color(theme.text_muted))
+                .child("Consultando telemetria SMART do dispositivo…")
+                .into_any_element(),
+            HealthState::Loaded(report) => {
+                let (status_color, status_icon) = match report.status {
+                    DriveHealthStatus::Good => (theme.secondary, IconName::Check),
+                    DriveHealthStatus::Caution => (theme.warning, IconName::Alert),
+                    DriveHealthStatus::Bad => (theme.danger, IconName::Alert),
+                    DriveHealthStatus::Unavailable => (theme.text_muted, IconName::Info),
+                };
+
+                let status_headline = match report.health_percent {
+                    Some(pct) => format!("{} · {pct}%", report.status.label()),
+                    None => report.status.label().to_string(),
+                };
+
+                let temp_color = match report.temperature_c {
+                    Some(t) if report.critical_temp_c.is_some_and(|c| t >= c) => theme.danger,
+                    Some(t) if report.warning_temp_c.is_some_and(|w| t >= w) => theme.warning,
+                    Some(_) => theme.secondary,
+                    None => theme.text_muted,
+                };
+
+                // 1. Hero status card (CrystalDiskInfo-inspired)
+                let mut hero = div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S12)
+                    .p(space::S12)
+                    .rounded(radius::CONTROL)
+                    .bg(theme.surface_raised)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(space::S12)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_col()
+                                    .gap(space::S4)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(space::S8)
+                                            .child(
+                                                div()
+                                                    .px(space::S8)
+                                                    .py(px(3.))
+                                                    .rounded(radius::CONTROL)
+                                                    .bg(theme.surface)
+                                                    .border_1()
+                                                    .border_color(status_color)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(space::S4)
+                                                    .child(
+                                                        icon(status_icon).text_color(status_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_body()
+                                                            .text_color(status_color)
+                                                            .child(status_headline),
+                                                    ),
+                                            )
+                                            .when_some(report.temperature_c, |row, temp_c| {
+                                                row.child(
+                                                    div()
+                                                        .px(space::S8)
+                                                        .py(px(3.))
+                                                        .rounded(radius::CONTROL)
+                                                        .bg(theme.surface)
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(space::S4)
+                                                        .child(
+                                                            div()
+                                                                .text_data(fonts)
+                                                                .text_color(temp_color)
+                                                                .child(format_temp_c(temp_c)),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .child(report.status_reason.clone()),
+                                    ),
+                            )
+                            .child(ui_button(
+                                "props-refresh-health",
+                                "Atualizar",
+                                UiButtonTone::Ghost,
+                                &focus,
+                                false,
+                                theme,
+                                move |_, cx| {
+                                    this_refresh
+                                        .update(cx, |this, cx| this.refresh_drive_health(cx));
+                                },
+                            )),
+                    );
+
+                // Health percentage bar when reported (NVMe / SATA SSD)
+                if let Some(pct) = report.health_percent {
+                    let ratio = (f32::from(pct) / 100.0).clamp(0.0, 1.0);
+                    hero = hero.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(space::S4)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(theme.surface)
+                                    .overflow_hidden()
+                                    .child(div().w(relative(ratio)).h_full().bg(status_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child("Vida útil estimada")
+                                    .child(
+                                        div()
+                                            .text_data(fonts)
+                                            .text_color(theme.text)
+                                            .child(format!("{pct}%")),
+                                    ),
+                            ),
+                    );
+                }
+
+                // Drive identity metadata rows inside hero card
+                struct IdRow {
+                    label: &'static str,
+                    value: String,
+                    is_mono: bool,
+                    copy: Option<(&'static str, String)>,
+                }
+                let mut id_rows: Vec<IdRow> = Vec::new();
+                if let Some(model) = &report.model {
+                    id_rows.push(IdRow {
+                        label: "Modelo",
+                        value: model.clone(),
+                        is_mono: false,
+                        copy: None,
+                    });
+                }
+                if let Some(fw) = &report.firmware {
+                    id_rows.push(IdRow {
+                        label: "Firmware",
+                        value: fw.clone(),
+                        is_mono: true,
+                        copy: None,
+                    });
+                }
+                let mut proto_parts = Vec::new();
+                if let Some(p) = &report.protocol {
+                    proto_parts.push(p.clone());
+                }
+                if let Some(kind) = &report.disk_kind {
+                    proto_parts.push(kind.clone());
+                }
+                if let Some(rpm) = report.rotation_rate {
+                    proto_parts.push(format!("{} RPM", format_count_pt(u64::from(rpm))));
+                }
+                if !proto_parts.is_empty() {
+                    id_rows.push(IdRow {
+                        label: "Interface",
+                        value: proto_parts.join(" · "),
+                        is_mono: true,
+                        copy: None,
+                    });
+                }
+                if let Some(serial) = &report.serial {
+                    id_rows.push(IdRow {
+                        label: "Número de série",
+                        value: serial.clone(),
+                        is_mono: true,
+                        copy: Some(("health-serial", serial.clone())),
+                    });
+                }
+                if !report.source.is_empty() {
+                    id_rows.push(IdRow {
+                        label: "Origem",
+                        value: report.source.clone(),
+                        is_mono: false,
+                        copy: None,
+                    });
+                }
+
+                if !id_rows.is_empty() {
+                    hero = hero.child(self.render_divider(theme));
+                    for row in id_rows {
+                        hero = hero.child(self.render_row(
+                            row.label,
+                            row.value,
+                            row.is_mono,
+                            row.copy,
+                            theme,
+                            fonts,
+                            cx,
+                        ));
+                    }
+                }
+
+                let mut container = div().flex().flex_col().gap(space::S12).child(hero);
+
+                // 2. Key telemetry metric tiles (2-column grid)
+                let mut metrics: Vec<(&str, String, gpui::Rgba)> = Vec::new();
+                if let Some(poh) = report.power_on_display() {
+                    metrics.push(("Horas ligado", poh, theme.text));
+                }
+                if let Some(cycles) = report.power_cycles {
+                    metrics.push(("Ciclos de energia", format_count_pt(cycles), theme.text));
+                }
+                if let Some(read) = report.total_read_bytes {
+                    metrics.push(("Total lido", format_size(Some(read)), theme.text));
+                }
+                if let Some(written) = report.total_written_bytes {
+                    metrics.push(("Total escrito", format_size(Some(written)), theme.text));
+                }
+                if let Some(spare) = report.available_spare_percent {
+                    let spare_text = match report.spare_threshold_percent {
+                        Some(th) if th > 0 => format!("{spare}% (limiar {th}%)"),
+                        _ => format!("{spare}%"),
+                    };
+                    let col = if report
+                        .spare_threshold_percent
+                        .is_some_and(|th| th > 0 && spare < th)
+                    {
+                        theme.danger
+                    } else {
+                        theme.text
+                    };
+                    metrics.push(("Reserva disponível", spare_text, col));
+                }
+                if let Some(bad) = report.bad_sectors {
+                    metrics.push((
+                        "Setores defeituosos",
+                        format_count_pt(bad),
+                        if bad > 0 { theme.warning } else { theme.text },
+                    ));
+                }
+                if let Some(media) = report.media_errors {
+                    metrics.push((
+                        "Erros de mídia",
+                        format_count_pt(media),
+                        if media > 0 { theme.warning } else { theme.text },
+                    ));
+                }
+                if let Some(unsafe_sd) = report.unsafe_shutdowns {
+                    metrics.push((
+                        "Desligamentos inseguros",
+                        format_count_pt(unsafe_sd),
+                        theme.text,
+                    ));
+                }
+                if let Some(st) = &report.selftest_status {
+                    metrics.push(("Auto-teste SMART", st.clone(), theme.text));
+                }
+
+                if !metrics.is_empty() {
+                    let mut grid = div().flex().flex_col().gap(space::S8);
+                    for pair in metrics.chunks(2) {
+                        let mut row = div().flex().gap(space::S8);
+                        for (label, value, val_color) in pair {
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(space::S8)
+                                    .rounded(radius::CONTROL)
+                                    .bg(theme.surface_raised)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_label()
+                                            .text_color(theme.text_muted)
+                                            .child(*label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_data(fonts)
+                                            .text_color(*val_color)
+                                            .ellipsize()
+                                            .child(value.clone()),
+                                    ),
+                            );
+                        }
+                        if pair.len() == 1 {
+                            row = row.child(div().flex_1());
+                        }
+                        grid = grid.child(row);
+                    }
+                    container = container.child(grid);
+                }
+
+                // 3. SMART attributes table (CrystalDiskInfo-style)
+                if !report.attributes.is_empty() {
+                    let has_normalized = report
+                        .attributes
+                        .iter()
+                        .any(|a| a.worst.is_some() || a.current.is_some());
+
+                    let mut table = div()
+                        .flex()
+                        .flex_col()
+                        .p(space::S12)
+                        .rounded(radius::CONTROL)
+                        .bg(theme.surface_raised)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .pb(space::S8)
+                                .text_label()
+                                .text_color(theme.text_muted)
+                                .child(format!("Atributos SMART ({})", report.attributes.len())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .pb(space::S4)
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .text_label()
+                                .text_color(theme.text_muted)
+                                .child(div().w(px(32.)).flex_none().child("ID"))
+                                .child(div().flex_1().min_w_0().child("Atributo"))
+                                .when(has_normalized, |hdr| {
+                                    hdr.child(
+                                        div().w(px(38.)).flex_none().text_right().child("Atual"),
+                                    )
+                                    .child(div().w(px(38.)).flex_none().text_right().child("Pior"))
+                                    .child(div().w(px(38.)).flex_none().text_right().child("Lim."))
+                                })
+                                .child(div().w(px(96.)).flex_none().text_right().child("Valor")),
+                        );
+
+                    for (ix, attr) in report.attributes.iter().enumerate() {
+                        let (attr_color, attr_icon) = match attr.status {
+                            SmartAttrStatus::Ok => (theme.text, None),
+                            SmartAttrStatus::Warning => (theme.warning, Some(IconName::Alert)),
+                            SmartAttrStatus::Failing => (theme.danger, Some(IconName::Alert)),
+                        };
+                        let fmt_opt = |v: Option<i32>| {
+                            v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string())
+                        };
+                        table = table.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(space::S8)
+                                .py(px(4.))
+                                .when(ix + 1 < report.attributes.len(), |r| {
+                                    r.border_b_1().border_color(theme.border)
+                                })
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .flex_none()
+                                        .text_data(fonts)
+                                        .text_color(theme.text_muted)
+                                        .child(attr.id_hex.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(space::S4)
+                                        .when_some(attr_icon, |el, ic| {
+                                            el.child(icon(ic).text_color(attr_color))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_body()
+                                                .text_color(attr_color)
+                                                .ellipsize()
+                                                .child(attr.name.clone()),
+                                        ),
+                                )
+                                .when(has_normalized, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(38.))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_data(fonts)
+                                            .text_color(theme.text_muted)
+                                            .child(fmt_opt(attr.current)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(38.))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_data(fonts)
+                                            .text_color(theme.text_muted)
+                                            .child(fmt_opt(attr.worst)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(38.))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_data(fonts)
+                                            .text_color(theme.text_muted)
+                                            .child(fmt_opt(attr.threshold)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w(px(96.))
+                                        .flex_none()
+                                        .text_right()
+                                        .text_data(fonts)
+                                        .text_color(attr_color)
+                                        .ellipsize()
+                                        .child(attr.raw_display.clone()),
+                                ),
+                        );
+                    }
+                    container = container.child(table);
+                }
+
+                container.into_any_element()
+            }
+        }
+    }
+
+    fn render_benchmark_tab(
+        &self,
+        theme: &Theme,
+        fonts: &Fonts,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.focus_handle.clone();
+        let this_start = cx.entity().clone();
+        let this_stop = cx.entity().clone();
+
+        let is_running = matches!(self.benchmark_state, BenchmarkState::Running(_));
+        let is_read_only = self
+            .drive_props
+            .as_ref()
+            .and_then(|d| d.mount.as_ref())
+            .is_some_and(|m| m.is_read_only);
+
+        // Size selector segmented bar + Start/Stop action
+        let size_selector = div()
+            .p(px(2.))
+            .rounded(radius::CONTROL)
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .children(
+                BenchmarkSize::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, preset)| {
+                        let selected = preset == self.benchmark_size;
+                        div()
+                            .id(("props-bench-size", ix))
+                            .px(space::S8)
+                            .py(px(3.))
+                            .rounded(radius::PART)
+                            .border_1()
+                            .border_color(if selected {
+                                theme.accent
+                            } else {
+                                transparent_black().into()
+                            })
+                            .bg(if selected {
+                                theme.selection
+                            } else {
+                                transparent_black().into()
+                            })
+                            .when(!is_running, |el| {
+                                el.cursor_pointer().hover(|s| {
+                                    if selected {
+                                        s.bg(theme.selection)
+                                    } else {
+                                        s.bg(theme.surface)
+                                    }
+                                })
+                            })
+                            .text_data(fonts)
+                            .text_color(if selected {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(preset.label())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.set_benchmark_size(preset, cx);
+                                }),
+                            )
+                    }),
+            );
+
+        let action_btn = if is_running {
+            ui_button(
+                "props-bench-stop",
+                "Parar teste",
+                UiButtonTone::Secondary,
+                &focus,
+                false,
+                theme,
+                move |_, cx| {
+                    this_stop.update(cx, |this, cx| this.stop_drive_benchmark(cx));
+                },
+            )
+        } else {
+            ui_button(
+                "props-bench-start",
+                "Iniciar teste",
+                UiButtonTone::Primary,
+                &focus,
+                is_read_only,
+                theme,
+                move |_, cx| {
+                    this_start.update(cx, |this, cx| this.start_drive_benchmark(cx));
+                },
+            )
+        };
+
+        let controls = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(space::S8)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child("Tamanho"),
+                    )
+                    .child(size_selector),
+            )
+            .child(action_btn);
+
+        let mut body = div().flex().flex_col().gap(space::S12).child(controls);
+
+        // Progress / summary / error banner
+        match &self.benchmark_state {
+            BenchmarkState::Idle => {
+                if is_read_only {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .text_body()
+                            .text_color(theme.warning)
+                            .child(icon(IconName::Alert).text_color(theme.warning))
+                            .child("Unidade montada em modo somente leitura — o teste de desempenho requer permissão de escrita."),
+                    );
+                }
+            }
+            BenchmarkState::Running(progress) => {
+                let ratio = if progress.total_steps > 0 {
+                    (progress.completed_steps as f32 / progress.total_steps as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mode_tag = if progress.completed_steps == 0 {
+                    String::new()
+                } else if progress.direct_io {
+                    " · Direct I/O".to_string()
+                } else {
+                    " · Buffered + fsync".to_string()
+                };
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme.surface_raised)
+                                .overflow_hidden()
+                                .child(div().w(relative(ratio)).h_full().bg(theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_data(fonts)
+                                .text_color(theme.text_muted)
+                                .child(progress.current_label.clone())
+                                .child(format!(
+                                    "{}/{}{mode_tag}",
+                                    progress.completed_steps, progress.total_steps
+                                )),
+                        ),
+                );
+            }
+            BenchmarkState::Done(report) => {
+                let mode_label = if report.direct_io {
+                    "Direct I/O"
+                } else {
+                    "Buffered + fsync"
+                };
+                let secs = report.elapsed.as_secs_f64();
+                let secs_text = format!("{:.1} s", secs).replace('.', ",");
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme.surface_raised)
+                                .overflow_hidden()
+                                .child(div().w_full().h_full().bg(theme.secondary)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(space::S8)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(space::S4)
+                                        .text_label()
+                                        .text_color(theme.secondary)
+                                        .child(icon(IconName::Check).text_color(theme.secondary))
+                                        .child(format!(
+                                            "Concluído em {secs_text} · {} · {mode_label}",
+                                            report.size.label()
+                                        )),
+                                ),
+                        ),
+                );
+            }
+            BenchmarkState::Error(err) => {
+                body = body.child(
+                    div()
+                        .p(space::S8)
+                        .rounded(radius::CONTROL)
+                        .bg(theme.surface_raised)
+                        .border_1()
+                        .border_color(theme.danger)
+                        .flex()
+                        .items_center()
+                        .gap(space::S8)
+                        .child(icon(IconName::Alert).text_color(theme.danger))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_body()
+                                .text_color(theme.danger)
+                                .child(err.clone()),
+                        ),
+                );
+            }
+        }
+
+        // CrystalDiskMark 8 results table
+        let default_rows: Vec<BenchmarkRowResult> = BenchmarkRowKind::ALL
+            .into_iter()
+            .map(BenchmarkRowResult::empty)
+            .collect();
+        let rows: &[BenchmarkRowResult] = match &self.benchmark_state {
+            BenchmarkState::Running(p) => &p.rows,
+            BenchmarkState::Done(r) => &r.rows,
+            BenchmarkState::Idle | BenchmarkState::Error(_) => &default_rows,
+        };
+
+        let max_mb_s = rows
+            .iter()
+            .flat_map(|r| [r.read_mb_s, r.write_mb_s])
+            .flatten()
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+
+        let mut table = div()
+            .flex()
+            .flex_col()
+            .p(space::S12)
+            .rounded(radius::CONTROL)
+            .bg(theme.surface_raised)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S12)
+                    .pb(space::S8)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_label()
+                    .text_color(theme.text_muted)
+                    .child(div().w(px(164.)).flex_none().child("Perfil"))
+                    .child(div().flex_1().text_right().child("Leitura"))
+                    .child(div().flex_1().text_right().child("Escrita")),
+            );
+
+        for (ix, row) in rows.iter().enumerate() {
+            let render_metric_cell =
+                |mb_s: Option<f64>, iops: Option<f64>, bar_color: gpui::Rgba| {
+                    let ratio = mb_s
+                        .map(|v| (v / max_mb_s).clamp(0.0, 1.0) as f32)
+                        .unwrap_or(0.0);
+                    let primary = mb_s.map(format_mb_s).unwrap_or_else(|| "—".to_string());
+                    let sub = if row.kind.is_random_4k() {
+                        iops.map(format_iops)
+                    } else {
+                        None
+                    };
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_data(fonts)
+                                .text_color(if mb_s.is_some() {
+                                    theme.text
+                                } else {
+                                    theme.text_muted
+                                })
+                                .child(primary),
+                        )
+                        .when_some(sub, |col, iops_str| {
+                            col.child(
+                                div()
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child(iops_str),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(theme.surface)
+                                .overflow_hidden()
+                                .child(div().w(relative(ratio)).h_full().bg(bar_color)),
+                        )
+                };
+
+            table = table.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S12)
+                    .py(space::S8)
+                    .when(ix + 1 < rows.len(), |r| {
+                        r.border_b_1().border_color(theme.border)
+                    })
+                    .child(
+                        div()
+                            .w(px(164.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_data(fonts)
+                                    .text_color(theme.text)
+                                    .child(row.kind.code()),
+                            )
+                            .child(
+                                div()
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child(row.kind.subtitle()),
+                            ),
+                    )
+                    .child(render_metric_cell(
+                        row.read_mb_s,
+                        row.read_iops,
+                        theme.accent,
+                    ))
+                    .child(render_metric_cell(
+                        row.write_mb_s,
+                        row.write_iops,
+                        theme.secondary,
+                    )),
+            );
+        }
+
+        body = body.child(table).child(
+            div()
+                .text_label()
+                .text_color(theme.text_muted)
+                .child("Cria um arquivo temporário incompressível na unidade para medir leitura e escrita reais (sem cache) e o remove automaticamente ao concluir ou cancelar."),
+        );
+
+        body.into_any_element()
+    }
 }
 
 impl Render for PropertiesView {
@@ -3059,6 +4130,7 @@ impl Render for PropertiesView {
             .border_b_1()
             .border_color(theme.border)
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(space::S4)
             .children(tabs.into_iter().enumerate().map(|(tab_ix, tab)| {
@@ -3107,6 +4179,8 @@ impl Render for PropertiesView {
             }
             PropertiesTab::Details => self.render_details_tab(&theme, &fonts, cx),
             PropertiesTab::Checksums => self.render_checksums_tab(&theme, &fonts, cx),
+            PropertiesTab::Health => self.render_health_tab(&theme, &fonts, cx),
+            PropertiesTab::Benchmark => self.render_benchmark_tab(&theme, &fonts, cx),
         };
 
         let footer_note: Option<(String, gpui::Rgba)> = if let Some(err) = &self.action_error {
