@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct MockBackend {
     entries: Mutex<Vec<Entry>>,
@@ -142,7 +142,11 @@ fn remote_poll_paused() {
     // Resume the poller and observe requests resume
     poller.resume();
     assert!(!poller.is_paused());
-    std::thread::sleep(interval * 2);
+    // Generous deadline for loaded CI runners, as in remote_poll_detects_change.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while backend.requests() == 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         backend.requests() > 1,
         "poller should resume sending requests after resume"
