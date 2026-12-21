@@ -17,6 +17,7 @@ pub mod open_with;
 pub mod places;
 pub mod prefetch;
 mod profiles;
+pub mod properties;
 mod remote;
 mod remote_edit;
 pub mod remote_poll;
@@ -88,6 +89,15 @@ pub use prefetch::{
 pub use profiles::{
     default_path as profiles_path, AuthMethod, ConnectionProfile, ConnectionProfiles,
     PendingSecret, Protocol,
+};
+pub use properties::{
+    apply_unix_permissions, apply_windows_readonly, compute_dir_stats, compute_file_hashes,
+    describe_file_type, format_bytes_exact, format_count_pt, format_date_full,
+    format_size_with_bytes, inspect_content_details, inspect_mount_properties,
+    inspect_mounted_drive_properties, inspect_path_properties, inspect_unmounted_drive_properties,
+    match_expected_hash, DetailRow, DetailSection, DirSizeStats, DriveHardwareInfo,
+    DriveProperties, FileHashes, FileProperties, HashProgress, InodeInfo, MountProperties,
+    UnixPermissionsInfo, WindowsAttributesInfo,
 };
 pub use remote::connect_profile;
 pub use remote_edit::{

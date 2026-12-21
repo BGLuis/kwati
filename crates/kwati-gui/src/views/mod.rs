@@ -8,6 +8,7 @@ pub mod network_view;
 pub mod path_bar;
 pub mod preview_info;
 pub mod preview_view;
+pub mod properties_view;
 pub mod remote_dialogs;
 pub mod search_view;
 pub mod settings_view;
@@ -25,6 +26,7 @@ pub use jobs_view::JobsView;
 pub use list_view::{DragEntries, ListView, ListViewEvent};
 pub use network_view::NetworkView;
 pub use preview_view::{PreviewView, PreviewViewEvent};
+pub use properties_view::{PropertiesTab, PropertiesTarget, PropertiesView, PropertiesViewEvent};
 pub use remote_dialogs::{RemoteDialogKind, RemoteDialogsView};
 pub use search_view::SearchView;
 pub use settings_view::SettingsView;
@@ -55,8 +57,8 @@ use crate::actions::operations::{
 };
 use crate::actions::remote_sync::RemotePollerHost;
 use crate::actions::{
-    DisconnectRemote, ManageServers, OpenSettings, ReconnectRemote, RefreshListing, TogglePreview,
-    ToggleSidebar,
+    DisconnectRemote, ManageServers, OpenProperties, OpenSettings, ReconnectRemote, RefreshListing,
+    TogglePreview, ToggleSidebar,
 };
 use crate::components::Ellipsize;
 use crate::layout::{
@@ -97,6 +99,7 @@ pub struct MainView {
     pub search: Entity<SearchView>,
     pub network: Entity<NetworkView>,
     pub dialogs: Entity<DialogsView>,
+    pub properties: Entity<PropertiesView>,
     pub remote_dialogs: Entity<RemoteDialogsView>,
     pub settings: Entity<SettingsView>,
     pub context_menu: Entity<ContextMenuView>,
@@ -127,6 +130,7 @@ impl MainView {
         let search = cx.new(|cx| SearchView::new(app_state.clone(), cx));
         let network = cx.new(|cx| NetworkView::new(app_state.clone(), cx));
         let dialogs = cx.new(|cx| DialogsView::new(app_state.clone(), cx));
+        let properties = cx.new(|cx| PropertiesView::new(app_state.clone(), cx));
         let remote_dialogs = cx.new(|cx| RemoteDialogsView::new(app_state.clone(), cx));
         let settings = cx.new(|cx| SettingsView::new(app_state.clone(), cx));
         let context_menu = cx.new(|cx| ContextMenuView::new(app_state.clone(), cx));
@@ -169,10 +173,30 @@ impl MainView {
             let now_open = dialogs.read(cx).current_dialog != DialogKind::None;
             if !dialog_was_open && now_open {
                 dialogs.update(cx, |dialogs, cx| dialogs.focus(window, cx));
-            } else if dialog_was_open && !now_open && !this.any_modal_or_search_open(cx) {
-                this.focus_active_content(window, cx);
+            } else if dialog_was_open && !now_open {
+                if this.properties.read(cx).is_open() {
+                    this.properties.update(cx, |props, cx| {
+                        props.refresh_current(cx);
+                        props.focus(window, cx);
+                    });
+                } else if !this.any_modal_or_search_open(cx) {
+                    this.focus_active_content(window, cx);
+                }
             }
             dialog_was_open = now_open;
+            cx.notify();
+        })
+        .detach();
+
+        let mut properties_was_open = false;
+        cx.observe_in(&properties, window, move |this, properties, window, cx| {
+            let now_open = properties.read(cx).is_open();
+            if !properties_was_open && now_open {
+                properties.update(cx, |props, cx| props.focus(window, cx));
+            } else if properties_was_open && !now_open && !this.any_modal_or_search_open(cx) {
+                this.focus_active_content(window, cx);
+            }
+            properties_was_open = now_open;
             cx.notify();
         })
         .detach();
@@ -307,6 +331,89 @@ impl MainView {
                         });
                     }
                 }
+                SidebarViewEvent::OpenDriveContextMenu { index, position } => {
+                    if !this.any_blocking_modal_open(cx) {
+                        let drive_info = {
+                            let sb = this.sidebar.read(cx);
+                            sb.volumes.get(*index).map(|vol| {
+                                let is_ejecting = sb.is_drive_ejecting(&vol.mount_point);
+                                let is_pinned =
+                                    this.app_state.read(cx).is_place_pinned(&vol.mount_point);
+                                (vol.is_mounted, vol.is_removable, is_ejecting, is_pinned)
+                            })
+                        };
+                        if let Some((is_mounted, is_removable, is_ejecting, is_pinned)) = drive_info
+                        {
+                            this.context_menu.update(cx, |menu, cx| {
+                                menu.open_for_drive_at(
+                                    *index,
+                                    is_mounted,
+                                    is_removable,
+                                    is_ejecting,
+                                    is_pinned,
+                                    *position,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+                SidebarViewEvent::OpenUnmountedDriveContextMenu { index, position } => {
+                    if !this.any_blocking_modal_open(cx) {
+                        let drive_info = {
+                            let sb = this.sidebar.read(cx);
+                            sb.unmounted_drives
+                                .get(*index)
+                                .map(|d| (sb.is_drive_mounting(&d.id), !d.device.trim().is_empty()))
+                        };
+                        if let Some((is_mounting, has_device)) = drive_info {
+                            this.context_menu.update(cx, |menu, cx| {
+                                menu.open_for_unmounted_drive_at(
+                                    *index,
+                                    is_mounting,
+                                    has_device,
+                                    *position,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                }
+                SidebarViewEvent::OpenNetworkShareContextMenu { index, position } => {
+                    if !this.any_blocking_modal_open(cx)
+                        && this.sidebar.read(cx).network.get(*index).is_some()
+                    {
+                        this.context_menu.update(cx, |menu, cx| {
+                            menu.open_for_network_share_at(*index, *position, window, cx);
+                        });
+                    }
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+
+        cx.subscribe_in(&properties, window, |this, _, event, window, cx| {
+            match event {
+                PropertiesViewEvent::OpenWith(path) => {
+                    let path = path.clone();
+                    this.open_dialog(window, cx, |dialogs, cx| {
+                        dialogs.open_open_with(path, cx);
+                    });
+                }
+                PropertiesViewEvent::MountDrive(drive) => {
+                    let drive = drive.clone();
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.mount_drive(drive, cx));
+                }
+                PropertiesViewEvent::EjectDrive { mount_point, name } => {
+                    let mp = mount_point.clone();
+                    let nm = name.clone();
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.eject_drive(mp, nm, cx));
+                }
             }
             cx.notify();
         })
@@ -389,6 +496,7 @@ impl MainView {
             search,
             network,
             dialogs,
+            properties,
             remote_dialogs,
             settings,
             context_menu,
@@ -427,6 +535,7 @@ impl MainView {
 
     fn any_blocking_modal_open(&self, cx: &App) -> bool {
         self.dialogs.read(cx).current_dialog != DialogKind::None
+            || self.properties.read(cx).is_open()
             || self.remote_dialogs.read(cx).is_open(cx)
             || self.settings.read(cx).is_open(cx)
     }
@@ -1005,6 +1114,9 @@ impl MainView {
                 });
                 self.list.read(cx).focus_handle.focus(window);
             }
+            ContextMenuAction::Properties => {
+                self.open_properties_for_selection(window, cx);
+            }
             ContextMenuAction::SidebarOpen(index) => {
                 self.sidebar
                     .update(cx, |sidebar, cx| sidebar.open_place_at(index, cx));
@@ -1023,6 +1135,135 @@ impl MainView {
                     self.set_status(err, cx);
                 }
                 self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::SidebarPlaceProperties(index) => {
+                let path = self
+                    .sidebar
+                    .read(cx)
+                    .places
+                    .get(index)
+                    .and_then(|place| place.path().map(std::path::Path::to_path_buf));
+                if let Some(path) = path {
+                    self.properties.update(cx, |props, cx| {
+                        props.open_local_path(path, cx);
+                        props.focus(window, cx);
+                    });
+                }
+            }
+            ContextMenuAction::DriveOpen(index) => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.open_drive_at(index, cx));
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::DriveCopyLocation(index) => {
+                let path = self
+                    .sidebar
+                    .read(cx)
+                    .volumes
+                    .get(index)
+                    .filter(|v| v.is_mounted)
+                    .map(|v| v.mount_point.clone());
+                if let Some(path) = path {
+                    let text = gpui::file_clipboard::paths_as_text([path.as_path()]);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.app_state.update(cx, |state, _| {
+                        state.set_completion_status("Localização copiada")
+                    });
+                }
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::DrivePin(index) => {
+                let path = self
+                    .sidebar
+                    .read(cx)
+                    .volumes
+                    .get(index)
+                    .filter(|v| v.is_mounted)
+                    .map(|v| v.mount_point.clone());
+                if let Some(path) = path {
+                    let res = self
+                        .sidebar
+                        .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
+                    if let Err(err) = res {
+                        self.set_status(err, cx);
+                    }
+                }
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::DriveEject(index) => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.eject_drive_at(index, cx));
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::DriveProperties(index) => {
+                let vol = self.sidebar.read(cx).volumes.get(index).cloned();
+                if let Some(vol) = vol {
+                    self.properties.update(cx, |props, cx| {
+                        props.open_mounted_drive(vol.mount_point, vol.name, vol.is_removable, cx);
+                        props.focus(window, cx);
+                    });
+                }
+            }
+            ContextMenuAction::UnmountedDriveMount(index) => {
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.mount_unmounted_drive_at(index, cx)
+                });
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::UnmountedDriveCopyDevice(index) => {
+                let device = self
+                    .sidebar
+                    .read(cx)
+                    .unmounted_drives
+                    .get(index)
+                    .map(|d| d.device.clone())
+                    .filter(|d| !d.is_empty());
+                if let Some(device) = device {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(device));
+                    self.app_state.update(cx, |state, _| {
+                        state.set_completion_status("Dispositivo copiado")
+                    });
+                }
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::UnmountedDriveProperties(index) => {
+                let drive = self.sidebar.read(cx).unmounted_drives.get(index).cloned();
+                if let Some(drive) = drive {
+                    self.properties.update(cx, |props, cx| {
+                        props.open_unmounted_drive(drive, cx);
+                        props.focus(window, cx);
+                    });
+                }
+            }
+            ContextMenuAction::NetworkShareOpen(index) => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.open_network_share_at(index, cx));
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::NetworkShareCopyLocation(index) => {
+                let path = self
+                    .sidebar
+                    .read(cx)
+                    .network
+                    .get(index)
+                    .map(|s| s.mount_point.clone());
+                if let Some(path) = path {
+                    let text = gpui::file_clipboard::paths_as_text([path.as_path()]);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    self.app_state.update(cx, |state, _| {
+                        state.set_completion_status("Localização copiada")
+                    });
+                }
+                self.focus_active_content(window, cx);
+            }
+            ContextMenuAction::NetworkShareProperties(index) => {
+                let share = self.sidebar.read(cx).network.get(index).cloned();
+                if let Some(share) = share {
+                    self.properties.update(cx, |props, cx| {
+                        props.open_mounted_drive(share.mount_point, share.name, false, cx);
+                        props.focus(window, cx);
+                    });
+                }
             }
             ContextMenuAction::OpenPathSegment(index) => {
                 let target = self
@@ -1153,6 +1394,67 @@ impl MainView {
                 settings.open(cx);
                 settings.focus(window, cx);
             }
+        });
+    }
+
+    fn on_open_properties(
+        &mut self,
+        _: &OpenProperties,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.list_has_keyboard(window, cx) || self.any_blocking_modal_open(cx) {
+            return;
+        }
+        self.open_properties_for_selection(window, cx);
+    }
+
+    fn open_properties_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (selected, selected_entry, current_loc, total_known_bytes) = {
+            let state = self.app_state.read(cx);
+            if state.trash_active {
+                return;
+            }
+            let selected = state.selected_locations();
+            let selected_entry = state.selected_entry().cloned();
+            let current_loc = state.current_location().clone();
+            let total_known = if selected.len() > 1 {
+                Some(state.selected_total_size())
+            } else {
+                None
+            };
+            (selected, selected_entry, current_loc, total_known)
+        };
+
+        self.properties.update(cx, |props, cx| {
+            match selected.as_slice() {
+                [] => match current_loc {
+                    Location::Local(path) => props.open_local_path(path, cx),
+                    Location::Remote { .. } => props.open_remote(current_loc, None, true, cx),
+                },
+                [Location::Local(path)] => props.open_local_path(path.clone(), cx),
+                [loc @ Location::Remote { .. }] => {
+                    let is_dir = selected_entry
+                        .as_ref()
+                        .is_some_and(kwati_core::Entry::is_dir);
+                    props.open_remote(loc.clone(), selected_entry, is_dir, cx);
+                }
+                many => {
+                    let local_paths: Vec<_> = many
+                        .iter()
+                        .filter_map(|loc| match loc {
+                            Location::Local(p) => Some(p.clone()),
+                            Location::Remote { .. } => None,
+                        })
+                        .collect();
+                    if local_paths.len() == many.len() {
+                        props.open_multi_local(local_paths, cx);
+                    } else {
+                        props.open_multi_remote(many.to_vec(), total_known_bytes, cx);
+                    }
+                }
+            }
+            props.focus(window, cx);
         });
     }
 
@@ -1519,6 +1821,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_new_folder))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_properties))
             .on_action(cx.listener(Self::on_manage_servers))
             .on_action(cx.listener(Self::on_toggle_search))
             .on_action(cx.listener(Self::on_refresh_listing))
@@ -1708,6 +2011,7 @@ impl Render for MainView {
                     ),
             )
             // Dialog overlays
+            .child(self.properties.clone())
             .child(self.dialogs.clone())
             .child(self.remote_dialogs.clone())
             .child(self.settings.clone())

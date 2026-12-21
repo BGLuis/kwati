@@ -142,6 +142,7 @@ icons! {
     FolderVideos => "folder-videos",
     Home => "home",
     Image => "image",
+    Info => "info",
     Network => "network",
     OpenWith => "open-with",
     PanelLeft => "panel-left",

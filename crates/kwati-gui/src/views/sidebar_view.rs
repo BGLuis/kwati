@@ -515,6 +515,18 @@ pub enum SidebarViewEvent {
         is_trash: bool,
         position: Point<Pixels>,
     },
+    OpenDriveContextMenu {
+        index: usize,
+        position: Point<Pixels>,
+    },
+    OpenUnmountedDriveContextMenu {
+        index: usize,
+        position: Point<Pixels>,
+    },
+    OpenNetworkShareContextMenu {
+        index: usize,
+        position: Point<Pixels>,
+    },
 }
 
 impl EventEmitter<SidebarViewEvent> for SidebarView {}
@@ -1073,6 +1085,44 @@ impl SidebarView {
         self.volumes.push(volume);
     }
 
+    pub fn is_drive_ejecting(&self, mount_point: &Path) -> bool {
+        self.ejecting_mounts.contains(mount_point)
+    }
+
+    pub fn is_drive_mounting(&self, drive_id: &str) -> bool {
+        self.mounting_drives.contains(drive_id)
+    }
+
+    pub fn open_drive_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(vol) = self.volumes.get(index) {
+            if vol.is_mounted {
+                let path = vol.mount_point.clone();
+                self.navigate_to_path(&path, cx);
+            }
+        }
+    }
+
+    pub fn eject_drive_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(vol) = self.volumes.get(index).cloned() {
+            if vol.is_removable && vol.is_mounted {
+                self.eject_drive(vol.mount_point, vol.name, cx);
+            }
+        }
+    }
+
+    pub fn mount_unmounted_drive_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(drive) = self.unmounted_drives.get(index).cloned() {
+            self.mount_drive(drive, cx);
+        }
+    }
+
+    pub fn open_network_share_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(share) = self.network.get(index) {
+            let path = share.mount_point.clone();
+            self.navigate_to_path(&path, cx);
+        }
+    }
+
     fn mark_volume_busy(&mut self, mount_point: &Path, reason: String, now: Instant) {
         self.busy_volumes
             .insert(mount_point.to_path_buf(), (reason.clone(), now));
@@ -1477,6 +1527,16 @@ impl SidebarView {
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.set_hover(row_key, *hovered, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SidebarViewEvent::OpenDriveContextMenu {
+                        index: ix,
+                        position: event.position,
+                    });
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -1731,6 +1791,16 @@ impl SidebarView {
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.set_hover(row_key, *hovered, cx);
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SidebarViewEvent::OpenUnmountedDriveContextMenu {
+                        index: ux,
+                        position: event.position,
+                    });
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -2061,6 +2131,16 @@ impl SidebarView {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover(key, *hovered, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarViewEvent::OpenDriveContextMenu {
+                                index: ix,
+                                position: event.position,
+                            });
+                        }),
+                    )
                     .when(is_mounted, |s| {
                         s.drag_over::<DragEntries>(move |style, dragged, window, cx| {
                             let theme = Theme::get(cx);
@@ -2149,6 +2229,16 @@ impl SidebarView {
                         this.set_hover(key, *hovered, cx);
                     }))
                     .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarViewEvent::OpenUnmountedDriveContextMenu {
+                                index: ux,
+                                position: event.position,
+                            });
+                        }),
+                    )
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.set_press(key, true, cx);
@@ -2216,6 +2306,16 @@ impl SidebarView {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover(key, *hovered, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarViewEvent::OpenNetworkShareContextMenu {
+                                index: ix,
+                                position: event.position,
+                            });
+                        }),
+                    )
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
                         let mounts = &app_state_share_drag.read(cx).volume_mounts;
@@ -3008,6 +3108,16 @@ impl Render for SidebarView {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover(key, *hovered, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(SidebarViewEvent::OpenNetworkShareContextMenu {
+                                index: ix,
+                                position: event.position,
+                            });
+                        }),
+                    )
                     .drag_over::<DragEntries>(move |style, dragged, window, cx| {
                         let theme = Theme::get(cx);
                         let mounts = &app_state_net_drag.read(cx).volume_mounts;

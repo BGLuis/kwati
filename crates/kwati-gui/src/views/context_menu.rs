@@ -52,9 +52,22 @@ pub enum ContextMenuAction {
     NewFile,
     Undo,
     Refresh,
+    Properties,
     SidebarOpen(usize),
     SidebarRename(usize),
     SidebarRemove(usize),
+    SidebarPlaceProperties(usize),
+    DriveOpen(usize),
+    DriveCopyLocation(usize),
+    DrivePin(usize),
+    DriveEject(usize),
+    DriveProperties(usize),
+    UnmountedDriveMount(usize),
+    UnmountedDriveCopyDevice(usize),
+    UnmountedDriveProperties(usize),
+    NetworkShareOpen(usize),
+    NetworkShareCopyLocation(usize),
+    NetworkShareProperties(usize),
     OpenPathSegment(usize),
     SetViewMode(ViewMode),
     SetSortColumn(SortColumn),
@@ -198,6 +211,12 @@ const UNDO_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "Ctrl+Z"
 };
 
+const PROPERTIES_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "Cmd+I"
+} else {
+    "Alt+Enter"
+};
+
 fn build_multi_selection_menu_entries(
     trash_available: bool,
     all_local: bool,
@@ -246,6 +265,14 @@ fn build_multi_selection_menu_entries(
         Some("Delete"),
         true,
         true,
+    ));
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(menu_item(
+        ContextMenuAction::Properties,
+        "Propriedades",
+        Some(PROPERTIES_SHORTCUT),
+        true,
+        false,
     ));
     entries
 }
@@ -475,6 +502,14 @@ fn build_context_menu_entries_with_executable(
             true,
             false,
         ));
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::Properties,
+            "Propriedades",
+            Some(PROPERTIES_SHORTCUT),
+            true,
+            false,
+        ));
         return entries;
     }
 
@@ -606,6 +641,14 @@ fn build_context_menu_entries_with_executable(
                 true,
                 true,
             ),
+            ContextMenuEntry::Separator,
+            menu_item(
+                ContextMenuAction::Properties,
+                "Propriedades",
+                Some(PROPERTIES_SHORTCUT),
+                true,
+                false,
+            ),
         ]);
         entries
     } else {
@@ -655,7 +698,7 @@ fn build_open_with_submenu_items(apps: &[AppInfo]) -> Vec<ContextMenuEntry> {
 }
 
 /// Builds the context menu entries for a sidebar Places item at `index`.
-/// Trash can be opened, while folders can be opened, renamed, or removed from Places.
+/// Trash can be opened, while folders can be opened, renamed, removed from Places, or inspected.
 pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<ContextMenuEntry> {
     if is_trash {
         return vec![menu_item(
@@ -685,6 +728,126 @@ pub fn build_sidebar_place_menu_entries(index: usize, is_trash: bool) -> Vec<Con
         menu_item(
             ContextMenuAction::SidebarRemove(index),
             "Remover dos Locais",
+            None,
+            true,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::SidebarPlaceProperties(index),
+            "Propriedades",
+            None,
+            true,
+            false,
+        ),
+    ]
+}
+
+/// Builds the context menu entries for a mounted storage drive in the sidebar.
+pub fn build_drive_menu_entries(
+    index: usize,
+    is_mounted: bool,
+    is_removable: bool,
+    is_ejecting: bool,
+    is_pinned: bool,
+) -> Vec<ContextMenuEntry> {
+    let mut entries = vec![
+        menu_item(
+            ContextMenuAction::DriveOpen(index),
+            "Abrir",
+            None,
+            is_mounted,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::DriveCopyLocation(index),
+            "Copiar localização",
+            None,
+            is_mounted,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::DrivePin(index),
+            "Adicionar aos Locais",
+            None,
+            is_mounted && !is_pinned,
+            false,
+        ),
+    ];
+    if is_removable && is_mounted {
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(menu_item(
+            ContextMenuAction::DriveEject(index),
+            if is_ejecting { "Ejetando…" } else { "Ejetar" },
+            None,
+            !is_ejecting,
+            false,
+        ));
+    }
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(menu_item(
+        ContextMenuAction::DriveProperties(index),
+        "Propriedades",
+        None,
+        true,
+        false,
+    ));
+    entries
+}
+
+/// Builds the context menu entries for an unmounted removable drive in the sidebar.
+pub fn build_unmounted_drive_menu_entries(
+    index: usize,
+    is_mounting: bool,
+    has_device: bool,
+) -> Vec<ContextMenuEntry> {
+    vec![
+        menu_item(
+            ContextMenuAction::UnmountedDriveMount(index),
+            if is_mounting { "Montando…" } else { "Montar" },
+            None,
+            !is_mounting,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::UnmountedDriveCopyDevice(index),
+            "Copiar dispositivo",
+            None,
+            has_device,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::UnmountedDriveProperties(index),
+            "Propriedades",
+            None,
+            true,
+            false,
+        ),
+    ]
+}
+
+/// Builds the context menu entries for a mounted network share in the sidebar.
+pub fn build_network_share_menu_entries(index: usize) -> Vec<ContextMenuEntry> {
+    vec![
+        menu_item(
+            ContextMenuAction::NetworkShareOpen(index),
+            "Abrir",
+            None,
+            true,
+            false,
+        ),
+        menu_item(
+            ContextMenuAction::NetworkShareCopyLocation(index),
+            "Copiar localização",
+            None,
+            true,
+            false,
+        ),
+        ContextMenuEntry::Separator,
+        menu_item(
+            ContextMenuAction::NetworkShareProperties(index),
+            "Propriedades",
             None,
             true,
             false,
@@ -1260,6 +1423,61 @@ impl ContextMenuView {
         );
     }
 
+    /// Opens the menu at `position` for a mounted drive in the sidebar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_drive_at(
+        &mut self,
+        index: usize,
+        is_mounted: bool,
+        is_removable: bool,
+        is_ejecting: bool,
+        is_pinned: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_drive_menu_entries(index, is_mounted, is_removable, is_ejecting, is_pinned),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` for an unmounted drive in the sidebar.
+    pub fn open_for_unmounted_drive_at(
+        &mut self,
+        index: usize,
+        is_mounting: bool,
+        has_device: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_unmounted_drive_menu_entries(index, is_mounting, has_device),
+            position,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the menu at `position` for a mounted network share in the sidebar.
+    pub fn open_for_network_share_at(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_entries(
+            build_network_share_menu_entries(index),
+            position,
+            window,
+            cx,
+        );
+    }
+
     /// Opens the menu at `position` with the path bar's collapsed `segments`.
     pub fn open_for_path_segments_at(
         &mut self,
@@ -1513,14 +1731,28 @@ impl ContextMenuView {
 /// The leading icon of `action`, or `None` for an option that shows a check mark in its place.
 pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
     match action {
-        ContextMenuAction::Open | ContextMenuAction::OpenPathSegment(_) => Some(IconName::Folder),
+        ContextMenuAction::Open
+        | ContextMenuAction::OpenPathSegment(_)
+        | ContextMenuAction::DriveOpen(_)
+        | ContextMenuAction::NetworkShareOpen(_) => Some(IconName::Folder),
         ContextMenuAction::RunExecutable => Some(IconName::FileBinary),
         ContextMenuAction::RunExecutableInTerminal => Some(IconName::FileScript),
-        ContextMenuAction::Copy | ContextMenuAction::CopyLocation => Some(IconName::Copy),
+        ContextMenuAction::Copy
+        | ContextMenuAction::CopyLocation
+        | ContextMenuAction::DriveCopyLocation(_)
+        | ContextMenuAction::UnmountedDriveCopyDevice(_)
+        | ContextMenuAction::NetworkShareCopyLocation(_) => Some(IconName::Copy),
         ContextMenuAction::Remove => Some(IconName::Trash),
         ContextMenuAction::NewFolder => Some(IconName::Folder),
         ContextMenuAction::NewFile => Some(IconName::File),
         ContextMenuAction::Refresh => Some(IconName::Refresh),
+        ContextMenuAction::Properties
+        | ContextMenuAction::SidebarPlaceProperties(_)
+        | ContextMenuAction::DriveProperties(_)
+        | ContextMenuAction::UnmountedDriveProperties(_)
+        | ContextMenuAction::NetworkShareProperties(_) => Some(IconName::Info),
+        ContextMenuAction::DriveEject(_) => Some(IconName::Eject),
+        ContextMenuAction::UnmountedDriveMount(_) => Some(IconName::Drive),
         ContextMenuAction::SidebarRemove(_) => Some(IconName::Close),
         ContextMenuAction::OpenWithApp(_)
         | ContextMenuAction::OpenWithDialog
@@ -1528,7 +1760,7 @@ pub fn menu_action_icon(action: ContextMenuAction) -> Option<IconName> {
         ContextMenuAction::ExtractHere | ContextMenuAction::Compress => Some(IconName::FileArchive),
         ContextMenuAction::ExtractToSubdir => Some(IconName::Folder),
         ContextMenuAction::Rename | ContextMenuAction::SidebarRename(_) => Some(IconName::Rename),
-        ContextMenuAction::Bookmark => Some(IconName::Bookmark),
+        ContextMenuAction::Bookmark | ContextMenuAction::DrivePin(_) => Some(IconName::Bookmark),
         ContextMenuAction::Cut => Some(IconName::Cut),
         ContextMenuAction::Paste => Some(IconName::Paste),
         ContextMenuAction::Undo => Some(IconName::Undo),

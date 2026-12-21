@@ -19,6 +19,7 @@ actions!(
     kwati,
     [
         OpenSettings,
+        OpenProperties,
         ReconnectRemote,
         DisconnectRemote,
         RefreshListing,
@@ -76,6 +77,8 @@ pub fn register_keybindings(cx: &mut App) {
         // Settings & remote
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("alt-enter", OpenProperties, None),
+        KeyBinding::new("cmd-i", OpenProperties, None),
     ]);
     crate::views::search_view::register_search_keybindings(cx);
 }

@@ -1,0 +1,288 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use kwati_core::{
+    apply_unix_permissions, compute_dir_stats, compute_file_hashes, inspect_content_details,
+    inspect_mount_properties, inspect_path_properties, inspect_unmounted_drive_properties,
+    match_expected_hash, UnmountedDrive,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "kwati_core_props_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn inspects_file_folder_and_symlink_properties() {
+    let dir = TempDir::new("basic");
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "linha um\nlinha dois\n").unwrap();
+
+    let props = inspect_path_properties(&file).unwrap();
+    assert_eq!(props.name, "notes.txt");
+    assert!(props.is_file);
+    assert!(!props.is_dir);
+    assert!(!props.is_symlink);
+    assert_eq!(props.size_bytes, 20);
+    assert_eq!(props.parent.as_deref(), Some(dir.path()));
+    assert!(props.modified.is_some());
+    assert!(props.mount.is_some());
+
+    #[cfg(unix)]
+    {
+        assert!(props.unix_permissions.is_some());
+        assert!(props.inode.is_some());
+
+        let link = dir.path().join("notes-link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let link_props = inspect_path_properties(&link).unwrap();
+        assert!(link_props.is_symlink);
+        assert!(!link_props.symlink_broken);
+        assert_eq!(link_props.symlink_target.as_deref(), Some(file.as_path()));
+
+        let broken = dir.path().join("broken-link");
+        std::os::unix::fs::symlink(dir.path().join("missing.txt"), &broken).unwrap();
+        let broken_props = inspect_path_properties(&broken).unwrap();
+        assert!(broken_props.is_symlink);
+        assert!(broken_props.symlink_broken);
+    }
+}
+
+#[test]
+fn compute_dir_stats_counts_recursively_without_following_symlinks_and_dedups_hardlinks() {
+    let dir = TempDir::new("dir_stats");
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let f1 = dir.path().join("a.bin");
+    let f2 = sub.join("b.bin");
+    fs::write(&f1, vec![1u8; 1000]).unwrap();
+    fs::write(&f2, vec![2u8; 500]).unwrap();
+
+    #[cfg(unix)]
+    {
+        // Hard link to f1 should not double-count bytes.
+        fs::hard_link(&f1, sub.join("a-hard.bin")).unwrap();
+        // Symlink loop back to root must not cause infinite recursion.
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop")).unwrap();
+    }
+
+    let cancel = AtomicBool::new(false);
+    let stats = compute_dir_stats(&[dir.path().to_path_buf()], &cancel, |_| {});
+    assert!(stats.completed);
+    assert!(!stats.cancelled);
+    assert_eq!(stats.dir_count, 1);
+    #[cfg(unix)]
+    {
+        assert_eq!(stats.file_count, 3);
+        assert_eq!(stats.symlink_count, 1);
+        // Logical bytes = 1000 (f1, deduped) + 500 (f2) + symlink target length.
+        assert!(stats.total_bytes >= 1500 && stats.total_bytes < 2000);
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(stats.file_count, 2);
+        assert_eq!(stats.total_bytes, 1500);
+    }
+}
+
+#[test]
+fn compute_dir_stats_respects_cancellation() {
+    let dir = TempDir::new("cancel");
+    fs::write(dir.path().join("x.txt"), "hello").unwrap();
+    let cancel = AtomicBool::new(true);
+    let stats = compute_dir_stats(&[dir.path().to_path_buf()], &cancel, |_| {});
+    assert!(stats.cancelled);
+    assert!(!stats.completed);
+}
+
+#[test]
+fn computes_rfc_hashes_in_single_pass_and_supports_cancel() {
+    let dir = TempDir::new("hashes");
+    let file = dir.path().join("abc.txt");
+    fs::write(&file, b"abc").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let hashes = compute_file_hashes(&file, &cancel, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(hashes.bytes_hashed, 3);
+    assert_eq!(hashes.crc32, "352441c2");
+    assert_eq!(hashes.md5, "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(hashes.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(
+        hashes.sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hashes.sha512,
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+    assert_eq!(
+        match_expected_hash(&hashes, &hashes.sha256.to_uppercase()),
+        Some("SHA-256")
+    );
+    assert_eq!(match_expected_hash(&hashes, "352441c2"), Some("CRC32"));
+
+    let cancelled = AtomicBool::new(true);
+    assert!(compute_file_hashes(&file, &cancelled, |_| {})
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
+    let dir = TempDir::new("details");
+
+    // Text file
+    let txt = dir.path().join("sample.rs");
+    fs::write(&txt, "fn main() {\r\n    println!(\"olá\");\r\n}\r\n").unwrap();
+    let txt_secs = inspect_content_details(&txt);
+    let txt_sec = txt_secs.iter().find(|s| s.title == "Texto").unwrap();
+    assert!(txt_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Codificação" && r.value == "UTF-8"));
+    assert!(txt_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Quebra de linha" && r.value == "CRLF (Windows)"));
+    assert!(txt_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Linhas" && r.value == "3"));
+
+    // SVG file
+    let svg = dir.path().join("icon.svg");
+    fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32"/></svg>"#,
+    )
+    .unwrap();
+    let svg_secs = inspect_content_details(&svg);
+    let svg_sec = svg_secs
+        .iter()
+        .find(|s| s.title == "Imagem vetorial SVG")
+        .unwrap();
+    assert!(svg_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Dimensões" && r.value == "64 × 32 px"));
+
+    // PNG file
+    let png = dir.path().join("pixel.png");
+    let img = image::RgbaImage::new(16, 9);
+    img.save(&png).unwrap();
+    let png_secs = inspect_content_details(&png);
+    let img_sec = png_secs.iter().find(|s| s.title == "Imagem").unwrap();
+    assert!(img_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Formato" && r.value == "PNG"));
+    assert!(img_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Dimensões" && r.value == "16 × 9 px"));
+    assert!(img_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Proporção" && r.value == "16:9"));
+
+    // .desktop file
+    let desktop = dir.path().join("demo.desktop");
+    fs::write(
+        &desktop,
+        "[Desktop Entry]\nName=Demo App\nExec=demo %u\nTerminal=false\n",
+    )
+    .unwrap();
+    let desk_secs = inspect_content_details(&desktop);
+    let desk_sec = desk_secs
+        .iter()
+        .find(|s| s.title == "Atalho .desktop")
+        .unwrap();
+    assert!(desk_sec
+        .rows
+        .iter()
+        .any(|r| r.label == "Nome do aplicativo" && r.value == "Demo App"));
+}
+
+#[test]
+fn inspects_mount_and_unmounted_drive_properties() {
+    let dir = TempDir::new("mount");
+    let mount = inspect_mount_properties(dir.path()).unwrap();
+    assert!(!mount.filesystem_type.is_empty());
+    assert!(mount.total_bytes > 0);
+
+    let unmounted = UnmountedDrive {
+        id: "/org/freedesktop/UDisks2/block_devices/sdb1".into(),
+        drive_id: None,
+        name: "BACKUP".into(),
+        device: "/dev/nonexistent-kwati-test".into(),
+        file_system: "exfat".into(),
+        total_space: 64 * 1024 * 1024 * 1024,
+    };
+    let drive_props = inspect_unmounted_drive_properties(&unmounted);
+    assert!(!drive_props.is_mounted);
+    assert_eq!(drive_props.name, "BACKUP");
+    assert_eq!(drive_props.unmounted_filesystem.as_deref(), Some("exfat"));
+    assert_eq!(
+        drive_props.unmounted_total_bytes,
+        Some(64 * 1024 * 1024 * 1024)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn applies_unix_permissions_single_and_recursive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("chmod");
+    let file = dir.path().join("script.sh");
+    fs::write(&file, "#!/bin/sh\n").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let updated = apply_unix_permissions(&file, 0o754, false, &cancel).unwrap();
+    assert_eq!(updated, 1);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o754
+    );
+
+    let sub = dir.path().join("folder");
+    fs::create_dir_all(&sub).unwrap();
+    let nested = sub.join("nested.txt");
+    fs::write(&nested, "ok").unwrap();
+    let count = apply_unix_permissions(&sub, 0o750, true, &cancel).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert_eq!(
+        fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}

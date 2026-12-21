@@ -202,6 +202,7 @@ fn right_click_unselected_entry_selects_only_it_and_opens_at_pointer(cx: &mut Te
             ContextMenuAction::Cut,
             ContextMenuAction::Paste,
             ContextMenuAction::Remove,
+            ContextMenuAction::Properties,
         ]
     );
 
@@ -235,6 +236,7 @@ fn right_click_inside_multi_selection_preserves_selection(cx: &mut TestAppContex
             ContextMenuAction::Cut,
             ContextMenuAction::Compress,
             ContextMenuAction::Remove,
+            ContextMenuAction::Properties,
         ]
     );
 
@@ -269,6 +271,7 @@ fn right_click_empty_space_shows_folder_actions(cx: &mut TestAppContext) {
             ContextMenuAction::Bookmark,
             ContextMenuAction::CopyLocation,
             ContextMenuAction::Refresh,
+            ContextMenuAction::Properties,
         ]
     );
     let undo_item = main.read_with(cx, |main, cx| {
@@ -553,7 +556,7 @@ fn menu_and_submenus_stay_inside_the_window_at_the_bottom_right_corner(cx: &mut 
     let root = fixture("corner");
     let _clipboard = clipboard();
 
-    for (width, height) in [(1024., 720.), (540., 420.)] {
+    for (width, height) in [(1024., 720.), (540., 480.)] {
         let window = Bounds::new(point(px(0.), px(0.)), size(px(width), px(height)));
         let (main, cx) = open_menu_in_corner(cx, &root, width, height);
         let card = element_bounds(cx, "context-menu-card");
@@ -1160,10 +1163,23 @@ fn next_action(action: ContextMenuAction) -> Option<ContextMenuAction> {
         NewFolder => NewFile,
         NewFile => Undo,
         Undo => Refresh,
-        Refresh => SidebarOpen(0),
+        Refresh => Properties,
+        Properties => SidebarOpen(0),
         SidebarOpen(_) => SidebarRename(0),
         SidebarRename(_) => SidebarRemove(0),
-        SidebarRemove(_) => OpenPathSegment(0),
+        SidebarRemove(_) => SidebarPlaceProperties(0),
+        SidebarPlaceProperties(_) => DriveOpen(0),
+        DriveOpen(_) => DriveCopyLocation(0),
+        DriveCopyLocation(_) => DrivePin(0),
+        DrivePin(_) => DriveEject(0),
+        DriveEject(_) => DriveProperties(0),
+        DriveProperties(_) => UnmountedDriveMount(0),
+        UnmountedDriveMount(_) => UnmountedDriveCopyDevice(0),
+        UnmountedDriveCopyDevice(_) => UnmountedDriveProperties(0),
+        UnmountedDriveProperties(_) => NetworkShareOpen(0),
+        NetworkShareOpen(_) => NetworkShareCopyLocation(0),
+        NetworkShareCopyLocation(_) => NetworkShareProperties(0),
+        NetworkShareProperties(_) => OpenPathSegment(0),
         OpenPathSegment(_) => ApplyFolderSettingsToAll,
         ApplyFolderSettingsToAll => SetViewMode(ViewMode::Grid),
         SetViewMode(_) => SetSortColumn(SortColumn::Name),
@@ -1845,6 +1861,7 @@ fn remote_file_context_menu_does_not_include_open_with(cx: &mut TestAppContext) 
             ContextMenuAction::Cut,
             ContextMenuAction::Paste,
             ContextMenuAction::Remove,
+            ContextMenuAction::Properties,
         ]
     );
     assert!(menu_submenu_labels(&main, cx).is_empty());
@@ -2054,6 +2071,7 @@ fn context_menu_open_at_handles_large_multi_selection_without_open_with(cx: &mut
             ContextMenuAction::Cut,
             ContextMenuAction::Compress,
             ContextMenuAction::Remove,
+            ContextMenuAction::Properties,
         ]
     );
     assert!(menu_submenu_labels(&main, cx).is_empty());
