@@ -862,6 +862,16 @@ fn svg_that_needs_huge_bitmaps_is_rejected() {
     assert!(thumbnail(&filter(8, flood)).is_ok());
     assert!(thumbnail(&filter(60_000, flood)).is_err());
     assert!(thumbnail(&filter(8, &merge)).is_err());
+    // The second region is tiny, but its inputs still copy the layer, as large as the first.
+    let copies = "<feColorMatrix in=\"SourceGraphic\"/>".repeat(2_000);
+    let two_filters = format!(
+        r##"<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="40">{flood}</filter><filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">{copies}</filter><g filter="url(#a) url(#b)"><rect width="8" height="8"/></g>"##
+    );
+    assert!(thumbnail(&two_filters).is_err());
+    let noise =
+        |octaves: u32| format!(r#"<feTurbulence baseFrequency="0.1" numOctaves="{octaves}"/>"#);
+    assert!(thumbnail(&filter(8, &noise(4))).is_ok());
+    assert!(thumbnail(&filter(8, &noise(1_000_000))).is_err());
 
     let clips = |depth: usize| {
         let nested: String = (1..=depth)
@@ -908,9 +918,9 @@ fn svg_that_expands_while_parsing_is_rejected() {
     use std::io::Write;
     let dir = TestDir::new("thumb_svg_expansion");
     let svg_file = dir.file("expansion.svg");
-    let gzip = |text: &str| {
+    let gzip = |data: &[u8]| {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(text.as_bytes()).unwrap();
+        encoder.write_all(data).unwrap();
         encoder.finish().unwrap()
     };
     let thumbnail = |data: &[u8]| {
@@ -923,8 +933,10 @@ fn svg_that_expands_while_parsing_is_rejected() {
             " ".repeat(spaces)
         )
     };
-    assert!(thumbnail(&gzip(&padded(10))).is_ok());
-    assert!(thumbnail(&gzip(&padded(5_000_000))).is_err());
+    assert!(thumbnail(&gzip(padded(10).as_bytes())).is_ok());
+    let bomb = gzip(padded(5_000_000).as_bytes());
+    assert!(thumbnail(&bomb).is_err());
+    assert!(thumbnail(&gzip(&bomb)).is_err());
 
     // Old Illustrator exports declare their namespaces as entities.
     let entities = |length: usize, references: usize| {
@@ -936,4 +948,6 @@ fn svg_that_expands_while_parsing_is_rejected() {
     };
     assert!(thumbnail(entities(30, 20).as_bytes()).is_ok());
     assert!(thumbnail(entities(1_000_000, 100_000).as_bytes()).is_err());
+    let nested = entities(30, 1).replace("<!ENTITY a", "<!ENTITY b '&a;&a;'><!ENTITY a");
+    assert!(thumbnail(nested.as_bytes()).is_err());
 }

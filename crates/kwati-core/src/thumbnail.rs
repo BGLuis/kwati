@@ -71,10 +71,11 @@ const MAX_SVG_NODES: usize = 10_000;
 const MAX_SVG_FILTERS: usize = 32;
 /// Maximum bytes of embedded images kept while parsing an SVG, counting each `<use>` of one.
 const MAX_SVG_EMBEDDED_BYTES: u64 = 32 * 1024 * 1024;
-/// Estimated bytes an SVG's XML entities may expand to.
-const MAX_SVG_ENTITY_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum bytes an SVG's XML entities may expand to.
+const MAX_SVG_ENTITY_BYTES: u64 = 32 * 1024 * 1024;
 const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
-/// Maximum bytes of layers and pattern tiles filled over a whole SVG, which bounds the time.
+/// Maximum bytes of layers, pattern tiles, and filter passes computed over a whole SVG, which
+/// bounds the time.
 const MAX_SVG_TOTAL_BITMAP_BYTES: f64 = 2.0 * 1024.0 * 1024.0 * 1024.0;
 /// Hard safety cap on frame background image file bytes read into memory.
 pub const MAX_FRAME_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
@@ -313,6 +314,7 @@ pub(crate) fn parse_untrusted_svg(data: &[u8]) -> io::Result<usvg::Tree> {
         data
     };
     check_svg_entities(data)?;
+    let text = std::str::from_utf8(data).map_err(invalid_data)?;
 
     let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
     let embedded = Mutex::new((0u64, 0usize));
@@ -342,23 +344,35 @@ pub(crate) fn parse_untrusted_svg(data: &[u8]) -> io::Result<usvg::Tree> {
         },
         ..Default::default()
     };
-    panic::catch_unwind(AssertUnwindSafe(|| usvg::Tree::from_data(data, &options)))
+    panic::catch_unwind(AssertUnwindSafe(|| usvg::Tree::from_str(text, &options)))
         .map_err(|_| invalid_data("SVG embeds too much data"))?
         .map_err(invalid_data)
 }
 
 /// The XML parser copies an entity's text for each reference to it, without a limit on the total.
-/// The square allows for entities that refer to others.
 fn check_svg_entities(data: &[u8]) -> io::Result<()> {
     const DECLARATION: &[u8] = b"<!ENTITY";
-    if data.windows(DECLARATION.len()).any(|w| w == DECLARATION) {
-        let references = data.iter().filter(|&&byte| byte == b'&').count() as u64;
-        let cost = references
-            .saturating_mul(references)
-            .saturating_mul(data.len() as u64);
-        if cost > MAX_SVG_ENTITY_BYTES {
-            return Err(invalid_data("SVG entities expand too much"));
+    let mut longest = 0;
+    for (start, _) in data
+        .windows(DECLARATION.len())
+        .enumerate()
+        .filter(|(_, window)| *window == DECLARATION)
+    {
+        let rest = &data[start..];
+        let Some(open) = rest.iter().position(|b| matches!(b, b'"' | b'\'')) else {
+            continue;
+        };
+        let value = rest[open + 1..].split(|&b| b == rest[open]).next();
+        let value = value.unwrap_or_default();
+        // Nested references multiply; real files only name XML namespaces.
+        if value.contains(&b'&') {
+            return Err(invalid_data("SVG entities refer to other entities"));
         }
+        longest = longest.max(value.len() as u64);
+    }
+    let references = data.iter().filter(|&&byte| byte == b'&').count() as u64;
+    if longest.saturating_mul(references) > MAX_SVG_ENTITY_BYTES {
+        return Err(invalid_data("SVG entities expand too much"));
     }
     Ok(())
 }
@@ -455,27 +469,41 @@ impl SvgCost {
             return Ok(());
         };
         let target = (region.width().ceil() + 1.0, region.height().ceil() + 1.0);
+        // An input taken from the layer keeps the layer's size.
+        let bytes = bitmap_bytes(target).max(bitmap_bytes(scope.target));
         // resvg keeps the result of every primitive, and needs up to two more bitmaps for one.
         let results = filter.primitives().len() + 2;
-        self.with_bitmap(results as f64 * bitmap_bytes(target), |cost| {
+        let (sx, sy) = scope.transform.get_scale();
+        self.with_bitmap(results as f64 * bytes, |cost| {
             for primitive in filter.primitives() {
-                match primitive.kind() {
+                // How many times each pixel is computed.
+                let passes = match primitive.kind() {
                     usvg::filter::Kind::Image(image) => {
-                        let (sx, sy) = scope.transform.get_scale();
                         let content = SvgScope {
                             transform: tiny_skia::Transform::from_scale(sx, sy),
                             target,
                             canvas: target,
                         };
                         cost.add_children(image.root(), content)?;
+                        1.0
                     }
-                    usvg::filter::Kind::Merge(merge) => {
-                        for _ in merge.inputs() {
-                            cost.with_bitmap(bitmap_bytes(target), |_| Ok(()))?;
-                        }
+                    usvg::filter::Kind::Merge(merge) => merge.inputs().len() as f64,
+                    // Noise takes far longer than copying a pixel.
+                    usvg::filter::Kind::Turbulence(noise) => 8.0 * f64::from(noise.num_octaves()),
+                    usvg::filter::Kind::ConvolveMatrix(convolve) => {
+                        f64::from(convolve.matrix().columns()) * f64::from(convolve.matrix().rows())
                     }
-                    _ => {}
-                }
+                    usvg::filter::Kind::Morphology(shape) => {
+                        let window = |radius: f32, scale: f32, side: f32| {
+                            f64::from(((radius * scale).ceil() * 2.0).clamp(1.0, side.max(1.0)))
+                        };
+                        window(shape.radius_x().get(), sx, target.0)
+                            * window(shape.radius_y().get(), sy, target.1)
+                    }
+                    // The rest take a constant time per pixel.
+                    _ => 1.0,
+                };
+                cost.spend(passes * bytes)?;
             }
             Ok(())
         })
@@ -549,17 +577,24 @@ impl SvgCost {
         Ok(())
     }
 
+    fn spend(&mut self, bytes: f64) -> io::Result<()> {
+        self.total_bitmap_bytes += bytes;
+        // The sum is NaN if any size was.
+        if self.total_bitmap_bytes.is_nan() || self.total_bitmap_bytes > MAX_SVG_TOTAL_BITMAP_BYTES
+        {
+            return Err(invalid_data("SVG takes too long to draw"));
+        }
+        Ok(())
+    }
+
     fn with_bitmap(
         &mut self,
         bytes: f64,
         contents: impl FnOnce(&mut Self) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.spend(bytes)?;
         self.live_bitmap_bytes += bytes;
-        self.total_bitmap_bytes += bytes;
-        let fits = self.live_bitmap_bytes <= self.max_live_bitmap_bytes
-            && self.total_bitmap_bytes <= MAX_SVG_TOTAL_BITMAP_BYTES;
-        // Also false for NaN.
-        if !fits {
+        if self.live_bitmap_bytes > self.max_live_bitmap_bytes {
             return Err(invalid_data("SVG needs too much memory"));
         }
         contents(self)?;
