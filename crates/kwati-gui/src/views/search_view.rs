@@ -18,7 +18,8 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -56,6 +57,10 @@ actions!(
     ]
 );
 
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
+const SEARCH_NOTIFY_COALESCE: Duration = Duration::from_millis(16);
+const MAX_LISTED_RESULTS: usize = 100;
+
 /// Registers search-specific keybindings.
 pub fn register_search_keybindings(cx: &mut App) {
     cx.bind_keys([
@@ -76,12 +81,38 @@ enum SearchMotionKey {
     RowHover(usize),
 }
 
+/// Hits collected between two updates of the view: only the best are kept, all are counted.
+#[derive(Default)]
+pub struct HitBatch {
+    best: Vec<SearchHit>,
+    total: usize,
+}
+
+impl HitBatch {
+    pub fn push(&mut self, hit: SearchHit) {
+        self.total += 1;
+        insert_ranked(&mut self.best, hit);
+    }
+}
+
+/// Between equal scores, the first hit to arrive stays ahead.
+fn insert_ranked(ranked: &mut Vec<SearchHit>, hit: SearchHit) {
+    let index = ranked.partition_point(|kept| kept.score >= hit.score);
+    if index < MAX_LISTED_RESULTS {
+        ranked.insert(index, hit);
+        ranked.truncate(MAX_LISTED_RESULTS);
+    }
+}
+
 pub struct SearchView {
     pub app_state: Entity<AppState>,
     pub search_input: Entity<TextInput>,
     pub focus_handle: FocusHandle,
     pub is_active: bool,
+    /// The best hits found so far, best first, up to `MAX_LISTED_RESULTS`.
     pub results: Vec<SearchHit>,
+    /// Every hit found so far, including those not kept in `results`.
+    pub total_hits: usize,
     pub selected_index: Option<usize>,
     pub respect_ignore: bool,
     pub is_searching: bool,
@@ -122,7 +153,7 @@ impl SearchView {
             let text = input.read(cx).text().to_string();
             if text != this.last_query {
                 this.last_query = text.clone();
-                this.start_search(text, cx);
+                this.schedule_search(text, cx);
             }
         });
 
@@ -152,6 +183,7 @@ impl SearchView {
             focus_handle,
             is_active: false,
             results: Vec::new(),
+            total_hits: 0,
             selected_index: None,
             respect_ignore: true,
             is_searching: false,
@@ -212,9 +244,7 @@ impl SearchView {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.stop_search();
         self.is_active = false;
-        self.results.clear();
-        self.selected_index = None;
-        self.search_error = None;
+        self.clear_results();
         self.pending_reveal = None;
         self.last_query.clear();
         self.search_input.update(cx, |input, cx| {
@@ -242,6 +272,13 @@ impl SearchView {
         self.is_searching = false;
     }
 
+    fn clear_results(&mut self) {
+        self.results.clear();
+        self.total_hits = 0;
+        self.selected_index = None;
+        self.search_error = None;
+    }
+
     /// Returns the configured remote depth limit when browsing a remote location, or `None` locally.
     pub fn remote_depth_limit(&self, cx: &App) -> Option<u32> {
         let state = self.app_state.read(cx);
@@ -251,12 +288,26 @@ impl SearchView {
         }
     }
 
+    /// Starts the search once typing pauses. The previous search and its results go away at once.
+    fn schedule_search(&mut self, query: String, cx: &mut Context<Self>) {
+        if query.trim().is_empty() {
+            self.start_search(query, cx);
+            return;
+        }
+        self.stop_search();
+        self.clear_results();
+        self.is_searching = true;
+        self.stream_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update(cx, |view, cx| view.start_search(query, cx));
+        }));
+        cx.notify();
+    }
+
     /// Starts a new recursive search below the current browsing location (local or remote).
     pub fn start_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.stop_search();
-        self.results.clear();
-        self.selected_index = None;
-        self.search_error = None;
+        self.clear_results();
 
         if query.trim().is_empty() {
             self.app_state.update(cx, |state, _cx| {
@@ -282,16 +333,26 @@ impl SearchView {
         self.current_root = Some(root_location.path().to_path_buf());
         self.current_location = Some(root_location.clone());
 
-        let (tx, mut rx) = mpsc::unbounded::<SearchHit>();
+        // Ranked on the walk's threads: a fast walk finds more hits per update than the UI thread
+        // can take in within a frame.
+        let pending = Arc::new(Mutex::new(HitBatch::default()));
+        let (batch_started, mut batches) = mpsc::unbounded::<()>();
+        let on_hit = {
+            let pending = Arc::clone(&pending);
+            move |hit| {
+                let mut batch = pending.lock().unwrap_or_else(|e| e.into_inner());
+                batch.push(hit);
+                if batch.total == 1 {
+                    let _ = batch_started.unbounded_send(());
+                }
+            }
+        };
         let handle = match root_location {
             Location::Local(root_path) => {
                 let options = SearchOptions {
                     respect_ignore: self.respect_ignore,
                 };
-                self.searcher
-                    .search(&root_path, &query, options, move |hit| {
-                        let _ = tx.unbounded_send(hit);
-                    })
+                self.searcher.search(&root_path, &query, options, on_hit)
             }
             Location::Remote { .. } => {
                 let Some(backend) = remote_backend else {
@@ -305,9 +366,7 @@ impl SearchView {
                     parallel_requests: remote_parallel,
                 };
                 self.searcher
-                    .search_remote(backend, root_location, &query, options, move |hit| {
-                        let _ = tx.unbounded_send(hit);
-                    })
+                    .search_remote(backend, root_location, &query, options, on_hit)
             }
         };
 
@@ -323,20 +382,15 @@ impl SearchView {
 
         // Stream hits onto the UI thread as the background walk discovers them.
         self.stream_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
-                let mut hits = vec![first];
-                while hits.len() < 50 {
-                    match rx.try_recv() {
-                        Ok(hit) => hits.push(hit),
-                        Err(_) => break,
-                    }
-                }
+            while batches.next().await.is_some() {
+                cx.background_executor().timer(SEARCH_NOTIFY_COALESCE).await;
+                let batch = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
 
                 let update_res = this.update(cx, |view, cx| {
                     if view.search_generation != generation {
                         return;
                     }
-                    view.add_hits(hits);
+                    view.add_hits(batch);
                     cx.notify();
                 });
                 if update_res.is_err() {
@@ -358,10 +412,12 @@ impl SearchView {
         cx.notify();
     }
 
-    /// Appends and sorts search hits.
-    pub fn add_hits(&mut self, hits: Vec<SearchHit>) {
-        self.results.extend(hits);
-        self.results.sort_by_key(|b| std::cmp::Reverse(b.score));
+    /// Merges the hits found since the last update, keeping only the best ones listed.
+    pub fn add_hits(&mut self, batch: HitBatch) {
+        self.total_hits += batch.total;
+        for hit in batch.best {
+            insert_ranked(&mut self.results, hit);
+        }
         if self.selected_index.is_none() && !self.results.is_empty() {
             self.selected_index = Some(0);
         }
@@ -404,9 +460,7 @@ impl SearchView {
         };
         if changed {
             self.stop_search();
-            self.results.clear();
-            self.selected_index = None;
-            self.search_error = None;
+            self.clear_results();
             self.current_root = Some(new_location.path().to_path_buf());
             self.current_location = Some(new_location.clone());
             cx.notify();
@@ -423,7 +477,7 @@ impl SearchView {
         if self.results.is_empty() {
             return;
         }
-        let max_len = self.results.len().min(100);
+        let max_len = self.results.len();
         let next = match self.selected_index {
             Some(i) if i + 1 < max_len => i + 1,
             _ => 0,
@@ -438,7 +492,7 @@ impl SearchView {
         if self.results.is_empty() {
             return;
         }
-        let max_len = self.results.len().min(100);
+        let max_len = self.results.len();
         let prev = match self.selected_index {
             Some(i) if i > 0 => i - 1,
             _ => max_len - 1,
@@ -492,7 +546,7 @@ impl SearchView {
         Some(target_path)
     }
 
-    /// Returns a slice of current search hits.
+    /// Returns the listed hits; [`Self::total_hits`] counts all of them.
     pub fn hits(&self) -> &[SearchHit] {
         &self.results
     }
@@ -576,7 +630,7 @@ impl Render for SearchView {
         };
 
         let query = self.last_query.clone();
-        let hit_count = self.results.len();
+        let hit_count = self.total_hits;
         let status_text = if let Some(err) = &self.search_error {
             err.clone()
         } else if self.is_searching {
@@ -610,7 +664,7 @@ impl Render for SearchView {
         let no_specials = SpecialFolders::default();
 
         let mut results_elements = Vec::new();
-        for (ix, hit) in self.results.iter().take(100).enumerate() {
+        for (ix, hit) in self.results.iter().enumerate() {
             let is_selected = selected_idx == Some(ix);
             let hover_t = self.motion.step_scalar(
                 SearchMotionKey::RowHover(ix),

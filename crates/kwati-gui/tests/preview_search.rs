@@ -20,6 +20,7 @@ use kwati_gui::views::preview_view::{
     generate_preview_for_with_options, is_image_path, prepare_preview_lines, prepare_preview_text,
     MetadataSummary, MAX_PREVIEW_LINES, MAX_PREVIEW_TEXT_BYTES,
 };
+use kwati_gui::views::search_view::{HitBatch, SearchView};
 use kwati_gui::views::MainView;
 
 #[test]
@@ -619,6 +620,34 @@ fn search_cancellation_on_directory_change() {
     handle.join();
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn the_best_hundred_match_a_full_sort(cx: &mut TestAppContext) {
+    const TOTAL: u32 = 400_000;
+    // Few distinct scores, so the order also depends on which hit arrived first.
+    let hits: Vec<SearchHit> = (0..TOTAL)
+        .map(|i| SearchHit {
+            path: PathBuf::from(format!("/root/{i}")),
+            score: i.wrapping_mul(2_654_435_761) >> 20,
+        })
+        .collect();
+    let mut sorted = hits.clone();
+    sorted.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+
+    let state = cx.new(|_| AppState::new(Location::Local(PathBuf::from("/root"))));
+    let search = cx.new(|cx| SearchView::new(state, cx));
+    search.update(cx, |search, _| {
+        for found in hits.chunks(7_000) {
+            let mut batch = HitBatch::default();
+            for hit in found {
+                batch.push(hit.clone());
+            }
+            search.add_hits(batch);
+        }
+        assert_eq!(search.hits(), &sorted[..100]);
+        assert_eq!(search.total_hits, TOTAL as usize);
+    });
 }
 
 use kwati_gui::actions::open_with::{
