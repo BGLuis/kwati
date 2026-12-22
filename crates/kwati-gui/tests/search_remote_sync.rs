@@ -205,15 +205,17 @@ fn wait_until(
     timeout: Duration,
     mut pred: impl FnMut(&mut VisualTestContext) -> bool,
 ) -> bool {
+    // Timers run on the test clock, which only moves when it is advanced.
+    let step = Duration::from_millis(5);
     let start = Instant::now();
     while start.elapsed() < timeout {
-        cx.run_until_parked();
+        cx.executor().advance_clock(step);
         if pred(cx) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(step);
     }
-    cx.run_until_parked();
+    cx.executor().advance_clock(step);
     pred(cx)
 }
 
@@ -734,4 +736,90 @@ fn search_ctrl_i_toggles_respect_ignore(cx: &mut TestAppContext) {
     }));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn setup_remote_search(
+    cx: &mut TestAppContext,
+    backend: Arc<MockTreeBackend>,
+) -> (Entity<SearchHarness>, &mut VisualTestContext) {
+    let root = Location::Remote {
+        profile_id: "srv".into(),
+        path: PathBuf::from("/root"),
+    };
+    let (harness, cx) = setup_harness(cx, root, move |state| {
+        let _ = state.remote.save_profile(test_profile("srv"), None);
+        let reconnecting = ReconnectingBackend::new(
+            move || Ok(Box::new(SharedBackend(Arc::clone(&backend)))),
+            RetryPolicy::default(),
+        )
+        .unwrap();
+        state.remote.add_connection("srv", reconnecting);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    (harness, cx)
+}
+
+#[gpui::test]
+fn fast_typing_starts_one_search(cx: &mut TestAppContext) {
+    let backend = MockTreeBackend::new(0, 1, Duration::ZERO);
+    let (harness, cx) = setup_remote_search(cx, Arc::clone(&backend));
+
+    for letter in ["t", "a", "r", "g", "e", "t"] {
+        cx.simulate_input(letter);
+        cx.executor().advance_clock(Duration::from_millis(49));
+        harness.read_with(cx, |h, cx| {
+            assert!(h.search.read(cx).is_searching);
+            assert_eq!(h.app_state.read(cx).search_query, None);
+        });
+    }
+
+    assert!(wait_until(cx, Duration::from_secs(2), |cx| {
+        harness.read_with(cx, |h, cx| !h.search.read(cx).is_searching)
+    }));
+    harness.read_with(cx, |h, cx| {
+        assert_eq!(h.search.read(cx).hits().len(), 1);
+        assert_eq!(h.app_state.read(cx).search_query.as_deref(), Some("target"));
+    });
+    // Each search lists the root folder once.
+    assert_eq!(backend.listed(), [PathBuf::from("/root")]);
+}
+
+#[gpui::test]
+fn late_results_of_the_previous_text_are_dropped(cx: &mut TestAppContext) {
+    let backend = MockTreeBackend::new(1, 2, Duration::ZERO);
+    let (harness, cx) = setup_remote_search(cx, Arc::clone(&backend));
+
+    cx.simulate_input("target_d1");
+    cx.executor().advance_clock(Duration::from_millis(50));
+    // The sub-folder is only listed after the hit in the root was delivered.
+    let start = Instant::now();
+    while backend.listed().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cx.run_until_parked();
+    harness.read_with(cx, |h, cx| {
+        assert!(
+            h.search.read(cx).hits().is_empty(),
+            "the hit must still be waiting to be shown when the text changes"
+        );
+    });
+
+    cx.simulate_keystrokes("backspace 2");
+    cx.executor().advance_clock(Duration::from_millis(49));
+    harness.read_with(cx, |h, cx| {
+        let search = h.search.read(cx);
+        assert_eq!(search.last_query, "target_d2");
+        assert!(search.hits().is_empty());
+    });
+
+    assert!(wait_until(cx, Duration::from_secs(2), |cx| {
+        harness.read_with(cx, |h, cx| !h.search.read(cx).is_searching)
+    }));
+    harness.read_with(cx, |h, cx| {
+        let paths: Vec<_> = h.search.read(cx).hits().iter().map(|h| &h.path).collect();
+        assert_eq!(paths, [Path::new("/root/sub/target_d2.txt")]);
+    });
 }
