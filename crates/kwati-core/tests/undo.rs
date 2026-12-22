@@ -307,6 +307,49 @@ fn undo_refuses_when_the_trashed_item_is_gone() {
 }
 
 #[test]
+fn undo_refuses_when_the_deletion_was_not_found_in_the_trash() {
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_not_found");
+    let doomed = dir.path.join("notes.txt");
+    let mut stack = UndoStack::new();
+    stack.record_trash(std::slice::from_ref(&doomed));
+
+    std::fs::write(&doomed, b"trashed by another program").unwrap();
+    trash(&doomed).unwrap();
+
+    let err = stack.undo().unwrap_err();
+    assert!(is_undo_refused(&err), "got: {err}");
+    assert!(!doomed.exists(), "another file was restored");
+}
+
+#[test]
+#[cfg(unix)]
+fn undo_tells_apart_items_trashed_in_the_same_second() {
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_same_second");
+    let doomed = dir.path.join("notes.txt");
+    let mut stack = UndoStack::new();
+    for content in ["first", "second", "third"] {
+        std::fs::write(&doomed, content).unwrap();
+        stack
+            .trash_and_record(std::slice::from_ref(&doomed))
+            .unwrap();
+        // Longer than the resolution of file times, far shorter than that of deletion dates.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for content in ["third", "second", "first"] {
+        stack.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&doomed).unwrap(), content);
+        std::fs::remove_file(&doomed).unwrap();
+    }
+}
+
+#[test]
 fn trash_ids_scale_with_the_number_of_items() {
     let trashed = |count: usize| -> (Vec<PathBuf>, Vec<TrashItem>) {
         (0..count)

@@ -5513,6 +5513,7 @@ impl Render for ListView {
                     );
 
                     div()
+                        .debug_selector(|| format!("exiting-row-{}", ex.name))
                         .absolute()
                         .left(size::ROW_INSET + px(x_throw))
                         .right(size::ROW_INSET - px(x_throw))
