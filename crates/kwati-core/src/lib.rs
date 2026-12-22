@@ -136,8 +136,8 @@ pub use trash::{
     TrashUnavailable,
 };
 pub use undo::{
-    is_undo_refused, CopiedEntry, MovedEntry, PathSnapshot, TrashedTarget, UndoAction, UndoRefused,
-    UndoStack, DEFAULT_MAX_UNDO,
+    find_trashed, is_undo_refused, match_trashed, CopiedEntry, MovedEntry, PathSnapshot,
+    TrashedTarget, UndoAction, UndoRefused, UndoStack, DEFAULT_MAX_UNDO,
 };
 pub use volume::{all_local_volumes, volume_kind, VolumeKind};
 pub use volumes::{
