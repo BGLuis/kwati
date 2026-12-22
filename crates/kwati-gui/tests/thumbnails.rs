@@ -1147,3 +1147,86 @@ fn grid_keeps_visible_pictures_and_evicts_them_after_leaving(cx: &mut TestAppCon
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A folder of 300 files in which only those named in `pictures` are images.
+fn long_folder(name: &str, pictures: impl Fn(usize) -> bool) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("kwati_test_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..300 {
+        if pictures(i) {
+            RgbaImage::from_pixel(1, 1, Rgba([0, 128, 255, 255]))
+                .save(dir.join(format!("{i:03}.png")))
+                .unwrap();
+        } else {
+            fs::write(dir.join(format!("{i:03}.txt")), b"text").unwrap();
+        }
+    }
+    dir
+}
+
+fn assert_loads_one_picture(main: &Entity<MainView>, cx: &mut VisualTestContext) {
+    wait_until(cx, Duration::from_secs(5), |cx| {
+        ready_thumbnails(main, cx) >= 1
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(ready_thumbnails(main, cx), 1, "a row off screen was loaded");
+}
+
+#[gpui::test]
+fn a_scrolled_grid_does_not_load_its_first_row(cx: &mut TestAppContext) {
+    let dir = long_folder("scrolled_grid", |i| i < 100 || i == 299);
+    let (main, cx) = open_window(cx, &dir, ViewMode::Details);
+    let set_enabled = |enabled: bool, cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state
+                    .update_settings(|s| {
+                        s.thumbnails_enabled = enabled;
+                        Ok(())
+                    })
+                    .unwrap();
+                state.set_view_mode(ViewMode::Grid);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    };
+    set_enabled(false, cx);
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.scroll_to_bottom();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    set_enabled(true, cx);
+    assert_loads_one_picture(&main, cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_grid_opened_from_a_scrolled_list_loads_only_its_top(cx: &mut TestAppContext) {
+    let dir = long_folder("list_to_grid", |i| i == 0 || i >= 100);
+    let (main, cx) = open_window(cx, &dir, ViewMode::Details);
+    main.update(cx, |main, cx| {
+        main.list.update(cx, |list, cx| {
+            list.scroll_to_bottom();
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        });
+    });
+    assert_loads_one_picture(&main, cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}

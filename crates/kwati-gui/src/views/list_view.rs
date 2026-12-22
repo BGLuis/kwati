@@ -6199,6 +6199,16 @@ impl Render for ListView {
                                 .size_full()
                                 .into_any_element()
                             } else {
+                                // The list renders one row just to measure it, which queues that
+                                // row's thumbnails first, so it has to be a row on screen. A mode
+                                // change scrolled after `current_top` was read.
+                                let measured_row = uniform_list_scroll_metrics(
+                                    &self.scroll_handle,
+                                    self.row_height,
+                                    list_item_count,
+                                    scroll_metrics.visible_items,
+                                )
+                                .current_top;
                                 uniform_list(
                                     "directory_entries",
                                     list_item_count,
@@ -6514,9 +6524,7 @@ impl Render for ListView {
                                         },
                                     ),
                                 )
-                                // Measuring renders the row, which queues its thumbnails ahead of
-                                // the rest: measure one that is on screen, not row 0.
-                                .with_width_from_item(Some(current_top))
+                                .with_width_from_item(Some(measured_row))
                                 .track_scroll(self.scroll_handle.clone())
                                 .when(view_mode != ViewMode::Grid, |rows| {
                                     rows.px(size::ROW_INSET)
