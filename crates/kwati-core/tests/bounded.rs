@@ -1,6 +1,7 @@
 use kwati_core::{
-    list_dir, list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, ListOptions,
-    Listing,
+    list_dir, list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options,
+    list_dir_finding_volume, volume_timeout, ListOptions, Listing, VolumeKind,
+    DEFAULT_MAX_ABANDONED,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -142,4 +143,62 @@ fn bounded_list_shows_hidden_entries_when_asked() {
     let options = ListOptions::default().show_hidden(true);
     let with_hidden = list_dir_bounded_with_options(&dir.path, timeout, options).unwrap();
     assert_eq!(with_hidden.len(), 2);
+}
+
+#[test]
+fn a_volume_that_does_not_answer_times_out_and_is_not_asked_forever() {
+    let dir = TestDir::new("silent_volume");
+    let timeout = Duration::from_secs(1);
+    let (releases, gates): (Vec<_>, Vec<_>) = (0..DEFAULT_MAX_ABANDONED)
+        .map(|_| mpsc::channel::<()>())
+        .unzip();
+    std::thread::scope(|scope| {
+        for gate in gates {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let err = list_dir_finding_volume(
+                    &dir.path,
+                    timeout,
+                    timeout,
+                    ListOptions::default(),
+                    move |_| {
+                        let _ = gate.recv();
+                        VolumeKind::Local
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                assert!(start.elapsed() >= timeout, "returned early");
+            });
+        }
+    });
+
+    let refused =
+        list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+            panic!("a refused question must not be asked")
+        })
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+
+    drop(releases);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+        VolumeKind::Local
+    })
+    .is_err()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the volume was never asked again"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sleeping_disk_gets_time_to_wake() {
+    let dir = TestDir::new("sleeping_disk");
+    let short = Duration::from_secs(1);
+    assert!(volume_timeout(&dir.path, short) >= Duration::from_secs(20));
 }
