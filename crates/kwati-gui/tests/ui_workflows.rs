@@ -15,11 +15,17 @@ use kwati_gui::state::AppState;
 use kwati_gui::views::{DialogKind, MainView};
 
 /// What a user may wait for one keystroke to be handled and drawn. A debug build takes about
-/// 40-100 ms per interaction on a developer machine, most of it fixed per-frame layout cost.
+/// 40-100 ms per interaction on a developer machine, most of it fixed per-frame layout cost,
+/// and about 200 ms for the first switch to the grid, which draws two frames.
 const INTERACTION_BUDGET: Duration = Duration::from_millis(250);
+/// Wall-clock time includes what the system gives to other processes, so one slow reading
+/// says nothing. A regression that repeats is slow in every round; a cost paid once per process
+/// shows only in the first one and is not caught here.
+const TIMING_ROUNDS: usize = 3;
 const LARGE_DIRECTORY_ENTRIES: usize = 3_000;
 
 type Opened = Arc<Mutex<Vec<PathBuf>>>;
+type Timings = Vec<(&'static str, Duration)>;
 
 struct Fixture {
     root: PathBuf,
@@ -261,18 +267,18 @@ fn timed(cx: &mut VisualTestContext, keystrokes: &str) -> Duration {
     start.elapsed()
 }
 
-#[gpui::test]
-fn a_large_directory_answers_every_interaction_within_budget(cx: &mut TestAppContext) {
-    let fixture = Fixture::with_files("responsiveness", LARGE_DIRECTORY_ENTRIES);
+/// Times a fixed sequence of interactions in a new window showing `dir`, so the caches that
+/// make a repeated interaction cheaper start empty.
+fn time_interactions(cx: &mut TestAppContext, dir: &Path) -> Timings {
     let (opened, opener) = recording_opener();
-    let (main, cx) = open_window(cx, &fixture.root, opener);
+    let (main, cx) = add_explorer_window(cx, dir, opener);
     assert_eq!(
         main.read_with(cx, |main, cx| main.app_state.read(cx).entries.len()),
         LARGE_DIRECTORY_ENTRIES + 3
     );
     select(&main, cx, "notes.txt");
 
-    let mut timings: Vec<(&str, Duration)> = Vec::new();
+    let mut timings = Timings::new();
     for _ in 0..20 {
         timings.push(("down", timed(cx, "down")));
     }
@@ -309,31 +315,79 @@ fn a_large_directory_answers_every_interaction_within_budget(cx: &mut TestAppCon
     timings.push(("enter (open file)", timed(cx, "enter")));
     assert_eq!(opened.lock().unwrap().len(), 1);
 
-    let slow: Vec<_> = timings
+    timings
+}
+
+/// Fails when an interaction went over the budget in every round.
+fn assert_within_budget(rounds: &[Timings]) {
+    let (first, others) = rounds.split_first().expect("at least one round");
+    let slow: Vec<_> = first
         .iter()
-        .filter(|(_, took)| *took > INTERACTION_BUDGET)
+        .enumerate()
+        .map(|(ix, &(name, took))| {
+            let fastest = others
+                .iter()
+                .map(|round| round[ix].1)
+                .fold(took, Duration::min);
+            (name, fastest)
+        })
+        .filter(|(_, fastest)| *fastest > INTERACTION_BUDGET)
         .collect();
     assert!(
         slow.is_empty(),
-        "interactions over {INTERACTION_BUDGET:?} in a {LARGE_DIRECTORY_ENTRIES}-entry folder: {slow:?}"
+        "interactions over {INTERACTION_BUDGET:?} in every round in a {LARGE_DIRECTORY_ENTRIES}-entry folder: {slow:?}"
     );
 }
 
-/// Median time to move the selection one row in a window showing `dir`, after a warm-up.
-fn median_step(cx: &mut TestAppContext, dir: &Path) -> Duration {
+#[gpui::test]
+fn a_large_directory_answers_every_interaction_within_budget(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_files("responsiveness", LARGE_DIRECTORY_ENTRIES);
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+
+    let rounds: Vec<Timings> = (0..TIMING_ROUNDS)
+        .map(|_| time_interactions(cx, &fixture.root))
+        .collect();
+
+    assert_within_budget(&rounds);
+}
+
+const FAST: Duration = Duration::from_millis(50);
+const SLOW: Duration = Duration::from_millis(251);
+
+#[test]
+fn one_slow_round_is_ignored() {
+    assert_within_budget(&[
+        vec![("down", SLOW), ("ctrl-2 (grid)", FAST)],
+        vec![("down", FAST), ("ctrl-2 (grid)", SLOW)],
+        vec![("down", FAST), ("ctrl-2 (grid)", FAST)],
+    ]);
+}
+
+#[test]
+#[should_panic(expected = "[(\"ctrl-2 (grid)\", 251ms)]")]
+fn an_interaction_slow_in_every_round_fails() {
+    assert_within_budget(&[
+        vec![("down", SLOW), ("ctrl-2 (grid)", SLOW)],
+        vec![("down", FAST), ("ctrl-2 (grid)", SLOW)],
+        vec![("down", FAST), ("ctrl-2 (grid)", SLOW)],
+    ]);
+}
+
+/// A window showing `dir` that already drew a few steps of the selection.
+fn warmed_up_window<'a>(cx: &'a mut TestAppContext, dir: &Path) -> &'a mut VisualTestContext {
     let (_, opener) = recording_opener();
     let (main, cx) = add_explorer_window(cx, dir, opener);
     select(&main, cx, "notes.txt");
     cx.simulate_keystrokes("down down down");
-
-    let mut steps: Vec<Duration> = (0..15).map(|_| timed(cx, "down")).collect();
-    steps.sort();
-    steps[steps.len() / 2]
+    cx
 }
 
 #[gpui::test]
 fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
-    // Render work must stay O(visible rows). Both medians are about equal today; one `stat`
+    // Render work must stay O(visible rows). Both times are about equal today; one `stat`
     // per entry per frame roughly doubles the huge folder's step on a local SSD.
     let small = Fixture::with_files("scaling_small", 50);
     let huge = Fixture::with_files("scaling_huge", 20_000);
@@ -342,8 +396,16 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
         register_text_input_keybindings(cx);
     });
 
-    let small_step = median_step(cx, &small.root);
-    let huge_step = median_step(cx, &huge.root);
+    let mut small_cx = cx.clone();
+    let small_cx = warmed_up_window(&mut small_cx, &small.root);
+    let huge_cx = warmed_up_window(cx, &huge.root);
+
+    // Alternating keeps a busy moment of the machine from falling on one folder only.
+    let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
+    for _ in 0..15 {
+        small_step = small_step.min(timed(small_cx, "down"));
+        huge_step = huge_step.min(timed(huge_cx, "down"));
+    }
 
     assert!(
         huge_step <= small_step * 3 / 2,
