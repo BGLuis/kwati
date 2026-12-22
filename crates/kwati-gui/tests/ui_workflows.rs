@@ -23,6 +23,9 @@ const INTERACTION_BUDGET: Duration = Duration::from_millis(250);
 /// shows only in the first one and is not caught here.
 const TIMING_ROUNDS: usize = 3;
 const LARGE_DIRECTORY_ENTRIES: usize = 3_000;
+/// Listed right after the `docs` folder, so there are rows below it to move to.
+const FIRST_FILE: &str = "file_00000.txt";
+const FIRST_FILE_ROW: usize = 1;
 
 type Opened = Arc<Mutex<Vec<PathBuf>>>;
 type Timings = Vec<(&'static str, Duration)>;
@@ -114,6 +117,10 @@ fn select(main: &Entity<MainView>, cx: &mut VisualTestContext, name: &str) {
             state.select_index(index);
         })
     });
+}
+
+fn selected_row(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Option<usize> {
+    main.read_with(cx, |main, cx| main.app_state.read(cx).selected_index())
 }
 
 fn listed_size(main: &Entity<MainView>, cx: &mut VisualTestContext, name: &str) -> Option<u64> {
@@ -276,7 +283,7 @@ fn time_interactions(cx: &mut TestAppContext, dir: &Path) -> Timings {
         main.read_with(cx, |main, cx| main.app_state.read(cx).entries.len()),
         LARGE_DIRECTORY_ENTRIES + 3
     );
-    select(&main, cx, "notes.txt");
+    select(&main, cx, FIRST_FILE);
 
     let mut timings = Timings::new();
     for _ in 0..20 {
@@ -285,10 +292,10 @@ fn time_interactions(cx: &mut TestAppContext, dir: &Path) -> Timings {
     for _ in 0..5 {
         timings.push(("up", timed(cx, "up")));
     }
+    assert_eq!(selected_row(&main, cx), Some(FIRST_FILE_ROW + 20 - 5));
     timings.push(("end", timed(cx, "end")));
-    let last = main.read_with(cx, |main, cx| main.app_state.read(cx).selected_index());
     assert_eq!(
-        last,
+        selected_row(&main, cx),
         Some(LARGE_DIRECTORY_ENTRIES + 2),
         "keys must reach the list"
     );
@@ -377,12 +384,15 @@ fn an_interaction_slow_in_every_round_fails() {
 }
 
 /// A window showing `dir` that already drew a few steps of the selection.
-fn warmed_up_window<'a>(cx: &'a mut TestAppContext, dir: &Path) -> &'a mut VisualTestContext {
+fn warmed_up_window<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
     let (_, opener) = recording_opener();
     let (main, cx) = add_explorer_window(cx, dir, opener);
-    select(&main, cx, "notes.txt");
+    select(&main, cx, FIRST_FILE);
     cx.simulate_keystrokes("down down down");
-    cx
+    (main, cx)
 }
 
 #[gpui::test]
@@ -397,8 +407,8 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     });
 
     let mut small_cx = cx.clone();
-    let small_cx = warmed_up_window(&mut small_cx, &small.root);
-    let huge_cx = warmed_up_window(cx, &huge.root);
+    let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
+    let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
 
     // Alternating keeps a busy moment of the machine from falling on one folder only.
     let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
@@ -406,6 +416,10 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
         small_step = small_step.min(timed(small_cx, "down"));
         huge_step = huge_step.min(timed(huge_cx, "down"));
     }
+    // One step that does not move the selection would hide the cost of the others.
+    let last_row = Some(FIRST_FILE_ROW + 3 + 15);
+    assert_eq!(selected_row(&small_main, small_cx), last_row);
+    assert_eq!(selected_row(&huge_main, huge_cx), last_row);
 
     assert!(
         huge_step <= small_step * 3 / 2,
