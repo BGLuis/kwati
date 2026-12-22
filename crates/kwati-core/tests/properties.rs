@@ -304,6 +304,19 @@ fn details_stop_when_cancelled() {
 }
 
 #[test]
+fn cancelled_details_of_a_text_file_are_empty() {
+    let dir = TempDir::new("details_cancel_text");
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "linha um\nlinha dois\n").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(!inspect_content_details(&file, &cancel).is_empty());
+    cancel.store(true, Ordering::Relaxed);
+    let sections = inspect_content_details(&file, &cancel);
+    assert!(sections.is_empty(), "{sections:?}");
+}
+
+#[test]
 fn details_of_a_small_tar_are_complete() {
     let dir = TempDir::new("details_tar");
     let root = dir.path().join("docs");

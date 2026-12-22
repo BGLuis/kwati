@@ -1082,8 +1082,10 @@ pub fn apply_windows_readonly(path: &Path, readonly: bool) -> io::Result<()> {
 }
 
 /// Extracts rich, file-type-specific metadata sections (image/EXIF, SVG, PDF, archive, audio/video,
-/// executable/desktop, text stats). Bounded and panic-safe; run off the UI thread. Setting
-/// `cancel` stops the inspection, which then returns no sections.
+/// executable/desktop, text stats). Bounded and panic-safe; run off the UI thread.
+///
+/// Returns no sections if `cancel` is set before the inspection ends. Only tar and zip listings
+/// are interrupted midway; any other step finishes first.
 pub fn inspect_content_details(path: &Path, cancel: &Arc<AtomicBool>) -> Vec<DetailSection> {
     let Ok(meta) = fs::metadata(path) else {
         return Vec::new();
@@ -1222,6 +1224,9 @@ fn inspect_content_details_inner(
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     sections
 }
 
