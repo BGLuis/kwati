@@ -5354,6 +5354,7 @@ impl Render for ListView {
             self.folder_previews
                 .sync_settings(&state.settings, folder_w_px, folder_h_px);
             self.sync_folder_preview_generation();
+            self.folder_previews.begin_frame();
             (
                 state.entries.clone(),
                 state.current_location.clone(),
