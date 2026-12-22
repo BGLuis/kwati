@@ -68,6 +68,18 @@ It was created as a test and verification of the difficulty of handling files as
    just test
    ```
 
+### Nix
+
+On Linux, the repository is also a [Nix](https://nixos.org/) flake:
+
+```sh
+nix run github:BGLuis/kwati          # build and run
+nix profile install github:BGLuis/kwati
+nix develop                          # shell with the Rust toolchain and the GPUI libraries
+```
+
+The flake exposes `packages.<system>.kwati` and `overlays.default`. Outside NixOS the Vulkan driver of the host is not visible to Nix programs, so run it through [nixGL](https://github.com/nix-community/nixGL).
+
 # 🤝 Contributors
 
 <a href="https://github.com/BGLuis/kwati/graphs/contributors">
