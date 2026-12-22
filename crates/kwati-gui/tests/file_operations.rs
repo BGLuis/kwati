@@ -1,10 +1,10 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use gpui::{AppContext as _, Context, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
 use kwati_core::{
-    is_trash_browsing_supported, list_dir, list_trash, purge_trash_items, Confirmed,
-    ConflictPolicy, CopyOutcome, Location, TrashItem, UndoAction,
+    is_trash_browsing_supported, list_dir, list_trash, purge_trash_items, volume_kind, Confirmed,
+    ConflictPolicy, CopyOutcome, Location, TrashItem, UndoAction, VolumeKind,
 };
 use kwati_gui::actions::operations::{
     check_paste_conflict, clear_clipboard, copy_to_clipboard, cut_to_clipboard, execute_copy,
@@ -284,20 +284,23 @@ fn test_trash_cancel_leaves_file_in_place() {
     let _ = fs::remove_dir_all(test_dir);
 }
 
+/// A network share, or a file that is gone: its volume is not known to be a local disk.
+fn without_trash(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"\\kwati-server\share\file.txt")
+    } else {
+        dir.join("unreachable.txt")
+    }
+}
+
 #[gpui::test]
 fn a_mixed_selection_asks_before_deleting(cx: &mut TestAppContext) {
     let test_dir = create_temp_test_dir("mixed_selection");
     let local = test_dir.join("local.txt");
     fs::write(&local, "keep").unwrap();
-    // A network share, or a file that is gone: its volume is not known to be a local disk.
-    let without_trash = if cfg!(windows) {
-        PathBuf::from(r"\\kwati-server\share\file.txt")
-    } else {
-        test_dir.join("unreachable.txt")
-    };
     let selection = vec![
         Location::Local(local.clone()),
-        Location::Local(without_trash),
+        Location::Local(without_trash(&test_dir)),
     ];
 
     let (dialogs, cx) = cx.add_window_view(|_, cx| {
@@ -324,43 +327,119 @@ fn a_mixed_selection_asks_before_deleting(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(test_dir);
 }
 
+#[gpui::test(iterations = 10)]
+fn the_volume_check_of_a_closed_prompt_is_dropped(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("closed_check");
+    if volume_kind(&test_dir) != VolumeKind::Local {
+        return;
+    }
+    let local = test_dir.join("local.txt");
+    fs::write(&local, "keep").unwrap();
+    let to_trash = Location::Local(local);
+    let to_delete = Location::Local(without_trash(&test_dir));
+    let state = cx.new(|_| AppState::new(Location::Local(test_dir.clone())));
+    let dialogs = cx.new(|cx| DialogsView::new(state, cx));
+    let mut ask_twice = |closed: &Location, open: &Location| {
+        dialogs.update(cx, |dialogs, cx| {
+            dialogs.open_remove_confirmation([closed.clone()], cx);
+            dialogs.close(cx);
+            dialogs.open_remove_confirmation([open.clone()], cx);
+        });
+        cx.run_until_parked();
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone())
+    };
+
+    assert_eq!(
+        ask_twice(&to_delete, &to_trash),
+        DialogKind::ConfirmTrash {
+            locations: vec![to_trash.clone()]
+        }
+    );
+    assert_eq!(
+        ask_twice(&to_trash, &to_delete),
+        DialogKind::ConfirmDelete {
+            locations: vec![to_delete.clone()]
+        }
+    );
+    let _ = fs::remove_dir_all(test_dir);
+}
+
 #[gpui::test]
-fn a_click_during_the_volume_check_confirms_nothing(cx: &mut TestAppContext) {
+fn a_click_or_tab_during_the_volume_check_confirms_nothing(cx: &mut TestAppContext) {
     let test_dir = create_temp_test_dir("click_during_check");
-    let target = Location::Local(test_dir.join("local.txt"));
+    let local = test_dir.join("local.txt");
+    fs::write(&local, "keep").unwrap();
+    let selection = vec![
+        Location::Local(local.clone()),
+        Location::Local(without_trash(&test_dir)),
+    ];
+    let prompt = DialogKind::ConfirmDelete {
+        locations: selection.clone(),
+    };
     let (dialogs, cx) = cx.add_window_view(|_, cx| {
         let state = cx.new(|_| AppState::new(Location::Local(test_dir.clone())));
         DialogsView::new(state, cx)
     });
-    // Reads the button before the background work of the dialog runs.
-    let button =
-        |cx: &mut VisualTestContext,
-         name: &'static str,
-         open: fn(&mut DialogsView, Location, &mut Context<DialogsView>)| {
-            let target = target.clone();
-            dialogs.update(cx, |dialogs, cx| open(dialogs, target, cx));
-            cx.debug_bounds(name).expect("the button is not drawn")
-        };
+    // Neither of these lets the background work of the dialog run.
+    let ask = |cx: &mut VisualTestContext| {
+        dialogs.update_in(cx, |dialogs, window, cx| {
+            dialogs.open_remove_confirmation(selection.clone(), cx);
+            dialogs.focus(window, cx);
+        });
+        assert!(matches!(
+            dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+            DialogKind::CheckingTrash { .. }
+        ));
+    };
+    let button = |cx: &mut VisualTestContext, name: &'static str| {
+        cx.debug_bounds(name).expect("the button is not drawn")
+    };
 
-    let cancel = button(cx, "dialog-cancel-btn", |dialogs, target, cx| {
-        dialogs.open_remove_confirmation([target], cx)
+    ask(cx);
+    let cancel = button(cx, "dialog-cancel-btn");
+    let hidden = button(cx, "dialog-confirm-btn");
+    // A hidden button keeps its place, but nothing in it is drawn.
+    assert_eq!(cx.debug_bounds("dialog-confirm-icon"), None);
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_trash(selection.clone(), cx)
     });
-    assert!(matches!(
-        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
-        DialogKind::CheckingTrash { .. }
-    ));
-    let trash = button(cx, "dialog-confirm-btn", |dialogs, target, cx| {
-        dialogs.open_confirm_trash([target], cx)
+    let trash = button(cx, "dialog-confirm-btn");
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_delete(selection.clone(), cx)
     });
-    let delete = button(cx, "dialog-confirm-btn", |dialogs, target, cx| {
-        dialogs.open_confirm_delete([target], cx)
-    });
-    for confirm in [trash, delete] {
+    let delete = button(cx, "dialog-confirm-btn");
+    button(cx, "dialog-confirm-icon");
+
+    for confirm in [hidden, trash, delete] {
         assert!(
             cancel.right() <= confirm.left(),
             "Cancel at {cancel:?} is under a confirm button at {confirm:?}"
         );
+        ask(cx);
+        cx.simulate_click(confirm.center(), Modifiers::none());
+        // Enter confirms a permanent deletion only when its button has the focus.
+        cx.simulate_keystrokes("enter");
+        assert!(local.exists(), "clicked at {confirm:?}");
+        assert_eq!(
+            dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+            prompt,
+            "clicked at {confirm:?}"
+        );
     }
+
+    ask(cx);
+    cx.simulate_keystrokes("tab tab");
+    assert_eq!(
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+        prompt
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(local.exists(), "Tab reached the hidden button");
+    assert_eq!(
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+        DialogKind::None,
+        "the second Tab stop is the close button"
+    );
     let _ = fs::remove_dir_all(test_dir);
 }
 
