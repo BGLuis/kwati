@@ -151,7 +151,8 @@ impl ThumbnailKey {
     }
 }
 
-/// The settings a cached picture depends on; any change invalidates the whole cache.
+/// The settings a cached picture depends on. Any change restarts the builds; any change except the
+/// size also drops the pictures.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ThumbnailPrefs {
     enabled: bool,
