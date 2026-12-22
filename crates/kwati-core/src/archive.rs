@@ -164,6 +164,8 @@ pub enum ArchiveError {
     },
     CannotCompressFormat(ArchiveFormat),
     InvalidInput(String),
+    /// The caller set the cancel flag before the listing was complete.
+    Cancelled,
 }
 
 impl ArchiveError {
@@ -222,6 +224,7 @@ impl fmt::Display for ArchiveError {
                 write!(f, "creating {} archives is not supported", fmt_kind.label())
             }
             Self::InvalidInput(msg) => write!(f, "{msg}"),
+            Self::Cancelled => write!(f, "archive operation cancelled"),
         }
     }
 }
@@ -1459,6 +1462,9 @@ fn list_zip(
     }
     let mut entries = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
+        if options.cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Cancelled);
+        }
         let meta = archive
             .by_index_data(i)
             .map_err(|e| map_zip_error(e, options.password.is_some()))?;
@@ -1619,15 +1625,21 @@ fn tar_entry_raw_path(entry: &tar::Entry<'_, impl Read>) -> Result<String, Archi
     Ok(path.to_string_lossy().into_owned())
 }
 
-struct BoundedTarReader<R> {
+struct BoundedTarReader<'a, R> {
     inner: R,
+    cancel: &'a AtomicBool,
     read: u64,
     limit: u64,
     exceeded: Rc<Cell<bool>>,
 }
 
-impl<R: Read> Read for BoundedTarReader<R> {
+impl<R: Read> Read for BoundedTarReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            // Not `ErrorKind::Interrupted`: `read_to_end`, which `tar` uses for extension
+            // headers, retries that kind forever.
+            return Err(io::Error::other("cancelled"));
+        }
         let remaining = self.limit.saturating_sub(self.read);
         let max_read = buf.len().min(remaining.saturating_add(1) as usize);
         let n = self.inner.read(&mut buf[..max_read])?;
@@ -1655,6 +1667,7 @@ fn list_tar<R: Read>(
         .saturating_add(2048);
     let bounded = BoundedTarReader {
         inner: reader,
+        cancel: &options.cancel,
         read: 0,
         limit: stream_limit,
         exceeded: Rc::clone(&exceeded),
@@ -1667,7 +1680,7 @@ fn list_tar<R: Read>(
         .map_err(|e| ArchiveError::InvalidArchive(e.to_string()))?;
     for entry_res in iter {
         if options.cancel.load(Ordering::Relaxed) {
-            break;
+            return Err(ArchiveError::Cancelled);
         }
         let entry = match entry_res {
             Ok(e) => e,

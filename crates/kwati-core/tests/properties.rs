@@ -1,12 +1,18 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use kwati_core::{
-    apply_unix_permissions, compute_dir_stats, compute_file_hashes, inspect_content_details,
-    inspect_mount_properties, inspect_path_properties, inspect_unmounted_drive_properties,
-    match_expected_hash, UnmountedDrive,
+    apply_unix_permissions, compress_entries, compute_dir_stats, compute_file_hashes,
+    format_size_with_bytes, inspect_content_details, inspect_mount_properties,
+    inspect_path_properties, inspect_unmounted_drive_properties, match_expected_hash,
+    ArchiveFormat, CompressOptions, UnmountedDrive,
 };
+use lzma_rust2::{XzOptions, XzWriter};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -156,11 +162,12 @@ fn computes_rfc_hashes_in_single_pass_and_supports_cancel() {
 #[test]
 fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
     let dir = TempDir::new("details");
+    let no_cancel = Arc::new(AtomicBool::new(false));
 
     // Text file
     let txt = dir.path().join("sample.rs");
     fs::write(&txt, "fn main() {\r\n    println!(\"olá\");\r\n}\r\n").unwrap();
-    let txt_secs = inspect_content_details(&txt);
+    let txt_secs = inspect_content_details(&txt, &no_cancel);
     let txt_sec = txt_secs.iter().find(|s| s.title == "Texto").unwrap();
     assert!(txt_sec
         .rows
@@ -182,7 +189,7 @@ fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32"/></svg>"#,
     )
     .unwrap();
-    let svg_secs = inspect_content_details(&svg);
+    let svg_secs = inspect_content_details(&svg, &no_cancel);
     let svg_sec = svg_secs
         .iter()
         .find(|s| s.title == "Imagem vetorial SVG")
@@ -196,7 +203,7 @@ fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
     let png = dir.path().join("pixel.png");
     let img = image::RgbaImage::new(16, 9);
     img.save(&png).unwrap();
-    let png_secs = inspect_content_details(&png);
+    let png_secs = inspect_content_details(&png, &no_cancel);
     let img_sec = png_secs.iter().find(|s| s.title == "Imagem").unwrap();
     assert!(img_sec
         .rows
@@ -218,7 +225,7 @@ fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
         "[Desktop Entry]\nName=Demo App\nExec=demo %u\nTerminal=false\n",
     )
     .unwrap();
-    let desk_secs = inspect_content_details(&desktop);
+    let desk_secs = inspect_content_details(&desktop, &no_cancel);
     let desk_sec = desk_secs
         .iter()
         .find(|s| s.title == "Atalho .desktop")
@@ -227,6 +234,102 @@ fn inspects_rich_content_details_for_text_svg_png_and_desktop() {
         .rows
         .iter()
         .any(|r| r.label == "Nome do aplicativo" && r.value == "Demo App"));
+}
+
+/// Writes a `.tar.xz` holding one entry of `entry_mib` MiB. The entry is a single compressed
+/// block repeated as concatenated xz streams, so that building it stays much cheaper than
+/// listing it.
+fn write_single_entry_tar_xz(path: &Path, entry_mib: usize) {
+    fn xz_stream(data: &[u8]) -> Vec<u8> {
+        let mut writer = XzWriter::new(Vec::new(), XzOptions::with_preset(0)).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    let mut header = tar::Header::new_gnu();
+    header.set_path("big.txt").unwrap();
+    header.set_size((entry_mib * 1024 * 1024) as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let block: Vec<u8> = (0..1024 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            b"kwat"[(seed >> 60) as usize & 3]
+        })
+        .collect();
+    let block = xz_stream(&block);
+
+    let mut file = File::create(path).unwrap();
+    file.write_all(&xz_stream(header.as_bytes())).unwrap();
+    for _ in 0..entry_mib {
+        file.write_all(&block).unwrap();
+    }
+    file.write_all(&xz_stream(&[0u8; 1024])).unwrap();
+}
+
+#[test]
+fn details_stop_when_cancelled() {
+    let dir = TempDir::new("details_cancel");
+    let archive = dir.path().join("big.tar.xz");
+    write_single_entry_tar_xz(&archive, 200);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || {
+        let sections = inspect_content_details(&archive, &worker_cancel);
+        (sections, Instant::now())
+    });
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        !worker.is_finished(),
+        "the listing ended before it could be cancelled"
+    );
+    let cancelled_at = Instant::now();
+    cancel.store(true, Ordering::Relaxed);
+
+    let (sections, ended_at) = worker.join().unwrap();
+    let delay = ended_at.duration_since(cancelled_at);
+    assert!(
+        delay < Duration::from_millis(100),
+        "the inspection went on for {delay:?} after the cancellation"
+    );
+    assert!(
+        sections.is_empty(),
+        "a cancelled inspection must not report partial counts: {sections:?}"
+    );
+}
+
+#[test]
+fn details_of_a_small_tar_are_complete() {
+    let dir = TempDir::new("details_tar");
+    let root = dir.path().join("docs");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("a.txt"), vec![b'a'; 1000]).unwrap();
+    fs::write(root.join("sub/b.txt"), vec![b'b'; 500]).unwrap();
+    let archive = dir.path().join("docs.tar.xz");
+    compress_entries(
+        std::slice::from_ref(&root),
+        &archive,
+        &CompressOptions::new(ArchiveFormat::TarXz, Arc::new(AtomicBool::new(false))),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let sections = inspect_content_details(&archive, &Arc::new(AtomicBool::new(false)));
+    let section = sections
+        .iter()
+        .find(|s| s.title == "Arquivo compactado")
+        .unwrap();
+    let value = |label: &str| {
+        let row = section.rows.iter().find(|r| r.label == label).unwrap();
+        row.value.clone()
+    };
+    assert_eq!(value("Conteúdo"), "2 arquivos, 2 pastas");
+    assert_eq!(value("Tamanho descomprimido"), format_size_with_bytes(1500));
 }
 
 #[test]

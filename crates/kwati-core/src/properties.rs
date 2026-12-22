@@ -9,6 +9,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Datelike, TimeZone};
@@ -1081,8 +1082,9 @@ pub fn apply_windows_readonly(path: &Path, readonly: bool) -> io::Result<()> {
 }
 
 /// Extracts rich, file-type-specific metadata sections (image/EXIF, SVG, PDF, archive, audio/video,
-/// executable/desktop, text stats). Bounded and panic-safe; run off the UI thread.
-pub fn inspect_content_details(path: &Path) -> Vec<DetailSection> {
+/// executable/desktop, text stats). Bounded and panic-safe; run off the UI thread. Setting
+/// `cancel` stops the inspection, which then returns no sections.
+pub fn inspect_content_details(path: &Path, cancel: &Arc<AtomicBool>) -> Vec<DetailSection> {
     let Ok(meta) = fs::metadata(path) else {
         return Vec::new();
     };
@@ -1091,12 +1093,16 @@ pub fn inspect_content_details(path: &Path) -> Vec<DetailSection> {
     }
 
     panic::catch_unwind(AssertUnwindSafe(|| {
-        inspect_content_details_inner(path, meta.len())
+        inspect_content_details_inner(path, meta.len(), cancel)
     }))
     .unwrap_or_default()
 }
 
-fn inspect_content_details_inner(path: &Path, file_len: u64) -> Vec<DetailSection> {
+fn inspect_content_details_inner(
+    path: &Path,
+    file_len: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Vec<DetailSection> {
     let mut sections = Vec::new();
     let ext = path
         .extension()
@@ -1137,7 +1143,7 @@ fn inspect_content_details_inner(path: &Path, file_len: u64) -> Vec<DetailSectio
 
     // 4. Archives
     if is_archive_path(path) {
-        if let Some(sec) = inspect_archive_details(path, file_len) {
+        if let Some(sec) = inspect_archive_details(path, file_len, cancel) {
             sections.push(sec);
         }
     }
@@ -1157,6 +1163,11 @@ fn inspect_content_details_inner(path: &Path, file_len: u64) -> Vec<DetailSectio
         if let Some(sec) = inspect_desktop_details(path, file_len) {
             sections.push(sec);
         }
+    }
+
+    // Steps 1 to 6 are exclusive by extension, so only 7 and 8 can follow a cancelled step.
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
     }
 
     // 7. Binaries (ELF / PE)
@@ -1202,6 +1213,9 @@ fn inspect_content_details_inner(path: &Path, file_len: u64) -> Vec<DetailSectio
             | "so"
             | "iso"
     );
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
     if !skip_text {
         if let Some(sec) = inspect_text_details(path, file_len) {
             sections.push(sec);
@@ -1684,11 +1698,12 @@ fn inspect_pdf_details(path: &Path, file_len: u64) -> Vec<DetailSection> {
 
 // --- Archive inspection ---
 
-fn inspect_archive_details(path: &Path, compressed_bytes: u64) -> Option<DetailSection> {
-    let mut options = ExtractOptions::new(
-        crate::ConflictPolicy::Skip,
-        std::sync::Arc::new(AtomicBool::new(false)),
-    );
+fn inspect_archive_details(
+    path: &Path,
+    compressed_bytes: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Option<DetailSection> {
+    let mut options = ExtractOptions::new(crate::ConflictPolicy::Skip, Arc::clone(cancel));
     options.limits.max_entries = 50_000;
     let entries = list_archive_entries(path, &options).ok()?;
     let mut files = 0u64;

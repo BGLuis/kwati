@@ -1099,6 +1099,35 @@ fn list_tar_enforces_byte_limit() {
 }
 
 #[test]
+fn cancelled_listing_is_an_error_not_a_short_list() {
+    let tmp = TestDir::new("list_cancel");
+    let src = build_sample_tree(tmp.path());
+    let opts = ExtractOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(true)));
+    for format in [
+        ArchiveFormat::Zip,
+        ArchiveFormat::Tar,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::TarXz,
+        ArchiveFormat::TarZst,
+        ArchiveFormat::TarBz2,
+    ] {
+        let archive = tmp.path().join(format!("a.{}", format.extension()));
+        compress_entries(
+            std::slice::from_ref(&src),
+            &archive,
+            &default_compress_opts(format),
+            &mut |_| {},
+        )
+        .unwrap();
+        let result = list_archive_entries(&archive, &opts);
+        assert!(
+            matches!(result, Err(ArchiveError::Cancelled)),
+            "{format:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn keep_both_preserves_dots_in_directory_names() {
     let tmp = TestDir::new("keep_both_dir");
     let src = tmp.path().join("foo.bar");
