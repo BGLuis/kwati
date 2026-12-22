@@ -1,6 +1,12 @@
+use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
-use kwati_core::Location;
+use kwati_core::{
+    Backend, BackendError, ConnectionState, Listing, Location, ReconnectingBackend, RetryPolicy,
+};
 use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::views::network_view::{is_network_location, DEFAULT_NETWORK_TIMEOUT_SECS};
 
@@ -77,8 +83,6 @@ fn open_trash_ends_a_pending_connection(cx: &mut gpui::TestAppContext) {
         state
     });
 
-    // Nothing here runs the executor: the pending read would try the share, and the trash
-    // read would list the real trash.
     state.update(cx, |state, _| {
         state.navigate_to(Location::Local(PathBuf::from("//host/share")));
         assert_eq!(state.network_status, NetworkMountStatus::Connecting);
@@ -87,7 +91,79 @@ fn open_trash_ends_a_pending_connection(cx: &mut gpui::TestAppContext) {
         assert!(state.trash_active);
         assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
         assert!(state.connecting_since.is_none());
+
+        // What is still pending runs when the test ends, and would list the real trash.
+        state.exit_trash();
+        state.cancel_load();
     });
+}
+
+/// Fails every read as if the session had dropped.
+struct DroppedSession;
+
+impl Backend for DroppedSession {
+    fn list(&self, _location: &Location) -> Result<Listing, BackendError> {
+        Err(BackendError::Io(io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+#[gpui::test]
+fn dropping_a_load_does_not_wait_for_a_session_that_is_reconnecting(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+    use kwati_gui::views::network_view::NetworkView;
+
+    let remote = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+    let (retrying, is_retrying) = mpsc::channel();
+    let (server_is_back, wait_for_server) = mpsc::channel::<()>();
+    let wait_for_server = Mutex::new(wait_for_server);
+    let connected_before = AtomicBool::new(false);
+    let connection = ReconnectingBackend::new(
+        move || {
+            if connected_before.swap(true, Ordering::SeqCst) {
+                retrying.send(()).unwrap();
+                let _ = wait_for_server.lock().unwrap().recv();
+            }
+            Ok(Box::new(DroppedSession))
+        },
+        RetryPolicy::new(Duration::ZERO, 2),
+    )
+    .unwrap();
+
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(remote("/a"));
+        state.attach(cx);
+        state.remote.add_connection("srv", connection);
+        state
+    });
+    let network = cx.new(|cx| NetworkView::new(state.clone(), cx));
+
+    let backend = state.read_with(cx, |state, _| state.current_backend().unwrap());
+    let read = std::thread::spawn(move || backend.list(&remote("/b")).is_err());
+    is_retrying.recv().unwrap();
+
+    state.update(cx, |state, _| {
+        state.navigate_to(remote("/b"));
+        assert_eq!(state.remote_state(), Some(ConnectionState::Reconnecting));
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+
+        state.open_trash();
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+
+        // Leaving the trash reads the folder again, which the banner's button then cancels.
+        state.exit_trash();
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+    });
+    network.update(cx, |network, cx| network.cancel(cx));
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert!(state.connecting_since.is_none());
+    });
+
+    drop(server_is_back);
+    assert!(read.join().unwrap());
 }
 
 #[test]
