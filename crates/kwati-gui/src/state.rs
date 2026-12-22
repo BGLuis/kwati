@@ -203,6 +203,16 @@ enum Arrival {
     Reload,
 }
 
+/// What the failed read shown in the status bar was for, which decides what clears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadFailure {
+    /// Cleared by any later read that works.
+    OnScreen,
+    /// Reading the current folder again in the background says nothing about the folder that
+    /// did not open, so that leaves this one shown.
+    Navigation,
+}
+
 struct Foreground {
     cx: AsyncApp,
     this: WeakEntity<AppState>,
@@ -310,12 +320,11 @@ pub struct AppState {
     pending_navigation: Option<(Location, Arrival)>,
     reconnect_target: Option<Location>,
     connect_generation: u64,
-    // The failed read shown in the status bar, so the next successful read clears that message
-    // and no other. `Arrival::Reload` stands for a read of what is already on screen; a failed
-    // navigation is not settled by reading the current folder again in the background.
-    read_failure_shown: Option<Arrival>,
+    // Set while the status bar shows a failed read, so a later successful read clears that
+    // message and no other.
+    read_failure_shown: Option<ReadFailure>,
     // A reload of the current folder was asked for and has not finished. A navigation can take
-    // its place, and one that does not land leaves the current folder still to be read again.
+    // its place, and one that stays in the folder leaves it still to be read again.
     reload_owed: bool,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
@@ -1321,8 +1330,9 @@ impl AppState {
             self.reload_trash();
             return;
         }
+        // Asking for a reload also dismisses the report of a failed navigation, once it works.
         if self.read_failure_shown.is_some() {
-            self.read_failure_shown = Some(Arrival::Reload);
+            self.read_failure_shown = Some(ReadFailure::OnScreen);
         }
         self.pending_change_origin = EntryChangeOrigin::UserAction;
         self.begin_load(self.current_location.clone(), Arrival::Reload);
@@ -1330,7 +1340,7 @@ impl AppState {
 
     /// Reloads from a filesystem watcher or background remote poll (no accent insert flash).
     /// While a navigation is pending the reload waits, and runs only if that navigation does
-    /// not land.
+    /// not leave the current folder.
     pub fn reload_entries_from_background(&mut self) {
         if self.pending_navigation.is_some() {
             self.reload_owed = true;
@@ -1405,7 +1415,7 @@ impl AppState {
             }
             Err(err) => {
                 self.set_status(format!("Cannot list trash: {err}"));
-                self.read_failure_shown = Some(Arrival::Reload);
+                self.read_failure_shown = Some(ReadFailure::OnScreen);
             }
         }
     }
@@ -1607,7 +1617,8 @@ impl AppState {
         if self.connecting.is_none() && self.network_status == NetworkMountStatus::Connecting {
             self.sync_network_status();
             // A dropped read may still be reconnecting the session, but its outcome is
-            // discarded, so nothing would end that status.
+            // discarded, so nothing would end that status. A reload started above sets its own
+            // when it finishes.
             if self.network_status == NetworkMountStatus::Connecting {
                 self.set_network_status(NetworkMountStatus::Disconnected);
             }
@@ -1789,7 +1800,11 @@ impl AppState {
             }
             Err(err) => {
                 self.set_status(format!("Cannot open {}: {err}", target.path().display()));
-                self.read_failure_shown = Some(arrival);
+                self.read_failure_shown = Some(if arrival == Arrival::Reload {
+                    ReadFailure::OnScreen
+                } else {
+                    ReadFailure::Navigation
+                });
                 let next_net = match err.kind() {
                     io::ErrorKind::TimedOut => Some(NetworkMountStatus::TimedOut),
                     io::ErrorKind::ResourceBusy => Some(NetworkMountStatus::MountBusy),
@@ -1832,13 +1847,8 @@ impl AppState {
         }
     }
 
-    fn failed_navigation_shown(&self) -> bool {
-        self.read_failure_shown
-            .is_some_and(|arrival| arrival != Arrival::Reload)
-    }
-
     fn banner_reports_failed_navigation(&self) -> bool {
-        self.failed_navigation_shown()
+        self.read_failure_shown == Some(ReadFailure::Navigation)
             && matches!(
                 self.network_status,
                 NetworkMountStatus::TimedOut | NetworkMountStatus::MountBusy
@@ -1846,9 +1856,10 @@ impl AppState {
     }
 
     /// Clears the report of a failed read after a successful one, returning whether a status
-    /// message was cleared. A reload leaves the report of a failed navigation in place.
+    /// message was cleared. A background reload leaves the report of a failed navigation in
+    /// place.
     fn settle_read_failure(&mut self, arrival: Arrival) -> bool {
-        if arrival == Arrival::Reload && self.failed_navigation_shown() {
+        if arrival == Arrival::Reload && self.read_failure_shown == Some(ReadFailure::Navigation) {
             if !self.banner_reports_failed_navigation() {
                 self.sync_network_status();
             }

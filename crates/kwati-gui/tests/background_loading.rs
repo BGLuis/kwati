@@ -153,12 +153,21 @@ fn remote(path: &str) -> Location {
     }
 }
 
+fn connect(state: &mut AppState, backend: &Arc<RecordingBackend>) {
+    let shared = Arc::clone(backend);
+    let connection = ReconnectingBackend::new(
+        move || Ok(Box::new(SharedBackend(Arc::clone(&shared)))),
+        RetryPolicy::new(Duration::ZERO, 1),
+    )
+    .unwrap();
+    state.remote.add_connection("srv", connection);
+}
+
 /// An attached state showing `/old`, which holds `a.txt`, next to `/target`.
 fn state_on_old_folder(cx: &mut TestAppContext) -> (Entity<AppState>, Arc<RecordingBackend>) {
     let backend = Arc::new(RecordingBackend::default());
     backend.set_folder("/old", &["a.txt"]);
     backend.set_folder("/target", &["inside.txt"]);
-    let shared = Arc::clone(&backend);
     let state = cx.new(|cx| {
         let mut state = AppState::new(remote("/old"));
         state.attach(cx);
@@ -175,12 +184,7 @@ fn state_on_old_folder(cx: &mut TestAppContext) -> (Entity<AppState>, Arc<Record
             allow_insecure: false,
         };
         state.remote.save_profile(profile, None).unwrap();
-        let connection = ReconnectingBackend::new(
-            move || Ok(Box::new(SharedBackend(Arc::clone(&shared)))),
-            RetryPolicy::new(Duration::ZERO, 1),
-        )
-        .unwrap();
-        state.remote.add_connection("srv", connection);
+        connect(&mut state, &backend);
         state.reload_entries();
         state
     });
@@ -246,6 +250,9 @@ fn a_failed_navigation_reloads_the_stale_folder(cx: &mut TestAppContext) {
     state.update(cx, |state, _| state.reload_entries_from_background());
     cx.run_until_parked();
     assert_failure_shown(&state, cx, "/missing");
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connected)
+    });
 
     state.update(cx, |state, _| state.reload_entries());
     cx.run_until_parked();
@@ -282,6 +289,36 @@ fn a_cancelled_navigation_reloads_the_stale_folder(cx: &mut TestAppContext) {
         backend.take_reads(),
         [PathBuf::from("/target"), PathBuf::from("/old")]
     );
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connected)
+    });
+}
+
+#[gpui::test]
+fn a_cancelled_reload_does_not_start_again(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+
+    state.update(cx, |state, _| {
+        state.reload_entries();
+        state.cancel_load();
+    });
+    cx.run_until_parked();
+
+    assert!(backend.take_reads().is_empty());
+}
+
+#[gpui::test]
+fn opening_the_trash_does_not_reload_the_stale_folder(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+
+    state.update(cx, |state, _| {
+        state.navigate_to(remote("/target"));
+        state.reload_entries_from_background();
+        state.open_trash();
+    });
+    cx.run_until_parked();
+
+    assert!(backend.take_reads().is_empty());
 }
 
 #[gpui::test]
@@ -410,28 +447,37 @@ fn navigating_to_the_same_folder_does_not_lose_a_change(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn a_navigation_to_a_disconnected_server_replaces_the_pending_one(cx: &mut TestAppContext) {
-    let (state, backend) = state_on_old_folder(cx);
+    for folder_changed in [false, true] {
+        let (state, backend) = state_on_old_folder(cx);
 
-    state.update(cx, |state, _| state.navigate_to(remote("/target")));
-    read_without_delivering(cx, &backend, "/target");
-    backend.set_folder("/old", &["a.txt", "b.txt"]);
-    state.update(cx, |state, _| {
-        state.reload_entries_from_background();
-        state.navigate_to(Location::Remote {
-            profile_id: "offline".into(),
-            path: "/".into(),
+        state.update(cx, |state, _| state.navigate_to(remote("/target")));
+        read_without_delivering(cx, &backend, "/target");
+        backend.set_folder("/old", &["a.txt", "b.txt"]);
+        state.update(cx, |state, _| {
+            if folder_changed {
+                state.reload_entries_from_background();
+            }
+            state.navigate_to(Location::Remote {
+                profile_id: "offline".into(),
+                path: "/".into(),
+            });
         });
-    });
-    cx.run_until_parked();
+        cx.run_until_parked();
 
-    assert_eq!(names(&state, cx), ["a.txt", "b.txt"]);
-    state.read_with(cx, |state, _| {
-        assert_eq!(state.current_location, remote("/old"));
-        assert_eq!(
-            state.status_message.as_deref(),
-            Some("Not connected to this server")
-        );
-    });
+        let expected: &[&str] = if folder_changed {
+            &["a.txt", "b.txt"]
+        } else {
+            &["a.txt"]
+        };
+        assert_eq!(names(&state, cx), expected);
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.current_location, remote("/old"));
+            assert_eq!(
+                state.status_message.as_deref(),
+                Some("Not connected to this server")
+            );
+        });
+    }
 }
 
 #[gpui::test]
@@ -454,4 +500,20 @@ fn disconnecting_does_not_reload_the_stale_folder(cx: &mut TestAppContext) {
             Some("Disconnected from Test Server")
         );
     });
+}
+
+#[gpui::test]
+fn a_reload_owed_before_a_disconnect_is_forgotten(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+
+    state.update(cx, |state, _| {
+        state.navigate_to(remote("/target"));
+        state.reload_entries_from_background();
+        state.disconnect_profile("srv");
+        connect(state, &backend);
+        state.navigate_to(remote("/missing"));
+    });
+    cx.run_until_parked();
+
+    assert_eq!(backend.take_reads(), [PathBuf::from("/missing")]);
 }
