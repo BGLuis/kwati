@@ -1,11 +1,12 @@
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kwati_core::{
     Backend, BackendError, ConnectionState, Listing, Location, ReconnectingBackend, RetryPolicy,
+    VolumeKind,
 };
 use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::views::network_view::{is_network_location, DEFAULT_NETWORK_TIMEOUT_SECS};
@@ -902,4 +903,72 @@ fn test_main_view_wires_modals_search_actions_and_focus_restoration(cx: &mut gpu
     assert!(list_focused(vcx));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_network_folder_connects_or_times_out(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+
+    let root = std::env::temp_dir().join(format!("kwati_test_net_folder_{}", std::process::id()));
+    let (share, dead) = (root.join("share"), root.join("dead"));
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(&dead).unwrap();
+    let (_release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let silent = dead.clone();
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_volume_query_for_test(Arc::new(move |path: &Path| {
+            if path == silent {
+                let _ = gate.lock().unwrap().recv();
+            }
+            VolumeKind::Network
+        }));
+        state.attach(cx);
+        state
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    cx.update(|cx| {
+        cx.observe(&state, move |state, cx| {
+            record.lock().unwrap().push(state.read(cx).network_status)
+        })
+        .detach()
+    });
+
+    state.update(cx, |state, _| state.navigate_to(share.clone().into()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.read_with(cx, |state, _| {
+        state.current_location != share.clone().into()
+    }) {
+        assert!(Instant::now() < deadline, "never opened");
+        std::thread::sleep(Duration::from_millis(2));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            NetworkMountStatus::Connecting,
+            NetworkMountStatus::Connected
+        ]
+    );
+    state.read_with(cx, |state, _| assert!(state.is_current_network_location()));
+
+    seen.lock().unwrap().clear();
+    state.update(cx, |state, _| state.navigate_to(dead.clone().into()));
+    cx.run_until_parked();
+    // The name of this folder does not say it is on the network, so its disk may be waking up.
+    cx.executor()
+        .advance_clock(kwati_core::volume_timeout(&dead, Duration::from_secs(10)));
+    cx.run_until_parked();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [NetworkMountStatus::Connecting, NetworkMountStatus::TimedOut]
+    );
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, share.clone().into());
+        let status = state.status_message.as_deref().unwrap_or_default();
+        assert!(status.starts_with("Cannot open"), "status was {status:?}");
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }

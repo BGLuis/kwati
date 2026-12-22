@@ -8,32 +8,19 @@ use gpui::{
     div, prelude::*, px, relative, Context, Entity, MouseButton, MouseDownEvent, Subscription,
     Window,
 };
-use kwati_core::{volume_kind, ConnectionState, Location, VolumeKind};
+use kwati_core::ConnectionState;
 
 use crate::components::{animated_icon, icon, IconMotion, IconName};
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
     MOUNT_INDETERMINATE_DELAY, QUICK,
 };
+pub use crate::state::is_network_location;
 use crate::state::{AppState, NetworkMountStatus};
 use crate::theme::Theme;
 use crate::tokens::{radius, space, Fonts, TextRole};
 
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u32 = 10;
-
-/// Checks if a location lives on a network mount or remote share.
-pub fn is_network_location(location: &Location) -> bool {
-    match location {
-        Location::Remote { .. } => true,
-        Location::Local(path) => {
-            let path_str = path.to_string_lossy();
-            if path_str.starts_with("\\\\") || path_str.starts_with("//") {
-                return true;
-            }
-            volume_kind(path) == VolumeKind::Network
-        }
-    }
-}
 
 pub struct NetworkView {
     pub app_state: Entity<AppState>,
@@ -136,19 +123,27 @@ impl Render for NetworkView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
-        let (status, current_loc, timeout_secs, connecting_since, reduced) = {
+        let (
+            status,
+            current_loc,
+            is_network,
+            awaiting_volume,
+            timeout_secs,
+            connecting_since,
+            reduced,
+        ) = {
             let state = self.app_state.read(cx);
             (
                 state.network_status,
                 state.current_location.clone(),
+                state.is_current_network_location(),
+                state.is_awaiting_volume(),
                 self.effective_timeout_secs(state),
                 state.connecting_since,
                 is_reduced_motion(state.settings.motion_preference),
             )
         };
         self.timeout_secs = timeout_secs;
-
-        let is_network = is_network_location(&current_loc);
 
         if status != self.last_status {
             self.last_status = status;
@@ -233,7 +228,11 @@ impl Render for NetworkView {
                                         icon_motion,
                                         theme.text,
                                     ))
-                                    .child("Conectando ao compartilhamento de rede…"),
+                                    .child(if awaiting_volume {
+                                        "Aguardando a pasta responder…"
+                                    } else {
+                                        "Conectando ao compartilhamento de rede…"
+                                    }),
                             )
                             .child(
                                 div()

@@ -62,7 +62,7 @@ When modifying or extending grid thumbnails (`crates/kwati-core/src/thumbnail.rs
 ## 3. Synchronous I/O & Subprocesses on the UI Thread
 
 ### Fixed UI-Thread Blockers (Keep Asynchronous / Cached)
-- **`ContextMenuView::open_at` (`crates/kwati-gui/src/views/context_menu.rs`):** Opens immediately using listing metadata (`entry.is_dir()`) and resolves `menu_applications_for` (XDG MIME / `.desktop` lookups) and `volume_kind` asynchronously on `background_executor` with generation-based cancellation.
+- **`ContextMenuView::open_at` (`crates/kwati-gui/src/views/context_menu.rs`):** Opens immediately using listing metadata (`entry.is_dir()`) and resolves `menu_applications_for` (XDG MIME / `.desktop` lookups) and the volume of the items asynchronously, on a thread of their own (`VolumeQueries::ask`) because a dead mount never answers, with generation-based cancellation.
 - **`Assets::load` (`crates/kwati-gui/src/components/icon.rs`):** Caches `fs-symbolic:` SVG file reads in a bounded `SYMBOLIC_SVG_CACHE` (`256` entries) instead of calling `std::fs::read` on every `paint_svg`.
 - **`AppState::update_settings` / `update_icon_config` (`crates/kwati-gui/src/state.rs`):** When attached to the UI (`foreground.is_some()`), commits in-memory state immediately and coalesces TOML writes onto `background_executor`.
 - **`ListView::sync_listing_transitions` (`crates/kwati-gui/src/views/list_view.rs`):** Uses cached `self.special_folders` and pure-memory `fast_icon_for_entry` for deleted `exiting_rows` instead of `SpecialFolders::from_system()` and blocking `icon_for_entry`.

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use gpui::{AppContext as _, Context, TestAppContext, VisualTestContext};
 use kwati_core::{
     is_trash_browsing_supported, list_dir, list_trash, purge_trash_items, Confirmed,
-    ConflictPolicy, CopyOutcome, Location, TrashItem, UndoAction,
+    ConflictPolicy, CopyOutcome, Location, TrashItem, UndoAction, VolumeKind,
+    DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::actions::operations::{
     check_paste_conflict, clear_clipboard, copy_to_clipboard, cut_to_clipboard, execute_copy,
@@ -16,8 +17,9 @@ use kwati_gui::state::AppState;
 use kwati_gui::views::dialogs::DialogsView;
 use kwati_gui::views::DialogKind;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -362,6 +364,62 @@ fn a_click_during_the_volume_check_confirms_nothing(cx: &mut TestAppContext) {
             "Cancel at {cancel:?} is under a confirm button at {confirm:?}"
         );
     }
+    let _ = fs::remove_dir_all(test_dir);
+}
+
+#[gpui::test]
+fn a_volume_that_does_not_answer_is_not_asked_forever(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("silent_volume_check");
+    let target = Location::Local(test_dir.join("remote.txt"));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let questions = Arc::clone(&asked);
+    let (_release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (dialogs, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(test_dir.clone()));
+            state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+                questions.fetch_add(1, Ordering::SeqCst);
+                let _ = gate.lock().unwrap().recv();
+                VolumeKind::Local
+            }));
+            state
+        });
+        DialogsView::new(state, cx)
+    });
+
+    for _ in 0..DEFAULT_MAX_ABANDONED {
+        dialogs.update(cx, |dialogs, cx| {
+            dialogs.open_remove_confirmation([target.clone()], cx)
+        });
+        cx.run_until_parked();
+        dialogs.update(cx, |dialogs, cx| {
+            assert!(matches!(
+                dialogs.current_dialog,
+                DialogKind::CheckingTrash { .. }
+            ));
+            dialogs.close(cx);
+        });
+        cx.run_until_parked();
+    }
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_remove_confirmation([target], cx)
+    });
+    // A volume that is only slow would answer the first questions meanwhile.
+    for _ in 0..31 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(100));
+    }
+    cx.run_until_parked();
+
+    dialogs.read_with(cx, |dialogs, cx| {
+        assert_eq!(dialogs.current_dialog, DialogKind::None);
+        assert_eq!(
+            dialogs.app_state.read(cx).status_message.as_deref(),
+            Some("O volume destes itens não responde")
+        );
+    });
+    assert!(asked.load(Ordering::SeqCst) <= DEFAULT_MAX_ABANDONED);
     let _ = fs::remove_dir_all(test_dir);
 }
 

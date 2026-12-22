@@ -24,9 +24,9 @@ use kwati_core::{
 
 use crate::actions::{open_system_trash, ManageServers};
 use crate::components::{
-    animated_icon_sized, hover_bg, icon_for_with, render_resolved_icon, resolve_icon_color,
-    scroll_handle_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag, SpecialFolders,
-    TextInput, Tooltip,
+    animated_icon_sized, fast_icon_for_entry, hover_bg, icon_for_with, probe_entry_icon,
+    render_resolved_icon, resolve_icon_color, scroll_handle_scrollbar, Ellipsize, IconMotion,
+    IconName, ScrollbarDrag, SpecialFolders, TextInput, Tooltip,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
@@ -75,19 +75,12 @@ impl SidebarPlace {
         }
     }
 
+    /// The place for `entry`, with the icon its path alone gives: see [`PlaceOnDisk`].
     pub fn from_entry(entry: &PlaceEntry, specials: &SpecialFolders) -> Self {
         match entry {
             PlaceEntry::Trash => Self::trash(),
             PlaceEntry::Folder { name, path } => {
-                let resolved = if path == Path::new("/") {
-                    match icon_for_with(path, true, specials) {
-                        IconName::Folder => IconName::Drive,
-                        other => other,
-                    }
-                } else {
-                    icon_for_with(path, true, specials)
-                };
-                Self::new(name.clone(), path.clone(), resolved)
+                Self::new(name.clone(), path.clone(), place_icon(path, specials))
             }
         }
     }
@@ -111,6 +104,30 @@ impl SidebarPlace {
         match &self.kind {
             SidebarPlaceKind::Folder(path) => !path.exists(),
             SidebarPlaceKind::Trash => false,
+        }
+    }
+}
+
+fn place_icon(path: &Path, specials: &SpecialFolders) -> IconName {
+    match fast_icon_for_entry(path, true, false, specials) {
+        (IconName::Folder, _) if path == Path::new("/") => IconName::Drive,
+        (icon, _) => icon,
+    }
+}
+
+/// What the last periodic check found where a place points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlaceOnDisk {
+    is_missing: bool,
+    icon: IconName,
+}
+
+impl PlaceOnDisk {
+    /// Blocks until the volume of `path` answers.
+    fn read(path: &Path, specials: &SpecialFolders) -> Self {
+        Self {
+            is_missing: !path.exists(),
+            icon: probe_entry_icon(path, true, place_icon(path, specials)),
         }
     }
 }
@@ -633,6 +650,10 @@ pub struct SidebarView {
     scroll_handle: ScrollHandle,
     scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub places: Vec<SidebarPlace>,
+    specials: Arc<SpecialFolders>,
+    places_on_disk: HashMap<PathBuf, PlaceOnDisk>,
+    // A folder whose volume does not answer keeps its check, so it is not asked again meanwhile.
+    place_checks: HashMap<PathBuf, Task<()>>,
     pub volumes: Vec<SidebarVolume>,
     pub unmounted_drives: Vec<UnmountedDrive>,
     pub network: Vec<NetworkMount>,
@@ -650,6 +671,8 @@ pub struct SidebarView {
     cached_icon_prefs: IconPreferences,
     _state_sub: Subscription,
     _device_poll: Task<()>,
+    _place_poll: Task<()>,
+    _standard_place_poll: Task<()>,
     device_refresh: Option<Task<()>>,
 }
 
@@ -664,7 +687,7 @@ impl SidebarView {
         drive_backend: Arc<dyn DriveBackend>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let specials = SpecialFolders::from_system();
+        let specials = Arc::new(SpecialFolders::from_system());
         let initial_places = app_state
             .read(cx)
             .places()
@@ -694,6 +717,36 @@ impl SidebarView {
             }
             cx.background_executor().timer(DEVICE_POLL).await;
         });
+        let place_poll = cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.check_places(cx)).is_ok() {
+                cx.background_executor().timer(DEVICE_POLL).await;
+            }
+        });
+        let standard_place_poll = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(DEVICE_POLL).await;
+            let Ok(queries) = this.read_with(cx, |this, cx| {
+                let state = this.app_state.read(cx);
+                (state.settings.places.is_none()).then(|| state.volume_queries())
+            }) else {
+                break;
+            };
+            let (Some(queries), Some(home)) = (queries, system_home_dir()) else {
+                continue;
+            };
+            let Ok(standard) = queries
+                .ask(cx.background_executor(), home, kwati_core::standard_places)
+                .await
+            else {
+                continue;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.app_state.update(cx, |state, cx| {
+                    if state.set_standard_places(standard) {
+                        cx.notify();
+                    }
+                })
+            });
+        });
         Self {
             app_state,
             focus_handle: cx.focus_handle(),
@@ -701,6 +754,9 @@ impl SidebarView {
             scroll_handle: ScrollHandle::new(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             places: initial_places,
+            specials,
+            places_on_disk: HashMap::new(),
+            place_checks: HashMap::new(),
             volumes: Vec::new(),
             unmounted_drives: Vec::new(),
             network: Vec::new(),
@@ -718,6 +774,8 @@ impl SidebarView {
             cached_icon_prefs: initial_icon_prefs,
             _state_sub: state_sub,
             _device_poll: device_poll,
+            _place_poll: place_poll,
+            _standard_place_poll: standard_place_poll,
             device_refresh: None,
         }
     }
@@ -745,11 +803,16 @@ impl SidebarView {
 
     /// Synchronizes `self.places` with `state.places()`.
     pub fn sync_places_from_state(&mut self, state: &AppState) {
-        let specials = SpecialFolders::from_system();
         let synced: Vec<SidebarPlace> = state
             .places()
             .iter()
-            .map(|entry| SidebarPlace::from_entry(entry, &specials))
+            .map(|entry| {
+                let mut place = SidebarPlace::from_entry(entry, &self.specials);
+                if let Some(found) = self.place_on_disk(&place) {
+                    place.icon = found.icon;
+                }
+                place
+            })
             .collect();
         if self.places != synced {
             self.places = synced;
@@ -759,6 +822,66 @@ impl SidebarView {
                 }
             }
         }
+    }
+
+    fn place_on_disk(&self, place: &SidebarPlace) -> Option<PlaceOnDisk> {
+        self.places_on_disk.get(place.path()?).copied()
+    }
+
+    /// Whether the last check found nothing where `place` points to. A place not checked yet
+    /// counts as present.
+    pub fn is_place_missing(&self, place: &SidebarPlace) -> bool {
+        self.place_on_disk(place)
+            .is_some_and(|found| found.is_missing)
+    }
+
+    /// Checks each place on its own, so one on a volume that does not answer holds back neither
+    /// the others nor the drives.
+    fn check_places(&mut self, cx: &mut Context<Self>) {
+        let listed: HashSet<PathBuf> = self
+            .places
+            .iter()
+            .filter_map(|place| place.path().map(Path::to_path_buf))
+            .collect();
+        self.places_on_disk.retain(|path, _| listed.contains(path));
+        self.place_checks.retain(|path, _| listed.contains(path));
+
+        let queries = self.app_state.read(cx).volume_queries();
+        for path in listed {
+            if self.place_checks.contains_key(&path) {
+                continue;
+            }
+            let queries = queries.clone();
+            let question = {
+                let (path, specials) = (path.clone(), Arc::clone(&self.specials));
+                move || PlaceOnDisk::read(&path, &specials)
+            };
+            let checked = path.clone();
+            let check = cx.spawn(async move |this, cx| {
+                let found = queries
+                    .ask(cx.background_executor(), checked.clone(), question)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.place_checks.remove(&checked);
+                    if let Ok(found) = found {
+                        this.set_place_on_disk(checked, found, cx);
+                    }
+                });
+            });
+            self.place_checks.insert(path, check);
+        }
+    }
+
+    fn set_place_on_disk(&mut self, path: PathBuf, found: PlaceOnDisk, cx: &mut Context<Self>) {
+        if self.places_on_disk.insert(path.clone(), found) == Some(found) {
+            return;
+        }
+        for place in &mut self.places {
+            if place.path() == Some(path.as_path()) {
+                place.icon = found.icon;
+            }
+        }
+        cx.notify();
     }
 
     /// Lists drives and shares now instead of waiting for the next poll.
@@ -1867,7 +1990,7 @@ impl SidebarView {
                 let key = SidebarKey::Place(ix);
                 let (hover_t, press_t) = self.step_row_factors(key, now, reduced);
                 let is_trash = place.is_trash();
-                let is_missing = place.is_missing();
+                let is_missing = self.is_place_missing(place);
                 let path_opt = place.path().map(Path::to_path_buf);
                 let path_for_drag_over = path_opt.clone();
                 let path_for_drop = path_opt.clone();
@@ -2593,7 +2716,7 @@ impl Render for SidebarView {
             .enumerate()
             .map(|(ix, place)| {
                 let is_trash = place.is_trash();
-                let is_missing = place.is_missing();
+                let is_missing = self.is_place_missing(&place);
                 let path_opt = place.path().map(Path::to_path_buf);
                 let path_for_drag_over = path_opt.clone();
                 let path_for_drop = path_opt.clone();
@@ -3610,7 +3733,7 @@ impl SidebarView {
                     if place.is_trash() {
                         self.open_trash(cx);
                     } else if let Some(path) = place.path() {
-                        if !place.is_missing() {
+                        if !self.is_place_missing(&place) {
                             self.navigate_to_path(path, cx);
                         }
                     }

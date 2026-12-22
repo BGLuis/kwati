@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use kwati_core::{
     AuthMethod, Backend, BackendError, ConnectionProfile, Entry, Listing, Location, Protocol,
-    ReconnectingBackend, RetryPolicy,
+    ReconnectingBackend, RetryPolicy, VolumeKind,
 };
 use kwati_gui::state::{AppState, NetworkMountStatus};
 
@@ -529,4 +530,195 @@ fn a_reload_owed_before_a_disconnect_is_forgotten(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     assert_eq!(backend.take_reads(), [PathBuf::from("/missing")]);
+}
+
+/// Volume questions run on threads of their own, which the test executor does not wait for.
+fn wait_until(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+    what: &str,
+    reached: impl Fn(&AppState) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if state.read_with(cx, |state, _| reached(state)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what} never happened");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A volume that answers only once the test releases it. Any other folder is on `others`.
+struct SilentVolume {
+    release: mpsc::Sender<()>,
+    answered: Arc<AtomicUsize>,
+}
+
+fn state_with_silent_volume(
+    cx: &mut TestAppContext,
+    current: PathBuf,
+    silent: PathBuf,
+    kind: VolumeKind,
+    others: VolumeKind,
+) -> (Entity<AppState>, SilentVolume) {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let answered = Arc::new(AtomicUsize::new(0));
+    let answers = Arc::clone(&answered);
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(current));
+        state.set_volume_query_for_test(Arc::new(move |path: &Path| {
+            if path != silent {
+                return others;
+            }
+            let _ = gate.lock().unwrap().recv();
+            answers.fetch_add(1, Ordering::SeqCst);
+            kind
+        }));
+        state.attach(cx);
+        state
+    });
+    (state, SilentVolume { release, answered })
+}
+
+impl SilentVolume {
+    /// Lets the question be answered, and gives an answer nobody waits for time to arrive.
+    fn answer(&self, cx: &mut TestAppContext) {
+        self.release.send(()).unwrap();
+        while self.answered.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..10 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// The status at each change of the state from here on.
+fn record_statuses(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> Arc<Mutex<Vec<NetworkMountStatus>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    cx.update(|cx| {
+        cx.observe(state, move |state, cx| {
+            record.lock().unwrap().push(state.read(cx).network_status)
+        })
+        .detach()
+    });
+    seen
+}
+
+#[gpui::test]
+fn a_silent_mount_does_not_block_the_next_navigation(cx: &mut TestAppContext) {
+    let root = fixture("silent_mount");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        first.clone(),
+        VolumeKind::Network,
+        VolumeKind::Local,
+    );
+
+    state.update(cx, |state, _| state.navigate_to(first.clone().into()));
+    cx.run_until_parked();
+    let seen = record_statuses(&state, cx);
+    state.update(cx, |state, _| {
+        assert_eq!(state.current_location, root.clone().into());
+        state.navigate_to(second.clone().into());
+    });
+    wait_until(&state, cx, "the second navigation", |state| {
+        state.current_location == Location::Local(second.clone())
+    });
+
+    silent.answer(cx);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, second.clone().into());
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Local));
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+    });
+    // Only the second folder opening is news, not the answer of either volume.
+    assert_eq!(*seen.lock().unwrap(), [NetworkMountStatus::Disconnected]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_folder_that_takes_long_to_answer_shows_it_until_it_opens(cx: &mut TestAppContext) {
+    for (folder, answer, opens) in [
+        ("second", VolumeKind::Local, true),
+        ("gone", VolumeKind::Unknown, false),
+    ] {
+        let root = fixture("slow_volume");
+        let target = root.join(folder);
+        let (state, silent) =
+            state_with_silent_volume(cx, root.clone(), target.clone(), answer, VolumeKind::Local);
+        let seen = record_statuses(&state, cx);
+
+        state.update(cx, |state, _| state.navigate_to(target.clone().into()));
+        cx.run_until_parked();
+        assert_eq!(*seen.lock().unwrap(), [], "a quick answer shows nothing");
+        // The question reaches its thread through the executor, so only its answer is missing.
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+            assert!(state.is_awaiting_volume());
+        });
+
+        silent.answer(cx);
+        wait_until(&state, cx, "the end of the navigation", |state| {
+            state.network_status == NetworkMountStatus::Disconnected
+        });
+        state.read_with(cx, |state, _| {
+            assert!(!state.is_awaiting_volume());
+            assert_eq!(state.current_location == target.clone().into(), opens);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
+fn a_cancelled_banner_stays_away_when_the_volume_answers(cx: &mut TestAppContext) {
+    let root = fixture("cancelled_banner");
+    let slow = root.join("first");
+    // The open folder is on the network too, but no read of it finished yet.
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        slow.clone(),
+        VolumeKind::Network,
+        VolumeKind::Network,
+    );
+    state.update(cx, |state, _| state.navigate_to(slow.clone().into()));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+
+    let seen = record_statuses(&state, cx);
+    state.update(cx, |state, cx| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+        state.reload_entries_from_background();
+        state.cancel_load();
+        cx.notify();
+    });
+    silent.answer(cx);
+    wait_until(&state, cx, "the reload of the open folder", |state| {
+        !state.entries.is_empty()
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, root.clone().into());
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network));
+        assert_eq!(state.network_status, NetworkMountStatus::Connected);
+    });
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .contains(&NetworkMountStatus::Connecting));
+    let _ = std::fs::remove_dir_all(&root);
 }

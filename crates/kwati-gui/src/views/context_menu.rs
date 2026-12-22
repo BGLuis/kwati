@@ -10,9 +10,7 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, ScrollHandle, SharedString, Size, Task, Window,
 };
-use kwati_core::{
-    all_local_volumes, volume_kind, Location, SortColumn, SortDirection, ViewMode, VolumeKind,
-};
+use kwati_core::{all_local_volumes, Location, SortColumn, SortDirection, ViewMode, VolumeKind};
 
 use crate::actions::open_with::{
     disambiguate_app_label, executable_kind, menu_applications_for, AppInfo, ExecutableKind,
@@ -289,8 +287,11 @@ pub fn build_context_menu_entries(
     folder_state: FolderMenuState,
     undo_label: Option<&'static str>,
 ) -> Vec<ContextMenuEntry> {
+    let local_paths = local_paths(selected);
+    let trash_available = local_paths.len() == selected.len() && all_local_volumes(&local_paths);
     build_context_menu_entries_with_executable(
         selected,
+        trash_available,
         has_clipboard,
         folder_bookmarked,
         open_with_apps,
@@ -300,8 +301,20 @@ pub fn build_context_menu_entries(
     )
 }
 
+fn local_paths(selected: &[Location]) -> Vec<&Path> {
+    selected
+        .iter()
+        .filter_map(|loc| match loc {
+            Location::Local(path) => Some(path.as_path()),
+            Location::Remote { .. } => None,
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_context_menu_entries_with_executable(
     selected: &[Location],
+    trash_available: bool,
     has_clipboard: bool,
     folder_bookmarked: Option<bool>,
     open_with_apps: Option<&[AppInfo]>,
@@ -513,14 +526,7 @@ fn build_context_menu_entries_with_executable(
         return entries;
     }
 
-    let local_paths: Vec<&Path> = selected
-        .iter()
-        .filter_map(|loc| match loc {
-            Location::Local(path) => Some(path.as_path()),
-            Location::Remote { .. } => None,
-        })
-        .collect();
-    let trash_available = local_paths.len() == selected.len() && all_local_volumes(&local_paths);
+    let local_paths = local_paths(selected);
     let remove_label = if trash_available {
         "Mover para a Lixeira"
     } else {
@@ -1282,11 +1288,18 @@ impl ContextMenuView {
                 );
                 if let Some(target_path) = open_with_target {
                     let generation = self.load_generation;
+                    let queries = self.app_state.read(cx).volume_queries();
                     self.load_task = Some(cx.spawn(async move |this, cx| {
-                        let apps = cx
-                            .background_executor()
-                            .spawn(async move { menu_applications_for(&target_path) })
-                            .await;
+                        let question = {
+                            let target_path = target_path.clone();
+                            move || menu_applications_for(&target_path)
+                        };
+                        let Ok(apps) = queries
+                            .ask(cx.background_executor(), target_path, question)
+                            .await
+                        else {
+                            return;
+                        };
                         let _ = this.update(cx, |menu, cx| {
                             if !menu.is_open || menu.load_generation != generation {
                                 return;
@@ -1316,26 +1329,35 @@ impl ContextMenuView {
             } => {
                 self.open_with_target = open_with_target.clone();
                 self.open_with_apps.clear();
-                self.entries = build_context_menu_entries(
+                self.entries = build_context_menu_entries_with_executable(
                     std::slice::from_ref(&location),
+                    matches!(location, Location::Local(_)),
                     has_clipboard,
                     folder_bookmarked,
                     self.open_with_target.as_ref().map(|_| [].as_slice()),
+                    ExecutableKind::None,
                     folder_state,
                     undo_label,
                 );
                 if let Some(target_path) = open_with_target {
                     let generation = self.load_generation;
                     let loc = location;
+                    let queries = self.app_state.read(cx).volume_queries();
                     self.load_task = Some(cx.spawn(async move |this, cx| {
-                        let (apps, exec_kind) = cx
-                            .background_executor()
-                            .spawn(async move {
+                        let question = {
+                            let (queries, target_path) = (queries.clone(), target_path.clone());
+                            move || {
+                                let trash_available = queries.all_local(&[&target_path]);
                                 let apps = menu_applications_for(&target_path);
-                                let exec_kind = executable_kind(&target_path);
-                                (apps, exec_kind)
-                            })
-                            .await;
+                                (trash_available, apps, executable_kind(&target_path))
+                            }
+                        };
+                        let Ok((trash_available, apps, exec_kind)) = queries
+                            .ask(cx.background_executor(), target_path, question)
+                            .await
+                        else {
+                            return;
+                        };
                         let _ = this.update(cx, |menu, cx| {
                             if !menu.is_open || menu.load_generation != generation {
                                 return;
@@ -1345,6 +1367,7 @@ impl ContextMenuView {
                             menu.open_with_apps = apps;
                             menu.entries = build_context_menu_entries_with_executable(
                                 std::slice::from_ref(&loc),
+                                trash_available,
                                 has_clipboard,
                                 folder_bookmarked,
                                 Some(menu.open_with_apps.as_slice()),
@@ -1369,13 +1392,17 @@ impl ContextMenuView {
                 self.entries = build_multi_selection_menu_entries(initial_trash, all_local);
                 if let Some(dir) = local_dir {
                     let generation = self.load_generation;
+                    let queries = self.app_state.read(cx).volume_queries();
                     self.load_task = Some(cx.spawn(async move |this, cx| {
-                        let trash_available = cx
-                            .background_executor()
-                            .spawn(
-                                async move { all_local && volume_kind(&dir) == VolumeKind::Local },
-                            )
-                            .await;
+                        let question = {
+                            let (queries, dir) = (queries.clone(), dir.clone());
+                            move || all_local && queries.kind(&dir) == VolumeKind::Local
+                        };
+                        let Ok(trash_available) =
+                            queries.ask(cx.background_executor(), dir, question).await
+                        else {
+                            return;
+                        };
                         let _ = this.update(cx, |menu, cx| {
                             if !menu.is_open || menu.load_generation != generation {
                                 return;
