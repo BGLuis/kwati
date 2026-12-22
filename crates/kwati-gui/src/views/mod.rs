@@ -87,6 +87,9 @@ struct StatusSummaryKey {
 /// A timer of zero is ready at once, so waiting on it in a loop would never yield the UI thread.
 const MIN_MIDNIGHT_WAIT: Duration = Duration::from_secs(1);
 
+/// The narrowest the view details of the status bar are shown: a few letters and an ellipsis.
+const STATUS_DETAILS_MIN: Pixels = px(40.);
+
 /// The root shell view of kwati-gui.
 pub struct MainView {
     pub app_state: Entity<AppState>,
@@ -2001,12 +2004,29 @@ impl Render for MainView {
                             }),
                     )
                     // Takes what the message leaves, so it is the first to be cut. It also pushes the
-                    // message right: with `ml_auto` there, taffy drops the gaps.
+                    // message right: with `ml_auto` there, taffy drops the gaps. With less than
+                    // `STATUS_DETAILS_MIN` left, the details wrap below the clipped line instead of
+                    // leaving a lone ellipsis.
                     .child(
                         div()
                             .flex_1()
-                            .ellipsize()
-                            .when(!trash_active, |el| el.child(view_metadata)),
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().h_full())
+                            .when(!trash_active && !view_metadata.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(|| "status-view-details".into())
+                                        .flex_1()
+                                        .ellipsize()
+                                        .min_w(STATUS_DETAILS_MIN)
+                                        .child(view_metadata),
+                                )
+                            }),
                     )
                     .when_some(status_msg, |el, message| {
                         let message = SharedString::from(message);

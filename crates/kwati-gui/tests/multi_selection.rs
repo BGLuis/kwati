@@ -502,6 +502,37 @@ fn a_long_file_name_does_not_cut_a_short_message(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn view_details_with_no_room_left_disappear_whole(cx: &mut TestAppContext) {
+    let root = fixture("status_details");
+    let (main, cx) = open_window(cx, &root);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.view_mode = ViewMode::Grid;
+            cx.notify();
+        });
+    });
+
+    for width in [px(1280.), WINDOW_MIN_WIDTH] {
+        cx.simulate_resize(size(width, px(720.)));
+        let window = Bounds::new(point(px(0.), px(0.)), size(width, px(720.)));
+
+        set_status(&main, cx, "ok");
+        let details = bounds_of(cx, "status-view-details");
+        assert!(details.top() >= bounds_of(cx, "status-message").top() - px(1.));
+        assert!(details.bottom() <= window.bottom() && details.size.width > px(150.));
+
+        set_status(&main, cx, &long_message());
+        let details = bounds_of(cx, "status-view-details");
+        assert!(
+            !details.intersects(&window),
+            "at {width} a stub of the view details is left: {details:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
 fn the_tooltip_holds_the_whole_message(cx: &mut TestAppContext) {
     let root = fixture("status_tooltip");
     let (main, cx) = open_window(cx, &root);
