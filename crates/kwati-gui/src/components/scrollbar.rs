@@ -511,6 +511,19 @@ pub fn scroll_list_to_px(list_state: &ListState, row_tops: &[f32], target_px: Pi
     });
 }
 
+/// Scrolls a variable-height [`ListState`] just enough to show the whole row at `row_ix`.
+pub fn reveal_list_row(list_state: &ListState, row_tops: &[f32], row_ix: usize) {
+    let (Some(&top), Some(&bottom)) = (row_tops.get(row_ix), row_tops.get(row_ix + 1)) else {
+        return;
+    };
+    let metrics = variable_list_scroll_metrics(list_state, row_tops, 0);
+    if px(top) < metrics.scroll_px {
+        scroll_list_to_px(list_state, row_tops, px(top));
+    } else if px(bottom) > metrics.scroll_px + metrics.viewport_height {
+        scroll_list_to_px(list_state, row_tops, px(bottom) - metrics.viewport_height);
+    }
+}
+
 /// Renders a synchronized vertical scrollbar for a variable-height GPUI [`ListState`] whose item
 /// heights are known ahead of time (`row_tops`).
 pub fn variable_list_scrollbar(

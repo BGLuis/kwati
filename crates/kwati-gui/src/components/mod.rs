@@ -21,9 +21,9 @@ pub use interactive::{
     ui_icon_button, ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, UiButtonTone,
 };
 pub use scrollbar::{
-    rescale_scroll_y, scroll_handle_scrollbar, scroll_list_to_px, uniform_list_scroll_metrics,
-    uniform_list_scrollbar, variable_list_scroll_metrics, variable_list_scrollbar, Scrollbar,
-    ScrollbarDrag, ScrollbarState, UniformListScrollMetrics,
+    rescale_scroll_y, reveal_list_row, scroll_handle_scrollbar, scroll_list_to_px,
+    uniform_list_scroll_metrics, uniform_list_scrollbar, variable_list_scroll_metrics,
+    variable_list_scrollbar, Scrollbar, ScrollbarDrag, ScrollbarState, UniformListScrollMetrics,
 };
 pub use text_input::{register_text_input_keybindings, TextInput};
 pub use tooltip::Tooltip;

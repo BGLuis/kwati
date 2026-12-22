@@ -10,7 +10,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollWheelEvent,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{Entry, FileAccess, FixedOffset, Local, Location};
+use kwati_core::{Entry, FileAccess, FixedOffset, Local, Location, MotionPreference};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
@@ -2270,4 +2270,181 @@ fn open_with_app_rows_keep_height_and_do_not_overlap_when_scrolling(cx: &mut Tes
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+/// Opens "Abrir com…" on a text file that `count` applications can open, and no other
+/// application installed.
+#[cfg(target_os = "linux")]
+fn open_with_many_apps<'a>(
+    cx: &'a mut TestAppContext,
+    temp_dir: &Path,
+    count: usize,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let apps_dir = temp_dir.join("data/applications");
+    fs::remove_file(apps_dir.join("png-viewer.desktop")).unwrap();
+    fs::remove_file(apps_dir.join("jpeg-viewer.desktop")).unwrap();
+    for i in 0..count {
+        fs::write(
+            apps_dir.join(format!("app-{i:03}.desktop")),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Editor {i:03}\nGenericName=Text Editor\nExec=/bin/true %f\nMimeType=text/plain;\n"
+            ),
+        )
+        .unwrap();
+    }
+    let files = temp_dir.join("files");
+    let target = files.join("notes.txt");
+    fs::write(&target, "hello").unwrap();
+
+    let (main, cx) = open_with_main_view(cx, files);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.settings.motion_preference = MotionPreference::Reduced;
+        })
+    });
+    let dialogs = main.read_with(cx, |main, _| main.dialogs.clone());
+    dialogs.update_in(cx, |d, window, cx| {
+        d.open_open_with(target, cx);
+        d.focus(window, cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    (main, cx)
+}
+
+#[cfg(target_os = "linux")]
+fn selected_app(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Option<usize> {
+    match open_with_dialog_state(main, cx).0 {
+        DialogKind::OpenWith { selected_index, .. } => selected_index,
+        other => panic!("expected DialogKind::OpenWith, got {other:?}"),
+    }
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_builds_only_visible_rows(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_visible_rows");
+    let (main, cx) = open_with_many_apps(cx, &temp_dir, 500);
+
+    assert!(cx.debug_bounds("open-with-app-0").is_some());
+    assert_eq!(cx.debug_bounds("open-with-app-499"), None);
+
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected_app(&main, cx), Some(499));
+    let last = cx.debug_bounds("open-with-app-499").unwrap();
+    assert_eq!(cx.debug_bounds("open-with-app-0"), None);
+
+    // The rows between the two ends were never on screen, and a fast wheel still counts them.
+    cx.simulate_event(ScrollWheelEvent {
+        position: last.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), (last.size.height + px(4.)) * 20.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("open-with-app-479"), Some(last));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn open_with_keys_reach_every_app_in_a_long_list(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_long_list_keys");
+    let (main, cx) = open_with_many_apps(cx, &temp_dir, 30);
+    let shown = |cx: &mut VisualTestContext, selector: &'static str| {
+        let list = cx.debug_bounds("open-with-apps").unwrap();
+        let row = cx.debug_bounds(selector).expect(selector);
+        assert!(
+            row.top() >= list.top() && row.bottom() <= list.bottom(),
+            "{selector} is cut: {row:?} in {list:?}"
+        );
+    };
+
+    cx.simulate_keystrokes("up");
+    assert_eq!(selected_app(&main, cx), Some(29));
+    shown(cx, "open-with-app-29");
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_app(&main, cx), Some(0));
+    shown(cx, "open-with-app-0");
+    cx.simulate_keystrokes(&["down"; 15].join(" "));
+    assert_eq!(selected_app(&main, cx), Some(15));
+    shown(cx, "open-with-app-15");
+
+    // Tab goes through every application, on screen or not, and then on to what follows them.
+    let tab = |cx: &mut VisualTestContext, times: usize| {
+        cx.simulate_keystrokes(&vec!["tab"; times].join(" "));
+    };
+    let show_hidden = 1;
+    tab(cx, show_hidden + 30);
+    cx.simulate_keystrokes("space");
+    assert_eq!(selected_app(&main, cx), Some(29));
+    let custom_command = 1;
+    tab(cx, custom_command + 1);
+    cx.simulate_keystrokes("space");
+    assert!(matches!(
+        open_with_dialog_state(&main, cx).0,
+        DialogKind::OpenWith {
+            set_as_default: true,
+            ..
+        }
+    ));
+    tab(cx, 1);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn the_search_builds_only_visible_rows(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-search-rows");
+    let (main, state, cx) = window_listing(cx, dir.clone(), Vec::new());
+    state.update(cx, |state, _| {
+        state.settings.motion_preference = MotionPreference::Reduced;
+    });
+    let search = main.read_with(cx, |main, _| main.search.clone());
+    search.update(cx, |search, cx| {
+        search.is_active = true;
+        search.results = (0..100)
+            .map(|i| SearchHit {
+                path: dir.join(format!("hit_{}.txt", "a".repeat(i))),
+                score: 1,
+            })
+            .collect();
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let first = cx.debug_bounds("search-result-0").unwrap();
+    // Every row fills the panel, whatever the length of its name.
+    assert_eq!(cx.debug_bounds("search-result-1").unwrap().size, first.size);
+    assert_eq!(cx.debug_bounds("search-result-99"), None);
+
+    search.update(cx, |search, cx| search.select_previous(cx));
+    cx.run_until_parked();
+    let last = cx.debug_bounds("search-result-99").unwrap();
+    assert_eq!(cx.debug_bounds("search-result-0"), None);
+
+    // A step that stays on screen does not move the list, in either direction.
+    search.update(cx, |search, cx| search.select_previous(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("search-result-99"), Some(last));
+    search.update(cx, |search, cx| {
+        search.select_next(cx);
+        search.select_next(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("search-result-0"), Some(first));
+    for _ in 0..12 {
+        search.update(cx, |search, cx| search.select_next(cx));
+        cx.run_until_parked();
+    }
+    // Going down past the edge brings in one row at a time.
+    assert_eq!(
+        cx.debug_bounds("search-result-12").unwrap().bottom(),
+        last.bottom()
+    );
 }

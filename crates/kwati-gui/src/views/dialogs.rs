@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use futures::StreamExt;
 use gpui::{
-    div, prelude::*, px, relative, transparent_black, App, Context, Entity, FocusHandle,
-    KeyDownEvent, MouseButton, ScrollHandle, Subscription, Task, Window,
+    div, font, list, prelude::*, px, transparent_black, AnyElement, App, Context, Entity,
+    FocusHandle, KeyDownEvent, LineFragment, ListAlignment, ListState, MouseButton, Pixels,
+    Subscription, Task, Window,
 };
 use kwati_core::{
     is_already_in, suggested_archive_name, volume_kind, ArchiveFormat, Backend, Confirmed,
@@ -40,15 +41,15 @@ use crate::actions::operations::{
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
     animated_checkbox_row, animated_icon, cycle_focus_handles, modal_card_shell, modal_scrim_color,
-    scroll_handle_scrollbar, ui_button, ui_icon_button, ui_option_pill, wrap_modal_card_entrance,
-    IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
+    reveal_list_row, ui_button, ui_icon_button, ui_option_pill, variable_list_scrollbar,
+    wrap_modal_card_entrance, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
-use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::tokens::{radius, space, Fonts, TextRole, BODY_SIZE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
@@ -198,7 +199,8 @@ pub struct DialogsView {
     focus_handle: FocusHandle,
     focus_handles: HashMap<DialogFocusKey, FocusHandle>,
     focus_order: Vec<FocusHandle>,
-    open_with_scroll: ScrollHandle,
+    open_with_rows: Option<OpenWithRows>,
+    open_with_list: ListState,
     open_with_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     last_open_with_filter: String,
     last_open_with_custom_empty: bool,
@@ -297,26 +299,152 @@ fn filter_open_with_sections(
     (rec, oth)
 }
 
-fn open_with_scroll_child_index(
-    rec_len: usize,
-    other_len: usize,
-    has_filter: bool,
-    selected_idx: usize,
-) -> usize {
-    if rec_len > 0 && selected_idx < rec_len {
-        return 1 + selected_idx;
+const OPEN_WITH_LIST_MAX_HEIGHT: Pixels = px(220.);
+const NAME_LINE: Pixels = px(16.);
+const SUBTEXT_LINE: Pixels = px(14.);
+const LABEL_LINE: Pixels = px(18.);
+const BODY_LINE: Pixels = px(21.);
+const APP_ICON: Pixels = px(18.);
+const APP_ROW_PAD_Y: Pixels = px(6.);
+const APP_ROW_BORDER: Pixels = px(1.);
+const OPEN_WITH_ROW_GAP: Pixels = space::S4;
+/// Room for text in a row: the 480 px card less its padding, its borders, and the scrollbar.
+const OPEN_WITH_TEXT_WIDTH: Pixels = px(410.);
+const NONE_RECOMMENDED: &str = "Nenhum aplicativo recomendado para este tipo de arquivo.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OpenWithRow {
+    Heading {
+        label: &'static str,
+        pad_top: Pixels,
+    },
+    NoneRecommended {
+        text_height: Pixels,
+    },
+    App(usize),
+}
+
+/// What the Open With list shows for one filter, kept between frames.
+struct OpenWithRows {
+    filter: String,
+    loading: bool,
+    /// The recommended applications that match the filter, then the others.
+    apps: Vec<AppInfo>,
+    subtexts: Vec<Option<String>>,
+    focus_handles: Vec<FocusHandle>,
+    rows: Vec<OpenWithRow>,
+    /// Top of each row, then the end of the last: the list's height and the scrollbar need them
+    /// before GPUI has measured any row.
+    row_tops: Arc<Vec<f32>>,
+}
+
+impl OpenWithRows {
+    fn new(
+        recommended: Vec<AppInfo>,
+        others: Vec<AppInfo>,
+        filter: String,
+        loading: bool,
+        focus_handles: Vec<FocusHandle>,
+        none_recommended_height: Pixels,
+    ) -> Self {
+        let has_filter = !filter.trim().is_empty();
+        let rec_len = recommended.len();
+        let mut apps = recommended;
+        apps.extend(others);
+
+        let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(apps.len());
+        for app in &apps {
+            *name_counts
+                .entry(app.name.trim().to_lowercase())
+                .or_insert(0) += 1;
+        }
+        let subtexts: Vec<_> = apps
+            .iter()
+            .map(|app| app_subtext(app, &apps, &name_counts))
+            .collect();
+
+        let recommended_heading = OpenWithRow::Heading {
+            label: "Recomendados",
+            pad_top: space::S4,
+        };
+        let mut rows = Vec::with_capacity(apps.len() + 3);
+        if rec_len > 0 {
+            rows.push(recommended_heading);
+            rows.extend((0..rec_len).map(OpenWithRow::App));
+        } else if !loading && !has_filter && !apps.is_empty() {
+            rows.push(recommended_heading);
+            rows.push(OpenWithRow::NoneRecommended {
+                text_height: none_recommended_height,
+            });
+        }
+        if apps.len() > rec_len {
+            rows.push(OpenWithRow::Heading {
+                label: "Todos os aplicativos",
+                pad_top: if rec_len == 0 && has_filter {
+                    space::S4
+                } else {
+                    space::S8
+                },
+            });
+            rows.extend((rec_len..apps.len()).map(OpenWithRow::App));
+        }
+
+        let mut list = Self {
+            filter,
+            loading,
+            apps,
+            subtexts,
+            focus_handles,
+            rows,
+            row_tops: Arc::default(),
+        };
+        let mut top = px(0.);
+        let mut row_tops = vec![0.];
+        for ix in 0..list.rows.len() {
+            top += list.row_height(ix);
+            row_tops.push(top / px(1.));
+        }
+        list.row_tops = Arc::new(row_tops);
+        list
     }
-    let rec_children = if rec_len > 0 {
-        1 + rec_len
-    } else if !has_filter {
-        2
-    } else {
-        0
-    };
-    if other_len > 0 && selected_idx >= rec_len {
-        rec_children + 1 + (selected_idx - rec_len)
-    } else {
-        selected_idx
+
+    /// Height of the row at `ix`, with the space that separates it from its neighbours.
+    fn row_height(&self, ix: usize) -> Pixels {
+        let content = match self.rows[ix] {
+            OpenWithRow::Heading { pad_top, .. } => pad_top + LABEL_LINE + space::S2,
+            OpenWithRow::NoneRecommended { text_height } => text_height + space::S4 * 2.,
+            OpenWithRow::App(app_ix) => {
+                let text = match self.subtexts[app_ix] {
+                    Some(_) => NAME_LINE + space::S2 + SUBTEXT_LINE,
+                    None => NAME_LINE,
+                };
+                let beside = if app_badges(&self.apps[app_ix]).is_empty() {
+                    APP_ICON
+                } else {
+                    LABEL_LINE + space::S2 * 2.
+                };
+                text.max(beside) + (APP_ROW_PAD_Y + APP_ROW_BORDER) * 2.
+            }
+        };
+        Self::pad_top(ix) + content + OPEN_WITH_ROW_GAP
+    }
+
+    fn pad_top(ix: usize) -> Pixels {
+        if ix == 0 {
+            OPEN_WITH_ROW_GAP
+        } else {
+            px(0.)
+        }
+    }
+
+    fn content_height(&self) -> Pixels {
+        px(self.row_tops.last().copied().unwrap_or(0.))
+    }
+
+    fn row_of_app(&self, app_ix: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| *row == OpenWithRow::App(app_ix))
     }
 }
 
@@ -423,7 +551,9 @@ impl DialogsView {
             focus_handle: cx.focus_handle(),
             focus_handles: HashMap::new(),
             focus_order: Vec::new(),
-            open_with_scroll: ScrollHandle::new(),
+            open_with_rows: None,
+            // Without `measure_all`, the wheel counts rows that were never drawn as 0 px tall.
+            open_with_list: ListState::new(0, ListAlignment::Top, px(0.)).measure_all(),
             open_with_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             last_open_with_filter: String::new(),
             last_open_with_custom_empty: true,
@@ -448,20 +578,64 @@ impl DialogsView {
         if query == self.last_open_with_filter {
             return;
         }
-        self.last_open_with_filter = query.clone();
-        if let DialogKind::OpenWith {
-            available_apps,
-            all_apps,
-            selected_index,
-            ..
-        } = &mut self.current_dialog
-        {
-            let (rec, oth) = filter_open_with_sections(available_apps, all_apps, &query);
-            let total = rec.len() + oth.len();
+        self.last_open_with_filter = query;
+        let total = self.sync_open_with_rows(cx);
+        if let DialogKind::OpenWith { selected_index, .. } = &mut self.current_dialog {
             *selected_index = (total > 0).then_some(0);
-            self.open_with_scroll.scroll_to_item(0);
             cx.notify();
         }
+    }
+
+    /// Rebuilds the Open With rows if the applications, the filter, or the loading state changed,
+    /// which also takes the list back to its top. Returns how many applications match.
+    fn sync_open_with_rows(&mut self, cx: &mut Context<Self>) -> usize {
+        let loading = self.is_loading_open_with_apps();
+        if let Some(rows) = &self.open_with_rows {
+            if rows.loading == loading && rows.filter == self.filter_input.read(cx).text() {
+                return rows.apps.len();
+            }
+        }
+        let DialogKind::OpenWith {
+            available_apps,
+            all_apps,
+            ..
+        } = &self.current_dialog
+        else {
+            return 0;
+        };
+        let filter = self.filter_input.read(cx).text().to_string();
+        let (recommended, others) = filter_open_with_sections(available_apps, all_apps, &filter);
+        let total = recommended.len() + others.len();
+        let focus_handles = (0..total)
+            .map(|ix| self.ensure_focus_handle(DialogFocusKey::AppItem(ix), cx))
+            .collect();
+        let none_recommended_breaks = cx
+            .text_system()
+            .line_wrapper(font(Fonts::get(cx).sans), BODY_SIZE)
+            .wrap_line(
+                &[LineFragment::text(NONE_RECOMMENDED)],
+                OPEN_WITH_TEXT_WIDTH,
+            )
+            .count();
+        let rows = OpenWithRows::new(
+            recommended,
+            others,
+            filter,
+            loading,
+            focus_handles,
+            BODY_LINE * (none_recommended_breaks + 1) as f32,
+        );
+
+        self.open_with_list.reset(0);
+        self.open_with_list.splice_focusable(
+            0..0,
+            rows.rows.iter().map(|row| match row {
+                OpenWithRow::App(ix) => Some(rows.focus_handles[*ix].clone()),
+                _ => None,
+            }),
+        );
+        self.open_with_rows = Some(rows);
+        total
     }
 
     fn ensure_focus_handle(&mut self, key: DialogFocusKey, cx: &mut Context<Self>) -> FocusHandle {
@@ -493,19 +667,11 @@ impl DialogsView {
     }
 
     fn step_open_with_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let query = self.filter_input.read(cx).text().to_string();
-        if let DialogKind::OpenWith {
-            ref available_apps,
-            ref all_apps,
-            ref mut selected_index,
-            ..
-        } = self.current_dialog
-        {
-            let (rec, oth) = filter_open_with_sections(available_apps, all_apps, &query);
-            let total = rec.len() + oth.len();
-            if total == 0 {
-                return;
-            }
+        let total = self.sync_open_with_rows(cx);
+        if total == 0 {
+            return;
+        }
+        if let DialogKind::OpenWith { selected_index, .. } = &mut self.current_dialog {
             let len = total as isize;
             let next = match *selected_index {
                 Some(cur) if cur < total => (cur as isize + delta).rem_euclid(len) as usize,
@@ -518,9 +684,11 @@ impl DialogsView {
                 }
             };
             *selected_index = Some(next);
-            let child_idx =
-                open_with_scroll_child_index(rec.len(), oth.len(), !query.trim().is_empty(), next);
-            self.open_with_scroll.scroll_to_item(child_idx);
+            if let Some(rows) = &self.open_with_rows {
+                if let Some(row_ix) = rows.row_of_app(next) {
+                    reveal_list_row(&self.open_with_list, &rows.row_tops, row_ix);
+                }
+            }
             cx.notify();
         }
     }
@@ -563,6 +731,7 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.open_with_rows = None;
         self.focus_order.clear();
         self.current_dialog = dialog;
         cx.notify();
@@ -573,6 +742,7 @@ impl DialogsView {
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
         self.password_input.update(cx, |input, cx| input.clear(cx));
+        self.open_with_rows = None;
         self.focus_order.clear();
         self.current_dialog = DialogKind::None;
         cx.notify();
@@ -900,7 +1070,6 @@ impl DialogsView {
             input.set_placeholder("Ex.: code %f ou mpv --loop %f", cx);
             input.set_text("", cx);
         });
-        self.open_with_scroll.scroll_to_item(0);
         self.show(
             DialogKind::OpenWith {
                 target_path: target.clone(),
@@ -936,18 +1105,13 @@ impl DialogsView {
                     return;
                 }
                 this.open_with_load = None;
-                let query = this.filter_input.read(cx).text().to_string();
                 let icon_refs: Vec<Option<String>> = if let DialogKind::OpenWith {
                     mime_info: slot_mime,
                     available_apps,
                     all_apps,
-                    selected_index,
                     ..
                 } = &mut this.current_dialog
                 {
-                    let (filtered_rec, filtered_other) =
-                        filter_open_with_sections(&recommended, &others, &query);
-                    let total = filtered_rec.len() + filtered_other.len();
                     let refs: Vec<Option<String>> = recommended
                         .iter()
                         .chain(others.iter())
@@ -956,12 +1120,15 @@ impl DialogsView {
                     *slot_mime = mime_info;
                     *available_apps = recommended;
                     *all_apps = others;
-                    *selected_index = (total > 0).then_some(0);
-                    this.open_with_scroll.scroll_to_item(0);
                     refs
                 } else {
                     Vec::new()
                 };
+                this.open_with_rows = None;
+                let total = this.sync_open_with_rows(cx);
+                if let DialogKind::OpenWith { selected_index, .. } = &mut this.current_dialog {
+                    *selected_index = (total > 0).then_some(0);
+                }
                 this.schedule_app_icons(icon_refs, cx);
                 cx.notify();
             });
@@ -1823,6 +1990,262 @@ impl DialogsView {
     }
 }
 
+impl DialogsView {
+    fn render_open_with_apps(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let container = div()
+            .debug_selector(|| "open-with-apps".into())
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.bg);
+        let Some(rows) = &self.open_with_rows else {
+            return container.into_any_element();
+        };
+
+        if rows.apps.is_empty() {
+            let filter = rows.filter.trim();
+            let empty_msg = (!rows.loading).then(|| {
+                if filter.is_empty() {
+                    "Nenhum aplicativo disponível.".to_string()
+                } else {
+                    format!("Nenhum aplicativo encontrado para \"{filter}\".")
+                }
+            });
+            return container
+                .id("open-with-apps-empty")
+                .max_h(OPEN_WITH_LIST_MAX_HEIGHT)
+                .overflow_y_scroll()
+                .p(space::S4)
+                .children(empty_msg.map(|msg| {
+                    div()
+                        .p(space::S8)
+                        .text_body()
+                        .text_color(theme.text_muted)
+                        .child(msg)
+                }))
+                .into_any_element();
+        }
+
+        let borders = px(2.);
+        container
+            .h((rows.content_height() + borders).min(OPEN_WITH_LIST_MAX_HEIGHT))
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(
+                list(
+                    self.open_with_list.clone(),
+                    cx.processor(|this, ix, window, cx| this.render_open_with_row(ix, window, cx)),
+                )
+                .flex_1()
+                .h_full(),
+            )
+            .child(variable_list_scrollbar(
+                self.open_with_list.clone(),
+                Rc::clone(&self.open_with_scroll_drag),
+                Arc::clone(&rows.row_tops),
+                0,
+                px(10.),
+                theme,
+            ))
+            .into_any_element()
+    }
+
+    fn render_open_with_row(
+        &self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(rows) = &self.open_with_rows else {
+            return div().into_any_element();
+        };
+        let Some(&row) = rows.rows.get(row_ix) else {
+            return div().into_any_element();
+        };
+        let theme = Theme::get(cx);
+        let content = match row {
+            OpenWithRow::Heading { label, pad_top } => div()
+                .px(space::S8)
+                .pt(pad_top)
+                .pb(space::S2)
+                .text_label()
+                .line_height(LABEL_LINE)
+                .text_color(theme.text_muted)
+                .child(label)
+                .into_any_element(),
+            OpenWithRow::NoneRecommended { .. } => div()
+                .px(space::S8)
+                .py(space::S4)
+                .text_body()
+                .line_height(BODY_LINE)
+                .text_color(theme.text_muted)
+                .child(NONE_RECOMMENDED)
+                .into_any_element(),
+            OpenWithRow::App(ix) => self.render_open_with_app(rows, ix, &theme, window, cx),
+        };
+        div()
+            .h(rows.row_height(row_ix))
+            .px(space::S4)
+            .pt(OpenWithRows::pad_top(row_ix))
+            .pb(OPEN_WITH_ROW_GAP)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_open_with_app(
+        &self,
+        rows: &OpenWithRows,
+        ix: usize,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let app = &rows.apps[ix];
+        let is_sel = matches!(
+            self.current_dialog,
+            DialogKind::OpenWith { selected_index, .. } if selected_index == Some(ix)
+        );
+        let item_handle = &rows.focus_handles[ix];
+        let item_focused = item_handle.is_focused(window);
+        let app_name = app.name.clone();
+        let icon_slot = render_app_icon_slot(
+            self.app_icons.get(app.icon_name.as_deref()),
+            APP_ICON,
+            theme,
+        );
+        let subtext = rows.subtexts[ix].clone();
+        let badges = app_badges(app);
+        let subtext_color = if is_sel { theme.text } else { theme.text_muted };
+        let badge_fg = if is_sel { theme.text } else { theme.text_muted };
+        let entity = cx.entity();
+        let entity_key = entity.clone();
+
+        let radio_dot = div()
+            .size(px(14.))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(if is_sel {
+                theme.accent
+            } else {
+                theme.border_strong
+            })
+            .bg(if is_sel { theme.accent } else { theme.surface })
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(is_sel, |el| {
+                el.child(div().size(px(6.)).rounded_full().bg(theme.on_accent))
+            });
+
+        div()
+            .id(("open-with-app", ix))
+            .debug_selector(move || format!("open-with-app-{ix}"))
+            .track_focus(item_handle)
+            .size_full()
+            .px(space::S8)
+            .py(APP_ROW_PAD_Y)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(if item_focused {
+                theme.accent
+            } else {
+                transparent_black().into()
+            })
+            .bg(if is_sel {
+                theme.selection
+            } else {
+                transparent_black().into()
+            })
+            .hover(|s| {
+                s.bg(if is_sel {
+                    theme.selection
+                } else {
+                    theme.surface_raised
+                })
+            })
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(space::S8)
+            .text_body()
+            .text_color(theme.text)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S8)
+                    .min_w_0()
+                    .flex_1()
+                    .child(radio_dot)
+                    .child(icon_slot)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(space::S2)
+                            .child(div().truncate().line_height(NAME_LINE).child(app_name))
+                            .when_some(subtext, |col, sub| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_label()
+                                        .line_height(SUBTEXT_LINE)
+                                        .text_color(subtext_color)
+                                        .child(sub),
+                                )
+                            }),
+                    ),
+            )
+            .when(!badges.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(space::S4)
+                        .children(badges.into_iter().map(|badge| {
+                            div()
+                                .px(space::S4)
+                                .py(space::S2)
+                                .rounded(radius::PART)
+                                .bg(theme.surface)
+                                .text_label()
+                                .line_height(LABEL_LINE)
+                                .text_color(badge_fg)
+                                .child(badge)
+                        })),
+                )
+            })
+            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                cx.stop_propagation();
+                entity.update(cx, |this, cx| {
+                    this.select_app(ix, cx);
+                    if ev.click_count >= 2 {
+                        this.submit(cx);
+                    }
+                });
+            })
+            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    entity_key.update(cx, |this, cx| {
+                        this.select_app(ix, cx);
+                        if ev.keystroke.key == "enter" {
+                            this.submit(cx);
+                        }
+                    });
+                }
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for DialogsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1989,32 +2412,18 @@ impl Render for DialogsView {
 
         let open_with_section = if let DialogKind::OpenWith {
             mime_info,
-            available_apps,
-            all_apps,
-            selected_index,
             show_hidden,
             set_as_default,
             remember_custom,
             error,
             ..
-        } = self.current_dialog.clone()
+        } = &self.current_dialog
         {
-            let filter_query = self.filter_input.read(cx).text().to_string();
-            let has_filter = !filter_query.trim().is_empty();
+            let mime_info = mime_info.clone();
+            let (show_hidden, set_as_default) = (*show_hidden, *set_as_default);
+            let remember_custom = *remember_custom;
+            let error = error.clone();
             let has_custom_cmd = !self.input.read(cx).text().trim().is_empty();
-            let (filtered_rec, filtered_other) =
-                filter_open_with_sections(&available_apps, &all_apps, &filter_query);
-
-            let mut combined = Vec::with_capacity(filtered_rec.len() + filtered_other.len());
-            combined.extend(filtered_rec.iter().cloned());
-            combined.extend(filtered_other.iter().cloned());
-            let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(combined.len());
-            for app in &combined {
-                *name_counts
-                    .entry(app.name.trim().to_lowercase())
-                    .or_insert(0) += 1;
-            }
-
             let show_hidden_t = self.motion.step_scalar(
                 DialogMotionKey::ShowHiddenCheck,
                 0.0,
@@ -2085,236 +2494,11 @@ impl Render for DialogsView {
             };
 
             let is_loading = self.is_loading_open_with_apps();
-            let mut list_children = Vec::new();
-            let mut flat_ix = 0usize;
-
-            let mut build_app_row = |app: &AppInfo, this: &mut Self| {
-                let ix = flat_ix;
-                flat_ix += 1;
-                let is_sel = selected_index == Some(ix);
-                let item_handle = this.ensure_focus_handle(DialogFocusKey::AppItem(ix), cx);
-                this.register_focus(&item_handle);
-                let item_focused = item_handle.is_focused(window);
-                let app_name = app.name.clone();
-                let icon_slot = render_app_icon_slot(
-                    this.app_icons.get(app.icon_name.as_deref()),
-                    px(18.),
-                    &theme,
-                );
-                let subtext = app_subtext(app, &combined, &name_counts);
-                let badges = app_badges(app);
-                let subtext_color = if is_sel { theme.text } else { theme.text_muted };
-                let badge_fg = if is_sel { theme.text } else { theme.text_muted };
-                let entity = cx.entity();
-                let entity_key = entity.clone();
-
-                let radio_dot = div()
-                    .size(px(14.))
-                    .flex_none()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if is_sel {
-                        theme.accent
-                    } else {
-                        theme.border_strong
-                    })
-                    .bg(if is_sel { theme.accent } else { theme.surface })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(is_sel, |el| {
-                        el.child(div().size(px(6.)).rounded_full().bg(theme.on_accent))
-                    });
-
-                div()
-                    .id(("open-with-app", ix))
-                    .debug_selector(move || format!("open-with-app-{ix}"))
-                    .track_focus(&item_handle)
-                    .flex_none()
-                    .min_h(size::ROW_COMFORTABLE)
-                    .px(space::S8)
-                    .py(px(6.))
-                    .rounded(radius::CONTROL)
-                    .border_1()
-                    .border_color(if item_focused {
-                        theme.accent
-                    } else {
-                        transparent_black().into()
-                    })
-                    .bg(if is_sel {
-                        theme.selection
-                    } else {
-                        transparent_black().into()
-                    })
-                    .hover(|s| {
-                        s.bg(if is_sel {
-                            theme.selection
-                        } else {
-                            theme.surface_raised
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(space::S8)
-                    .text_body()
-                    .text_color(theme.text)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(space::S8)
-                            .min_w_0()
-                            .flex_1()
-                            .child(radio_dot)
-                            .child(icon_slot)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .line_height(relative(1.25))
-                                            .child(app_name),
-                                    )
-                                    .when_some(subtext, |col, sub| {
-                                        col.child(
-                                            div()
-                                                .truncate()
-                                                .text_label()
-                                                .line_height(relative(1.25))
-                                                .text_color(subtext_color)
-                                                .child(sub),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .when(!badges.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(space::S4)
-                                .children(badges.into_iter().map(|badge| {
-                                    div()
-                                        .px(space::S4)
-                                        .py(space::S2)
-                                        .rounded(radius::PART)
-                                        .bg(theme.surface)
-                                        .text_label()
-                                        .text_color(badge_fg)
-                                        .child(badge)
-                                })),
-                        )
-                    })
-                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                        cx.stop_propagation();
-                        entity.update(cx, |this, cx| {
-                            this.select_app(ix, cx);
-                            if ev.click_count >= 2 {
-                                this.submit(cx);
-                            }
-                        });
-                    })
-                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                            entity_key.update(cx, |this, cx| {
-                                this.select_app(ix, cx);
-                                if ev.keystroke.key == "enter" {
-                                    this.submit(cx);
-                                }
-                            });
-                        }
-                    })
-                    .into_any_element()
-            };
-
-            if !filtered_rec.is_empty() {
-                list_children.push(
-                    div()
-                        .flex_none()
-                        .px(space::S8)
-                        .pt(space::S4)
-                        .pb(space::S2)
-                        .text_label()
-                        .text_color(theme.text_muted)
-                        .child("Recomendados")
-                        .into_any_element(),
-                );
-                for app in &filtered_rec {
-                    list_children.push(build_app_row(app, self));
-                }
-            } else if !is_loading && !has_filter && !filtered_other.is_empty() {
-                list_children.push(
-                    div()
-                        .flex_none()
-                        .px(space::S8)
-                        .pt(space::S4)
-                        .pb(space::S2)
-                        .text_label()
-                        .text_color(theme.text_muted)
-                        .child("Recomendados")
-                        .into_any_element(),
-                );
-                list_children.push(
-                    div()
-                        .flex_none()
-                        .px(space::S8)
-                        .py(space::S4)
-                        .text_body()
-                        .text_color(theme.text_muted)
-                        .child("Nenhum aplicativo recomendado para este tipo de arquivo.")
-                        .into_any_element(),
-                );
+            self.sync_open_with_rows(cx);
+            if let Some(rows) = &self.open_with_rows {
+                self.focus_order.extend(rows.focus_handles.iter().cloned());
             }
-
-            if !filtered_other.is_empty() {
-                list_children.push(
-                    div()
-                        .flex_none()
-                        .px(space::S8)
-                        .pt(if filtered_rec.is_empty() && has_filter {
-                            space::S4
-                        } else {
-                            space::S8
-                        })
-                        .pb(space::S2)
-                        .text_label()
-                        .text_color(theme.text_muted)
-                        .child("Todos os aplicativos")
-                        .into_any_element(),
-                );
-                for app in &filtered_other {
-                    list_children.push(build_app_row(app, self));
-                }
-            } else if !is_loading && filtered_rec.is_empty() {
-                let empty_msg = if has_filter {
-                    format!(
-                        "Nenhum aplicativo encontrado para \"{}\".",
-                        filter_query.trim()
-                    )
-                } else {
-                    "Nenhum aplicativo disponível.".to_string()
-                };
-                list_children.push(
-                    div()
-                        .flex_none()
-                        .px(space::S8)
-                        .py(space::S8)
-                        .text_body()
-                        .text_color(theme.text_muted)
-                        .child(empty_msg)
-                        .into_any_element(),
-                );
-            }
+            let apps_el = self.render_open_with_apps(&theme, cx);
 
             self.register_focus(&self.input.read(cx).focus_handle);
 
@@ -2513,36 +2697,7 @@ impl Render for DialogsView {
                                 .child("Carregando aplicativos..."),
                         )
                     })
-                    .child(
-                        div()
-                            .max_h(px(220.))
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.bg)
-                            .flex()
-                            .flex_row()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("open-with-apps-scroll")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.open_with_scroll)
-                                    .p(space::S4)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(space::S4)
-                                    .children(list_children),
-                            )
-                            .child(scroll_handle_scrollbar(
-                                self.open_with_scroll.clone(),
-                                Rc::clone(&self.open_with_scroll_drag),
-                                px(10.),
-                                &theme,
-                            )),
-                    )
+                    .child(apps_el)
                     .child(
                         div()
                             .text_label()
@@ -2566,8 +2721,10 @@ impl Render for DialogsView {
             remember_run,
             error,
             ..
-        } = self.current_dialog.clone()
+        } = &self.current_dialog
         {
+            let (kind, needs_exec_bit, remember_run) = (*kind, *needs_exec_bit, *remember_run);
+            let error = error.clone();
             let remember_run_t = self.motion.step_scalar(
                 DialogMotionKey::RememberRunCheck,
                 0.0,
@@ -2670,7 +2827,9 @@ impl Render for DialogsView {
         };
 
         let compress_section =
-            if let DialogKind::Compress { format, error, .. } = self.current_dialog.clone() {
+            if let DialogKind::Compress { format, error, .. } = &self.current_dialog {
+                let format = *format;
+                let error = error.clone();
                 let mut pills = Vec::with_capacity(DIALOG_COMPRESS_FORMATS.len());
                 for (ix, &fmt) in DIALOG_COMPRESS_FORMATS.iter().enumerate() {
                     let handle = self.ensure_focus_handle(DialogFocusKey::CompressFormat(ix), cx);
@@ -2749,7 +2908,8 @@ impl Render for DialogsView {
             };
 
         let archive_password_section =
-            if let DialogKind::ArchivePassword { error, .. } = self.current_dialog.clone() {
+            if let DialogKind::ArchivePassword { error, .. } = &self.current_dialog {
+                let error = error.clone();
                 self.register_focus(&self.password_input.read(cx).focus_handle);
                 Some(
                     div()
@@ -2840,9 +3000,11 @@ impl Render for DialogsView {
             kind,
             needs_exec_bit,
             ..
-        } = self.current_dialog.clone()
+        } = &self.current_dialog
         {
-            let is_windows = kind == ExecutableKind::WindowsExecutable;
+            let target_path = target_path.clone();
+            let needs_exec_bit = *needs_exec_bit;
+            let is_windows = *kind == ExecutableKind::WindowsExecutable;
             let run_label = if needs_exec_bit && !is_windows {
                 "Dar permissão e executar"
             } else {
