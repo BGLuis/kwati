@@ -576,6 +576,23 @@ fn location_with_path(base: &Location, path: PathBuf) -> Location {
 }
 
 impl SearchView {
+    /// Starts the fade-out of the row the pointer left right away: if that row is off screen,
+    /// [`Self::render_results`] does not reach it, and it would come back still highlighted.
+    fn set_hovered_row(&mut self, row: Option<usize>, cx: &App) {
+        let left = std::mem::replace(&mut self.hovered_row, row);
+        if let Some(ix) = left.filter(|_| left != row) {
+            self.motion.step_scalar_or_zero(
+                SearchMotionKey::RowHover(ix),
+                0.0,
+                INSTANT,
+                Curve::EaseOut,
+                MotionKind::OpacityOrColor,
+                Instant::now(),
+                is_reduced_motion(self.app_state.read(cx).settings.motion_preference),
+            );
+        }
+    }
+
     fn render_results(
         &mut self,
         range: Range<usize>,
@@ -652,10 +669,10 @@ impl SearchView {
                     .text_body()
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         if *hovered {
-                            this.hovered_row = Some(ix);
+                            this.set_hovered_row(Some(ix), cx);
                             cx.notify();
                         } else if this.hovered_row == Some(ix) {
-                            this.hovered_row = None;
+                            this.set_hovered_row(None, cx);
                             cx.notify();
                         }
                     }))
@@ -756,7 +773,7 @@ impl Render for SearchView {
         );
 
         if !self.is_active && open_t <= 0.001 {
-            self.hovered_row = None;
+            self.set_hovered_row(None, cx);
             self.motion.prune_settled(now, reduced);
             return div()
                 .key_context("SearchView")
@@ -1026,7 +1043,8 @@ impl Render for SearchView {
                             // A row that scrolled out from under the pointer is no longer there
                             // to report that the pointer left.
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if !*hovered && this.hovered_row.take().is_some() {
+                                if !*hovered && this.hovered_row.is_some() {
+                                    this.set_hovered_row(None, cx);
                                     cx.notify();
                                 }
                             }))
@@ -1063,5 +1081,64 @@ impl Render for SearchView {
             } else {
                 div().into_any_element()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext};
+    use kwati_core::MotionPreference;
+
+    #[gpui::test]
+    fn a_row_scrolled_away_loses_its_highlight_when_the_pointer_leaves(cx: &mut TestAppContext) {
+        let dir = PathBuf::from("/kwati-search-hover");
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state
+        });
+        let (search, cx) = cx.add_window_view(|_, cx| SearchView::new(state, cx));
+        search.update(cx, |search, cx| {
+            search.is_active = true;
+            search.results = (0..100)
+                .map(|i| SearchHit {
+                    path: dir.join(format!("hit_{i}.txt")),
+                    score: 1,
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Where the fade ends, whatever the time this test takes.
+        let highlight = |search: &SearchView| {
+            let settled = Instant::now() + INSTANT * 2;
+            let key = SearchMotionKey::RowHover(2);
+            search.motion.scalar_or(&key, 0.0, settled, true)
+        };
+        let row = cx.debug_bounds("search-result-2").unwrap();
+        cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        search.read_with(cx, |search, _| {
+            assert_eq!(search.hovered_row, Some(2));
+            assert_eq!(highlight(search), 1.0);
+        });
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: row.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), row.size.height * -40.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("search-result-2"), None);
+
+        let scrollbar = point(row.right() + px(5.), row.center().y);
+        cx.simulate_mouse_move(scrollbar, None, Modifiers::default());
+        cx.run_until_parked();
+        search.read_with(cx, |search, _| {
+            assert_eq!(search.hovered_row, None);
+            assert_eq!(highlight(search), 0.0);
+        });
     }
 }
