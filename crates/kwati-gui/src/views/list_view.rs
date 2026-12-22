@@ -5354,6 +5354,7 @@ impl Render for ListView {
             self.folder_previews
                 .sync_settings(&state.settings, folder_w_px, folder_h_px);
             self.sync_folder_preview_generation();
+            self.thumbnails.begin_frame();
             self.folder_previews.begin_frame();
             (
                 state.entries.clone(),
@@ -6513,6 +6514,9 @@ impl Render for ListView {
                                         },
                                     ),
                                 )
+                                // Measuring renders the row, which queues its thumbnails ahead of
+                                // the rest: measure one that is on screen, not row 0.
+                                .with_width_from_item(Some(current_top))
                                 .track_scroll(self.scroll_handle.clone())
                                 .when(view_mode != ViewMode::Grid, |rows| {
                                     rows.px(size::ROW_INSET)

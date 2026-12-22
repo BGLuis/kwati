@@ -54,9 +54,8 @@ fn cache_requests_once_limits_jobs_and_serves_the_result() {
     let jobs = cache.start_jobs();
     assert_eq!(jobs.len(), MAX_THUMBNAIL_JOBS);
     assert_eq!(
-        jobs[0].key,
-        *keys.last().unwrap(),
-        "the newest request is what is on screen now"
+        jobs[0].key, keys[0],
+        "within one frame the first request starts first"
     );
     assert!(cache.start_jobs().is_empty(), "every worker is busy");
 
@@ -90,6 +89,7 @@ fn cache_drops_oldest_requests_and_evicts_oldest_pictures() {
     cache.get_or_request(&first);
     let job = cache.start_jobs().remove(0);
     cache.finish(&job, Some(picture()));
+    cache.begin_frame();
     for i in 0..MAX_READY_THUMBNAILS {
         let k = key(&format!("{i}.png"));
         cache.get_or_request(&k);
@@ -119,7 +119,7 @@ fn changing_settings_discards_pictures_and_late_results() {
     cache.get_or_request(&ready);
     cache.get_or_request(&late);
     let jobs = cache.start_jobs();
-    let (late_job, ready_job) = (&jobs[0], &jobs[1]);
+    let (ready_job, late_job) = (&jobs[0], &jobs[1]);
     cache.finish(ready_job, Some(picture()));
 
     cache.sync_settings(&settings, 80);
@@ -201,6 +201,7 @@ fn failed_slots_are_bounded() {
     let job = cache.start_jobs().remove(0);
     assert!(cache.finish(&job, None));
 
+    cache.begin_frame();
     for i in 1..=MAX_FAILED_THUMBNAILS + 10 {
         let k = key(&format!("broken_{i}.png"));
         cache.get_or_request(&k);
@@ -215,6 +216,241 @@ fn failed_slots_are_bounded() {
         1,
         "oldest failure was evicted and can be queued again"
     );
+}
+
+/// Runs every queued job, answering with `image`, and returns the keys in the order they started.
+fn run_jobs(
+    cache: &mut ThumbnailCache,
+    image: impl Fn() -> Option<Arc<gpui::RenderImage>>,
+) -> Vec<ThumbnailKey> {
+    let mut started = Vec::new();
+    loop {
+        let jobs = cache.start_jobs();
+        if jobs.is_empty() {
+            return started;
+        }
+        for job in jobs {
+            assert!(cache.finish(&job, image()));
+            started.push(job.key);
+        }
+    }
+}
+
+fn keys(prefix: &str, count: usize) -> Vec<ThumbnailKey> {
+    (0..count)
+        .map(|i| key(&format!("{prefix}_{i}.png")))
+        .collect()
+}
+
+#[test]
+fn visible_tiles_start_from_the_top() {
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&Settings::default(), 80);
+    let tiles = keys("tile", 9);
+
+    cache.begin_frame();
+    for k in &tiles[..6] {
+        cache.get_or_request(k);
+    }
+    cache.begin_frame();
+    for k in &tiles[3..] {
+        cache.get_or_request(k);
+    }
+    assert_eq!(
+        run_jobs(&mut cache, || Some(picture())),
+        [&tiles[3..], &tiles[..3]].concat(),
+        "the newest screen goes first, from its top row down"
+    );
+}
+
+#[test]
+fn a_full_queue_drops_what_is_furthest_from_the_top_of_the_screen() {
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&Settings::default(), 80);
+    let old = keys("old", MAX_QUEUED_THUMBNAILS / 2);
+    let screen = keys("screen", MAX_QUEUED_THUMBNAILS + 5);
+
+    cache.begin_frame();
+    for k in &old {
+        cache.get_or_request(k);
+    }
+    cache.begin_frame();
+    for k in &screen {
+        cache.get_or_request(k);
+    }
+    assert_eq!(cache.queued_count(), MAX_QUEUED_THUMBNAILS);
+    assert_eq!(
+        run_jobs(&mut cache, || Some(picture())),
+        screen[..MAX_QUEUED_THUMBNAILS]
+    );
+}
+
+#[test]
+fn a_size_change_keeps_pictures_until_replaced() {
+    let settings = Settings::default();
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&settings, 80);
+    // More than the queue holds, so some tiles wait without a place in it.
+    let screen = keys("screen", MAX_QUEUED_THUMBNAILS + 40);
+    let off_screen = keys("off", MAX_READY_THUMBNAILS - screen.len());
+    let running = key("running.png");
+
+    for tiles in [&off_screen, &screen] {
+        for chunk in tiles.chunks(MAX_QUEUED_THUMBNAILS) {
+            cache.begin_frame();
+            for k in chunk {
+                cache.get_or_request(k);
+            }
+            run_jobs(&mut cache, || Some(picture()));
+        }
+    }
+    assert_eq!(cache.ready_count(), MAX_READY_THUMBNAILS);
+    cache.get_or_request(&running);
+    let late = cache.start_jobs().remove(0);
+
+    cache.sync_settings(&settings, 160);
+    cache.begin_frame();
+    assert!(cache.get_or_request(&running).is_none());
+    let old: Vec<_> = screen
+        .iter()
+        .map(|k| {
+            cache
+                .get_or_request(k)
+                .expect("the picture of the old size is still shown")
+        })
+        .collect();
+    assert!(
+        cache.take_evicted().is_empty(),
+        "nothing is released while it is still shown"
+    );
+
+    assert!(
+        !cache.finish(&late, Some(picture())),
+        "a late result of the previous size is ignored"
+    );
+    assert!(cache.get_cached(&running).is_none());
+
+    let mut rebuilt = Vec::new();
+    for _ in 0..2 {
+        cache.begin_frame();
+        cache.get_or_request(&running);
+        for k in &screen {
+            assert!(cache.get_or_request(k).is_some());
+        }
+        loop {
+            let jobs = cache.start_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                assert!(cache.finish(&job, Some(picture())));
+                assert!(cache.ready_count() <= MAX_READY_THUMBNAILS);
+                rebuilt.push(job.key);
+            }
+        }
+    }
+    assert_eq!(
+        rebuilt[0], running,
+        "a job cut short by the size change is requested again"
+    );
+    assert_eq!(rebuilt.len(), screen.len() + 1, "each tile is rebuilt once");
+
+    let released: Vec<_> = cache.take_evicted().iter().map(|image| image.id).collect();
+    assert!(
+        old.iter().all(|image| released.contains(&image.id)),
+        "replaced pictures go back to the GPU atlas"
+    );
+    assert_eq!(
+        released.len(),
+        screen.len() + 1,
+        "and one picture off screen made room for the new tile"
+    );
+    for (k, old) in screen.iter().zip(&old) {
+        assert_ne!(cache.get_cached(k).unwrap().id, old.id);
+    }
+}
+
+#[test]
+fn a_kept_picture_survives_navigation_and_a_failed_rebuild() {
+    let mut settings = Settings::default();
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&settings, 80);
+    let k = key("photo.png");
+    cache.get_or_request(&k);
+    run_jobs(&mut cache, || Some(picture()));
+
+    cache.sync_settings(&settings, 160);
+    assert!(cache.get_or_request(&k).is_some());
+    cache.cancel_pending();
+    assert!(cache.get_or_request(&k).is_some());
+    assert_eq!(cache.queued_count(), 1, "the new size is asked for again");
+
+    run_jobs(&mut cache, || None);
+    assert!(cache.get_or_request(&k).is_some());
+    assert_eq!(cache.queued_count(), 0, "failures are not retried");
+    assert!(cache.take_evicted().is_empty());
+
+    settings.thumbnails_enabled = false;
+    cache.sync_settings(&settings, 160);
+    assert!(cache.get_cached(&k).is_none());
+    assert_eq!(cache.take_evicted().len(), 1);
+}
+
+/// Draws the same screen until it settles, and returns how many jobs it took.
+fn settle_screen(
+    cache: &mut ThumbnailCache,
+    on_screen: &[ThumbnailKey],
+    image: impl Fn() -> Option<Arc<gpui::RenderImage>>,
+) -> usize {
+    let mut jobs = 0;
+    for _ in 0..on_screen.len().div_ceil(MAX_QUEUED_THUMBNAILS) {
+        cache.begin_frame();
+        for k in on_screen {
+            cache.get_or_request(k);
+        }
+        jobs += run_jobs(cache, &image).len();
+    }
+    cache.begin_frame();
+    for k in on_screen {
+        cache.get_or_request(k);
+    }
+    assert_eq!(cache.queued_count(), 0, "a settled screen asks for nothing");
+    jobs
+}
+
+#[test]
+fn pictures_on_screen_are_never_evicted() {
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&Settings::default(), 80);
+    let on_screen = keys("tile", MAX_READY_THUMBNAILS + 88);
+
+    let jobs = settle_screen(&mut cache, &on_screen, || Some(picture()));
+    assert_eq!(jobs, on_screen.len(), "a picture was built twice");
+    assert!(on_screen.iter().all(|k| cache.get_cached(k).is_some()));
+    assert!(cache.take_evicted().is_empty());
+
+    cache.begin_frame();
+    cache.get_or_request(&key("next_screen.png"));
+    run_jobs(&mut cache, || Some(picture()));
+    assert_eq!(
+        cache.ready_count(),
+        MAX_READY_THUMBNAILS,
+        "pictures that left the screen go back under the cap"
+    );
+    assert_eq!(
+        cache.take_evicted().len(),
+        on_screen.len() + 1 - MAX_READY_THUMBNAILS
+    );
+}
+
+#[test]
+fn broken_files_on_screen_are_not_retried() {
+    let mut cache = ThumbnailCache::default();
+    cache.sync_settings(&Settings::default(), 80);
+    let on_screen = keys("broken", MAX_FAILED_THUMBNAILS + 88);
+
+    let jobs = settle_screen(&mut cache, &on_screen, || None);
+    assert_eq!(jobs, on_screen.len(), "a broken file was tried twice");
 }
 
 #[test]
@@ -872,6 +1108,41 @@ fn grid_keeps_visible_folder_previews_and_evicts_them_after_leaving(cx: &mut Tes
     });
     wait_until(cx, Duration::from_secs(5), |cx| {
         ready_folder_previews(&main, cx) == MAX_READY_FOLDER_PREVIEWS
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grid_keeps_visible_pictures_and_evicts_them_after_leaving(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_test_many_pictures_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let many = dir.join("many");
+    let next = dir.join("next");
+    fs::create_dir_all(&many).unwrap();
+    fs::create_dir_all(&next).unwrap();
+    let on_screen = MAX_READY_THUMBNAILS + 20;
+    for i in 0..on_screen {
+        RgbaImage::from_pixel(1, 1, Rgba([0, 128, 255, 255]))
+            .save(many.join(format!("dot_{i}.png")))
+            .unwrap();
+    }
+    fs::copy(many.join("dot_0.png"), next.join("dot.png")).unwrap();
+
+    let (main, cx) = open_window(cx, &many, ViewMode::Grid);
+    cx.simulate_resize(size(px(4000.), px(4000.)));
+    wait_until(cx, Duration::from_secs(20), |cx| {
+        ready_thumbnails(&main, cx) == on_screen
+    });
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.navigate_to(Location::Local(next.clone()));
+            cx.notify();
+        });
+    });
+    wait_until(cx, Duration::from_secs(5), |cx| {
+        ready_thumbnails(&main, cx) == MAX_READY_THUMBNAILS
     });
 
     let _ = fs::remove_dir_all(&dir);
