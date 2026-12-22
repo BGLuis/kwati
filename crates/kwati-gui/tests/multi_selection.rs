@@ -3,10 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, Point,
-    TestAppContext, VisualTestContext,
+    black, font, point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels,
+    Point, TestAppContext, TextRun, VisualTestContext,
 };
 use kwati_core::{Entry, ListDensity, Location, ViewMode};
 use kwati_gui::actions::operations::{
@@ -15,8 +16,13 @@ use kwati_gui::actions::operations::{
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
+use kwati_gui::layout::WINDOW_MIN_WIDTH;
 use kwati_gui::state::AppState;
+use kwati_gui::tokens::Fonts;
 use kwati_gui::views::{format_selection_summary, DialogKind, MainView};
+
+/// How long gpui waits before it shows a tooltip (`TOOLTIP_SHOW_DELAY`).
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 fn clipboard() -> MutexGuard<'static, ()> {
     static CLIPBOARD_IN_USE: Mutex<()> = Mutex::new(());
@@ -374,6 +380,188 @@ fn three_selected_entries_report_count_and_total_size(cx: &mut TestAppContext) {
         format_selection_summary(count, total_size),
         "3 selecionados (20 B)"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A failure message of exactly 200 characters, whose last word appears nowhere else.
+fn long_message() -> String {
+    let mut message = "Passwords cannot be saved: ".to_string();
+    while message.len() < 190 {
+        message.push_str("credential store unavailable, ");
+    }
+    message.truncate(190);
+    message.push_str(" endofline");
+    assert_eq!(message.chars().count(), 200);
+    message
+}
+
+fn set_status(main: &Entity<MainView>, cx: &mut VisualTestContext, message: &str) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_status(message);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn select_three(main: &Entity<MainView>, cx: &mut VisualTestContext) {
+    let first = row_center(main, cx, 1);
+    let last = row_center(main, cx, 3);
+    click_at(cx, first, Modifiers::none());
+    click_at(cx, last, Modifiers::shift());
+    assert_eq!(selected_names(main, cx).len(), 3);
+}
+
+fn bounds_of(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} was not drawn"))
+}
+
+/// Where the tooltip holding exactly `text` was drawn, if one is open.
+fn tooltip_bounds(cx: &mut VisualTestContext, text: &str) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(format!("tooltip: {text}").leak())
+}
+
+fn hover_status_message(cx: &mut VisualTestContext) {
+    let message = bounds_of(cx, "status-message");
+    cx.simulate_mouse_move(message.center(), None, Modifiers::none());
+    cx.executor().advance_clock(TOOLTIP_DELAY);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_long_message_does_not_cover_the_selection(cx: &mut TestAppContext) {
+    let root = fixture("status_overlap");
+    let (main, cx) = open_window(cx, &root);
+    let message = long_message();
+
+    for width in [px(1280.), WINDOW_MIN_WIDTH] {
+        cx.simulate_resize(size(width, px(720.)));
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.clear_status();
+                cx.notify();
+            });
+        });
+        select_three(&main, cx);
+        let count_alone = bounds_of(cx, "status-item-count");
+        let summary_alone = bounds_of(cx, "status-selection");
+
+        set_status(&main, cx, &message);
+        let count = bounds_of(cx, "status-item-count");
+        let summary = bounds_of(cx, "status-selection");
+        let shown = bounds_of(cx, "status-message");
+
+        assert_eq!(count, count_alone, "the item count moved at {width}");
+        assert_eq!(summary, summary_alone, "the summary moved at {width}");
+        assert!(count.right() < summary.left());
+        assert!(
+            !summary.intersects(&shown) && summary.right() < shown.left(),
+            "at {width} the message {shown:?} covers the selection {summary:?}"
+        );
+        assert!(
+            shown.right() <= width && shown.size.width > px(100.),
+            "at {width} the message is not readable: {shown:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_long_file_name_does_not_cut_a_short_message(cx: &mut TestAppContext) {
+    let root = fixture("status_long_name");
+    let long_name = format!("aaa {}.txt", "nome comprido ".repeat(8));
+    fs::write(root.join(&long_name), "a").unwrap();
+    let (main, cx) = open_window(cx, &root);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.view_mode = ViewMode::Grid;
+            cx.notify();
+        });
+    });
+    cx.simulate_resize(size(WINDOW_MIN_WIDTH, px(720.)));
+    set_status(&main, cx, "Copied 1 item(s)");
+    let alone = bounds_of(cx, "status-message").size;
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            let path = Location::Local(root.join(&long_name));
+            state.select_location(path);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    assert_eq!(selected_names(&main, cx), [long_name]);
+    assert_eq!(bounds_of(cx, "status-message").size, alone);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_tooltip_holds_the_whole_message(cx: &mut TestAppContext) {
+    let root = fixture("status_tooltip");
+    let (main, cx) = open_window(cx, &root);
+    let message = long_message();
+
+    for width in [px(1280.), WINDOW_MIN_WIDTH] {
+        cx.simulate_resize(size(width, px(720.)));
+        set_status(&main, cx, &message);
+        hover_status_message(cx);
+
+        let tooltip = tooltip_bounds(cx, &message)
+            .unwrap_or_else(|| panic!("no tooltip with the whole message at {width}"));
+        assert!(
+            tooltip.left() >= px(0.)
+                && tooltip.top() >= px(0.)
+                && tooltip.right() <= width
+                && tooltip.bottom() <= px(720.),
+            "at {width} the tooltip leaves the window: {tooltip:?}"
+        );
+        let single_line = cx.update(|window, cx| {
+            let run = TextRun {
+                len: message.len(),
+                font: font(Fonts::get(cx).sans),
+                color: black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window
+                .text_system()
+                .shape_line(message.clone().into(), px(13.), &[run], None)
+                .width
+        });
+        let lines = (single_line / tooltip.size.width).ceil();
+        assert!(
+            tooltip.size.height >= px(13.) * lines,
+            "at {width} {lines} lines of text do not fit in the tooltip: {tooltip:?}"
+        );
+
+        cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(tooltip_bounds(cx, &message), None);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_tooltip_never_keeps_a_message_that_was_replaced(cx: &mut TestAppContext) {
+    let root = fixture("status_tooltip_replaced");
+    let (main, cx) = open_window(cx, &root);
+
+    set_status(&main, cx, "first message in the status bar");
+    hover_status_message(cx);
+    assert!(tooltip_bounds(cx, "first message in the status bar").is_some());
+
+    set_status(&main, cx, "other message in the status bar");
+    assert_eq!(tooltip_bounds(cx, "first message in the status bar"), None);
+    hover_status_message(cx);
+    assert!(tooltip_bounds(cx, "other message in the status bar").is_some());
 
     let _ = fs::remove_dir_all(&root);
 }

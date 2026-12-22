@@ -60,7 +60,7 @@ use crate::actions::{
     DisconnectRemote, ManageServers, OpenProperties, OpenSettings, ReconnectRemote, RefreshListing,
     TogglePreview, ToggleSidebar,
 };
-use crate::components::Ellipsize;
+use crate::components::{Ellipsize, Tooltip};
 use crate::layout::{
     sheet_left_margin, PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT,
 };
@@ -1965,8 +1965,8 @@ impl Render for MainView {
                 div()
                     .flex()
                     .flex_row()
-                    .justify_between()
                     .items_center()
+                    .gap(space::S16)
                     .h(size::STATUS_BAR)
                     .px(space::S16)
                     .when(sheet_transparent, |el| el.bg(frame_bg_color))
@@ -1974,15 +1974,20 @@ impl Render for MainView {
                     .text_color(theme.text_muted)
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .gap(space::S16)
+                            .debug_selector(|| "status-item-count".into())
+                            .flex_none()
+                            .whitespace_nowrap()
                             .child(if entry_count == 1 {
                                 "1 item".to_string()
                             } else {
                                 format!("{entry_count} itens")
-                            })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "status-selection".into())
+                            .flex_none()
+                            .whitespace_nowrap()
                             .child(if trash_active {
                                 if selected_count == 0 {
                                     String::new()
@@ -1993,22 +1998,38 @@ impl Render for MainView {
                                 }
                             } else {
                                 format_selection_summary(selected_count, selected_bytes)
-                            })
-                            .when(!trash_active && !view_metadata.is_empty(), |el| {
-                                el.child(div().ellipsize().child(view_metadata))
                             }),
                     )
+                    // Takes what the message leaves, so it is the first to be cut. It also pushes the
+                    // message right: with `ml_auto` there, taffy drops the gaps.
                     .child(
                         div()
-                            .relative()
-                            .top(px(status_pop_offset))
-                            .opacity(status_pop_opacity)
-                            .when(status_pop_active, |el| {
-                                el.text_size(px(12.0 * status_pop_scale))
-                            })
-                            .text_color(status_color)
-                            .child(status_msg.unwrap_or_default()),
-                    ),
+                            .flex_1()
+                            .ellipsize()
+                            .when(!trash_active, |el| el.child(view_metadata)),
+                    )
+                    .when_some(status_msg, |el, message| {
+                        let message = SharedString::from(message);
+                        el.child(
+                            div()
+                                // Named after the message, so that a new one closes the tooltip
+                                // still showing the old.
+                                .id(message.clone())
+                                .debug_selector(|| "status-message".into())
+                                .relative()
+                                .top(px(status_pop_offset))
+                                .opacity(status_pop_opacity)
+                                .when(status_pop_active, |el| {
+                                    el.text_size(px(12.0 * status_pop_scale))
+                                })
+                                .text_color(status_color)
+                                .ellipsize()
+                                .tooltip(Tooltip::wrapping(message.clone()))
+                                // An open tooltip only closes on the next frame.
+                                .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+                                .child(message),
+                        )
+                    }),
             )
             // Dialog overlays
             .child(self.properties.clone())

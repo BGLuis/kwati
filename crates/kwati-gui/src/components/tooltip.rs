@@ -1,6 +1,6 @@
 use gpui::{
-    div, linear, prelude::*, px, Animation, AnimationExt, AnyView, App, Context, SharedString,
-    Window,
+    div, linear, prelude::*, px, Animation, AnimationExt, AnyView, App, Context, Pixels,
+    SharedString, Window,
 };
 
 use crate::components::interactive::popup_entrance_metrics;
@@ -8,16 +8,35 @@ use crate::motion::{reduced_motion_active, INSTANT, QUICK};
 use crate::theme::Theme;
 use crate::tokens::{radius, space, Fonts, TextRole};
 
-/// A one-line label shown while the pointer rests on an element; pass the result of
-/// [`Tooltip::text`] to `.tooltip(..)`.
+/// The widest a wrapping tooltip gets; it fits the narrowest window (`WINDOW_MIN_WIDTH`).
+const WRAPPING_MAX_WIDTH: Pixels = px(480.);
+
+/// A label shown while the pointer rests on an element; pass the result of [`Tooltip::text`]
+/// or [`Tooltip::wrapping`] to `.tooltip(..)`.
 pub struct Tooltip {
     text: SharedString,
+    wraps: bool,
 }
 
 impl Tooltip {
+    /// A label of one line.
     pub fn text(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-        let text = text.into();
-        move |_, cx| cx.new(|_| Tooltip { text: text.clone() }).into()
+        Self::build(text.into(), false)
+    }
+
+    /// A text of any length, on as many lines as it needs.
+    pub fn wrapping(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+        Self::build(text.into(), true)
+    }
+
+    fn build(text: SharedString, wraps: bool) -> impl Fn(&mut Window, &mut App) -> AnyView {
+        move |_, cx| {
+            cx.new(|_| Tooltip {
+                text: text.clone(),
+                wraps,
+            })
+            .into()
+        }
     }
 }
 
@@ -29,6 +48,7 @@ impl Render for Tooltip {
 
         div()
             .id("tooltip-chrome")
+            .debug_selector(|| format!("tooltip: {}", self.text))
             .px(space::S8)
             .py(space::S4)
             .bg(theme.menu)
@@ -39,7 +59,13 @@ impl Render for Tooltip {
             .font_family(Fonts::get(cx).sans)
             .text_body()
             .text_color(theme.text)
-            .whitespace_nowrap()
+            .map(|el| {
+                if self.wraps {
+                    el.max_w(WRAPPING_MAX_WIDTH).whitespace_normal()
+                } else {
+                    el.whitespace_nowrap()
+                }
+            })
             .child(self.text.clone())
             .with_animation(
                 "tooltip-enter",
