@@ -844,10 +844,11 @@ impl<'a> TrashByPath<'a> {
             })
             .collect();
         let (path, index, item) = if candidates.len() > 1 {
-            // Deletion dates have a resolution of one second.
+            // Deletion dates come second: they have a resolution of one second, and they are stored
+            // in local time without its zone, so a change of zone can reorder them.
             candidates
                 .into_iter()
-                .max_by_key(|(_, _, item)| (item.time_deleted, trash_info_written(&item.id)))?
+                .max_by_key(|(_, _, item)| (trash_info_written(&item.id), item.time_deleted))?
         } else {
             candidates.pop()?
         };
