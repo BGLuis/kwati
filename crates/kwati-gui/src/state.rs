@@ -1606,6 +1606,11 @@ impl AppState {
         // After the reload, which would bring back the banner that was just cancelled.
         if self.connecting.is_none() && self.network_status == NetworkMountStatus::Connecting {
             self.sync_network_status();
+            // A dropped read may still be reconnecting the session, but its outcome is
+            // discarded, so nothing would end that status.
+            if self.network_status == NetworkMountStatus::Connecting {
+                self.set_network_status(NetworkMountStatus::Disconnected);
+            }
         }
     }
 
