@@ -409,7 +409,7 @@ struct TransferReport {
     // Only local entries whose target did not exist before: undoing anything else would delete or
     // move a file the user already had under that name, and remote operations are not undoable.
     // Each is fingerprinted as soon as it arrives, so that undo refuses it if it changes later.
-    // `None` once that failed for one of them: a batch is undone as a whole or not at all.
+    // `None` once that failed for one of them: a batch has all of these entries recorded or none.
     undo: Option<Vec<(PathBuf, PathBuf, PathSnapshot)>>,
     error: Option<String>,
 }

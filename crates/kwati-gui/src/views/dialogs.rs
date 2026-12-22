@@ -3250,7 +3250,11 @@ impl Render for DialogsView {
                             });
                         },
                     )
-                    .children(trash_icon)
+                    .children(trash_icon.map(|icon| {
+                        div()
+                            .debug_selector(|| "dialog-confirm-icon".into())
+                            .child(icon)
+                    }))
                     .debug_selector(|| "dialog-confirm-btn".into())
                     // Keeps "Cancelar" away from where either prompt will have its confirm button,
                     // so that a click already on its way when the prompt arrives confirms nothing.

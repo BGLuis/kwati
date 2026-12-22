@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use kwati_core::{Entry, Location, ViewMode};
+use kwati_core::{Entry, Location, MotionPreference, ViewMode};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
@@ -520,11 +520,16 @@ impl<'a> RemovalList<'a> {
     /// Removes half of the rows once and keeps the best times.
     fn remove_half(&mut self) {
         self.show(self.all.clone());
-        let removed = self.removed.clone();
-        let start = Instant::now();
-        self.state
-            .update(self.cx, |state, _| state.mark_recent_deletions(removed));
-        self.marking = self.marking.min(start.elapsed());
+        // Marking takes little of a round, so it is repeated until a busy machine spares one try.
+        for _ in 0..5 {
+            let removed = self.removed.clone();
+            self.state.update(self.cx, |state, _| {
+                state.recent_deletions.clear();
+                let start = Instant::now();
+                state.mark_recent_deletions(removed);
+                self.marking = self.marking.min(start.elapsed());
+            });
+        }
         self.drawing = self.drawing.min(self.show(self.kept.clone()));
     }
 }
@@ -534,7 +539,7 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
     let mut half_cx = cx.clone();
     let mut half = RemovalList::new(&mut half_cx, 20_000);
     let mut full = RemovalList::new(cx, 40_000);
-    for _ in 0..6 {
+    for _ in 0..12 {
         half.remove_half();
         full.remove_half();
     }
@@ -553,30 +558,61 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
     );
 }
 
-/// Best time to mark `count` new items, one at a time as every caller does.
+/// Time to mark `count` new items, one at a time as every caller does.
 fn marking_time(count: usize) -> Duration {
     let items: Vec<Location> = (0..count)
         .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
         .collect();
-    (0..6)
-        .map(|_| {
-            let mut state = AppState::new(Location::Local("/kwati-new".into()));
-            let items = items.clone();
-            let start = Instant::now();
-            for item in items {
-                state.mark_highlighted_insert(item);
-            }
-            start.elapsed()
-        })
-        .min()
-        .unwrap()
+    let mut state = AppState::new(Location::Local("/kwati-new".into()));
+    let start = Instant::now();
+    for item in items {
+        state.mark_highlighted_insert(item);
+    }
+    start.elapsed()
 }
 
 #[test]
 fn marking_new_items_scales_with_their_number() {
-    let (half, full) = (marking_time(10_000), marking_time(20_000));
-    assert!(
-        full <= half * 5 / 2,
-        "marking 20,000 new items takes {full:?} but 10,000 take {half:?}"
-    );
+    // Each pair is timed back to back, so that a busy machine slows both halves of one alike.
+    let mut pairs = Vec::new();
+    for _ in 0..5 {
+        let (half, full) = (marking_time(10_000), marking_time(20_000));
+        if full <= half * 5 / 2 {
+            return;
+        }
+        pairs.push((half, full));
+    }
+    panic!("times to mark 10,000 and 20,000 new items: {pairs:?}");
+}
+
+#[gpui::test]
+fn only_rows_that_left_the_list_are_thrown_out(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-thrown");
+    let entry = |name: &str| Entry::new(name.into(), dir.join(name), false);
+    let (list, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Full;
+            state
+        });
+        ListView::new(state, cx)
+    });
+    let state = list.read_with(cx, |list, _| list.app_state.clone());
+    let show = |cx: &mut VisualTestContext, entries: Vec<Entry>| {
+        state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        })
+    };
+    show(cx, vec![entry("back.txt"), entry("gone.txt")]);
+    cx.run_until_parked();
+
+    // Another program creates the file again before the folder is read.
+    state.update(cx, |state, _| {
+        state.mark_recent_deletions(["back.txt", "gone.txt"].map(|name| (&entry(name)).into()))
+    });
+    show(cx, vec![entry("back.txt")]);
+
+    assert!(cx.debug_bounds("exiting-row-gone.txt").is_some());
+    assert_eq!(cx.debug_bounds("exiting-row-back.txt"), None);
 }

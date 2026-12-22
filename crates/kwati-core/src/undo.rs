@@ -127,7 +127,8 @@ pub struct CopiedEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashedTarget {
     pub original_path: PathBuf,
-    /// Specific trash item ID if captured at delete time (unused on platforms without `list_trash`).
+    /// Specific trash item ID if captured at delete time. Without it the deletion cannot be undone:
+    /// another item deleted from the same path may be a different file.
     pub trash_id: Option<OsString>,
     /// When the file named by `trash_id` was written, on platforms where the ID is a file of the
     /// trash. There the ID of an item that left the trash is given to the next one of that name.
@@ -691,26 +692,20 @@ fn undo_trash(targets: &[TrashedTarget]) -> io::Result<()> {
         .iter()
         .map(|item| (item.id.as_os_str(), item))
         .collect();
-    let recorded_ids: HashSet<&OsString> = targets
-        .iter()
-        .filter_map(|target| target.trash_id.as_ref())
-        .collect();
-    let mut others = TrashByPath::new(items.iter().filter(|item| !recorded_ids.contains(&item.id)));
     let mut to_restore = Vec::with_capacity(targets.len());
 
     for target in targets {
-        let found = match &target.trash_id {
-            Some(id) => by_id
-                .get(id.as_os_str())
+        let found = target.trash_id.as_deref().and_then(|id| {
+            by_id
+                .get(id)
                 .copied()
-                .filter(|_| trash_info_written(id) == target.trash_info_written),
-            None => others.take_newest(&target.original_path),
-        };
+                .filter(|_| trash_info_written(id) == target.trash_info_written)
+        });
         let Some(entry) = found else {
             return Err(UndoRefused::error(
                 io::ErrorKind::NotFound,
                 format!(
-                    "cannot undo trash: {} is no longer in the trash",
+                    "cannot undo trash: {} was not found in the trash",
                     target.original_path.display()
                 ),
             ));
@@ -813,23 +808,15 @@ pub fn match_trashed(paths: &[PathBuf], items: &[TrashItem]) -> Vec<TrashedTarge
 
 /// Trash items grouped by the path they were deleted from.
 struct TrashByPath<'a> {
-    /// Oldest first, each with its position in the listing, which settles equal dates.
-    items: HashMap<PathBuf, Vec<(i64, usize, &'a TrashItem)>>,
+    items: HashMap<PathBuf, Vec<&'a TrashItem>>,
     canonical_dirs: HashMap<PathBuf, Option<PathBuf>>,
 }
 
 impl<'a> TrashByPath<'a> {
-    fn new(items: impl IntoIterator<Item = &'a TrashItem>) -> Self {
-        let mut by_path: HashMap<PathBuf, Vec<(i64, usize, &TrashItem)>> = HashMap::new();
-        for (position, item) in items.into_iter().enumerate() {
-            by_path.entry(item.original_path()).or_default().push((
-                item.time_deleted,
-                position,
-                item,
-            ));
-        }
-        for same_path in by_path.values_mut() {
-            same_path.sort_unstable_by_key(|(deleted, position, _)| (*deleted, *position));
+    fn new(items: &'a [TrashItem]) -> Self {
+        let mut by_path: HashMap<PathBuf, Vec<&TrashItem>> = HashMap::new();
+        for item in items {
+            by_path.entry(item.original_path()).or_default().push(item);
         }
         Self {
             items: by_path,
@@ -840,16 +827,31 @@ impl<'a> TrashByPath<'a> {
     /// Takes the newest item deleted from `path`. The trash may know it by the path as given or
     /// by the one with its parent folder resolved.
     fn take_newest(&mut self, path: &Path) -> Option<&'a TrashItem> {
-        let age = |items: &Self, path: &Path| {
-            let (deleted, position, _) = items.items.get(path)?.last()?;
-            Some((*deleted, *position))
-        };
-        let as_given = age(self, path);
         let canonical = self
             .canonical_path(path)
-            .filter(|canonical| age(self, canonical) > as_given);
-        let newest = canonical.as_deref().unwrap_or(path);
-        self.items.get_mut(newest)?.pop().map(|(_, _, item)| item)
+            .filter(|canonical| canonical != path);
+        let mut candidates: Vec<(&Path, usize, &TrashItem)> = [Some(path), canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| Some((path, self.items.get(path)?)))
+            .flat_map(|(path, items)| {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, item)| (path, i, *item))
+            })
+            .collect();
+        let (path, index, item) = if candidates.len() > 1 {
+            // Deletion dates come second: they have a resolution of one second, and they are stored
+            // in local time without its zone, so a change of zone can reorder them.
+            candidates
+                .into_iter()
+                .max_by_key(|(_, _, item)| (trash_info_written(&item.id), item.time_deleted))?
+        } else {
+            candidates.pop()?
+        };
+        self.items.get_mut(path)?.remove(index);
+        Some(item)
     }
 
     fn canonical_path(&mut self, path: &Path) -> Option<PathBuf> {
