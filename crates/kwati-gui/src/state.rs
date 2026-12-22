@@ -1333,8 +1333,7 @@ impl AppState {
 
     /// Opens the in-app trash browser and starts loading trashed items.
     pub fn open_trash(&mut self) {
-        self.load_task = None;
-        self.pending_navigation = None;
+        self.cancel_load();
         self.trash_active = true;
         self.trash_selection.clear();
         self.trash_selection_anchor = None;

@@ -67,6 +67,29 @@ fn test_network_view_timeout_configuration(cx: &mut gpui::TestAppContext) {
     view.read_with(cx, |v, _| assert_eq!(v.timeout_secs, 25));
 }
 
+#[gpui::test]
+fn open_trash_ends_a_pending_connection(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
+
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+        state.attach(cx);
+        state
+    });
+
+    // Nothing here runs the executor: the pending read would try the share, and the trash
+    // read would list the real trash.
+    state.update(cx, |state, _| {
+        state.navigate_to(Location::Local(PathBuf::from("//host/share")));
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+
+        state.open_trash();
+        assert!(state.trash_active);
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert!(state.connecting_since.is_none());
+    });
+}
+
 #[test]
 fn test_host_key_fingerprint_trust_and_decline() {
     use kwati_gui::views::remote_dialogs::RemoteDialogKind;
