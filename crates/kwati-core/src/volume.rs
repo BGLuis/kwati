@@ -55,8 +55,9 @@ pub(crate) fn mount_key(path: &Path) -> PathBuf {
 /// The mount that `path` names, taken from the mount table alone: reading `path` itself would
 /// hang on a mount that stopped answering.
 ///
-/// Gives `path` back when its name leads to no mount served by another machine or program. Reading such a path only hangs
-/// when a link in it points to one, and other folders of the same disk must not pay for that.
+/// Gives `path` back when its name leads to no mount served by another machine or program.
+/// Reading such a path only hangs when a link in it points to one, and other folders of the same
+/// disk must not pay for that.
 pub(crate) fn mount_from_table(path: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
