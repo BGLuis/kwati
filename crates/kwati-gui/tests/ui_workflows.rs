@@ -552,3 +552,31 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
         half.drawing
     );
 }
+
+/// Best time to mark `count` new items, one at a time as every caller does.
+fn marking_time(count: usize) -> Duration {
+    let items: Vec<Location> = (0..count)
+        .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
+        .collect();
+    (0..6)
+        .map(|_| {
+            let mut state = AppState::new(Location::Local("/kwati-new".into()));
+            let items = items.clone();
+            let start = Instant::now();
+            for item in items {
+                state.mark_highlighted_insert(item);
+            }
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn marking_new_items_scales_with_their_number() {
+    let (half, full) = (marking_time(10_000), marking_time(20_000));
+    assert!(
+        full <= half * 5 / 2,
+        "marking 20,000 new items takes {full:?} but 10,000 take {half:?}"
+    );
+}

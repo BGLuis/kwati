@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{AppContext as _, Context, TestAppContext, VisualTestContext};
 use kwati_core::{
@@ -9,7 +9,8 @@ use kwati_core::{
 use kwati_gui::actions::operations::{
     check_paste_conflict, clear_clipboard, copy_to_clipboard, cut_to_clipboard, execute_copy,
     execute_create_folder, execute_move, execute_permanent_delete, execute_rename,
-    execute_transfer, execute_trash, execute_undo, get_clipboard, validate_entry_name, Transfer,
+    execute_transfer, execute_transfer_unfinished, execute_trash, execute_undo, get_clipboard,
+    validate_entry_name, Transfer,
 };
 use kwati_gui::state::AppState;
 use kwati_gui::views::dialogs::DialogsView;
@@ -902,6 +903,163 @@ fn test_undo_move_restores_source() {
 
     let _ = fs::remove_dir_all(src_dir);
     let _ = fs::remove_dir_all(dst_dir);
+}
+
+/// Copies or moves `sources` into `dest_dir`, with `meanwhile` between the end of the transfer and
+/// the moment the interface hears of it.
+fn transfer_with(
+    is_move: bool,
+    sources: Vec<PathBuf>,
+    dest_dir: &Path,
+    meanwhile: impl FnOnce(),
+) -> AppState {
+    let mut state = AppState::new(Location::Local(dest_dir.to_path_buf()));
+    let transfer = if is_move {
+        Transfer::moving(sources, dest_dir.to_path_buf(), ConflictPolicy::Skip)
+    } else {
+        Transfer::copy(sources, dest_dir.to_path_buf(), ConflictPolicy::Skip)
+    };
+    let finish = execute_transfer_unfinished(&mut state, transfer).unwrap();
+    meanwhile();
+    finish(&mut state).unwrap();
+    state
+}
+
+#[cfg(unix)]
+#[test]
+fn finishing_a_copy_reads_no_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for is_move in [false, true] {
+        let root = create_temp_test_dir("finish_reads_nothing");
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let sources = ["a.txt", "b.txt"].map(|name| root.join(name));
+        for source in &sources {
+            fs::write(source, "content").unwrap();
+        }
+
+        let state = transfer_with(is_move, sources.to_vec(), &dest, || {
+            for name in ["a.txt", "b.txt"] {
+                let file = dest.join(name);
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        });
+
+        let recorded = match state.undo_stack.peek() {
+            Some(UndoAction::Copy { entries }) => entries.len(),
+            Some(UndoAction::Move { entries }) => entries.len(),
+            _ => 0,
+        };
+        assert_eq!(recorded, 2, "is_move: {is_move}");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn undo_refuses_a_transfer_changed_afterwards() {
+    for (is_move, before_finish) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("is_move: {is_move}, before_finish: {before_finish}");
+        let root = create_temp_test_dir("undo_changed_transfer");
+        let dest_dir = TrashTestDir::new("undo_changed_transfer_dst");
+        let dest = &dest_dir.path;
+        let sources = ["a.txt", "b.txt"].map(|name| root.join(name));
+        for source in &sources {
+            fs::write(source, "abcd").unwrap();
+        }
+        // Same length, so that only the content and the time tell them apart.
+        let change = || fs::write(dest.join("b.txt"), "wxyz").unwrap();
+
+        let mut state = transfer_with(is_move, sources.to_vec(), dest, || {
+            if before_finish {
+                change();
+            }
+        });
+        if !before_finish {
+            change();
+        }
+
+        let err = execute_undo(&mut state).expect_err(&case);
+        assert!(err.contains("changed or moved since"), "{case}, got: {err}");
+        assert_eq!(fs::read_to_string(dest.join("b.txt")).unwrap(), "wxyz");
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "abcd");
+        assert_eq!(sources[1].exists(), !is_move, "{case}");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn undo_refuses_a_folder_changed_before_the_transfer_ends() {
+    for is_move in [false, true] {
+        let root = create_temp_test_dir("undo_changed_folder");
+        let dest = TrashTestDir::new("undo_changed_folder_dst");
+        let folder = root.join("app");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("own.txt"), "own").unwrap();
+        let added = dest.path.join("app/added.txt");
+
+        let mut state = transfer_with(is_move, vec![folder], &dest.path, || {
+            // Only the time tells that a folder changed, and some systems keep it in steps of 10 ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(&added, "added").unwrap();
+        });
+
+        let err = execute_undo(&mut state).expect_err("undo must refuse");
+        assert!(err.contains("changed or moved since"), "got: {err}");
+        assert_eq!(fs::read_to_string(&added).unwrap(), "added");
+        assert!(dest.path.join("app/own.txt").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// A folder never merges into another one of the same job, so nothing in the job changes a folder
+/// that undo already covers.
+#[test]
+fn undo_of_folders_with_the_same_name_leaves_the_renamed_one() {
+    let root = create_temp_test_dir("undo_same_name");
+    let dest = TrashTestDir::new("undo_same_name_dst");
+    let folders = ["a/app", "b/app"].map(|folder| root.join(folder));
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("f.txt"), folder.to_str().unwrap()).unwrap();
+    }
+
+    let mut state = transfer_with(false, folders.to_vec(), &dest.path, || {});
+    let content = |name: &str| fs::read_to_string(dest.path.join(name).join("f.txt")).ok();
+    assert_eq!(content("app").as_deref(), folders[0].to_str());
+    assert_eq!(content("app (1)").as_deref(), folders[1].to_str());
+
+    execute_undo(&mut state).unwrap();
+    assert!(!dest.path.join("app").exists());
+    assert_eq!(content("app (1)").as_deref(), folders[1].to_str());
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Undo would otherwise bring back part of a batch without saying so.
+#[cfg(unix)]
+#[test]
+fn a_transfer_with_an_entry_that_cannot_be_checked_has_no_undo() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = create_temp_test_dir("undo_unreadable");
+    let dest = root.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let sources = ["a.txt", "locked.txt", "z.txt"].map(|name| root.join(name));
+    for source in &sources {
+        fs::write(source, "content").unwrap();
+    }
+    fs::set_permissions(&sources[1], fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&sources[1]).is_ok() {
+        // Permissions do not bind root.
+        let _ = fs::remove_dir_all(root);
+        return;
+    }
+
+    let state = transfer_with(true, sources.to_vec(), &dest, || {});
+
+    assert!(dest.join("z.txt").exists());
+    assert!(state.undo_stack.is_empty());
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
