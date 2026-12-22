@@ -1751,13 +1751,15 @@ impl DialogsView {
                         .await;
 
                     let _ = this.update(cx, |this, cx| {
+                        // The items are in the trash even if the dialog was closed meanwhile.
+                        let outcome = this.app_state.update(cx, |state, cx| {
+                            cx.notify();
+                            apply_trash_report(state, report)
+                        });
                         if this.op_generation != gen {
                             return;
                         }
                         this.pending_op = false;
-                        let outcome = this
-                            .app_state
-                            .update(cx, |state, _| apply_trash_report(state, report));
                         match outcome {
                             TrashOutcome::Unavailable(unavailable) => {
                                 // Only TrashUnavailable opens the second ConfirmDelete modal;
