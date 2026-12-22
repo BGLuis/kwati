@@ -11,7 +11,6 @@
   wayland,
   vulkan-loader,
   aws-lc,
-  zstd,
 }:
 
 let
@@ -41,6 +40,9 @@ rustPlatform.buildRustPackage {
     "kwati"
   ];
 
+  # Same profile as the released binaries (fat LTO, one codegen unit).
+  buildType = "dist";
+
   # The ci workflow runs the tests; several need a home directory, a display or a keyring.
   doCheck = false;
 
@@ -49,10 +51,9 @@ rustPlatform.buildRustPackage {
     copyDesktopItems
   ];
 
-  # nixpkgs makes the *-sys crates link the system libraries instead of building their own.
+  # nixpkgs makes aws-lc-sys link the system AWS-LC instead of building its own.
   buildInputs = [
     aws-lc
-    zstd
     fontconfig
     freetype
     libxkbcommon

@@ -74,11 +74,11 @@ No Linux, o repositório também é um flake do [Nix](https://nixos.org/):
 
 ```sh
 nix run github:BGLuis/kwati          # compila e executa
-nix profile install github:BGLuis/kwati
+nix profile add github:BGLuis/kwati
 nix develop                          # shell com o toolchain Rust e as bibliotecas do GPUI
 ```
 
-O flake expõe `packages.<system>.kwati` e `overlays.default`. Fora do NixOS o driver Vulkan do sistema não fica visível para programas do Nix, então execute pelo [nixGL](https://github.com/nix-community/nixGL).
+O flake expõe `packages.<system>.kwati` e `overlays.default`. Fora do NixOS, se ele não encontrar o driver Vulkan do sistema, execute pelo [nixGL](https://github.com/nix-community/nixGL).
 
 # 🤝 Contribuidores
 

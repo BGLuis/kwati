@@ -74,11 +74,11 @@ On Linux, the repository is also a [Nix](https://nixos.org/) flake:
 
 ```sh
 nix run github:BGLuis/kwati          # build and run
-nix profile install github:BGLuis/kwati
+nix profile add github:BGLuis/kwati
 nix develop                          # shell with the Rust toolchain and the GPUI libraries
 ```
 
-The flake exposes `packages.<system>.kwati` and `overlays.default`. Outside NixOS the Vulkan driver of the host is not visible to Nix programs, so run it through [nixGL](https://github.com/nix-community/nixGL).
+The flake exposes `packages.<system>.kwati` and `overlays.default`. Outside NixOS, if it does not find the Vulkan driver of the host, run it through [nixGL](https://github.com/nix-community/nixGL).
 
 # 🤝 Contributors
 
