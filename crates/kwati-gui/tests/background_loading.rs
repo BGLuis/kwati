@@ -111,6 +111,10 @@ impl RecordingBackend {
         self.timing_out.lock().unwrap().insert(PathBuf::from(path));
     }
 
+    fn answer(&self, path: &str) {
+        self.timing_out.lock().unwrap().remove(Path::new(path));
+    }
+
     fn take_reads(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }
@@ -360,6 +364,15 @@ fn a_failure_to_read_the_current_folder_is_reported_after_a_failed_navigation(
     assert_failure_shown(&state, cx, "/old");
     state.read_with(cx, |state, _| {
         assert_eq!(state.network_status, NetworkMountStatus::TimedOut)
+    });
+
+    // Once the folder can be read again, its own report has nothing left to say.
+    backend.answer("/old");
+    state.update(cx, |state, _| state.reload_entries_from_background());
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.status_message, None);
+        assert_eq!(state.network_status, NetworkMountStatus::Connected);
     });
 }
 

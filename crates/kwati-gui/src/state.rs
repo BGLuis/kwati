@@ -1712,7 +1712,7 @@ impl AppState {
                         name.as_deref().unwrap_or("this server")
                     ));
                     self.load_task = None;
-                    if std::mem::take(&mut self.reload_owed) && arrival != Arrival::Reload {
+                    if std::mem::take(&mut self.reload_owed) {
                         self.run_owed_reload();
                     }
                     return;
