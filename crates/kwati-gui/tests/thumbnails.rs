@@ -528,6 +528,7 @@ fn folder_preview_cache_limits_queue_and_evicts_pile_images() {
     let job = cache.start_jobs().remove(0);
     assert!(cache.finish(&job, Some(folder_data(3, true))));
 
+    cache.begin_frame();
     for i in 0..MAX_READY_FOLDER_PREVIEWS {
         let k = folder_key(&format!("dir_{i}"), false, false);
         cache.get_or_request(&k);
@@ -545,6 +546,113 @@ fn folder_preview_cache_limits_queue_and_evicts_pile_images() {
     assert!(
         cache.get_or_request(&first).is_none(),
         "oldest folder preview was evicted"
+    );
+}
+
+#[test]
+fn folder_previews_on_screen_are_never_evicted() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+    let on_screen: Vec<_> = (0..600)
+        .map(|i| folder_key(&format!("dir_{i}"), false, false))
+        .collect();
+
+    let mut builds: HashMap<FolderPreviewKey, usize> = HashMap::new();
+    for _ in 0..on_screen.len().div_ceil(MAX_QUEUED_FOLDER_PREVIEWS) {
+        cache.begin_frame();
+        for k in &on_screen {
+            cache.get_or_request(k);
+        }
+        loop {
+            let jobs = cache.start_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                assert!(cache.finish(&job, Some(folder_data(2, true))));
+                *builds.entry(job.key).or_default() += 1;
+            }
+        }
+    }
+
+    cache.begin_frame();
+    for k in &on_screen {
+        assert!(
+            cache.get_or_request(k).is_some(),
+            "a visible preview was evicted"
+        );
+    }
+    assert!(
+        cache.start_jobs().is_empty(),
+        "a settled screen starts no job"
+    );
+    assert_eq!(builds.len(), on_screen.len());
+    assert!(
+        builds.values().all(|&n| n == 1),
+        "a preview was built twice"
+    );
+    assert!(cache.take_evicted().is_empty());
+
+    cache.begin_frame();
+    cache.get_or_request(&folder_key("next_screen", false, false));
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, Some(folder_data(2, true))));
+    assert_eq!(
+        cache.ready_count(),
+        MAX_READY_FOLDER_PREVIEWS,
+        "previews that left the screen go back under the cap"
+    );
+    assert_eq!(
+        cache.take_evicted().len(),
+        (on_screen.len() + 1 - MAX_READY_FOLDER_PREVIEWS) * 3,
+        "their images are returned for GPU atlas drop"
+    );
+}
+
+#[test]
+fn unreadable_folders_on_screen_are_not_retried() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+    let on_screen: Vec<_> = (0..MAX_FAILED_FOLDER_PREVIEWS + 40)
+        .map(|i| folder_key(&format!("locked_{i}"), false, false))
+        .collect();
+
+    let mut attempts = 0;
+    for _ in 0..on_screen.len().div_ceil(MAX_QUEUED_FOLDER_PREVIEWS) {
+        cache.begin_frame();
+        for k in &on_screen {
+            cache.get_or_request(k);
+        }
+        loop {
+            let jobs = cache.start_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                assert!(cache.finish(&job, None));
+                attempts += 1;
+            }
+        }
+    }
+    assert_eq!(attempts, on_screen.len());
+
+    cache.begin_frame();
+    for k in &on_screen {
+        assert!(cache.get_or_request(k).is_none());
+    }
+    assert!(
+        cache.start_jobs().is_empty(),
+        "a visible unreadable folder was tried again"
+    );
+
+    cache.begin_frame();
+    cache.get_or_request(&folder_key("next_screen", false, false));
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, None));
+    assert_eq!(
+        cache.failed_count(),
+        MAX_FAILED_FOLDER_PREVIEWS,
+        "failures that left the screen go back under the cap"
     );
 }
 
@@ -654,6 +762,7 @@ fn folder_preview_cache_sync_settings_and_failed_bounds() {
     cache.get_or_request(&first_fail);
     let job = cache.start_jobs().remove(0);
     assert!(cache.finish(&job, None));
+    cache.begin_frame();
     for i in 1..=MAX_FAILED_FOLDER_PREVIEWS + 5 {
         let k = folder_key(&format!("fail_{i}"), false, false);
         cache.get_or_request(&k);
@@ -733,6 +842,37 @@ fn grid_builds_folder_previews_and_respects_toggle(cx: &mut TestAppContext) {
         ready_folder_previews(&main, cx) == 0
     });
     assert_eq!(ready_folder_previews(&main, cx), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grid_keeps_visible_folder_previews_and_evicts_them_after_leaving(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_test_many_folders_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let many = dir.join("many");
+    let next = dir.join("next");
+    let on_screen = MAX_READY_FOLDER_PREVIEWS + 20;
+    for i in 0..on_screen {
+        fs::create_dir_all(many.join(format!("dir_{i}"))).unwrap();
+    }
+    fs::create_dir_all(next.join("inner")).unwrap();
+
+    let (main, cx) = open_window(cx, &many, ViewMode::Grid);
+    cx.simulate_resize(size(px(4000.), px(4000.)));
+    wait_until(cx, Duration::from_secs(20), |cx| {
+        ready_folder_previews(&main, cx) == on_screen
+    });
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.navigate_to(Location::Local(next.clone()));
+            cx.notify();
+        });
+    });
+    wait_until(cx, Duration::from_secs(5), |cx| {
+        ready_folder_previews(&main, cx) == MAX_READY_FOLDER_PREVIEWS
+    });
 
     let _ = fs::remove_dir_all(&dir);
 }
