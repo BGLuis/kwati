@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use kwati_core::{Location, ViewMode};
+use kwati_core::{Entry, Location, ViewMode};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
 use kwati_gui::views::dialogs::DialogsView;
+use kwati_gui::views::list_view::ListView;
 use kwati_gui::views::{DialogKind, MainView};
 
 /// What a user may wait for one keystroke to be handled and drawn. A debug build takes about
@@ -468,5 +469,86 @@ fn the_deletion_dialog_does_not_depend_on_the_selection_size(cx: &mut TestAppCon
     assert!(
         huge_frame <= small_frame * 3 / 2,
         "one frame takes {huge_frame:?} with 10,000 items but {small_frame:?} with 1,000"
+    );
+}
+
+/// The list of a folder from which half of the rows are removed, over and over.
+struct RemovalList<'a> {
+    state: Entity<AppState>,
+    all: Vec<Entry>,
+    kept: Vec<Entry>,
+    removed: Vec<Location>,
+    marking: Duration,
+    drawing: Duration,
+    cx: &'a mut VisualTestContext,
+}
+
+impl<'a> RemovalList<'a> {
+    fn new(cx: &'a mut TestAppContext, count: usize) -> Self {
+        let dir = PathBuf::from("/kwati-removal");
+        let all: Vec<Entry> = (0..count)
+            .map(|i| {
+                let name = format!("file_{i:05}.txt");
+                Entry::new(name.clone().into(), dir.join(name), false)
+            })
+            .collect();
+        let (list, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new(Location::Local(dir)));
+            ListView::new(state, cx)
+        });
+        Self {
+            state: list.read_with(cx, |list, _| list.app_state.clone()),
+            kept: all.iter().skip(1).step_by(2).cloned().collect(),
+            removed: all.iter().step_by(2).map(Location::from).collect(),
+            all,
+            marking: Duration::MAX,
+            drawing: Duration::MAX,
+            cx,
+        }
+    }
+
+    fn show(&mut self, entries: Vec<Entry>) -> Duration {
+        let start = Instant::now();
+        self.state.update(self.cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        });
+        self.cx.run_until_parked();
+        start.elapsed()
+    }
+
+    /// Removes half of the rows once and keeps the best times.
+    fn remove_half(&mut self) {
+        self.show(self.all.clone());
+        let removed = self.removed.clone();
+        let start = Instant::now();
+        self.state
+            .update(self.cx, |state, _| state.mark_recent_deletions(removed));
+        self.marking = self.marking.min(start.elapsed());
+        self.drawing = self.drawing.min(self.show(self.kept.clone()));
+    }
+}
+
+#[gpui::test]
+fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
+    let mut half_cx = cx.clone();
+    let mut half = RemovalList::new(&mut half_cx, 20_000);
+    let mut full = RemovalList::new(cx, 40_000);
+    for _ in 0..6 {
+        half.remove_half();
+        full.remove_half();
+    }
+
+    assert!(
+        full.marking <= half.marking * 5 / 2,
+        "marking 20,000 deletions takes {:?} but 10,000 take {:?}",
+        full.marking,
+        half.marking
+    );
+    assert!(
+        full.drawing <= half.drawing * 5 / 2,
+        "listing without 20,000 rows takes {:?} but without 10,000 {:?}",
+        full.drawing,
+        half.drawing
     );
 }

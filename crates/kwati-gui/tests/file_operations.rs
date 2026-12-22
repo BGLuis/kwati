@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use gpui::{AppContext as _, Context, TestAppContext, VisualTestContext};
 use kwati_core::{
     is_trash_browsing_supported, list_dir, list_trash, purge_trash_items, Confirmed,
     ConflictPolicy, CopyOutcome, Location, TrashItem, UndoAction,
@@ -11,6 +12,8 @@ use kwati_gui::actions::operations::{
     execute_transfer, execute_trash, execute_undo, get_clipboard, validate_entry_name, Transfer,
 };
 use kwati_gui::state::AppState;
+use kwati_gui::views::dialogs::DialogsView;
+use kwati_gui::views::DialogKind;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -278,6 +281,86 @@ fn test_trash_cancel_leaves_file_in_place() {
     assert!(state.entries.iter().any(|e| e.name == "keep_me.txt"));
     assert!(state.undo_stack.is_empty());
 
+    let _ = fs::remove_dir_all(test_dir);
+}
+
+#[gpui::test]
+fn a_mixed_selection_asks_before_deleting(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("mixed_selection");
+    let local = test_dir.join("local.txt");
+    fs::write(&local, "keep").unwrap();
+    // A network share, or a file that is gone: its volume is not known to be a local disk.
+    let without_trash = if cfg!(windows) {
+        PathBuf::from(r"\\kwati-server\share\file.txt")
+    } else {
+        test_dir.join("unreachable.txt")
+    };
+    let selection = vec![
+        Location::Local(local.clone()),
+        Location::Local(without_trash),
+    ];
+
+    let (dialogs, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new(Location::Local(test_dir.clone())));
+        DialogsView::new(state, cx)
+    });
+    dialogs.update_in(cx, |dialogs, window, cx| {
+        dialogs.open_remove_confirmation(selection.clone(), cx);
+        dialogs.focus(window, cx);
+    });
+    cx.run_until_parked();
+    let asked = dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone());
+    assert_eq!(
+        asked,
+        DialogKind::ConfirmDelete {
+            locations: selection
+        }
+    );
+
+    cx.simulate_keystrokes("enter");
+    assert!(local.exists());
+    cx.simulate_keystrokes("escape");
+    assert!(local.exists());
+    let _ = fs::remove_dir_all(test_dir);
+}
+
+#[gpui::test]
+fn a_click_during_the_volume_check_confirms_nothing(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("click_during_check");
+    let target = Location::Local(test_dir.join("local.txt"));
+    let (dialogs, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new(Location::Local(test_dir.clone())));
+        DialogsView::new(state, cx)
+    });
+    // Reads the button before the background work of the dialog runs.
+    let button =
+        |cx: &mut VisualTestContext,
+         name: &'static str,
+         open: fn(&mut DialogsView, Location, &mut Context<DialogsView>)| {
+            let target = target.clone();
+            dialogs.update(cx, |dialogs, cx| open(dialogs, target, cx));
+            cx.debug_bounds(name).expect("the button is not drawn")
+        };
+
+    let cancel = button(cx, "dialog-cancel-btn", |dialogs, target, cx| {
+        dialogs.open_remove_confirmation([target], cx)
+    });
+    assert!(matches!(
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+        DialogKind::CheckingTrash { .. }
+    ));
+    let trash = button(cx, "dialog-confirm-btn", |dialogs, target, cx| {
+        dialogs.open_confirm_trash([target], cx)
+    });
+    let delete = button(cx, "dialog-confirm-btn", |dialogs, target, cx| {
+        dialogs.open_confirm_delete([target], cx)
+    });
+    for confirm in [trash, delete] {
+        assert!(
+            cancel.right() <= confirm.left(),
+            "Cancel at {cancel:?} is under a confirm button at {confirm:?}"
+        );
+    }
     let _ = fs::remove_dir_all(test_dir);
 }
 
