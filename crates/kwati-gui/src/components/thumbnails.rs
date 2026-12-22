@@ -30,7 +30,8 @@ pub const MAX_THUMBNAIL_JOBS: usize = 2;
 
 /// Ready folder previews kept in memory; older ones are evicted first, except those on screen.
 pub const MAX_READY_FOLDER_PREVIEWS: usize = 512;
-/// Failed folder preview keys kept in memory so unreadable folders are not retried every frame.
+/// Failed folder preview keys kept in memory so unreadable folders are not retried every frame;
+/// older ones are evicted first, except those on screen.
 pub const MAX_FAILED_FOLDER_PREVIEWS: usize = 256;
 /// Folder preview requests waiting for a worker; older requests drop first while scrolling.
 pub const MAX_QUEUED_FOLDER_PREVIEWS: usize = 64;
@@ -415,7 +416,10 @@ enum FolderSlot {
         /// Frame of the last request, or of the build when it was not requested since.
         last_frame: u64,
     },
-    Failed,
+    Failed {
+        /// Same as in `Ready`.
+        last_frame: u64,
+    },
 }
 
 /// Folder preview states keyed by folder version, hidden flag, and theme, with bounded queue,
@@ -468,7 +472,7 @@ impl FolderPreviewCache {
         self.generation = self.generation.wrapping_add(1);
         self.queue.clear();
         self.slots
-            .retain(|_, slot| matches!(slot, FolderSlot::Ready { .. } | FolderSlot::Failed));
+            .retain(|_, slot| matches!(slot, FolderSlot::Ready { .. } | FolderSlot::Failed { .. }));
     }
 
     pub fn generation(&self) -> u64 {
@@ -501,6 +505,10 @@ impl FolderPreviewCache {
             Some(FolderSlot::Ready { data, last_frame }) => {
                 *last_frame = self.frame;
                 return Some(data.clone());
+            }
+            Some(FolderSlot::Failed { last_frame }) => {
+                *last_frame = self.frame;
+                return None;
             }
             Some(_) => return None,
             None => {}
@@ -541,16 +549,14 @@ impl FolderPreviewCache {
             return false;
         }
         let Some(data) = data else {
-            self.slots.insert(job.key.clone(), FolderSlot::Failed);
+            self.slots.insert(
+                job.key.clone(),
+                FolderSlot::Failed {
+                    last_frame: self.frame,
+                },
+            );
             self.failed_order.push_back(job.key.clone());
-            while self.failed_order.len() > MAX_FAILED_FOLDER_PREVIEWS {
-                let Some(old) = self.failed_order.pop_front() else {
-                    break;
-                };
-                if matches!(self.slots.get(&old), Some(FolderSlot::Failed)) {
-                    self.slots.remove(&old);
-                }
-            }
+            self.evict_off_screen();
             return true;
         };
         self.slots.insert(
@@ -561,40 +567,48 @@ impl FolderPreviewCache {
             },
         );
         self.ready_order.push_back(job.key.clone());
-        self.evict_ready_off_screen();
+        self.evict_off_screen();
         true
     }
 
-    /// Evicts the oldest previews past the cap that the current frame did not request.
-    fn evict_ready_off_screen(&mut self) {
-        let mut excess = self
-            .ready_order
-            .len()
-            .saturating_sub(MAX_READY_FOLDER_PREVIEWS);
-        if excess == 0 {
-            return;
-        }
+    /// Evicts the oldest previews and failures past their caps that the current frame did not
+    /// request.
+    fn evict_off_screen(&mut self) {
         let Self {
             slots,
             ready_order,
+            failed_order,
             evicted,
             frame,
             ..
         } = self;
-        ready_order.retain(|key| {
-            let on_screen = matches!(
-                slots.get(key),
-                Some(FolderSlot::Ready { last_frame, .. }) if last_frame == frame
-            );
-            if excess == 0 || on_screen {
-                return true;
+        for (order, cap) in [
+            (ready_order, MAX_READY_FOLDER_PREVIEWS),
+            (failed_order, MAX_FAILED_FOLDER_PREVIEWS),
+        ] {
+            let mut excess = order.len().saturating_sub(cap);
+            if excess == 0 {
+                continue;
             }
-            excess -= 1;
-            if let Some(FolderSlot::Ready { data, .. }) = slots.remove(key) {
-                push_evicted_from(data, evicted);
-            }
-            false
-        });
+            order.retain(|key| {
+                if excess == 0 {
+                    return true;
+                }
+                let on_screen = matches!(
+                    slots.get(key),
+                    Some(FolderSlot::Ready { last_frame, .. } | FolderSlot::Failed { last_frame })
+                        if last_frame == frame
+                );
+                if on_screen {
+                    return true;
+                }
+                excess -= 1;
+                if let Some(FolderSlot::Ready { data, .. }) = slots.remove(key) {
+                    push_evicted_from(data, evicted);
+                }
+                false
+            });
+        }
     }
 
     /// Pile images no longer cached, for the caller to release from the GPU atlas.

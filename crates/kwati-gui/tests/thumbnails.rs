@@ -610,6 +610,53 @@ fn folder_previews_on_screen_are_never_evicted() {
 }
 
 #[test]
+fn unreadable_folders_on_screen_are_not_retried() {
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&Settings::default(), 96, 64);
+    let on_screen: Vec<_> = (0..MAX_FAILED_FOLDER_PREVIEWS + 40)
+        .map(|i| folder_key(&format!("locked_{i}"), false, false))
+        .collect();
+
+    let mut attempts = 0;
+    for _ in 0..on_screen.len().div_ceil(MAX_QUEUED_FOLDER_PREVIEWS) {
+        cache.begin_frame();
+        for k in &on_screen {
+            cache.get_or_request(k);
+        }
+        loop {
+            let jobs = cache.start_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                assert!(cache.finish(&job, None));
+                attempts += 1;
+            }
+        }
+    }
+    assert_eq!(attempts, on_screen.len());
+
+    cache.begin_frame();
+    for k in &on_screen {
+        assert!(cache.get_or_request(k).is_none());
+    }
+    assert!(
+        cache.start_jobs().is_empty(),
+        "a visible unreadable folder was tried again"
+    );
+
+    cache.begin_frame();
+    cache.get_or_request(&folder_key("next_screen", false, false));
+    let job = cache.start_jobs().remove(0);
+    assert!(cache.finish(&job, None));
+    assert_eq!(
+        cache.failed_count(),
+        MAX_FAILED_FOLDER_PREVIEWS,
+        "failures that left the screen go back under the cap"
+    );
+}
+
+#[test]
 fn folder_preview_cache_cancel_pending_bumps_generation_and_preserves_running() {
     let mut cache = FolderPreviewCache::default();
     cache.sync_settings(&Settings::default(), 96, 64);
@@ -715,6 +762,7 @@ fn folder_preview_cache_sync_settings_and_failed_bounds() {
     cache.get_or_request(&first_fail);
     let job = cache.start_jobs().remove(0);
     assert!(cache.finish(&job, None));
+    cache.begin_frame();
     for i in 1..=MAX_FAILED_FOLDER_PREVIEWS + 5 {
         let k = folder_key(&format!("fail_{i}"), false, false);
         cache.get_or_request(&k);
