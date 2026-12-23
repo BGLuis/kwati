@@ -860,10 +860,15 @@ fn an_idle_window_is_refreshed_at_every_local_midnight(cx: &mut TestAppContext) 
         cx.executor().advance_clock(before_midnight);
         assert_eq!(refreshes.load(Ordering::Relaxed), 0);
     }
+    let list_draws =
+        |cx: &mut VisualTestContext| main.read_with(cx, |main, cx| main.list.read(cx).render_count);
+    let drawn_before = list_draws(cx);
     for midnights in 1..=2 {
         // A day can last 25 hours where daylight saving time ends.
         cx.executor().advance_clock(Duration::from_secs(25 * 3600));
         assert!(refreshes.load(Ordering::Relaxed) >= midnights);
+        // The list is what shows "Hoje".
+        assert!(list_draws(cx) >= drawn_before + midnights);
     }
 }
 

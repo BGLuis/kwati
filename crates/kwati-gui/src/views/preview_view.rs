@@ -747,6 +747,7 @@ impl PreviewView {
         let last_is_dark = Theme::get(cx).is_dark();
         let subscription = cx.observe(&app_state, |this, app_state, cx| {
             this.sync_with_selection(app_state, cx);
+            cx.notify();
         });
         let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
             let is_dark = Theme::get(cx).is_dark();

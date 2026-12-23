@@ -815,8 +815,9 @@ impl ListView {
                     Ok(target) => {
                         this.rename_state = None;
                         this.restore_focus_after_rename = true;
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             apply_rename_result(state, &source, &target);
+                            cx.notify();
                         });
                         cx.notify();
                     }
@@ -2129,9 +2130,10 @@ impl ListView {
     /// a remote file (streaming seekable media or caching + auto-syncing edits).
     fn open_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
         if entry.is_dir() {
-            self.app_state.update(cx, |state, _cx| {
+            self.app_state.update(cx, |state, cx| {
                 let location = state.location_of(&entry);
                 state.navigate_to(location);
+                cx.notify();
             });
             return;
         }
@@ -2230,28 +2232,34 @@ impl ListView {
                 .detach();
             }
             remote @ Location::Remote { .. } => {
-                self.app_state.update(cx, |state, _cx| {
+                self.app_state.update(cx, |state, cx| {
                     crate::actions::open_remote_file(state, remote);
+                    cx.notify();
                 });
             }
         }
     }
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| state.go_up());
+        self.app_state.update(cx, |state, cx| {
+            state.go_up();
+            cx.notify();
+        });
         cx.notify();
     }
 
     fn on_sort_column_click(&mut self, column: SortColumn, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.toggle_sort(column);
+            cx.notify();
         });
         cx.notify();
     }
 
     fn on_toggle_hidden_click(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.toggle_hidden();
+            cx.notify();
         });
         cx.notify();
     }
@@ -5931,8 +5939,9 @@ impl Render for ListView {
                 if this.is_renaming() {
                     return;
                 }
-                this.app_state.update(cx, |state, _cx| {
+                this.app_state.update(cx, |state, cx| {
                     state.go_back();
+                    cx.notify();
                 });
                 cx.notify();
             }))
@@ -5940,8 +5949,9 @@ impl Render for ListView {
                 if this.is_renaming() {
                     return;
                 }
-                this.app_state.update(cx, |state, _cx| {
+                this.app_state.update(cx, |state, cx| {
                     state.go_forward();
+                    cx.notify();
                 });
                 cx.notify();
             }))
@@ -5954,8 +5964,9 @@ impl Render for ListView {
                 if this.is_renaming() {
                     return;
                 }
-                this.app_state.update(cx, |state, _cx| {
+                this.app_state.update(cx, |state, cx| {
                     state.reload_entries();
+                    cx.notify();
                 });
                 cx.notify();
             }))

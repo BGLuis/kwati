@@ -8,7 +8,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, TestAppContext,
     VisualTestContext,
 };
-use kwati_core::Location;
+use kwati_core::{Location, MotionPreference};
 use kwati_gui::layout::{
     sheet_left_margin, PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT,
     PREVIEW_MIN, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN,
@@ -192,6 +192,87 @@ fn dragging_the_preview_edge_resizes_it(cx: &mut TestAppContext) {
         panels(&main, cx).preview,
         px(1024.) - LIST_MIN - SIDEBAR_DEFAULT - sheet_edges()
     );
+}
+
+/// A window on a folder with these files, which are gone once it is read.
+fn open_window_on<'a>(
+    files: &[&str],
+    name: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_test_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for file in files {
+        fs::write(dir.join(file), file).unwrap();
+    }
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    let _ = fs::remove_dir_all(&dir);
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    (main, cx)
+}
+
+/// How many times the sidebar, the header, the preview and the list were drawn.
+fn draws(main: &Entity<MainView>, cx: &mut VisualTestContext) -> [usize; 4] {
+    main.read_with(cx, |main, cx| {
+        [
+            main.sidebar.read(cx).render_count,
+            main.header.read(cx).render_count,
+            main.preview.read(cx).render_count,
+            main.list.read(cx).render_count,
+        ]
+    })
+}
+
+#[gpui::test]
+fn what_is_cut_is_dimmed_at_once(cx: &mut TestAppContext) {
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (main, cx) = open_window_on(&["a.txt", "b.txt"], "cut", cx);
+    main.update_in(cx, |main, window, cx| {
+        main.list.read(cx).focus_handle.focus(window)
+    });
+    // The row fades to its new look, and each of its frames asks for the next until it is there.
+    let fades_after = |keys: &str, cx: &mut VisualTestContext| {
+        std::thread::sleep(kwati_gui::motion::SETTLE);
+        cx.update(|window, _| window.refresh());
+        let frames = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| main.list.read(cx).animation_frame_requests())
+        };
+        let before = frames(cx);
+        cx.simulate_keystrokes(keys);
+        frames(cx) > before
+    };
+    cx.simulate_keystrokes("down");
+    assert!(!fades_after("f12", cx), "the listing was not settled");
+    assert!(fades_after("ctrl-x", cx), "the cut row is not dimmed");
+    assert!(fades_after("ctrl-c", cx), "the copied row stays dimmed");
+}
+
+#[gpui::test]
+fn a_preview_that_closes_shows_no_dropped_picture(cx: &mut TestAppContext) {
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (main, cx) = open_window_on(&["a.txt"], "closing", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| {
+        state.settings.motion_preference = MotionPreference::Full
+    });
+    main.update_in(cx, |main, window, cx| {
+        main.list.read(cx).focus_handle.focus(window)
+    });
+    let [_, _, before, _] = draws(&main, cx);
+    // Its width takes a while to reach zero, and it is on screen until then.
+    cx.simulate_keystrokes("alt-p");
+    let [_, _, after, _] = draws(&main, cx);
+    assert!(after > before);
 }
 
 #[test]

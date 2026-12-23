@@ -653,7 +653,10 @@ impl SettingsView {
         self.mime_associations_error = None;
         self.mime_associations_notice = None;
         self.installed_themes = list_installed_themes();
-        self.app_state.update(cx, |state, _| state.open_settings());
+        self.app_state.update(cx, |state, cx| {
+            state.open_settings();
+            cx.notify();
+        });
         self.sync_inputs_from_state(cx);
         if self.active_section == SettingsSectionId::DefaultApps {
             self.ensure_mime_associations_loaded(cx);
@@ -680,7 +683,10 @@ impl SettingsView {
         self.renaming_preset = None;
         self.cancel_mime_tasks();
         self.sync_inputs_from_state(cx);
-        self.app_state.update(cx, |state, _| state.close_settings());
+        self.app_state.update(cx, |state, cx| {
+            state.close_settings();
+            cx.notify();
+        });
         self.last_open = false;
         cx.notify();
     }
@@ -875,6 +881,7 @@ impl SettingsView {
     ) -> Result<(), String> {
         match result {
             Ok(()) => {
+                self.app_state.update(cx, |_, cx| cx.notify());
                 self.errors.remove(&key);
                 if let Some(input) = self.inputs.get(&key).cloned() {
                     input.update(cx, |field, cx| field.set_invalid(false, cx));
@@ -949,6 +956,7 @@ impl SettingsView {
         });
         match &res {
             Ok(()) => {
+                self.app_state.update(cx, |_, cx| cx.notify());
                 self.errors.remove(&key);
             }
             Err(err) => {
@@ -964,13 +972,14 @@ impl SettingsView {
         column: SortColumn,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, _| {
+        let res = self.app_state.update(cx, |state, cx| {
             let dir = state.settings.default_sort.direction;
             state.update_settings(|s| {
                 s.default_sort.column = column;
                 Ok(())
             })?;
             state.set_sort(column, dir);
+            cx.notify();
             Ok(())
         });
         cx.notify();
@@ -982,13 +991,14 @@ impl SettingsView {
         direction: SortDirection,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, _| {
+        let res = self.app_state.update(cx, |state, cx| {
             let col = state.settings.default_sort.column;
             state.update_settings(|s| {
                 s.default_sort.direction = direction;
                 Ok(())
             })?;
             state.set_sort(col, direction);
+            cx.notify();
             Ok(())
         });
         cx.notify();
@@ -996,8 +1006,9 @@ impl SettingsView {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, _| {
+        let res = self.app_state.update(cx, |state, cx| {
             state.set_view_mode(mode);
+            cx.notify();
             Ok(())
         });
         cx.notify();
@@ -1009,9 +1020,10 @@ impl SettingsView {
         scope: FolderSettingsScope,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self
-            .app_state
-            .update(cx, |state, _| state.set_folder_settings_scope(scope));
+        let res = self.app_state.update(cx, |state, cx| {
+            cx.notify();
+            state.set_folder_settings_scope(scope)
+        });
         cx.notify();
         res
     }
@@ -1055,7 +1067,8 @@ impl SettingsView {
         pref: MotionPreference,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, _| {
+        let res = self.app_state.update(cx, |state, cx| {
+            cx.notify();
             state.update_settings(|s| {
                 s.motion_preference = pref;
                 Ok(())

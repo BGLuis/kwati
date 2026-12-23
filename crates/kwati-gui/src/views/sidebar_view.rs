@@ -1193,8 +1193,9 @@ impl SidebarView {
 
     /// Initiates a connection to the saved server profile `profile_id`.
     pub fn connect_server(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _| {
+        self.app_state.update(cx, |state, cx| {
             state.connect(profile_id, None, false);
+            cx.notify();
         });
         cx.notify();
     }
@@ -1322,10 +1323,11 @@ impl SidebarView {
                     }
                     Err(DriveError::NotFound(reason)) => {
                         this.busy_volumes.remove(&mount_point);
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             state.set_status(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
+                            cx.notify();
                         });
                         this.refresh_devices(cx);
                         cx.notify();
@@ -1393,8 +1395,9 @@ impl SidebarView {
 
     fn navigate_to_path(&self, path: &Path, cx: &mut Context<Self>) {
         let location = Location::Local(path.to_path_buf());
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.navigate_to(location);
+            cx.notify();
         });
     }
 
@@ -1410,8 +1413,9 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         if browsing_supported {
-            self.app_state.update(cx, |state, _| {
+            self.app_state.update(cx, |state, cx| {
                 state.open_trash();
+                cx.notify();
             });
         } else if let Err(err) = open_system() {
             self.app_state.update(cx, |state, _| {

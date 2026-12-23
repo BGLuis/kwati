@@ -2,14 +2,15 @@ use std::path::PathBuf;
 
 use gpui::{
     point, px, size, AppContext as _, Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent,
-    TestAppContext,
+    TestAppContext, VisualTestContext,
 };
 use kwati_core::{
     group_for_type_key, AuthMethod, ConnectionProfile, ExecutableOpenPolicy, FolderSettingsScope,
-    IconConfig, IconGroup, IconSource, ListDensity, Location, PlaceEntry, Protocol, SearchHit,
-    Settings, SortColumn, SortDirection, SortOrder, ThemePreference, ICON_TYPE_SPECS,
+    IconConfig, IconGroup, IconSource, ListDensity, Location, MotionPreference, PlaceEntry,
+    Protocol, SearchHit, Settings, SortColumn, SortDirection, SortOrder, ThemePreference,
+    ICON_TYPE_SPECS,
 };
-use kwati_gui::state::AppState;
+use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
     is_network_mount_badge_visible, remote_header_info, HeaderView, RemoteBadgeState,
@@ -689,6 +690,93 @@ fn header_view_remote_and_network_mount_indicators(cx: &mut TestAppContext) {
         assert!(!info_reconnecting.show_reconnect);
         assert!(info_reconnecting.show_disconnect);
     });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
+    let dir = temp_dir("header_follows");
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    cx.update(kwati_gui::actions::register_keybindings);
+    let profile = ConnectionProfile {
+        id: "srv".into(),
+        name: "Backup".into(),
+        protocol: Protocol::Sftp,
+        host: "backup.internal".into(),
+        port: 22,
+        user: "ops".into(),
+        start_path: "/srv".into(),
+        auth: AuthMethod::Password,
+        private_key_path: None,
+        allow_insecure: false,
+    };
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(dir.clone()));
+        state.settings.motion_preference = MotionPreference::Reduced;
+        state.remote.save_profile(profile, None).unwrap();
+        state.reload_entries();
+        state
+    });
+    let (main, cx) = cx.add_window_view({
+        let state = state.clone();
+        |window, cx| MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    main.update_in(cx, |main, window, cx| {
+        main.list.read(cx).focus_handle.focus(window)
+    });
+    cx.run_until_parked();
+
+    let assert_follows = |what: &str, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let shown = cx.painted();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(shown == cx.painted(), "drawn anew, {what} looks different");
+    };
+
+    cx.simulate_keystrokes("down enter");
+    state.read_with(cx, |state, _| assert!(state.history.can_go_back()));
+    assert_follows("the history after opening a folder", cx);
+    cx.simulate_keystrokes("alt-left");
+    state.read_with(cx, |state, _| assert!(state.history.can_go_forward()));
+    assert_follows("the history after going back", cx);
+
+    cx.simulate_keystrokes("alt-p");
+    state.read_with(cx, |state, _| assert!(!state.panels.preview_open));
+    assert_follows("the preview button", cx);
+
+    cx.simulate_keystrokes("ctrl-2");
+    assert!(cx.debug_bounds("header-group-items").is_some());
+    assert_follows("the view mode", cx);
+    cx.simulate_keystrokes("ctrl-g");
+    assert_follows("the grouping button", cx);
+
+    cx.simulate_keystrokes("ctrl-,");
+    state.read_with(cx, |state, _| assert!(state.settings_open));
+    // The dialog fades in over the header, which stays as it was drawn.
+    std::thread::sleep(kwati_gui::motion::SETTLE);
+    main.update(cx, |_, cx| cx.notify());
+    assert_follows("the settings button", cx);
+    cx.simulate_keystrokes("escape");
+    state.read_with(cx, |state, _| assert!(!state.settings_open));
+    assert_follows("the settings button after closing them", cx);
+
+    state.update(cx, |state, cx| {
+        state.current_location = Location::Remote {
+            profile_id: "srv".into(),
+            path: PathBuf::from("/srv"),
+        };
+        state.connecting = Some("srv".into());
+        state.set_network_status(NetworkMountStatus::Connecting);
+        cx.notify();
+    });
+    assert_follows("a connection in progress", cx);
+    let cancel = cx.debug_bounds("network-connecting-cancel").unwrap();
+    cx.simulate_click(cancel.center(), Modifiers::none());
+    state.read_with(cx, |state, _| assert!(state.connecting.is_none()));
+    assert_follows("a cancelled connection", cx);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
