@@ -18,7 +18,7 @@ use kwati_core::{
     MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 use kwati_gui::actions::register_keybindings;
-use kwati_gui::components::register_text_input_keybindings;
+use kwati_gui::components::{register_text_input_keybindings, IconName};
 use kwati_gui::state::AppState;
 use kwati_gui::tokens::{size as token_size, Fonts, BODY_SIZE};
 use kwati_gui::views::list_view::{
@@ -646,6 +646,108 @@ fn grid_mode_virtualizes_100k_entries(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("home");
     cx.run_until_parked();
     assert_eq!(selected_names(&main, cx), ["entry_000000.txt"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn entry_in(dir: &Path, name: &str, is_dir: bool) -> Entry {
+    Entry::new(name.into(), dir.join(name), is_dir)
+}
+
+/// Lists `entries` and draws them. Nothing that runs in the background gets a turn.
+fn show_entries(main: &Entity<MainView>, entries: Vec<Entry>, cx: &mut VisualTestContext) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        });
+    });
+}
+
+#[gpui::test]
+fn a_change_keeps_the_cache_of_other_rows(cx: &mut TestAppContext) {
+    let dir = fixture("row_cache", 3);
+    fs::create_dir(dir.join("a_sub").join(".git")).unwrap();
+    let (main, cx) = open_window(cx, &dir);
+    let listed = main.read_with(cx, |main, cx| main.app_state.read(cx).entries.to_vec());
+    let icon = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_icon(ix))
+    };
+    let details = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_row_details(ix))
+            .unwrap()
+    };
+    // Only a look at the disk tells a repository from any other folder.
+    assert_eq!(icon(0, cx), Some(IconName::FolderProjects));
+    let (size, date) = details(1, cx);
+
+    // The new row moves every other one down.
+    let mut entries = listed.clone();
+    entries.insert(0, entry_in(&dir, "0_new", true));
+    entries[3].size = Some(4_096);
+    show_entries(&main, entries, cx);
+
+    assert_eq!(icon(0, cx), Some(IconName::Folder));
+    assert_eq!(icon(1, cx), Some(IconName::FolderProjects));
+    let (size_after, date_after) = details(2, cx);
+    assert_eq!(size_after.as_ptr(), size.as_ptr(), "not worked out again");
+    assert_eq!(date_after.as_ptr(), date.as_ptr(), "not worked out again");
+    assert_eq!(details(3, cx).0, "4,0 KB");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn an_icon_found_after_the_listing_changed_is_shown(cx: &mut TestAppContext) {
+    let dir = fixture("late_icon", 0);
+    fs::create_dir_all(dir.join("repo").join(".git")).unwrap();
+    let (main, cx) = open_window(cx, &dir);
+    let icon = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_icon(ix))
+    };
+
+    let repo = entry_in(&dir, "repo", true);
+    show_entries(&main, vec![repo.clone()], cx);
+    show_entries(&main, vec![entry_in(&dir, "0_new", true), repo.clone()], cx);
+    cx.run_until_parked();
+    assert_eq!(icon(1, cx), Some(IconName::FolderProjects));
+
+    // A folder that is no longer a repository, which its listed metadata does not tell.
+    fs::remove_dir(dir.join("repo").join(".git")).unwrap();
+    show_entries(&main, vec![repo], cx);
+    assert_eq!(
+        icon(0, cx),
+        Some(IconName::FolderProjects),
+        "until it is known"
+    );
+    cx.run_until_parked();
+    assert_eq!(icon(0, cx), Some(IconName::Folder));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rows_far_from_the_screen_leave_the_cache(cx: &mut TestAppContext) {
+    let dir = fixture("row_cache_bound", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let names = (0..4_000).map(|i| format!("file_{i:04}.txt"));
+    let entries = names.map(|name| entry_in(&dir, &name, false)).collect();
+    show_entries(&main, entries, cx);
+
+    for top in (0..4_000).step_by(15) {
+        main.update(cx, |main, cx| {
+            main.list.update(cx, |list, cx| {
+                list.scroll_to_item(top);
+                cx.notify();
+            })
+        });
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(list.cached_row_details(3_990).is_some(), "still on screen");
+        let count = list.cached_row_count();
+        assert!(count < 2_500, "{count} rows are cached");
+    });
 
     let _ = fs::remove_dir_all(&dir);
 }
