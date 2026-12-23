@@ -1333,8 +1333,7 @@ impl AppState {
 
     /// Opens the in-app trash browser and starts loading trashed items.
     pub fn open_trash(&mut self) {
-        self.load_task = None;
-        self.pending_navigation = None;
+        self.cancel_load();
         self.trash_active = true;
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
@@ -1586,6 +1585,11 @@ impl AppState {
         self.pending_navigation = None;
         if self.connecting.is_none() && self.network_status == NetworkMountStatus::Connecting {
             self.sync_network_status();
+            // A dropped read may still be reconnecting the session, but its outcome is
+            // discarded, so nothing would end that status.
+            if self.network_status == NetworkMountStatus::Connecting {
+                self.set_network_status(NetworkMountStatus::Disconnected);
+            }
         }
     }
 
