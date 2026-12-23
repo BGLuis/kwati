@@ -2036,15 +2036,17 @@ fn files_that_come_and_go_above_the_screen_do_not_move_a_grouped_grid(cx: &mut T
         assert_scrolled_to(&main, before, &format!("{top_row} + {hidden_part}"), cx);
     }
 
-    // At its end, a file that comes and goes below is on screen.
+    // The end of the list takes a row away once, and the grid stays there.
     let with_last = [files.clone(), files_of(today, "last", 1)].concat();
     land(&main, &with_last, cx);
     scroll_grouped_to(&main, usize::MAX, px(0.), cx);
     let before = grouped_scroll_px(&main, cx);
-    land(&main, &files, cx);
-    assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "one row less", cx);
-    land(&main, &with_last, cx);
-    assert_scrolled_to(&main, before, "the last file is back", cx);
+    for _ in 0..8 {
+        land(&main, &files, cx);
+        assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "one row less", cx);
+        land(&main, &with_last, cx);
+        assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "the last is back", cx);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2109,6 +2111,65 @@ fn files_deleted_above_the_screen_move_a_grouped_grid_as_much_as_its_files(
         }
         assert_scrolled_to(&main, before - GRID_ROW_HEIGHT * 2., "two rows deleted", cx);
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_created_at_the_end_do_not_pull_a_grouped_grid_along(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_new_end", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let new = files_of(today, "new", 100);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    let cols = main.read_with(cx, |main, cx| main.list.read(cx).grid_columns());
+
+    // How many files each listing still has: none of those on screen, some of them, and fewer
+    // and fewer.
+    let one_by_one: Vec<usize> = (200..300).rev().collect();
+    for listings in [&[200][..], &[300 - 2 * cols], &[290, 200], &one_by_one] {
+        land(&main, &files, cx);
+        scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+        let at_end = grouped_scroll_px(&main, cx);
+        for left in listings {
+            land(&main, &files[..*left], cx);
+        }
+        let left = *listings.last().unwrap();
+        let shorter = grouped_scroll_px(&main, cx);
+        let rows_gone = (300_usize.div_ceil(cols) - left.div_ceil(cols)) as f32;
+        let expected = at_end - GRID_ROW_HEIGHT * rows_gone;
+        assert_scrolled_to(&main, expected, "at the new end", cx);
+        for count in 1..=100 {
+            land(&main, &[&files[..left], &new[..count]].concat(), cx);
+            let when = format!("{} listings, {left} left, {count} created", listings.len());
+            assert_scrolled_to(&main, shorter, &when, cx);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_created_where_the_ones_on_screen_were_do_not_push_those_seen_now(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_new_middle", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 20, px(0.), cx);
+    let gone = grouped_files_on_screen(&main, cx);
+    let first = files
+        .iter()
+        .position(|entry| entry.display_name() == gone[0].0)
+        .unwrap();
+    let (above, below) = (&files[..first], &files[first + gone.len()..]);
+    land(&main, &[above, below].concat(), cx);
+
+    let seen = grouped_files_on_screen(&main, cx);
+    let new = files_of(today, "new", 40);
+    land(&main, &[above, &new[..], below].concat(), cx);
+    assert_eq!(grouped_files_on_screen(&main, cx), seen);
 
     let _ = fs::remove_dir_all(&dir);
 }
