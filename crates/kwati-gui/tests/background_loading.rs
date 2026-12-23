@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::ThreadId;
+#[cfg(unix)]
+use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
@@ -902,6 +904,48 @@ fn changes_before_the_watcher_are_not_lost(cx: &mut TestAppContext) {
     assert_eq!(log.reads.load(Ordering::SeqCst), 2, "one reload is enough");
     assert_eq!(log.starts(&second), 1);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opening a folder to change its times works on Unix only.
+#[cfg(unix)]
+#[gpui::test]
+fn a_folder_time_that_does_not_move_hides_no_change(cx: &mut TestAppContext) {
+    // The root of a FAT drive always says the epoch. The other is a time in whole seconds, too
+    // recent to tell two changes apart: up to a second ahead, so that a slow run finds it so.
+    let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let recent = UNIX_EPOCH + Duration::from_secs(now + 1);
+    for time in [UNIX_EPOCH, recent] {
+        let root = fixture("fixed_folder_time");
+        let second = root.join("second");
+        let set_time = move |folder: &Path| {
+            let folder = std::fs::File::open(folder).unwrap();
+            folder.set_modified(time).unwrap();
+        };
+        set_time(&second);
+        let (state, log) = state_with_logged_watchers(
+            cx,
+            root.clone(),
+            VolumeKind::Local,
+            move |folder: &Path| {
+                std::fs::write(folder.join("created.txt"), "x").unwrap();
+                set_time(folder);
+            },
+        );
+
+        state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+        wait_until(&state, cx, "the listing of the new file", |state| {
+            state.entries.len() == 2
+        });
+        settle(cx);
+        assert_eq!(log.reads.load(Ordering::SeqCst), 2, "one reload is enough");
+
+        // Nor does each later reload ask for one more.
+        (log.on_change.lock().unwrap().as_mut().unwrap())();
+        settle(cx);
+        assert_eq!(log.reads.load(Ordering::SeqCst), 3);
+        assert_eq!(log.starts(&second), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[gpui::test]

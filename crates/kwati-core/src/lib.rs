@@ -571,8 +571,12 @@ pub fn list_dir_with_options(path: &Path, options: &ListOptions) -> io::Result<L
 }
 
 /// Whether a change after `now` may leave the same modification time as the last one: some
-/// filesystems keep whole seconds, and FAT only the even ones.
+/// filesystems keep whole seconds, FAT only the even ones, and the root of a FAT drive none at
+/// all, which Linux reports as the epoch.
 fn may_repeat(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    if modified <= std::time::UNIX_EPOCH {
+        return true;
+    }
     let whole_seconds = modified
         .duration_since(std::time::UNIX_EPOCH)
         .is_ok_and(|time| time.subsec_nanos() == 0);
@@ -1219,6 +1223,7 @@ mod tests {
             // The clock of a server that is ahead does not tell how old the time is.
             (written, written - Duration::from_secs(1), true),
             (fine, fine, false),
+            (UNIX_EPOCH, written, true),
         ] {
             assert_eq!(may_repeat(modified, now), expected, "{modified:?} {now:?}");
         }
