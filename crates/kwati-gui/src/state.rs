@@ -205,6 +205,13 @@ pub enum NetworkMountStatus {
 /// How long the volume of a folder may take to answer before the window says it is waiting.
 const VOLUME_PATIENCE: Duration = MOUNT_INDETERMINATE_DELAY;
 
+/// After a reload, changes in the folder wait this many times as long as it took, so that a folder
+/// being written to is read for at most a fifth of the time.
+const RELOAD_PAUSE_FACTOR: u32 = 4;
+
+/// The longest such wait: one slow read must not hide for long what changes after it.
+const MAX_RELOAD_PAUSE: Duration = Duration::from_secs(5);
+
 const JOB_TICK: Duration = Duration::from_millis(100);
 
 /// How a finished directory load updates the browsing position.
@@ -423,6 +430,13 @@ pub struct AppState {
     // A reload of the current folder was asked for and has not finished. A navigation can take
     // its place, and one that stays in the folder leaves it still to be read again.
     reload_owed: Option<OwedReload>,
+    // Set while a reload is being read.
+    reload_started: Option<Instant>,
+    // The folder changed after that reload started, so it is read again afterwards.
+    changed_during_reload: bool,
+    // When a change in the folder may next be read, and the task that reads one that is waiting.
+    reload_pause_end: Option<Instant>,
+    paused_reload: Option<(OwedReload, Task<()>)>,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
     trash_task: Option<Task<()>>,
@@ -526,6 +540,10 @@ impl AppState {
             connect_generation: 0,
             read_failure_shown: None,
             reload_owed: None,
+            reload_started: None,
+            changed_during_reload: false,
+            reload_pause_end: None,
+            paused_reload: None,
             load_task: None,
             trash_task: None,
             folder_watchers: FolderWatchers::default(),
@@ -1512,9 +1530,68 @@ impl AppState {
 
     /// Reloads from a filesystem watcher or background remote poll (no accent insert flash).
     /// While a navigation is pending the reload waits, and runs only if that navigation does
-    /// not leave the current folder.
+    /// not leave the current folder. A change during a reload is read after it, and changes that
+    /// follow one another are read together, after a pause.
     pub fn reload_entries_from_background(&mut self) {
+        if self.pending_navigation.is_none() {
+            if let Some(foreground) = &self.foreground {
+                let now = foreground.cx.background_executor().now();
+                match self.reload_started {
+                    // One that takes longer than a listing may is replaced.
+                    Some(started) if now < started + self.list_timeout() => {
+                        self.changed_during_reload = true;
+                        return;
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(end) = self.reload_pause_end.filter(|end| now < *end) {
+                            self.reload_after_pause(end - now);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         self.reload_from_background(OwedReload::Shown);
+    }
+
+    fn reload_after_pause(&mut self, pause: Duration) {
+        let (Some(foreground), None) = (&self.foreground, &self.paused_reload) else {
+            return;
+        };
+        let this = foreground.this.clone();
+        let timer = foreground.cx.background_executor().timer(pause);
+        let task = foreground.cx.spawn(async move |cx| {
+            timer.await;
+            this.update(cx, |state, cx| {
+                let status = state.network_status;
+                if let Some((reload, _)) = state.paused_reload.take() {
+                    state.run_owed_reload(reload);
+                }
+                if state.network_status != status {
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.paused_reload = Some((OwedReload::Shown, task));
+    }
+
+    /// Starts the pause after a reload that ended at `now`, and has the folder read again if it
+    /// changed meanwhile.
+    fn end_reload(&mut self, started: Instant, now: Instant) {
+        let took = now.saturating_duration_since(started);
+        self.reload_pause_end = Some(now + (took * RELOAD_PAUSE_FACTOR).min(MAX_RELOAD_PAUSE));
+        if std::mem::take(&mut self.changed_during_reload) {
+            self.reload_entries_from_background();
+        }
+    }
+
+    /// Forgets every reload of the current folder that did not end, except one being read.
+    fn forget_reloads(&mut self) {
+        self.reload_owed = None;
+        self.changed_during_reload = false;
+        self.paused_reload = None;
     }
 
     fn reload_from_background(&mut self, reload: OwedReload) {
@@ -1534,7 +1611,7 @@ impl AppState {
     /// Opens the in-app trash browser and starts loading trashed items.
     pub fn open_trash(&mut self) {
         // `exit_trash` reads the folder again.
-        self.reload_owed = None;
+        self.forget_reloads();
         self.cancel_load();
         self.trash_active = true;
         self.trash_selection.clear();
@@ -1785,6 +1862,10 @@ impl AppState {
     /// the cancelled navigation had put off starts now.
     pub fn cancel_load(&mut self) {
         self.load_task = None;
+        self.reload_started = None;
+        if let Some((reload, _)) = &mut self.paused_reload {
+            *reload = OwedReload::Quiet;
+        }
         let was_navigating = self.pending_navigation.take().is_some();
         if self.reload_owed.take().is_some() && was_navigating {
             // Any other would bring back the banner that was just cancelled.
@@ -1849,6 +1930,14 @@ impl AppState {
             (Arrival::Reload, Some(pending)) => pending,
             _ => (target, arrival),
         };
+        self.reload_started = None;
+        let paused = self.paused_reload.take().map(|(reload, _)| reload);
+        let unread_change = std::mem::take(&mut self.changed_during_reload)
+            .then_some(OwedReload::Shown)
+            .max(paused);
+        if arrival != Arrival::Reload {
+            self.reload_owed = self.reload_owed.max(unread_change);
+        }
         let target_settings = self.settings.resolve_folder_settings(&target);
         let use_grouped_sort =
             target_settings.view_mode == ViewMode::Grid && target_settings.group_items;
@@ -1942,7 +2031,9 @@ impl AppState {
         };
         let this = foreground.this.clone();
         let background = foreground.cx.background_executor().clone();
-        if arrival != Arrival::Reload {
+        if arrival == Arrival::Reload {
+            self.reload_started = Some(background.now());
+        } else {
             self.pending_navigation = Some((target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
@@ -1996,8 +2087,13 @@ impl AppState {
                 Err(err) => (None, Err(err)),
             };
             this.update(cx, |state, cx| {
+                // Finishing may start another reload, which sets its own start.
+                let reload_started = state.reload_started.take();
                 if state.finish_load(target, arrival, volume, expects_network, result) {
                     cx.notify();
+                }
+                if let Some(started) = reload_started {
+                    state.end_reload(started, cx.background_executor().now());
                 }
             })
             .ok();
@@ -2197,6 +2293,7 @@ impl AppState {
                 self.history.forward();
             }
         }
+        self.reload_pause_end = None;
         self.trash_active = false;
         self.trash_task = None;
         self.trash_loading = false;
@@ -2377,6 +2474,10 @@ impl AppState {
             );
         }
         self.set_entries(entries);
+        if self.reload_started.is_some() {
+            // The one being read would bring back the order it was asked for in.
+            self.begin_load(self.current_location.clone(), Arrival::Reload);
+        }
     }
 
     /// Re-sorts a grid grouped by date, whose groups depend on the current date. Call it when the
@@ -3104,8 +3205,9 @@ impl AppState {
         if matches!(&self.current_location, Location::Remote { profile_id: cur, .. } if cur == profile_id)
         {
             self.load_task = None;
+            self.reload_started = None;
             self.pending_navigation = None;
-            self.reload_owed = None;
+            self.forget_reloads();
             self.set_network_status(NetworkMountStatus::Disconnected);
             let name = self
                 .remote
