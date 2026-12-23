@@ -2056,10 +2056,10 @@ fn a_sort_that_is_undone_does_not_move_a_grouped_grid(cx: &mut TestAppContext) {
     let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
     let files = files_of(today, "file", 300);
     let with_download = [files_of(today, "download", 1), files.clone()].concat();
-    let sort = |direction, cx: &mut VisualTestContext| {
+    let sort = |column, cx: &mut VisualTestContext| {
         main.update(cx, |main, cx| {
             main.app_state.update(cx, |state, cx| {
-                state.set_current_sort_direction(direction);
+                state.set_current_sort(column, SortDirection::Descending);
                 cx.notify();
             })
         })
@@ -2071,12 +2071,7 @@ fn a_sort_that_is_undone_does_not_move_a_grouped_grid(cx: &mut TestAppContext) {
     // A sort is shown by its third task.
     for tasks_between in 0..3 {
         land(&main, &with_download, cx);
-        let direction = main.read_with(cx, |main, cx| main.app_state.read(cx).sort_direction);
-        let other = match direction {
-            SortDirection::Ascending => SortDirection::Descending,
-            SortDirection::Descending => SortDirection::Ascending,
-        };
-        sort(other, cx);
+        sort(SortColumn::Name, cx);
         let shown = |cx: &mut VisualTestContext| {
             main.read_with(cx, |main, cx| main.app_state.read(cx).listing_revision)
         };
@@ -2085,7 +2080,7 @@ fn a_sort_that_is_undone_does_not_move_a_grouped_grid(cx: &mut TestAppContext) {
             cx.executor().tick();
         }
         assert_eq!(shown(cx), revision, "not shown yet");
-        sort(direction, cx);
+        sort(SortColumn::Date, cx);
         land(&main, &files, cx);
         assert_scrolled_to(&main, before, &format!("after {tasks_between}"), cx);
     }
