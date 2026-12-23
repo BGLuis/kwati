@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use kwati_core::{
-    AuthMethod, Backend, BackendError, ConnectionProfile, Entry, Listing, Location, Protocol,
-    ReconnectingBackend, RetryPolicy, VolumeKind, DEFAULT_MAX_ABANDONED,
+    call_bounded, is_call_refused, AuthMethod, Backend, BackendError, BoundedCall,
+    ConnectionProfile, Entry, Listing, Location, Protocol, ReconnectingBackend, RetryPolicy,
+    VolumeKind, DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::state::{AppState, NetworkMountStatus};
 
@@ -897,6 +898,52 @@ fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppCo
         assert_eq!(state.current_location, target.clone().into());
     });
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Asks the volume of `path` a question that lasts until the sender it returns is dropped.
+fn hold_question(path: &Path) -> (BoundedCall, mpsc::Sender<()>) {
+    let (release, gate) = mpsc::channel::<()>();
+    let question = move || {
+        let _ = gate.recv();
+    };
+    (call_bounded(path, question, |()| ()).unwrap(), release)
+}
+
+#[gpui::test]
+fn a_question_given_up_on_at_any_moment_does_not_refuse_the_next(cx: &mut TestAppContext) {
+    // The last question is given up on after each number of steps of the navigation in turn.
+    for steps in 0..20 {
+        let root = fixture("given_up_meanwhile");
+        let target = root.join("second");
+        let (state, _silent) = state_with_silent_volume(
+            cx,
+            root.clone(),
+            target.clone(),
+            VolumeKind::Local,
+            VolumeKind::Local,
+        );
+        let (mut calls, held): (Vec<_>, Vec<_>) = (0..DEFAULT_MAX_ABANDONED)
+            .map(|_| hold_question(&target))
+            .unzip();
+        let last = calls.pop();
+        drop(calls);
+
+        state.update(cx, |state, _| state.navigate_to(target.clone().into()));
+        for _ in 0..steps {
+            cx.executor().tick();
+        }
+        drop(last);
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.status_message, None, "after {steps} steps");
+        });
+        drop(held);
+        wait_until(&state, cx, "the end of the held questions", |_| {
+            !is_call_refused(&target)
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// What the banner says from here on: the status, and whether it is about the network.
