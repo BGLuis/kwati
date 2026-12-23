@@ -1438,8 +1438,9 @@ fn changes_before_the_watcher_are_not_lost(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Makes the volume of `folder` answer only once the sender it returns is dropped, from the
-/// question after the first `answered` on. Counts them.
+/// Makes the volume of `folder`, and of what it holds, answer only once the sender it returns is
+/// dropped, from the question after the first `answered` on. Counts them. Each message sent lets
+/// one answer through.
 fn silence_volume(
     state: &Entity<AppState>,
     cx: &mut TestAppContext,
@@ -1452,7 +1453,7 @@ fn silence_volume(
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
     let query = move |path: &Path| {
-        if path == folder && count.fetch_add(1, Ordering::SeqCst) >= answered {
+        if path.starts_with(&folder) && count.fetch_add(1, Ordering::SeqCst) >= answered {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
         kind
@@ -1507,18 +1508,29 @@ fn catching_up_with_the_watcher_shows_only_how_it_ended(cx: &mut TestAppContext)
     }
 }
 
+/// State in the folder `second` of `root`, whose watcher starts only once the sender is dropped.
+fn state_before_its_watcher(
+    cx: &mut TestAppContext,
+    root: &Path,
+    kind: VolumeKind,
+) -> (Entity<AppState>, Arc<WatcherLog>, mpsc::Sender<()>) {
+    let second = root.join("second");
+    let (start, hold) = held_back(second.clone());
+    let (state, log) = state_with_logged_watchers(cx, root.to_path_buf(), kind, hold);
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the start of the watcher", |_| {
+        log.starts(&second) == 1
+    });
+    (state, log, start)
+}
+
 #[gpui::test]
 fn catching_up_does_not_silence_a_reload_it_replaces(cx: &mut TestAppContext) {
     // The banner of a folder of unknown volume comes only after 300 ms.
     for user_reloads in [true, false] {
         let root = fixture("catch_up_in_reload");
         let second = root.join("second");
-        let (start, hold) = held_back(second.clone());
-        let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Unknown, hold);
-        state.update(cx, |state, _| state.navigate_to(second.clone().into()));
-        wait_until(&state, cx, "the start of the watcher", |_| {
-            log.starts(&second) == 1
-        });
+        let (state, _log, start) = state_before_its_watcher(cx, &root, VolumeKind::Unknown);
 
         let (_release, asked) = silence_volume(&state, cx, second.clone(), VolumeKind::Unknown, 0);
         if user_reloads {
@@ -1547,12 +1559,7 @@ fn catching_up_does_not_silence_a_reload_it_replaces(cx: &mut TestAppContext) {
 fn a_catch_up_put_off_by_a_navigation_leaves_its_banner(cx: &mut TestAppContext) {
     let root = fixture("catch_up_in_navigation");
     let (first, second) = (root.join("first"), root.join("second"));
-    let (start, hold) = held_back(second.clone());
-    let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, hold);
-    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
-    wait_until(&state, cx, "the start of the watcher", |_| {
-        log.starts(&second) == 1
-    });
+    let (state, log, start) = state_before_its_watcher(cx, &root, VolumeKind::Network);
 
     let (release, asked) = silence_volume(&state, cx, first.clone(), VolumeKind::Network, 0);
     std::fs::write(second.join("created.txt"), "x").unwrap();
@@ -1575,6 +1582,119 @@ fn a_catch_up_put_off_by_a_navigation_leaves_its_banner(cx: &mut TestAppContext)
     drop(release);
     wait_until(&state, cx, "the end of the navigation", |state| {
         state.current_location == first.clone().into()
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_reload_put_off_by_a_navigation_is_shown_unless_it_only_catches_up(cx: &mut TestAppContext) {
+    let all_requests: [(&[&str], bool); 6] = [
+        (&["catch-up"], false),
+        (&["catch-up", "change"], true),
+        (&["change", "catch-up"], true),
+        (&["catch-up", "user"], true),
+        (&["user", "catch-up"], true),
+        (&["interrupted reload", "catch-up"], true),
+    ];
+    for ending in ["fails", "stays in the folder", "is cancelled"] {
+        for (requests, is_asked) in all_requests {
+            let root = fixture("put_off_reload");
+            let second = root.join("second");
+            let (state, log, start) = state_before_its_watcher(cx, &root, VolumeKind::Network);
+            let mut start = Some(start);
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(second.join("created.txt"), "x").unwrap();
+
+            let target = match ending {
+                "stays in the folder" => second.clone(),
+                _ => root.join("missing"),
+            };
+            let (release, asked) = silence_volume(&state, cx, root.clone(), VolumeKind::Network, 0);
+            state.update(cx, |state, _| {
+                if requests[0] == "interrupted reload" {
+                    state.reload_entries();
+                }
+                state.navigate_to(target.into());
+            });
+            wait_until(&state, cx, "the navigation", |_| {
+                asked.load(Ordering::SeqCst) == 1
+            });
+            for request in requests {
+                match *request {
+                    "catch-up" => {
+                        start = None;
+                        wait_until(&state, cx, "the watcher to be ready", |_| {
+                            log.on_change.lock().unwrap().is_some()
+                        });
+                        settle(cx);
+                    }
+                    "change" => state.update(cx, |state, _| state.reload_entries_from_background()),
+                    "user" => state.update(cx, |state, _| state.reload_entries()),
+                    _ => {}
+                }
+            }
+
+            settle(cx);
+            let questions = asked.load(Ordering::SeqCst);
+            if ending == "is cancelled" {
+                state.update(cx, |state, _| state.cancel_load());
+            } else {
+                (0..questions).for_each(|_| release.send(()).unwrap());
+            }
+            wait_until(&state, cx, "the reload", |_| {
+                asked.load(Ordering::SeqCst) == questions + 1
+            });
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            state.read_with(cx, |state, _| {
+                assert_eq!(state.current_location, second.clone().into());
+                assert_eq!(
+                    state.network_status == NetworkMountStatus::Connecting,
+                    is_asked && ending != "is cancelled",
+                    "{requests:?}, and the navigation {ending}"
+                );
+            });
+
+            drop(release);
+            wait_until(&state, cx, "the listing of the new file", |state| {
+                state.entries.len() == 2
+            });
+            drop(start);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[gpui::test]
+fn catching_up_does_not_bring_back_a_cancelled_banner(cx: &mut TestAppContext) {
+    let root = fixture("catch_up_after_cancel");
+    let second = root.join("second");
+    let (state, _log, start) = state_before_its_watcher(cx, &root, VolumeKind::Network);
+    std::thread::sleep(Duration::from_millis(30));
+    std::fs::write(second.join("created.txt"), "x").unwrap();
+
+    let (release, asked) = silence_volume(&state, cx, second.clone(), VolumeKind::Network, 0);
+    state.update(cx, |state, _| {
+        state.navigate_to(root.join("first").into());
+        state.reload_entries_from_background();
+        state.cancel_load();
+    });
+    wait_until(&state, cx, "the reload after the cancelled one", |_| {
+        asked.load(Ordering::SeqCst) == 1
+    });
+    drop(start);
+    wait_until(&state, cx, "the read that catches up", |_| {
+        asked.load(Ordering::SeqCst) == 2
+    });
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connected);
+    });
+
+    drop(release);
+    wait_until(&state, cx, "the listing of the new file", |state| {
+        state.entries.len() == 2
     });
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -213,6 +213,15 @@ enum Arrival {
     Reload,
 }
 
+/// Whether a reload of the current folder shows that it is connecting. How it ends always shows.
+/// One asked for in both ways is `Shown`, the greater of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OwedReload {
+    /// It only catches up with the watcher, or follows a navigation that was cancelled.
+    Quiet,
+    Shown,
+}
+
 /// What the failed read shown in the status bar was for, which decides what clears it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadFailure {
@@ -349,12 +358,9 @@ pub struct AppState {
     read_failure_shown: Option<ReadFailure>,
     // A reload of the current folder was asked for and has not finished. A navigation can take
     // its place, and one that stays in the folder leaves it still to be read again.
-    reload_owed: bool,
+    reload_owed: Option<OwedReload>,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
-    // Set when the load now running must not show that it is connecting: it only catches up with
-    // the watcher, or follows a cancelled one.
-    quiet_load: bool,
     trash_task: Option<Task<()>>,
     folder_watchers: FolderWatchers,
     // Set from the moment the watcher of the current folder is asked for, so that a reload while
@@ -453,9 +459,8 @@ impl AppState {
             reconnect_target: None,
             connect_generation: 0,
             read_failure_shown: None,
-            reload_owed: false,
+            reload_owed: None,
             load_task: None,
-            quiet_load: false,
             trash_task: None,
             folder_watchers: FolderWatchers::default(),
             folder_watch: None,
@@ -1435,6 +1440,7 @@ impl AppState {
             self.read_failure_shown = Some(ReadFailure::OnScreen);
         }
         self.pending_change_origin = EntryChangeOrigin::UserAction;
+        self.reload_owed = Some(OwedReload::Shown);
         self.begin_load(self.current_location.clone(), Arrival::Reload);
     }
 
@@ -1442,20 +1448,16 @@ impl AppState {
     /// While a navigation is pending the reload waits, and runs only if that navigation does
     /// not leave the current folder.
     pub fn reload_entries_from_background(&mut self) {
-        self.reload_from_background(true);
+        self.reload_from_background(OwedReload::Shown);
     }
 
-    fn reload_from_background(&mut self, shows_connecting: bool) {
+    fn reload_from_background(&mut self, reload: OwedReload) {
+        self.reload_owed = self.reload_owed.max(Some(reload));
         if self.pending_navigation.is_some() {
-            self.reload_owed = true;
             return;
         }
         self.pending_change_origin = EntryChangeOrigin::WatcherOrPoll;
-        self.begin_load_with_banner(
-            self.current_location.clone(),
-            Arrival::Reload,
-            shows_connecting,
-        );
+        self.begin_load(self.current_location.clone(), Arrival::Reload);
     }
 
     /// Refreshes the current listing (alias for [`Self::reload_entries`]).
@@ -1466,7 +1468,7 @@ impl AppState {
     /// Opens the in-app trash browser and starts loading trashed items.
     pub fn open_trash(&mut self) {
         // `exit_trash` reads the folder again.
-        self.reload_owed = false;
+        self.reload_owed = None;
         self.cancel_load();
         self.trash_active = true;
         self.trash_selection.clear();
@@ -1718,11 +1720,10 @@ impl AppState {
     pub fn cancel_load(&mut self) {
         self.load_task = None;
         let was_navigating = self.pending_navigation.take().is_some();
-        if std::mem::take(&mut self.reload_owed) && was_navigating {
-            self.run_owed_reload();
-            self.quiet_load = true;
+        if self.reload_owed.take().is_some() && was_navigating {
+            // Any other would bring back the banner that was just cancelled.
+            self.run_owed_reload(OwedReload::Quiet);
         }
-        // After the reload, which would bring back the banner that was just cancelled.
         self.end_connecting();
     }
 
@@ -1776,19 +1777,6 @@ impl AppState {
     }
 
     fn begin_load(&mut self, target: Location, arrival: Arrival) {
-        self.begin_load_with_banner(target, arrival, true);
-    }
-
-    /// Without `shows_connecting`, the load still reports how it ended.
-    fn begin_load_with_banner(
-        &mut self,
-        target: Location,
-        arrival: Arrival,
-        shows_connecting: bool,
-    ) {
-        if arrival == Arrival::Reload {
-            self.reload_owed = true;
-        }
         // A reload must not cancel a navigation still being read; restart that navigation
         // instead so it picks up the current listing options.
         let (target, arrival) = match (arrival, self.pending_navigation.take()) {
@@ -1837,8 +1825,8 @@ impl AppState {
                         name.as_deref().unwrap_or("this server")
                     ));
                     self.load_task = None;
-                    if std::mem::take(&mut self.reload_owed) {
-                        self.run_owed_reload();
+                    if let Some(reload) = self.reload_owed.take() {
+                        self.run_owed_reload(reload);
                     }
                     return;
                 };
@@ -1861,7 +1849,6 @@ impl AppState {
             }
         };
 
-        self.quiet_load = !shows_connecting;
         if self.foreground.is_some() && is_network {
             self.show_connecting(arrival, true);
         }
@@ -1942,8 +1929,10 @@ impl AppState {
     /// Shows that the folder being read is not reached yet, returning whether that is news.
     /// `on_network` is whether it is known to be on the network.
     fn show_connecting(&mut self, arrival: Arrival, on_network: bool) -> bool {
-        let keeps_banner = arrival == Arrival::Reload && self.banner_reports_failed_navigation();
-        if self.quiet_load || keeps_banner {
+        if arrival == Arrival::Reload
+            && (self.reload_owed == Some(OwedReload::Quiet)
+                || self.banner_reports_failed_navigation())
+        {
             return false;
         }
         let shown = (self.network_status, self.banner_off_network);
@@ -1991,7 +1980,10 @@ impl AppState {
         result: io::Result<Listing>,
     ) -> bool {
         self.pending_navigation = None;
-        let reload_owed = std::mem::take(&mut self.reload_owed) && arrival != Arrival::Reload;
+        let reload_owed = self
+            .reload_owed
+            .take()
+            .filter(|_| arrival != Arrival::Reload);
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
             Ok(Listing {
@@ -2029,8 +2021,8 @@ impl AppState {
                 }
                 self.set_entries(entries);
                 self.settle_read_failure(arrival);
-                if reload_owed && reads_same_folder {
-                    self.run_owed_reload();
+                if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
+                    self.run_owed_reload(reload);
                 }
                 true
             }
@@ -2073,8 +2065,8 @@ impl AppState {
                     }
                     self.end_connecting();
                 }
-                if reload_owed {
-                    self.run_owed_reload();
+                if let Some(reload) = reload_owed {
+                    self.run_owed_reload(reload);
                 }
                 true
             }
@@ -2083,13 +2075,13 @@ impl AppState {
 
     /// Reads the current folder again after a navigation that did not leave it. A folder whose
     /// server is disconnected is skipped: that message would hide why the navigation failed.
-    fn run_owed_reload(&mut self) {
+    fn run_owed_reload(&mut self, reload: OwedReload) {
         let readable = match &self.current_location {
             Location::Remote { profile_id, .. } => self.remote.is_connected(profile_id),
             Location::Local(_) => true,
         };
         if readable {
-            self.reload_entries_from_background();
+            self.reload_from_background(reload);
         }
     }
 
@@ -2281,9 +2273,7 @@ impl AppState {
     /// brings no banner that says that it is being reached.
     fn catch_up_with_watcher(&mut self, modified: Option<SystemTime>) {
         if self.folder_modified.is_none() || modified != self.folder_modified {
-            // It takes the place of a reload that has not finished, which keeps its banner.
-            let replaces_shown = self.reload_owed && !self.quiet_load;
-            self.reload_from_background(replaces_shown);
+            self.reload_from_background(OwedReload::Quiet);
         }
     }
 
@@ -3040,7 +3030,7 @@ impl AppState {
         {
             self.load_task = None;
             self.pending_navigation = None;
-            self.reload_owed = false;
+            self.reload_owed = None;
             self.set_network_status(NetworkMountStatus::Disconnected);
             let name = self
                 .remote
