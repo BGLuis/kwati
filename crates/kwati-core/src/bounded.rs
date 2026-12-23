@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::volume::{mount_from_table, mount_key, VolumeKind};
+use crate::volume::{call_key, mount_key, served_mount, VolumeKind};
 use crate::{list_dir_with_options, ListOptions, Listing};
 
 /// Timed-out listings that may still be running on one mount before new reads there are refused.
@@ -24,10 +24,10 @@ const DISK_WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long to wait for the volume of `path`, when a listing on the network may take `timeout`.
 pub fn volume_timeout(path: &Path, timeout: Duration) -> Duration {
-    if mount_from_table(path) == path {
-        timeout.max(DISK_WAKE_TIMEOUT)
-    } else {
+    if served_mount(path).is_some() {
         timeout
+    } else {
+        timeout.max(DISK_WAKE_TIMEOUT)
     }
 }
 
@@ -93,12 +93,12 @@ impl Drop for BoundedCall {
 /// Fails at once with [`io::ErrorKind::ResourceBusy`] while too many abandoned calls are still
 /// running, see [`DEFAULT_MAX_ABANDONED`] and [`MAX_ABANDONED_TOTAL`].
 pub fn call_bounded(path: &Path, work: impl FnOnce() + Send + 'static) -> io::Result<BoundedCall> {
-    start_call(mount_from_table(path), DEFAULT_MAX_ABANDONED, work)
+    start_call(call_key(path), DEFAULT_MAX_ABANDONED, work)
 }
 
 /// Whether [`call_bounded`] would refuse a call for `path` now.
 pub fn is_call_refused(path: &Path) -> bool {
-    check_abandoned(&mount_from_table(path), DEFAULT_MAX_ABANDONED).is_err()
+    check_abandoned(&call_key(path), DEFAULT_MAX_ABANDONED).is_err()
 }
 
 fn check_abandoned(mount: &Path, max_abandoned: usize) -> io::Result<()> {
@@ -186,7 +186,7 @@ pub fn list_dir_finding_volume(
     let started = Instant::now();
     let kind = wait_bounded(
         path,
-        mount_from_table(path),
+        call_key(path),
         volume_timeout,
         DEFAULT_MAX_ABANDONED,
         kind,
@@ -220,7 +220,7 @@ pub fn list_dir_bounded_with_options(
     let started = Instant::now();
     let mount = wait_bounded(
         path,
-        mount_from_table(path),
+        call_key(path),
         timeout,
         DEFAULT_MAX_ABANDONED,
         mount_key,

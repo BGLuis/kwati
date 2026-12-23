@@ -52,22 +52,39 @@ pub(crate) fn mount_key(path: &Path) -> PathBuf {
     platform_mount(path).unwrap_or_else(|| path.ancestors().last().unwrap_or(path).to_path_buf())
 }
 
-/// The mount that `path` names, taken from the mount table alone: reading `path` itself would
-/// hang on a mount that stopped answering.
+/// The mount served by another machine or program that `path` names, taken from the mount table
+/// or the name alone: reading `path` itself would hang on a mount that stopped answering.
 ///
-/// Gives `path` back when its name leads to no mount served by another machine or program.
-/// Reading such a path only hangs when a link in it points to one, and other folders of the same
-/// disk must not pay for that.
-pub(crate) fn mount_from_table(path: &Path) -> PathBuf {
+/// Reading a path that names none only hangs when a link in it points to such a mount.
+pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
-        if let Some((mount_point, fstype)) = linux_mount(&mountinfo, path) {
-            if is_network_fs(fstype) || fstype.starts_with("fuse.") || fstype == "ceph" {
-                return PathBuf::from(mount_point);
-            }
-        }
+    {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        linux_served_mount(&mountinfo, path)
     }
-    path.to_path_buf()
+    #[cfg(windows)]
+    {
+        let share = path.ancestors().last().unwrap_or(path);
+        is_unc(&path.to_string_lossy()).then(|| share.to_path_buf())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    let (mount_point, fstype) = linux_mount(mountinfo, path)?;
+    let is_served = is_network_fs(fstype) || fstype.starts_with("fuse.") || fstype == "ceph";
+    is_served.then(|| mount_point.into())
+}
+
+/// What a read of `path` counts against: its [`served_mount`], or `path` alone, so that a link to
+/// a dead mount does not hold back the other folders of its disk.
+pub(crate) fn call_key(path: &Path) -> PathBuf {
+    served_mount(path).unwrap_or_else(|| path.to_path_buf())
 }
 
 #[cfg(target_os = "linux")]
@@ -301,6 +318,16 @@ mod tests {
     fn volume_kind_linux_longest_mount_wins_and_unescapes() {
         let nested = Path::new("/mnt/nas/local disk/f");
         assert_eq!(linux_kind(MOUNTINFO, nested), VolumeKind::Local);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_of_a_network_mount_is_on_it() {
+        let mount = |path: &str| linux_served_mount(MOUNTINFO, Path::new(path));
+        assert_eq!(mount("/mnt/nas"), Some("/mnt/nas".into()));
+        assert_eq!(mount("/mnt/sshfs/x"), Some("/mnt/sshfs".into()));
+        assert_eq!(mount("/mnt/nas/local disk"), None);
+        assert_eq!(mount("/home/user"), None);
     }
 
     #[test]
