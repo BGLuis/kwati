@@ -194,22 +194,24 @@ fn wait_bounded<T: Send + 'static>(
             let _ = sender.send(answer);
         },
     )?;
-    let state = Arc::clone(&call.state);
-    let answer = receiver.recv_timeout(timeout).or_else(|err| {
-        drop(call);
-        // Work that ended just in time is handing over its result now.
-        if state.load(Ordering::Relaxed) == DONE {
-            receiver.recv().map_err(|_| err)
-        } else {
-            Err(err)
-        }
-    });
-    answer.map_err(|_| {
+    let answer = receiver.recv_timeout(timeout).ok();
+    answer.or_else(|| give_up(call, &receiver)).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!("listing {} timed out after {timeout:?}", path.display()),
         )
     })
+}
+
+/// Abandons `call`, unless its work ended just in time and is handing over its result now.
+fn give_up<T>(call: BoundedCall, answer: &mpsc::Receiver<T>) -> Option<T> {
+    let state = Arc::clone(&call.state);
+    drop(call);
+    if state.load(Ordering::Relaxed) == DONE {
+        answer.recv().ok()
+    } else {
+        None
+    }
 }
 
 /// Lists `path`, whose volume is of `kind`: a local disk may take as long as it needs, any
@@ -295,4 +297,29 @@ pub fn list_dir_bounded_with(
     list: impl Fn(&Path) -> io::Result<Listing> + Send + 'static,
 ) -> io::Result<Listing> {
     wait_bounded(path, mount, timeout, max_abandoned, list)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_on_its_way_at_the_limit_is_used() {
+        let (sender, answer) = mpsc::channel();
+        let (ended, has_ended) = mpsc::channel();
+        let call = start_call(
+            CallKey::Listing("mount_at_the_limit".into()),
+            1,
+            || "listed",
+            move |result| {
+                ended.send(()).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                sender.send(result).unwrap();
+            },
+        )
+        .unwrap();
+        has_ended.recv().unwrap();
+
+        assert_eq!(give_up(call, &answer), Some("listed"));
+    }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::ThreadId;
 #[cfg(unix)]
@@ -897,6 +897,274 @@ fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppCo
     }
     state.read_with(cx, |state, _| {
         assert_eq!(state.current_location, target.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the banner says from here on: the status, and whether it is about the network.
+fn record_banner(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> Arc<Mutex<Vec<(NetworkMountStatus, bool)>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    cx.update(|cx| {
+        cx.observe(state, move |state, cx| {
+            let state = state.read(cx);
+            let shown = (state.network_status, state.is_banner_about_network());
+            record.lock().unwrap().push(shown)
+        })
+        .detach()
+    });
+    seen
+}
+
+fn wait_out_the_volume(cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_waiting_banner_names_the_network_once_the_volume_does(cx: &mut TestAppContext) {
+    let root = fixture("late_network");
+    let share = root.join("second");
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        share.clone(),
+        VolumeKind::Network,
+        VolumeKind::Local,
+    );
+    let seen = record_banner(&state, cx);
+    state.update(cx, |state, _| state.navigate_to(share.clone().into()));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    silent.answer(cx);
+    wait_until(&state, cx, "the navigation", |state| {
+        state.current_location == share.clone().into()
+    });
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (NetworkMountStatus::Connecting, false),
+            (NetworkMountStatus::Connecting, true),
+            (NetworkMountStatus::Connected, true),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// State on `root`, read once with the answer `kind`, whose volume is silent from then on.
+fn state_on_a_folder_gone_silent(
+    cx: &mut TestAppContext,
+    root: &Path,
+    kind: VolumeKind,
+) -> (Entity<AppState>, SilentVolume) {
+    let (state, silent) =
+        state_with_silent_volume(cx, root.to_path_buf(), root.to_path_buf(), kind, kind);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    silent.answer(cx);
+    wait_until(&state, cx, "the first read", |state| {
+        !state.entries.is_empty()
+    });
+    (state, silent)
+}
+
+#[gpui::test]
+fn reading_a_known_local_folder_again_shows_no_banner(cx: &mut TestAppContext) {
+    let root = fixture("known_local");
+    let (state, _silent) = state_on_a_folder_gone_silent(cx, &root, VolumeKind::Local);
+    let seen = record_banner(&state, cx);
+
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+
+    assert_eq!(*seen.lock().unwrap(), []);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_known_share_that_goes_silent_is_still_a_share(cx: &mut TestAppContext) {
+    let root = fixture("known_share");
+    let (state, _silent) = state_on_a_folder_gone_silent(cx, &root, VolumeKind::Network);
+
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    // The limit that the banner names, not the longer one of a disk that may be asleep.
+    let limit = state.read_with(cx, |state, _| state.list_timeout());
+    cx.executor().advance_clock(limit);
+    cx.run_until_parked();
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
+        assert!(state.is_banner_about_network());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_mount_named_in_the_table_is_on_the_network_without_an_answer(cx: &mut TestAppContext) {
+    for answers in [false, true] {
+        let root = fixture("named_share");
+        let gone = root.join("gone");
+        let (state, silent) = state_with_silent_volume(
+            cx,
+            root.clone(),
+            gone.clone(),
+            VolumeKind::Unknown,
+            VolumeKind::Local,
+        );
+        state.update(cx, |state, _| {
+            state.name_network_mount_for_test(gone.clone())
+        });
+        let seen = record_banner(&state, cx);
+
+        state.update(cx, |state, _| state.navigate_to(gone.into()));
+        if answers {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            silent.answer(cx);
+            wait_until(&state, cx, "the failure", |state| {
+                state.status_message.is_some()
+            });
+        } else {
+            wait_out_the_volume(cx);
+        }
+
+        let end = if answers {
+            NetworkMountStatus::Disconnected
+        } else {
+            NetworkMountStatus::TimedOut
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(NetworkMountStatus::Connecting, true), (end, true)]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
+fn a_silent_folder_is_not_a_share_while_a_server_connects(cx: &mut TestAppContext) {
+    let root = fixture("silent_while_connecting");
+    let slow = root.join("second");
+    let (state, _silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        slow.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    state.update(cx, |state, _| {
+        state.connecting = Some("srv".into());
+        state.navigate_to(slow.into());
+    });
+    wait_out_the_volume(cx);
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
+        assert!(!state.is_banner_about_network());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_share_that_cannot_be_identified_is_connected_only_while_it_lists(cx: &mut TestAppContext) {
+    let root = fixture("failing_share");
+    let fails = Arc::new(AtomicBool::new(false));
+    let is_failing = Arc::clone(&fails);
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            if is_failing.load(Ordering::SeqCst) {
+                VolumeKind::Unknown
+            } else {
+                VolumeKind::Network
+            }
+        }));
+        state.attach(cx);
+        state
+    });
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the first read", |state| {
+        !state.entries.is_empty()
+    });
+
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&kinds);
+    cx.update(|cx| {
+        cx.observe(&state, move |state, cx| {
+            let kind = state.read(cx).current_volume_kind();
+            seen.lock().unwrap().push(kind)
+        })
+        .detach()
+    });
+    fails.store(true, Ordering::SeqCst);
+    std::fs::create_dir(root.join("made_later")).unwrap();
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the second read", |state| {
+        state.entries.iter().any(|entry| entry.name == "made_later")
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network));
+        assert_eq!(state.network_status, NetworkMountStatus::Connected);
+    });
+
+    let kinds = std::mem::take(&mut *kinds.lock().unwrap());
+    assert!(!kinds.is_empty());
+    assert!(
+        kinds.iter().all(|kind| *kind == Some(VolumeKind::Network)),
+        "{kinds:?}"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the failure", |state| {
+        state.status_message.is_some()
+    });
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected)
+    });
+}
+
+#[gpui::test]
+fn a_deleted_folder_does_not_disconnect_its_share(cx: &mut TestAppContext) {
+    let root = fixture("deleted_on_share");
+    let gone = root.join("gone");
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        gone.clone(),
+        VolumeKind::Unknown,
+        VolumeKind::Network,
+    );
+    state.update(cx, |state, _| {
+        state.name_network_mount_for_test(root.clone());
+        state.reload_entries();
+    });
+    wait_until(&state, cx, "the first read", |state| {
+        state.network_status == NetworkMountStatus::Connected
+    });
+
+    state.update(cx, |state, _| state.navigate_to(gone.into()));
+    cx.run_until_parked();
+    silent.answer(cx);
+    wait_until(&state, cx, "the failure", |state| {
+        state.status_message.is_some()
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connected)
     });
     let _ = std::fs::remove_dir_all(&root);
 }

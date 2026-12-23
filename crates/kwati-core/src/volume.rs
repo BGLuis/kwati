@@ -47,7 +47,8 @@ pub fn all_local_volumes(paths: &[&Path]) -> bool {
     }
 }
 
-/// The mount point that holds `path`, used to group paths that share one filesystem.
+/// The mount point that holds `path`, or the share in it for GNOME: used to group paths that wait
+/// on the same server or disk.
 ///
 /// Falls back to the filesystem root of `path` when the mount table cannot be read, so every
 /// path still gets a key.
@@ -95,18 +96,23 @@ pub fn is_named_on_network(path: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
-    let (mount_point, fstype) = linux_mount(mountinfo, path)?;
+    let (root, fstype) = linux_volume_root(mountinfo, path)?;
     let is_served = is_network_fs(fstype) || fstype.starts_with("fuse.") || fstype == "ceph";
-    if !is_served {
-        return None;
-    }
-    let mount = PathBuf::from(mount_point);
+    is_served.then_some(root)
+}
+
+/// The folder that `path` shares a server or disk with, and its file system. That is the mount
+/// point, except in GNOME, which keeps every share below one mount.
+#[cfg(target_os = "linux")]
+fn linux_volume_root<'a>(mountinfo: &'a str, path: &Path) -> Option<(PathBuf, &'a str)> {
+    let (mount_point, fstype) = linux_mount(mountinfo, path)?;
+    let mut root = PathBuf::from(mount_point);
     if fstype == GVFS_FS {
-        // GNOME keeps every share below one mount, and each has a server of its own.
-        let share = path.strip_prefix(&mount).ok()?.components().next();
-        return Some(share.map_or_else(|| mount.clone(), |share| mount.join(share)));
+        if let Some(share) = path.strip_prefix(&root).ok()?.components().next() {
+            root.push(share);
+        }
     }
-    Some(mount)
+    Some((root, fstype))
 }
 
 /// What a read of `path` counts against: its [`served_mount`], or `path` alone, so that a link to
@@ -119,7 +125,7 @@ pub fn call_key(path: &Path) -> PathBuf {
 fn platform_mount(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    linux_mount(&mountinfo, &path).map(|(mount_point, _)| PathBuf::from(mount_point))
+    linux_volume_root(&mountinfo, &path).map(|(root, _)| root)
 }
 
 #[cfg(target_os = "macos")]
@@ -359,6 +365,17 @@ mod tests {
         assert_eq!(mount("/run/gvfs"), Some("/run/gvfs".into()));
         assert_eq!(mount("/run/gvfs/a/dir"), Some("/run/gvfs/a".into()));
         assert_eq!(mount("/home/user"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_shares_do_not_count_as_one_mount() {
+        let root = |path: &str| linux_volume_root(MOUNTINFO, Path::new(path)).map(|(root, _)| root);
+        assert_eq!(root("/run/gvfs/a/dir"), Some("/run/gvfs/a".into()));
+        assert_eq!(root("/run/gvfs/b"), Some("/run/gvfs/b".into()));
+        assert_eq!(root("/run/gvfs"), Some("/run/gvfs".into()));
+        assert_eq!(root("/mnt/nas/docs/a.txt"), Some("/mnt/nas".into()));
+        assert_eq!(root("/home/user"), Some("/".into()));
     }
 
     #[test]
