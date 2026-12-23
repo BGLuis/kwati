@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -994,7 +994,11 @@ fn a_known_share_that_goes_silent_is_still_a_share(cx: &mut TestAppContext) {
     let (state, _silent) = state_on_a_folder_gone_silent(cx, &root, VolumeKind::Network);
 
     state.update(cx, |state, _| state.reload_entries());
-    wait_out_the_volume(cx);
+    cx.run_until_parked();
+    // The limit that the banner names, not the longer one of a disk that may be asleep.
+    let limit = state.read_with(cx, |state, _| state.list_timeout());
+    cx.executor().advance_clock(limit);
+    cx.run_until_parked();
 
     state.read_with(cx, |state, _| {
         assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
@@ -1066,6 +1070,73 @@ fn a_silent_folder_is_not_a_share_while_a_server_connects(cx: &mut TestAppContex
     state.read_with(cx, |state, _| {
         assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
         assert!(!state.is_banner_about_network());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_share_that_cannot_be_identified_for_a_moment_stays_known(cx: &mut TestAppContext) {
+    let root = fixture("failing_share");
+    let fails = Arc::new(AtomicBool::new(false));
+    let is_failing = Arc::clone(&fails);
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            if is_failing.load(Ordering::SeqCst) {
+                VolumeKind::Unknown
+            } else {
+                VolumeKind::Network
+            }
+        }));
+        state.attach(cx);
+        state
+    });
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the first read", |state| {
+        !state.entries.is_empty()
+    });
+
+    fails.store(true, Ordering::SeqCst);
+    std::fs::create_dir(root.join("made_later")).unwrap();
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the second read", |state| {
+        state.entries.iter().any(|entry| entry.name == "made_later")
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network))
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_deleted_folder_does_not_disconnect_its_share(cx: &mut TestAppContext) {
+    let root = fixture("deleted_on_share");
+    let gone = root.join("gone");
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        gone.clone(),
+        VolumeKind::Unknown,
+        VolumeKind::Network,
+    );
+    state.update(cx, |state, _| {
+        state.name_network_mount_for_test(root.clone());
+        state.reload_entries();
+    });
+    wait_until(&state, cx, "the first read", |state| {
+        state.network_status == NetworkMountStatus::Connected
+    });
+
+    state.update(cx, |state, _| state.navigate_to(gone.into()));
+    cx.run_until_parked();
+    silent.answer(cx);
+    wait_until(&state, cx, "the failure", |state| {
+        state.status_message.is_some()
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connected)
     });
     let _ = std::fs::remove_dir_all(&root);
 }

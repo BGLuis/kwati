@@ -1842,7 +1842,7 @@ impl AppState {
                 Location::Remote { .. } => VolumeKind::Network,
             };
             let result = read(volume);
-            self.finish_load(target, arrival, Some(volume), result);
+            self.finish_load(target, arrival, Some(volume), is_network, result);
             return;
         };
         let this = foreground.this.clone();
@@ -1851,8 +1851,8 @@ impl AppState {
             self.pending_navigation = Some((target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
-            let volume = match &target {
-                Location::Remote { .. } => Ok(VolumeKind::Network),
+            let (expects_network, volume) = match &target {
+                Location::Remote { .. } => (true, Ok(VolumeKind::Network)),
                 Location::Local(path) => {
                     // By its name or by the last answer. It holds until the volume says otherwise.
                     let expects_network = is_network || {
@@ -1861,7 +1861,15 @@ impl AppState {
                             .spawn(async move { queries.is_named_on_network(&path) })
                             .await
                     };
-                    let volume = find_volume(&queries, &background, path, timeout, || {
+                    let limit = if expects_network {
+                        timeout
+                    } else {
+                        let path = path.clone();
+                        background
+                            .spawn(async move { volume_timeout(&path, timeout) })
+                            .await
+                    };
+                    let volume = find_volume(&queries, &background, path, limit, || {
                         this.update(cx, |state, cx| {
                             if known_volume.is_none()
                                 && state.show_connecting(arrival, expects_network)
@@ -1871,20 +1879,16 @@ impl AppState {
                         })
                         .ok();
                     })
-                    .await
-                    .map(|kind| match kind {
-                        VolumeKind::Unknown if expects_network => VolumeKind::Network,
-                        kind => kind,
-                    });
+                    .await;
                     if let Ok(kind) = volume {
                         this.update(cx, |state, cx| {
-                            if state.volume_answered(&target, arrival, kind) {
+                            if state.volume_answered(&target, arrival, kind, expects_network) {
                                 cx.notify();
                             }
                         })
                         .ok();
                     }
-                    volume.map_err(|err| (expects_network.then_some(VolumeKind::Network), err))
+                    (expects_network, volume)
                 }
             };
             let (volume, result) = match volume {
@@ -1892,10 +1896,10 @@ impl AppState {
                     let result = background.spawn(async move { read(kind) }).await;
                     (Some(kind), result)
                 }
-                Err((volume, err)) => (volume, Err(err)),
+                Err(err) => (None, Err(err)),
             };
             this.update(cx, |state, cx| {
-                if state.finish_load(target, arrival, volume, result) {
+                if state.finish_load(target, arrival, volume, expects_network, result) {
                     cx.notify();
                 }
             })
@@ -1920,12 +1924,18 @@ impl AppState {
 
     /// Takes the volume of the folder being read, returning whether anything shown changed. The
     /// banner of a slow local folder stays until its listing ends.
-    fn volume_answered(&mut self, target: &Location, arrival: Arrival, kind: VolumeKind) -> bool {
+    fn volume_answered(
+        &mut self,
+        target: &Location,
+        arrival: Arrival,
+        kind: VolumeKind,
+        expects_network: bool,
+    ) -> bool {
         let was_network = self.is_current_network_location();
         if *target == self.current_location {
             self.record_current_volume(kind);
         }
-        let on_network = kind == VolumeKind::Network;
+        let on_network = is_on_network(Some(kind), expects_network);
         let shows_connecting = (on_network
             || self.network_status == NetworkMountStatus::Connecting)
             && self.show_connecting(arrival, on_network);
@@ -1933,6 +1943,10 @@ impl AppState {
     }
 
     fn record_current_volume(&mut self, kind: VolumeKind) {
+        // A share whose server fails for a moment is still a share.
+        if kind == VolumeKind::Unknown && self.current_volume_kind() == Some(VolumeKind::Network) {
+            return;
+        }
         if let Location::Local(path) = &self.current_location {
             self.volume = Some((path.clone(), kind));
         }
@@ -1943,6 +1957,7 @@ impl AppState {
         target: Location,
         arrival: Arrival,
         volume: Option<VolumeKind>,
+        expects_network: bool,
         result: io::Result<Vec<Entry>>,
     ) -> bool {
         self.pending_navigation = None;
@@ -1985,12 +2000,12 @@ impl AppState {
                 } else {
                     ReadFailure::Navigation
                 });
-                let on_network =
+                let is_known_network =
                     is_network_location(&target) || volume == Some(VolumeKind::Network);
                 let next_net = match err.kind() {
                     io::ErrorKind::TimedOut => Some(NetworkMountStatus::TimedOut),
                     io::ErrorKind::ResourceBusy => Some(NetworkMountStatus::MountBusy),
-                    _ if on_network => Some(match &target {
+                    _ if is_known_network => Some(match &target {
                         Location::Remote { profile_id, .. } => {
                             match self.remote.state(profile_id) {
                                 Some(ConnectionState::Connected) => NetworkMountStatus::Connected,
@@ -2008,7 +2023,7 @@ impl AppState {
                 };
                 if let Some(status) = next_net {
                     self.set_network_status(status);
-                    self.banner_off_network = !on_network;
+                    self.banner_off_network = !is_on_network(volume, expects_network);
                 } else {
                     self.end_connecting();
                 }
@@ -3450,12 +3465,6 @@ async fn find_volume(
         .ask_within(Duration::MAX, background, path.to_path_buf(), question)
         .fuse());
     let mut patience = background.timer(VOLUME_PATIENCE).fuse();
-    let timeout = {
-        let path = path.to_path_buf();
-        background
-            .spawn(async move { volume_timeout(&path, timeout) })
-            .await
-    };
     let mut deadline = background.timer(timeout).fuse();
     loop {
         select_biased! {
@@ -3475,6 +3484,14 @@ async fn find_volume(
                 ));
             }
         }
+    }
+}
+
+/// Whether a folder is on the network: what its volume answered, or else what is expected of it.
+fn is_on_network(volume: Option<VolumeKind>, expected: bool) -> bool {
+    match volume {
+        None | Some(VolumeKind::Unknown) => expected,
+        Some(kind) => kind == VolumeKind::Network,
     }
 }
 
