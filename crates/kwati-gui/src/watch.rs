@@ -71,16 +71,19 @@ struct Watch {
 impl Default for FolderWatchers {
     fn default() -> Self {
         Self::with_factory(Arc::new(|folder, kind, on_change| {
-            let watcher = DirWatcher::new_with_volume_kind(
-                folder,
-                kind_once_listed(folder, kind),
-                CHANGE_WINDOW,
-                POLL_INTERVAL,
-                on_change,
-            );
-            Some(Box::new(watcher.ok()?))
+            Some(Box::new(start_watcher(folder, kind, on_change)?))
         }))
     }
+}
+
+/// Watches `folder`, which was on a volume of `kind` before it was listed.
+fn start_watcher(
+    folder: &Path,
+    kind: VolumeKind,
+    on_change: Box<dyn FnMut() + Send>,
+) -> Option<DirWatcher> {
+    let kind = kind_once_listed(folder, kind);
+    DirWatcher::new_with_volume_kind(folder, kind, CHANGE_WINDOW, POLL_INTERVAL, on_change).ok()
 }
 
 /// The volume of `folder`, which was of `kind` before it was listed. A share that is mounted on
@@ -213,22 +216,22 @@ impl Watch {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_folder_found_local_is_checked_again_before_it_is_watched() {
         let local = std::env::temp_dir();
         // Nothing tells the volume of a folder that is not there.
         let changed = local.join("kwati_no_such_folder");
-        for (folder, before, expected) in [
-            (&local, VolumeKind::Local, VolumeKind::Local),
-            (&changed, VolumeKind::Local, VolumeKind::Unknown),
-            (&changed, VolumeKind::Network, VolumeKind::Network),
+        for (folder, before, polls) in [
+            (&local, VolumeKind::Local, false),
+            (&changed, VolumeKind::Local, true),
+            (&local, VolumeKind::Network, true),
         ] {
-            assert_eq!(kind_once_listed(folder, before), expected);
+            let watcher = start_watcher(folder, before, Box::new(|| {}));
+            assert_eq!(watcher.map(|watcher| watcher.is_polling()), Some(polls));
         }
     }
 }
