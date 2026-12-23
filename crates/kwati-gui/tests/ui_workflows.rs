@@ -558,31 +558,41 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
     );
 }
 
-/// Time to mark `count` new items, one at a time as every caller does.
-fn marking_time(count: usize) -> Duration {
-    let items: Vec<Location> = (0..count)
-        .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
+const NEW_ITEMS: usize = 5_000;
+
+/// Time to mark 5,000 new items, one at a time as every caller does, `per_state` in each state.
+fn marking_time(per_state: usize) -> Duration {
+    let mut batches: Vec<(AppState, Vec<Location>)> = (0..NEW_ITEMS / per_state)
+        .map(|_| {
+            let items = (0..per_state)
+                .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
+                .collect();
+            (AppState::new(Location::Local("/kwati-new".into())), items)
+        })
         .collect();
-    let mut state = AppState::new(Location::Local("/kwati-new".into()));
     let start = Instant::now();
-    for item in items {
-        state.mark_highlighted_insert(item);
+    for (state, items) in &mut batches {
+        for item in items.drain(..) {
+            state.mark_highlighted_insert(item);
+        }
     }
     start.elapsed()
 }
 
 #[test]
 fn marking_new_items_scales_with_their_number() {
-    // Each pair is timed back to back, so that a busy machine slows both halves of one alike.
-    let mut pairs = Vec::new();
+    // Both mark as many items, so that a busy machine slows them alike and `together` takes about
+    // as long as `apart`. Searching the marked ones for each new item makes that 20 times.
+    let (mut apart, mut together) = (Duration::MAX, Duration::MAX);
     for _ in 0..5 {
-        let (half, full) = (marking_time(10_000), marking_time(20_000));
-        if full <= half * 5 / 2 {
-            return;
-        }
-        pairs.push((half, full));
+        apart = apart.min(marking_time(NEW_ITEMS / 20));
+        together = together.min(marking_time(NEW_ITEMS));
     }
-    panic!("times to mark 10,000 and 20,000 new items: {pairs:?}");
+
+    assert!(
+        together <= apart * 4,
+        "marking 5,000 new items takes {together:?} together but {apart:?} in 20 parts"
+    );
 }
 
 #[gpui::test]
