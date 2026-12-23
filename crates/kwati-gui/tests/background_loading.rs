@@ -739,6 +739,14 @@ fn going_back_to_the_order_on_screen_cancels_the_sort(cx: &mut TestAppContext) {
     sort_by(&state, cx, SortColumn::Name, SortDirection::Ascending);
     cx.run_until_parked();
     assert_eq!(shown(cx), before);
+
+    // What does not depend on the order follows the choice all the same.
+    state.update(cx, |state, _| {
+        state.set_current_view_mode(ViewMode::Grid);
+        state.set_current_sort_direction(SortDirection::Descending);
+        state.reset_settings().unwrap();
+        assert_eq!(state.view_mode, state.chosen_folder_settings().view_mode);
+    });
 }
 
 #[gpui::test]

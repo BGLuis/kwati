@@ -2569,8 +2569,13 @@ impl AppState {
             return;
         };
         // The last choice may have gone back to the order on screen.
-        self.is_sort_owed = !self.is_sort_owed || order != self.shown_order();
-        if !self.is_sort_owed || self.sort_task.is_some() {
+        if self.is_sort_owed && order == self.shown_order() {
+            self.is_sort_owed = false;
+            self.take_chosen_settings();
+            return;
+        }
+        self.is_sort_owed = true;
+        if self.sort_task.is_some() {
             return;
         }
         let this = foreground.this.clone();
