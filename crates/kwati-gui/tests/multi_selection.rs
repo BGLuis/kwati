@@ -266,7 +266,7 @@ fn shift_home_and_end_extend_from_the_anchor(cx: &mut TestAppContext) {
     assert_eq!(rows_after(&main, cx, "shift-pageup"), rows(41..=50));
 
     // Only `Shift` alone extends.
-    assert_eq!(rows_after(&main, cx, "ctrl-shift-end"), [99]);
+    assert_eq!(rows_after(&main, cx, "secondary-shift-end"), [99]);
     assert_eq!(rows_after(&main, cx, "end home"), [0]);
 
     let _ = fs::remove_dir_all(&root);
@@ -350,6 +350,32 @@ fn the_moving_end_is_forgotten_when_the_selection_changes_another_way(cx: &mut T
     });
     assert_eq!(selected_rows(&main, cx), rows(84..=89));
     assert_eq!(rows_after(&main, cx, "shift-up"), rows(83..=89));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn shift_moves_the_end_of_a_range_added_to_another_selection(cx: &mut TestAppContext) {
+    let root = fixture("added_range");
+    let (main, cx) = open_window(cx, &root);
+    list_files(&main, cx, 100);
+    let secondary = Modifiers::secondary_key();
+    let secondary_shift = Modifiers {
+        shift: true,
+        ..secondary
+    };
+
+    for (key, last) in [("shift-down", 16), ("shift-up", 14), ("shift-pagedown", 35)] {
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        let (row_10, row_15) = (row_center(&main, cx, 10), row_center(&main, cx, 15));
+        update_state(&main, cx, |state| state.select_index(50));
+        click_at(cx, row_10, secondary);
+        click_at(cx, row_15, secondary_shift);
+        assert_eq!(selected_rows(&main, cx), [rows(10..=15), vec![50]].concat());
+
+        assert_eq!(rows_after(&main, cx, key), rows(10..=last), "{key}");
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
