@@ -173,8 +173,8 @@ struct ExitingRow {
 /// Rows held by [`RowCache`] before the ones that are off screen are dropped.
 const MAX_CACHED_ROWS: usize = 2_048;
 
-/// How many files a grouped grid looks at in each direction, once the listing changed, for one to
-/// keep on screen.
+/// How many files above the screen a grouped grid looks at, once the listing changed, for one to
+/// follow when none on screen is left.
 const MAX_FILES_TO_FOLLOW: usize = 1_000;
 
 /// What the listing tells of an entry that the size, date, or icon of its row depends on.
@@ -325,6 +325,17 @@ struct GroupedGridLayout {
     entry_pos: Vec<(usize, usize)>,
     tile_row_indices: Vec<usize>,
     row_to_tile_row: Vec<Option<usize>>,
+}
+
+/// The file that a grouped grid keeps at the same height when its listing changes. It stays the
+/// same one until the user scrolls: the first file of a row moves by a whole row when one above it
+/// is deleted, so following whichever comes first would add up to more than the files moved.
+struct FollowedFile {
+    path: PathBuf,
+    /// Where its row starts, measured down from the top of the visible area.
+    y: Pixels,
+    /// How far the grid was scrolled when it was last put there.
+    scroll: Pixels,
 }
 
 impl GroupedGridLayout {
@@ -504,6 +515,7 @@ pub struct ListView {
     pub scroll_handle: UniformListScrollHandle,
     pub grouped_list_state: ListState,
     grouped_layout: GroupedGridLayout,
+    followed_file: Option<FollowedFile>,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub row_height: Pixels,
@@ -608,6 +620,7 @@ impl ListView {
             scroll_handle: UniformListScrollHandle::new(),
             grouped_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
             grouped_layout: GroupedGridLayout::default(),
+            followed_file: None,
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             row_height: initial_row_height,
@@ -938,46 +951,59 @@ impl ListView {
     }
 
     /// Where to scroll so that what was on screen stays there, now that `self.grouped_layout`
-    /// replaced `old`, which was scrolled by `scroll` with `top_row` first. This follows the first
-    /// file on screen that is still in its place among the others, or the nearest one above the
-    /// screen. `None` when no file around is listed any more.
+    /// replaced `old`, which was scrolled by `scroll` with `top_row` first, and the file that this
+    /// follows. That is `followed`, or else the first file on screen that is still in its place
+    /// among the others, or the nearest one above the screen. `None` when the folder holds other
+    /// files altogether.
     fn kept_grouped_scroll(
         &self,
         old: &GroupedGridLayout,
         top_row: usize,
         scroll: Pixels,
+        followed: Option<FollowedFile>,
         state: &AppState,
-    ) -> Option<Pixels> {
+    ) -> Option<(Pixels, Option<FollowedFile>)> {
+        let drawn = &self.drawn_listing;
+        let new = &self.grouped_layout;
+        // Where the row of the file at `ix` starts now, if that file is still in its place.
+        let new_top = |ix: usize| {
+            let entry = drawn.entries.get(ix)?;
+            let new_ix = state.entry_index_of(&entry.path)?;
+            sorts_the_same(entry, state.entries.get(new_ix)?, state.sort_column)
+                .then(|| px(new.row_tops[new.entry_pos[new_ix].0]))
+        };
+        if let Some(followed) = followed {
+            if let Some(top) = drawn.index.get(&followed.path).and_then(|ix| new_top(*ix)) {
+                return Some((top - followed.y, Some(followed)));
+            }
+        }
+
         if old.revision != self.last_listing_revision {
             // Rows of a listing that was itself replaced before it was drawn.
-            return Some(scroll);
+            return Some((scroll, None));
         }
         let first = old.rows.get(top_row..)?.iter().find_map(|row| match row {
             GroupedGridRow::Tiles { start, .. } => Some(*start),
             GroupedGridRow::Header { .. } => None,
         })?;
-        let above = (0..first).rev().take(MAX_FILES_TO_FOLLOW);
+        let old_top = |ix: usize| px(old.row_tops[old.entry_pos[ix].0]);
         let screen_end = scroll + self.grouped_list_state.viewport_bounds().size.height;
-        let new = &self.grouped_layout;
-        let mut is_any_listed = false;
-        for ix in (first..old.entry_pos.len())
-            .take(MAX_FILES_TO_FOLLOW)
+        let on_screen = (first..old.entry_pos.len()).take_while(|ix| old_top(*ix) < screen_end);
+        let above = (0..first).rev().take(MAX_FILES_TO_FOLLOW);
+        let found = on_screen
             .chain(above)
-        {
-            let drawn = self.drawn_listing.entries.get(ix)?;
-            let Some(new_ix) = state.entry_index_of(&drawn.path) else {
-                continue;
-            };
-            let old_top = old.row_tops[old.entry_pos[ix].0];
-            if px(old_top) < screen_end
-                && sorts_the_same(drawn, state.entries.get(new_ix)?, state.sort_column)
-            {
-                let new_top = new.row_tops[new.entry_pos[new_ix].0];
-                return Some(scroll + px(new_top - old_top));
-            }
-            is_any_listed = true;
+            .find_map(|ix| Some((ix, new_top(ix)?)));
+        if let Some((ix, top)) = found {
+            let y = old_top(ix) - scroll;
+            let path = drawn.entries[ix].path.clone();
+            return Some((top - y, Some(FollowedFile { path, y, scroll })));
         }
-        is_any_listed.then_some(scroll)
+        let is_other_folder = drawn.entries.len() <= MAX_FILES_TO_FOLLOW
+            && !drawn
+                .entries
+                .iter()
+                .any(|entry| state.entry_index_of(&entry.path).is_some());
+        (!is_other_folder).then_some((scroll, None))
     }
 
     /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
@@ -1010,6 +1036,11 @@ impl ListView {
                 && self.grouped_layout.sort_direction == state.sort_direction;
             let top_row = self.grouped_list_state.logical_scroll_top().item_ix;
             let scroll = self.grouped_scroll_px();
+            // Any other scroll since then is a new place to keep.
+            let followed = self
+                .followed_file
+                .take()
+                .filter(|followed| (followed.scroll - scroll).abs() < px(0.5));
             let prepared = state
                 .listing()
                 .groups
@@ -1035,9 +1066,15 @@ impl ListView {
             if !is_new_listing || scroll <= px(0.) {
                 return;
             }
-            if let Some(target) = self.kept_grouped_scroll(&old, top_row, scroll, state) {
+            let kept = self.kept_grouped_scroll(&old, top_row, scroll, followed, state);
+            if let Some((target, followed)) = kept {
                 let row_tops = &self.grouped_layout.row_tops;
-                scroll_list_to_px(&self.grouped_list_state, row_tops, target);
+                // The list would stop there too, but only once it is painted.
+                let max = variable_list_scroll_metrics(&self.grouped_list_state, row_tops, 6)
+                    .max_scroll_px;
+                scroll_list_to_px(&self.grouped_list_state, row_tops, target.min(max));
+                let scroll = self.grouped_scroll_px();
+                self.followed_file = followed.map(|file| FollowedFile { scroll, ..file });
             }
         }
     }
