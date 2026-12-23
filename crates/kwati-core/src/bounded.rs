@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::volume::{call_key, mount_key, served_mount, VolumeKind};
 use crate::{list_dir_with_options, ListOptions, Listing};
 
-/// Timed-out listings that may still be running on one mount before new reads there are refused.
+/// Timed-out listings that may still be running on one mount before new ones there are refused. As
+/// many calls of [`call_bounded`] may be left behind there.
 pub const DEFAULT_MAX_ABANDONED: usize = 4;
 
 /// The same limit over every mount together. A path that reaches a dead mount through a link
@@ -35,14 +36,31 @@ const RUNNING: u8 = 0;
 const DONE: u8 = 1;
 const ABANDONED: u8 = 2;
 
-static ABANDONED_BY_MOUNT: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+/// Who an abandoned call counts against. Questions of the user interface are given up on at every
+/// click, long before any timeout, so they must not use up the calls of listings, which a copy
+/// needs to go on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CallKey {
+    Listing(PathBuf),
+    Question(PathBuf),
+}
 
-/// Abandoned calls still running on `mount`, and on every mount together.
-fn abandoned(mount: &Path) -> (usize, usize) {
-    let guard = ABANDONED_BY_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+impl CallKey {
+    fn mount(&self) -> &Path {
+        match self {
+            Self::Listing(mount) | Self::Question(mount) => mount,
+        }
+    }
+}
+
+static ABANDONED_CALLS: Mutex<Option<HashMap<CallKey, usize>>> = Mutex::new(None);
+
+/// Abandoned calls still running for `key`, and for every key together.
+fn abandoned(key: &CallKey) -> (usize, usize) {
+    let guard = ABANDONED_CALLS.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map_or((0, 0), |map| {
         (
-            map.get(mount).copied().unwrap_or(0),
+            map.get(key).copied().unwrap_or(0),
             map.values().copied().sum(),
         )
     })
@@ -50,21 +68,21 @@ fn abandoned(mount: &Path) -> (usize, usize) {
 
 /// Moves a call from `RUNNING` to `outcome`, or ends an abandoned one, and counts it. Both happen
 /// under the lock of the counts, so no reader ever sees a call that answered as abandoned.
-fn end_call(state: &AtomicU8, mount: &Path, outcome: u8) {
-    let mut guard = ABANDONED_BY_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+fn end_call(state: &AtomicU8, key: &CallKey, outcome: u8) {
+    let mut guard = ABANDONED_CALLS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     let before = state.load(Ordering::Relaxed);
     if before == RUNNING {
         state.store(outcome, Ordering::Relaxed);
         if outcome == ABANDONED {
-            *map.entry(mount.to_path_buf()).or_insert(0) += 1;
+            *map.entry(key.clone()).or_insert(0) += 1;
         }
     } else if before == ABANDONED && outcome == DONE {
         state.store(DONE, Ordering::Relaxed);
-        if let Some(count) = map.get_mut(mount) {
+        if let Some(count) = map.get_mut(key) {
             *count -= 1;
             if *count == 0 {
-                map.remove(mount);
+                map.remove(key);
             }
         }
     }
@@ -77,24 +95,24 @@ fn end_call(state: &AtomicU8, mount: &Path, outcome: u8) {
 #[derive(Debug)]
 pub struct BoundedCall {
     state: Arc<AtomicU8>,
-    mount: PathBuf,
+    key: CallKey,
 }
 
 impl Drop for BoundedCall {
     fn drop(&mut self) {
-        end_call(&self.state, &self.mount, ABANDONED);
+        end_call(&self.state, &self.key, ABANDONED);
     }
 }
 
 /// The end of the work on its own thread, reached also when the work panics.
 struct WorkerEnd {
     state: Arc<AtomicU8>,
-    mount: PathBuf,
+    key: CallKey,
 }
 
 impl Drop for WorkerEnd {
     fn drop(&mut self) {
-        end_call(&self.state, &self.mount, DONE);
+        end_call(&self.state, &self.key, DONE);
     }
 }
 
@@ -108,36 +126,41 @@ pub fn call_bounded<T>(
     work: impl FnOnce() -> T + Send + 'static,
     reply: impl FnOnce(T) + Send + 'static,
 ) -> io::Result<BoundedCall> {
-    start_call(call_key(path), DEFAULT_MAX_ABANDONED, work, reply)
+    start_call(
+        CallKey::Question(call_key(path)),
+        DEFAULT_MAX_ABANDONED,
+        work,
+        reply,
+    )
 }
 
 /// Whether [`call_bounded`] would refuse a call for `path` now.
 pub fn is_call_refused(path: &Path) -> bool {
-    check_abandoned(&call_key(path), DEFAULT_MAX_ABANDONED).is_err()
+    check_abandoned(&CallKey::Question(call_key(path)), DEFAULT_MAX_ABANDONED).is_err()
 }
 
-fn check_abandoned(mount: &Path, max_abandoned: usize) -> io::Result<()> {
-    let (on_mount, total) = abandoned(mount);
+fn check_abandoned(key: &CallKey, max_abandoned: usize) -> io::Result<()> {
+    let (on_mount, total) = abandoned(key);
     if on_mount >= max_abandoned || total >= MAX_ABANDONED_TOTAL {
         return Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            format!("too many unresponsive reads on {}", mount.display()),
+            format!("too many unresponsive reads on {}", key.mount().display()),
         ));
     }
     Ok(())
 }
 
 fn start_call<T>(
-    mount: PathBuf,
+    key: CallKey,
     max_abandoned: usize,
     work: impl FnOnce() -> T + Send + 'static,
     reply: impl FnOnce(T) + Send + 'static,
 ) -> io::Result<BoundedCall> {
-    check_abandoned(&mount, max_abandoned)?;
+    check_abandoned(&key, max_abandoned)?;
     let state = Arc::new(AtomicU8::new(RUNNING));
     let end = WorkerEnd {
         state: Arc::clone(&state),
-        mount: mount.clone(),
+        key: key.clone(),
     };
     thread::Builder::new()
         .name("kwati-list".into())
@@ -147,7 +170,7 @@ fn start_call<T>(
             drop(end);
             reply(answer);
         })?;
-    Ok(BoundedCall { state, mount })
+    Ok(BoundedCall { state, key })
 }
 
 fn wait_bounded<T: Send + 'static>(
@@ -160,17 +183,24 @@ fn wait_bounded<T: Send + 'static>(
     let (sender, receiver) = mpsc::channel();
     let worker_path = path.to_path_buf();
     let call = start_call(
-        mount,
+        CallKey::Listing(mount),
         max_abandoned,
         move || work(&worker_path),
         move |answer| {
             let _ = sender.send(answer);
         },
     )?;
-    let answer = receiver.recv_timeout(timeout);
-    drop(call);
-    // The work may have finished between the timeout and the drop, with its result waiting.
-    answer.or_else(|_| receiver.try_recv()).map_err(|_| {
+    let state = Arc::clone(&call.state);
+    let answer = receiver.recv_timeout(timeout).or_else(|err| {
+        drop(call);
+        // Work that ended just in time is handing over its result now.
+        if state.load(Ordering::Relaxed) == DONE {
+            receiver.recv().map_err(|_| err)
+        } else {
+            Err(err)
+        }
+    });
+    answer.map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!("listing {} timed out after {timeout:?}", path.display()),

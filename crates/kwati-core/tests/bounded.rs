@@ -1,7 +1,7 @@
 use kwati_core::{
-    list_dir, list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options,
-    list_dir_finding_volume, volume_timeout, ListOptions, Listing, VolumeKind,
-    DEFAULT_MAX_ABANDONED,
+    call_bounded, is_call_refused, list_dir, list_dir_bounded, list_dir_bounded_with,
+    list_dir_bounded_with_options, list_dir_finding_volume, volume_timeout, ListOptions, Listing,
+    VolumeKind, DEFAULT_MAX_ABANDONED,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -260,4 +260,26 @@ fn a_read_that_panics_does_not_count_as_unanswered() {
         VolumeKind::Local
     })
     .unwrap();
+}
+
+#[test]
+fn questions_given_up_on_do_not_refuse_a_listing() {
+    let dir = TestDir::new("impatient_clicks");
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    for _ in 0..DEFAULT_MAX_ABANDONED {
+        let gate = Arc::clone(&gate);
+        let question = move || {
+            let _ = gate.lock().unwrap().recv();
+        };
+        drop(call_bounded(&dir.path, question, |()| {}).unwrap());
+    }
+
+    assert!(is_call_refused(&dir.path));
+    let timeout = Duration::from_secs(30);
+    list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+        VolumeKind::Local
+    })
+    .unwrap();
+    drop(release);
 }

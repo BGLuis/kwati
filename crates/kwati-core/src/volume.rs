@@ -76,6 +76,20 @@ pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether the name of `path` alone puts it on the network, as in `served_mount`: never waits for
+/// the volume. `false` means that only [`volume_kind`] can tell.
+pub fn is_named_on_network(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .is_ok_and(|mountinfo| linux_kind(&mountinfo, path) == VolumeKind::Network)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        served_mount(path).is_some()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
     let (mount_point, fstype) = linux_mount(mountinfo, path)?;

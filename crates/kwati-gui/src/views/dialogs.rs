@@ -967,11 +967,8 @@ impl DialogsView {
         let gen = self.op_generation;
         let shown_folder = self.shown_folder(cx);
         let queries = self.app_state.read(cx).volume_queries();
-        // The items come from one folder, so they wait on the same volume.
-        let asked = local_paths[0]
-            .parent()
-            .unwrap_or(&local_paths[0])
-            .to_path_buf();
+        // Not their folder: a link to a dead mount must not hold back the items next to it.
+        let asked = local_paths[0].clone();
         let question = {
             let queries = queries.clone();
             move || {

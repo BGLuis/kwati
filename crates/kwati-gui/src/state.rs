@@ -16,14 +16,15 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, default_place_entries_with, list_dir_on_volume, list_trash, settings_path,
-    sort_entries_grouped, sort_entries_with, standard_places, volume_timeout, Backend,
-    BackendError, ConflictPolicy, ConnectionProfile, ConnectionState, DirWatcher, Entry,
-    ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig,
-    IconGroup, IconResolver, IconSource, ListOptions, LocalBackend, Location, NaiveDate, Place,
-    PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
-    ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn, SortDirection,
-    SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
+    default_icons_path, default_place_entries_with, is_named_on_network, list_dir_on_volume,
+    list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
+    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
+    DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
+    IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
+    Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
+    RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
+    SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
+    VolumeKind,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -1844,9 +1845,17 @@ impl AppState {
             let volume = match &target {
                 Location::Remote { .. } => Ok(VolumeKind::Network),
                 Location::Local(path) => {
+                    let named_on_network = {
+                        let path = path.clone();
+                        background
+                            .spawn(async move { is_named_on_network(&path) })
+                            .await
+                    };
                     let volume = find_volume(&queries, &background, path, timeout, || {
                         this.update(cx, |state, cx| {
-                            if known_volume.is_none() && state.show_connecting(arrival, false) {
+                            if known_volume.is_none()
+                                && state.show_connecting(arrival, named_on_network)
+                            {
                                 cx.notify();
                             }
                         })
@@ -1861,7 +1870,7 @@ impl AppState {
                         })
                         .ok();
                     }
-                    volume
+                    volume.map_err(|err| (named_on_network.then_some(VolumeKind::Network), err))
                 }
             };
             let (volume, result) = match volume {
@@ -1869,7 +1878,7 @@ impl AppState {
                     let result = background.spawn(async move { read(kind) }).await;
                     (Some(kind), result)
                 }
-                Err(err) => (None, Err(err)),
+                Err((volume, err)) => (volume, Err(err)),
             };
             this.update(cx, |state, cx| {
                 if state.finish_load(target, arrival, volume, result) {
