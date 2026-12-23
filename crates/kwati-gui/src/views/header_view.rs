@@ -625,6 +625,7 @@ impl Render for HeaderView {
             reduced,
         ) = {
             let state = self.app_state.read(cx);
+            let folder_settings = state.chosen_folder_settings();
             let can_go_up = !state.trash_active
                 && state
                     .current_location
@@ -637,8 +638,8 @@ impl Render for HeaderView {
                 state.panels.sidebar_open,
                 state.panels.preview_open,
                 state.settings_open,
-                state.view_mode,
-                state.group_items,
+                folder_settings.view_mode,
+                folder_settings.group_items,
                 if state.trash_active {
                     None
                 } else {

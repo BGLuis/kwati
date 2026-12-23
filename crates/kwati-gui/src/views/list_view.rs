@@ -5147,6 +5147,10 @@ impl ListView {
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
+        if let Some(rubber_band) = &mut self.rubber_band {
+            // The same rows may now be of other files.
+            rubber_band.last_touched = None;
+        }
         if dir_changed {
             self.row_cache.rows.clear();
             self.pending_icon_probes.clear();
@@ -5406,6 +5410,7 @@ impl Render for ListView {
         ) = {
             let state: &AppState = self.app_state.read(cx);
             let r = is_reduced_motion(state.settings.motion_preference);
+            let chosen = state.chosen_folder_settings();
             let entry_count = state.entries.len();
             if is_grouped_grid {
                 self.sync_grouped_layout(state, cols, mode_changed);
@@ -5474,8 +5479,8 @@ impl Render for ListView {
             (
                 state.entries.clone(),
                 state.current_location.clone(),
-                state.sort_column,
-                state.sort_direction,
+                chosen.sort_column,
+                chosen.sort_direction,
                 state.show_hidden,
                 r,
                 state.selection.anchor().cloned().or_else(|| {

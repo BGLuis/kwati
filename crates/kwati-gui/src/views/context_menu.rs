@@ -1257,14 +1257,15 @@ impl ContextMenuView {
                     }
                 }
             };
+            let chosen = state.chosen_folder_settings();
             let folder_state = FolderMenuState {
-                view_mode: state.view_mode,
-                sort_column: state.sort_column,
-                sort_direction: state.sort_direction,
-                show_hidden: state.show_hidden,
-                folders_first: state.folders_first,
-                hidden_last: state.hidden_last,
-                group_items: state.group_items,
+                view_mode: chosen.view_mode,
+                sort_column: chosen.sort_column,
+                sort_direction: chosen.sort_direction,
+                show_hidden: chosen.show_hidden,
+                folders_first: chosen.folders_first,
+                hidden_last: chosen.hidden_last,
+                group_items: chosen.group_items,
                 show_sidebar: state.panels.sidebar_open,
                 show_preview: state.panels.preview_open,
             };

@@ -9,7 +9,7 @@ use gpui::{
     black, font, point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels,
     Point, TestAppContext, TextRun, VisualTestContext,
 };
-use kwati_core::{Entry, ListDensity, Location, ViewMode};
+use kwati_core::{Entry, ListDensity, Location, SortColumn, ViewMode};
 use kwati_gui::actions::operations::{
     clear_clipboard, copy_locations_to_clipboard, cut_location_set, cut_locations_to_clipboard,
     get_location_clipboard,
@@ -408,6 +408,28 @@ fn rubber_band_drag_selects_exact_touched_rows(cx: &mut TestAppContext) {
         selected_names(&main, cx),
         ["bravo.txt", "charlie.txt", "delta.txt"]
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_rubber_band_selects_what_a_sort_puts_under_it(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_sort");
+    let (main, cx) = open_window(cx, &root);
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 3);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx), ["charlie.txt", "delta.txt"]);
+
+    update_state(&main, cx, |state| {
+        state.toggle_sort(SortColumn::Name);
+    });
+    let end = end + point(px(6.), px(0.));
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx), ["bravo.txt", "alpha.txt"]);
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -1345,6 +1345,98 @@ fn grouped_grid_virtualizes_large_directory_and_switches_sort_columns(cx: &mut T
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The section headings of the grouped grid at each step until there is nothing left to run.
+fn headings_shown(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<Vec<String>> {
+    let mut shown = Vec::new();
+    loop {
+        shown.push(main.read_with(cx, |main, cx| {
+            if main.app_state.read(cx).is_grouped_grid() {
+                main.list.read(cx).grouped_section_labels()
+            } else {
+                Vec::new()
+            }
+        }));
+        if !cx.executor().tick() {
+            shown.dedup();
+            return shown;
+        }
+    }
+}
+
+#[gpui::test]
+fn a_grouped_grid_changes_its_groups_with_its_order(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_sorts_in_background", 0);
+    let (main, cx) = open_window(cx, &dir);
+    // No two files next to each other by name share an extension, nor do two by type a letter.
+    let entries = ["a.zip", "a.txt", "b.zip", "b.txt", "c.zip", "c.txt"]
+        .map(|name| Entry::new(OsString::from(name), dir.join(name), false));
+    let change = |cx: &mut VisualTestContext, change: fn(&mut AppState)| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                change(state);
+                cx.notify();
+            })
+        })
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries.to_vec());
+            state.set_current_group_items(true);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let (none, by_name, by_type) = (vec![], vec!["A", "B", "C"], vec!["TXT", "ZIP"]);
+
+    change(cx, |state| state.set_current_view_mode(ViewMode::Grid));
+    assert!(cx.debug_bounds("header-group-items").is_some(), "at once");
+    assert_eq!(headings_shown(&main, cx), [none.clone(), by_name.clone()]);
+
+    change(cx, |state| state.set_current_sort_column(SortColumn::Type));
+    assert_eq!(headings_shown(&main, cx), [by_name, by_type.clone()]);
+
+    change(cx, |state| {
+        state.set_current_sort_direction(SortDirection::Descending)
+    });
+    let descending = vec!["ZIP", "TXT"];
+    assert_eq!(headings_shown(&main, cx), [by_type, descending.clone()]);
+
+    change(cx, |state| state.set_current_view_mode(ViewMode::Details));
+    assert_eq!(headings_shown(&main, cx), [descending, none]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_view_that_keeps_the_order_is_shown_at_once(cx: &mut TestAppContext) {
+    let dir = fixture("view_during_a_sort", 0);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_current_sort_column(SortColumn::Size);
+            state.set_current_view_mode(ViewMode::CompactList);
+            assert_eq!(state.view_mode, ViewMode::CompactList);
+            assert_eq!(state.sort_column, SortColumn::Name);
+
+            state.set_current_group_items(true);
+            state.set_current_view_mode(ViewMode::Grid);
+            assert_eq!(state.view_mode, ViewMode::CompactList);
+            assert!(!state.is_grouped_grid());
+            state.toggle_group_items();
+            assert_eq!(state.view_mode, ViewMode::Grid);
+        })
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.view_mode, ViewMode::Grid);
+        assert_eq!(state.sort_column, SortColumn::Size);
+        assert!(!state.is_grouped_grid());
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn noon(date: NaiveDate) -> SystemTime {
     date.and_hms_opt(12, 0, 0)
         .unwrap()
@@ -1563,6 +1655,35 @@ fn a_list_at_its_start_stays_there_when_date_groups_are_rebuilt(cx: &mut TestApp
     show_on(&main, today.succ_opt().unwrap(), cx);
     assert_eq!(listed_names(&main, cx)[0], "file_000.txt");
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_sort_by_date_that_midnight_interrupts_uses_the_new_day(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_sort", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = local_today();
+    // Both are from the last week today, and in different groups tomorrow.
+    let entries = vec![
+        saved_on("newer.txt", days_before(today, 5)),
+        saved_on("older.txt", days_before(today, 6)),
+    ];
+    show_grouped(&main, SortColumn::Name, entries, today, cx);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_current_sort(SortColumn::Date, SortDirection::Ascending);
+            state.regroup_by_date(today.succ_opt().unwrap());
+            assert_eq!(state.sort_column, SortColumn::Date);
+            assert_eq!(state.entries[0].name(), "older.txt");
+        })
+    });
+    let revision = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.app_state.read(cx).listing_revision)
+    };
+    let regrouped = revision(cx);
+    cx.run_until_parked();
+    assert_eq!(revision(cx), regrouped, "the sort is over");
 
     let _ = fs::remove_dir_all(&dir);
 }

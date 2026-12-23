@@ -2587,3 +2587,37 @@ fn a_menu_opened_again_and_again_gets_its_answer_when_the_volume_wakes(cx: &mut 
     assert!(!offers_trash(cx));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[gpui::test]
+fn the_menu_marks_the_order_clicked_before_the_rows_change(cx: &mut TestAppContext) {
+    let root = fixture("menu_during_a_sort");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root);
+    cx.update(|window, cx| {
+        let (state, menu) = {
+            let main = main.read(cx);
+            (main.app_state.clone(), main.context_menu.clone())
+        };
+        state.update(cx, |state, _| {
+            state.set_current_sort_column(SortColumn::Size);
+            assert_eq!(state.sort_column, SortColumn::Name);
+        });
+        menu.update(cx, |menu, cx| {
+            menu.open_at(point(px(500.), px(400.)), window, cx)
+        });
+    });
+    let checked: Vec<_> = submenu_entries_for(&main, cx, "Ordenar por")
+        .into_iter()
+        .filter_map(|entry| match entry {
+            ContextMenuEntry::Item {
+                action: ContextMenuAction::SetSortColumn(column),
+                checked: true,
+                ..
+            } => Some(column),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checked, [SortColumn::Size]);
+
+    let _ = fs::remove_dir_all(&root);
+}
