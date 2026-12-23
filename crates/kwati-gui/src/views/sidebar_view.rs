@@ -378,9 +378,6 @@ const DEVICE_POLL: Duration = Duration::from_secs(3);
 /// becomes free, so the mark cannot last until then.
 const BUSY_MARK: Duration = Duration::from_secs(30);
 
-/// How long an eject waits for the watchers of the drive to let go before it tries anyway.
-const WATCHER_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Backend operations used by [`SidebarView`] to list, mount, and safely eject drives.
 pub trait DriveBackend: Send + Sync + 'static {
     fn list_mounted(&self) -> Vec<Volume>;
@@ -1296,7 +1293,7 @@ impl SidebarView {
                 .background_executor()
                 .spawn(async move {
                     // An open handle, even of a folder left just before, keeps the drive busy.
-                    watchers.wait_released(&eject_target, WATCHER_RELEASE_TIMEOUT);
+                    watchers.wait_released(&eject_target);
                     backend.eject(&eject_target)?;
                     Ok::<_, DriveError>(poll_device_snapshot(backend.as_ref()))
                 })

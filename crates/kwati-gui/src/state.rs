@@ -1382,6 +1382,11 @@ impl AppState {
         self.folder_watchers = FolderWatchers::with_factory(create);
     }
 
+    #[doc(hidden)]
+    pub fn set_watcher_release_timeout_for_test(&mut self, timeout: Duration) {
+        self.folder_watchers.release_timeout = timeout;
+    }
+
     pub(crate) fn folder_watchers(&self) -> FolderWatchers {
         self.folder_watchers.clone()
     }

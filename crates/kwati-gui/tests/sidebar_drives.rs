@@ -313,19 +313,21 @@ fn ejecting_idle_removable_drive_navigates_home_first_removes_drive_and_sets_saf
 }
 
 /// Holds its folder open from before it is ready until it is dropped, which takes a while.
-struct SlowWatcher(Arc<AtomicU64>);
+struct SlowWatcher(Arc<AtomicU64>, Duration);
 
 impl Drop for SlowWatcher {
     fn drop(&mut self) {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(self.1);
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 #[gpui::test]
 fn a_drive_is_ejected_only_after_its_watchers_let_go(cx: &mut TestAppContext) {
-    // Its folder on screen and watched, its watcher still starting, and its folder just left.
-    for case in ["watched", "starting", "left"] {
+    // Its folder on screen and watched, its watcher still starting, its folder just left, and a
+    // watcher that takes longer than the eject may wait, which then goes ahead.
+    for case in ["watched", "starting", "left", "stuck"] {
+        let release = Duration::from_millis(if case == "stuck" { 2000 } else { 100 });
         let temp = TempDir::new(case);
         let usb = temp.path().join("usb");
         let folder = usb.join("DCIM");
@@ -348,13 +350,16 @@ fn a_drive_is_ejected_only_after_its_watchers_let_go(cx: &mut TestAppContext) {
                     return Some(Box::new(()));
                 }
                 open.fetch_add(1, Ordering::SeqCst);
-                let watcher = SlowWatcher(Arc::clone(&open));
+                let watcher = SlowWatcher(Arc::clone(&open), release);
                 let _ = starting.send(());
                 if case == "starting" {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Some(Box::new(watcher))
             }));
+            if case == "stuck" {
+                state.set_watcher_release_timeout_for_test(Duration::from_millis(50));
+            }
             state.attach(cx);
             state.navigate_to(Location::Local(folder.clone()));
             state
@@ -377,7 +382,12 @@ fn a_drive_is_ejected_only_after_its_watchers_let_go(cx: &mut TestAppContext) {
 
         state.read_with(cx, |state, _| {
             let status = state.status_message.as_deref().unwrap_or("");
-            assert!(state.status_is_completion, "{case}: {status}");
+            assert_eq!(
+                state.status_is_completion,
+                case != "stuck",
+                "{case}: {status}"
+            );
+            assert_eq!(status.contains("busy"), case == "stuck", "{case}: {status}");
         });
         assert_eq!(backend.state.lock().unwrap().ejected_paths, [usb]);
     }

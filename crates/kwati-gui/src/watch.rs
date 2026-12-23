@@ -14,6 +14,7 @@ use kwati_core::{call_key, DirWatcher, VolumeKind, DEFAULT_MAX_ABANDONED, MAX_AB
 const CHANGE_WINDOW: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REFUSAL_RETRY: Duration = Duration::from_millis(500);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Starts watching a folder, until the value it returns is dropped. Both may block.
 pub type WatcherFactory =
@@ -36,6 +37,7 @@ pub(crate) enum WatchEvent {
 pub(crate) struct FolderWatchers {
     create: WatcherFactory,
     held: Arc<HeldFolders>,
+    pub(crate) release_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl FolderWatchers {
         Self {
             create,
             held: Arc::default(),
+            release_timeout: RELEASE_TIMEOUT,
         }
     }
 
@@ -138,15 +141,14 @@ impl FolderWatchers {
         Ok(())
     }
 
-    /// Blocks until every watcher told to stop has let go of the folders under `root`, for at
-    /// most `timeout`.
-    pub(crate) fn wait_released(&self, root: &Path, timeout: Duration) {
-        let _ = self
-            .held
-            .released
-            .wait_timeout_while(self.held.lock(), timeout, |folders| {
-                folders.iter().any(|folder| folder.path.starts_with(root))
-            });
+    /// Blocks until every watcher told to stop has let go of the folders under `root`, or for as
+    /// long as an eject may wait before it tries anyway.
+    pub(crate) fn wait_released(&self, root: &Path) {
+        let _ = self.held.released.wait_timeout_while(
+            self.held.lock(),
+            self.release_timeout,
+            |folders| folders.iter().any(|folder| folder.path.starts_with(root)),
+        );
     }
 }
 
