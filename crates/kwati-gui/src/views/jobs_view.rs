@@ -151,6 +151,7 @@ impl Render for JobsView {
                             .bg(theme.border)
                             .child(
                                 div()
+                                    .debug_selector(|| "job-progress".into())
                                     .h_full()
                                     .w(relative(display))
                                     .rounded(radius::PART)

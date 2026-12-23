@@ -234,6 +234,37 @@ fn draws(main: &Entity<MainView>, cx: &mut VisualTestContext) -> [usize; 4] {
 }
 
 #[gpui::test]
+fn a_hover_draws_only_its_own_pane(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt", "b.txt", "c.txt"], "hover", cx);
+
+    let place = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().center();
+    let first_place = place(cx, "place-row-0");
+    let second_place = place(cx, "place-row-1");
+    let row = |cx: &mut VisualTestContext, ix: f32| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+            bounds.origin + point(px(40.), list.row_height * (ix + 0.5))
+        })
+    };
+    let (first_row, second_row) = (row(cx, 0.), row(cx, 1.));
+
+    cx.simulate_mouse_move(first_place, None, Modifiers::none());
+    let before = draws(&main, cx);
+    cx.simulate_mouse_move(second_place, None, Modifiers::none());
+    let [sidebar, header, preview, list] = draws(&main, cx);
+    assert!(sidebar > before[0], "the sidebar shows what is hovered");
+    assert_eq!([header, preview, list], before[1..]);
+
+    cx.simulate_mouse_move(first_row, None, Modifiers::none());
+    let before = draws(&main, cx);
+    cx.simulate_mouse_move(second_row, None, Modifiers::none());
+    let after = draws(&main, cx);
+    assert!(after[3] > before[3], "the list shows what is hovered");
+    assert_eq!(after[..3], before[..3]);
+}
+
+#[gpui::test]
 fn what_is_cut_is_dimmed_at_once(cx: &mut TestAppContext) {
     cx.update(kwati_gui::actions::register_keybindings);
     let (main, cx) = open_window_on(&["a.txt", "b.txt"], "cut", cx);

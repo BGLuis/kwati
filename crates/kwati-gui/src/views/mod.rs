@@ -1834,7 +1834,9 @@ impl Render for MainView {
                             .child(if trash_active {
                                 self.trash.clone().into_any_element()
                             } else {
-                                self.list.clone().into_any_element()
+                                drawn_when_changed(&self.list, |style| {
+                                    style.w_full().flex_1().min_h_0()
+                                })
                             })
                             // At the bottom, clear of the column headers and the trash's buttons
                             .when(is_network_over_listing, |listing| {
