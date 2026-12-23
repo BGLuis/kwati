@@ -628,6 +628,29 @@ fn a_folder_opens_in_the_order_chosen_while_it_was_read(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn each_folder_opens_in_its_own_order(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_three_files(cx);
+    backend.set_folder("/target", &["x.txt", "y.txt"]);
+    let open = |path: &str, cx: &mut TestAppContext| {
+        state.update(cx, |state, _| state.navigate_to(remote(path)));
+        listings_shown(&state, cx)
+    };
+    open("/target", cx);
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+    cx.run_until_parked();
+
+    let (old, target) = (BY_NAME.map(String::from), ["y.txt", "x.txt"]);
+    assert_eq!(
+        open("/old", cx),
+        [target.map(String::from).to_vec(), old.to_vec()]
+    );
+    assert_eq!(
+        open("/target", cx),
+        [old.to_vec(), target.map(String::from).to_vec()]
+    );
+}
+
+#[gpui::test]
 fn leaving_the_folder_drops_its_sort(cx: &mut TestAppContext) {
     for tasks_between in 0..TASKS {
         let (state, _) = state_on_three_files(cx);
@@ -722,17 +745,20 @@ fn an_item_selected_during_a_sort_stays_selected(cx: &mut TestAppContext) {
 fn going_back_to_the_order_on_screen_cancels_the_sort(cx: &mut TestAppContext) {
     let (state, _) = state_on_three_files(cx);
     let entry = |name: &str, is_dir| Entry::new(name.into(), Path::new("/old").join(name), is_dir);
+    let shown = |cx: &TestAppContext| state.read_with(cx, |state, _| state.listing_revision);
     state.update(cx, |state, _| {
         state.set_entries(vec![entry("folder", true), entry("a.txt", false)]);
+    });
+    let before = shown(cx);
+    state.update(cx, |state, _| {
         state.toggle_folders_first();
         state.toggle_folders_first();
     });
     cx.run_until_parked();
     assert_eq!(names(&state, cx), ["folder", "a.txt"]);
+    assert_eq!(shown(cx), before, "not sorted again");
 
     // With the sort already running, it is not shown and no other follows it.
-    let shown = |cx: &TestAppContext| state.read_with(cx, |state, _| state.listing_revision);
-    let before = shown(cx);
     sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
     while state.read_with(cx, |state, _| Arc::strong_count(&state.entries)) == 1 {
         assert!(cx.executor().tick(), "the sort never started");
