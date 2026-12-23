@@ -1,7 +1,8 @@
 //! Bookkeeping for grid thumbnails: which pictures are ready, which are queued, and which are
 //! being built in a dedicated low-concurrency worker pool outside GPUI's shared executor.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -18,11 +19,12 @@ use kwati_core::{Entry, FolderPreviewSummary, Location, Settings};
 use crate::components::icon::IconName;
 use crate::theme::Theme;
 
-/// Ready pictures kept in memory; older ones are evicted first.
+/// Ready pictures kept in memory; older ones are evicted first, except those on screen.
 pub const MAX_READY_THUMBNAILS: usize = 512;
-/// Failed keys kept in memory so broken files are not retried every frame; older ones evict first.
+/// Failed keys kept in memory so broken files are not retried every frame; older ones are evicted
+/// first, except those on screen.
 pub const MAX_FAILED_THUMBNAILS: usize = 512;
-/// Requests waiting for a worker. Scrolling past many tiles drops the oldest requests, so work
+/// Requests waiting for a worker. Past it, the request that would start last is dropped, so work
 /// goes to what is on screen now.
 pub const MAX_QUEUED_THUMBNAILS: usize = 128;
 /// Thumbnails built at the same time in the dedicated worker pool.
@@ -149,7 +151,8 @@ impl ThumbnailKey {
     }
 }
 
-/// The settings a cached picture depends on; any change invalidates the whole cache.
+/// The settings a cached picture depends on. Any change restarts the builds; any change except the
+/// size also drops the pictures.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct ThumbnailPrefs {
     enabled: bool,
@@ -186,42 +189,69 @@ pub struct ThumbnailJob {
     pub generation: u64,
 }
 
+/// Place in the queue, first to start first: the newest frame, then request order inside it.
+type QueueRank = (Reverse<u64>, u64);
+
 enum Slot {
-    Queued,
+    Queued(QueueRank),
     Running,
-    Ready(Arc<RenderImage>),
-    Failed,
+    Failed {
+        /// Frame of the last request, or of the failure when it was not requested since.
+        last_frame: u64,
+    },
 }
 
-/// Thumbnail states keyed by file version, with a bounded queue and bounded ready/failure caches.
+struct Picture {
+    image: Arc<RenderImage>,
+    max_px: u32,
+    /// Frame of the last request, or of the build when it was not requested since.
+    last_frame: u64,
+}
+
+/// Thumbnails keyed by file version, with a bounded queue and bounded ready/failure caches.
+///
+/// `pictures` holds what can be drawn and `slots` the state of the builds. A picture made for a
+/// previous size is in both: it stays on screen until its replacement is ready.
 #[derive(Default)]
 pub struct ThumbnailCache {
+    pictures: HashMap<ThumbnailKey, Picture>,
     slots: HashMap<ThumbnailKey, Slot>,
-    queue: VecDeque<ThumbnailJob>,
+    queue: BTreeMap<QueueRank, ThumbnailKey>,
     ready_order: VecDeque<ThumbnailKey>,
     failed_order: VecDeque<ThumbnailKey>,
     running: usize,
     generation: u64,
     prefs: ThumbnailPrefs,
     evicted: Vec<Arc<RenderImage>>,
+    frame: u64,
+    requests: u64,
 }
 
 impl ThumbnailCache {
-    /// Adopts the thumbnail settings, dropping every picture and queued request made under
-    /// different ones without losing track of still-running jobs.
+    /// Starts a new frame. Its requests start before those of older frames, and
+    /// [`finish`](Self::finish) never evicts what it requested: those tiles are on screen, so
+    /// they would be requested again on the next frame and rebuilt forever.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// Adopts the thumbnail settings, dropping every queued request made under different ones
+    /// without losing track of still-running jobs. When only the size changes, pictures of the
+    /// previous size stay until each one is replaced; any other change drops them too.
     pub fn sync_settings(&mut self, settings: &Settings, max_px: u32) {
         if self.prefs.matches(settings, max_px) {
             return;
         }
+        let only_size_changed = self.prefs.matches(settings, self.prefs.max_px);
         self.prefs = ThumbnailPrefs::from_settings(settings, max_px);
         self.generation = self.generation.wrapping_add(1);
         self.queue.clear();
-        self.ready_order.clear();
         self.failed_order.clear();
-        for (_, slot) in self.slots.drain() {
-            if let Slot::Ready(image) = slot {
-                self.evicted.push(image);
-            }
+        self.slots.clear();
+        if !only_size_changed {
+            self.ready_order.clear();
+            self.evicted
+                .extend(self.pictures.drain().map(|(_, picture)| picture.image));
         }
     }
 
@@ -234,7 +264,7 @@ impl ThumbnailCache {
         self.generation = self.generation.wrapping_add(1);
         self.queue.clear();
         self.slots
-            .retain(|_, slot| matches!(slot, Slot::Ready(_) | Slot::Failed));
+            .retain(|_, slot| matches!(slot, Slot::Failed { .. }));
     }
 
     pub fn generation(&self) -> u64 {
@@ -249,44 +279,61 @@ impl ThumbnailCache {
         self.prefs.max_px
     }
 
-    /// Returns the ready picture for `key` without queuing a new decode job.
+    /// Returns the picture to draw for `key`, of any size, without queuing a new decode job.
     pub fn get_cached(&self, key: &ThumbnailKey) -> Option<Arc<RenderImage>> {
-        match self.slots.get(key) {
-            Some(Slot::Ready(image)) => Some(image.clone()),
-            _ => None,
-        }
+        self.pictures.get(key).map(|picture| picture.image.clone())
     }
 
-    /// The picture for `key` when it is ready; otherwise queues it once and returns `None`.
+    /// The picture to draw for `key`, if there is one. Queues a build when it is missing or was
+    /// made for a previous size.
     pub fn get_or_request(&mut self, key: &ThumbnailKey) -> Option<Arc<RenderImage>> {
-        match self.slots.get(key) {
-            Some(Slot::Ready(image)) => return Some(image.clone()),
-            Some(_) => return None,
-            None => {}
-        }
-        if self.queue.len() >= MAX_QUEUED_THUMBNAILS {
-            if let Some(stale) = self.queue.pop_front() {
-                self.slots.remove(&stale.key);
+        let mut shown = None;
+        if let Some(picture) = self.pictures.get_mut(key) {
+            picture.last_frame = self.frame;
+            shown = Some(picture.image.clone());
+            if picture.max_px == self.prefs.max_px {
+                return shown;
             }
         }
-        self.slots.insert(key.clone(), Slot::Queued);
-        self.queue.push_back(ThumbnailJob {
-            key: key.clone(),
-            generation: self.generation,
-        });
-        None
+        self.requests = self.requests.wrapping_add(1);
+        let rank = (Reverse(self.frame), self.requests);
+        match self.slots.get_mut(key) {
+            Some(Slot::Queued(old)) => {
+                self.queue.remove(old);
+                *old = rank;
+            }
+            Some(Slot::Failed { last_frame }) => {
+                *last_frame = self.frame;
+                return shown;
+            }
+            Some(Slot::Running) => return shown,
+            None => {
+                self.slots.insert(key.clone(), Slot::Queued(rank));
+            }
+        }
+        self.queue.insert(rank, key.clone());
+        if self.queue.len() > MAX_QUEUED_THUMBNAILS {
+            if let Some((_, dropped)) = self.queue.pop_last() {
+                self.slots.remove(&dropped);
+            }
+        }
+        shown
     }
 
-    /// Hands out queued jobs, newest first, while fewer than [`MAX_THUMBNAIL_JOBS`] run.
+    /// Hands out queued jobs while fewer than [`MAX_THUMBNAIL_JOBS`] run: the newest frame first,
+    /// and in request order inside it.
     pub fn start_jobs(&mut self) -> Vec<ThumbnailJob> {
         let mut started = Vec::new();
         while self.running < MAX_THUMBNAIL_JOBS {
-            let Some(job) = self.queue.pop_back() else {
+            let Some((_, key)) = self.queue.pop_first() else {
                 break;
             };
-            self.slots.insert(job.key.clone(), Slot::Running);
+            self.slots.insert(key.clone(), Slot::Running);
             self.running += 1;
-            started.push(job);
+            started.push(ThumbnailJob {
+                key,
+                generation: self.generation,
+            });
         }
         started
     }
@@ -299,29 +346,53 @@ impl ThumbnailCache {
             return false;
         }
         let Some(image) = image else {
-            self.slots.insert(job.key.clone(), Slot::Failed);
+            self.slots.insert(
+                job.key.clone(),
+                Slot::Failed {
+                    last_frame: self.frame,
+                },
+            );
             self.failed_order.push_back(job.key.clone());
-            while self.failed_order.len() > MAX_FAILED_THUMBNAILS {
-                let Some(old) = self.failed_order.pop_front() else {
-                    break;
-                };
-                if matches!(self.slots.get(&old), Some(Slot::Failed)) {
-                    self.slots.remove(&old);
-                }
-            }
+            self.evict_failures();
             return true;
         };
-        self.slots.insert(job.key.clone(), Slot::Ready(image));
+        self.slots.remove(&job.key);
+        let picture = Picture {
+            image,
+            max_px: self.prefs.max_px,
+            last_frame: self.frame,
+        };
+        if let Some(replaced) = self.pictures.insert(job.key.clone(), picture) {
+            self.evicted.push(replaced.image);
+            self.ready_order.retain(|key| key != &job.key);
+        }
         self.ready_order.push_back(job.key.clone());
-        while self.ready_order.len() > MAX_READY_THUMBNAILS {
-            let Some(old) = self.ready_order.pop_front() else {
-                break;
-            };
-            if let Some(Slot::Ready(image)) = self.slots.remove(&old) {
-                self.evicted.push(image);
+        self.evict_pictures();
+        true
+    }
+
+    fn evict_pictures(&mut self) {
+        let Self {
+            pictures, frame, ..
+        } = self;
+        for key in take_oldest_off_screen(&mut self.ready_order, MAX_READY_THUMBNAILS, |key| {
+            pictures.get(key).is_some_and(|p| p.last_frame == *frame)
+        }) {
+            if let Some(picture) = self.pictures.remove(&key) {
+                self.evicted.push(picture.image);
             }
         }
-        true
+    }
+
+    fn evict_failures(&mut self) {
+        let Self { slots, frame, .. } = self;
+        for key in take_oldest_off_screen(
+            &mut self.failed_order,
+            MAX_FAILED_THUMBNAILS,
+            |key| matches!(slots.get(key), Some(Slot::Failed { last_frame }) if last_frame == frame),
+        ) {
+            self.slots.remove(&key);
+        }
     }
 
     /// Pictures no longer cached, for the caller to release from the GPU atlas.
@@ -329,13 +400,36 @@ impl ThumbnailCache {
         std::mem::take(&mut self.evicted)
     }
 
+    /// Pictures held in memory, including those of a previous size not replaced yet.
     pub fn ready_count(&self) -> usize {
-        self.ready_order.len()
+        self.pictures.len()
     }
 
     pub fn queued_count(&self) -> usize {
         self.queue.len()
     }
+}
+
+/// Takes out of `order` the oldest keys past `cap`, sparing those on screen.
+fn take_oldest_off_screen(
+    order: &mut VecDeque<ThumbnailKey>,
+    cap: usize,
+    on_screen: impl Fn(&ThumbnailKey) -> bool,
+) -> Vec<ThumbnailKey> {
+    let mut excess = order.len().saturating_sub(cap);
+    let mut taken = Vec::new();
+    if excess == 0 {
+        return taken;
+    }
+    order.retain(|key| {
+        if excess == 0 || on_screen(key) {
+            return true;
+        }
+        excess -= 1;
+        taken.push(key.clone());
+        false
+    });
+    taken
 }
 
 /// Identifies one shallow view of a folder: changing modification time, hidden visibility, or
