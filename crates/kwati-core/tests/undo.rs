@@ -360,24 +360,29 @@ fn trash_ids_scale_with_the_number_of_items() {
             })
             .unzip()
     };
-    let time = |(paths, items): &(Vec<PathBuf>, Vec<TrashItem>)| {
+    let time = |trashes: &[(Vec<PathBuf>, Vec<TrashItem>)]| {
         let start = Instant::now();
-        let targets = match_trashed(paths, items);
+        let targets: Vec<_> = trashes
+            .iter()
+            .flat_map(|(paths, items)| match_trashed(paths, items))
+            .collect();
         let elapsed = start.elapsed();
         assert!(targets.iter().all(|target| target.trash_id.is_some()));
         elapsed
     };
 
-    // Alternating the sizes and keeping the best times leaves out what other processes take.
-    let (half, full) = (trashed(10_000), trashed(20_000));
-    let (mut half_time, mut full_time) = (Duration::MAX, Duration::MAX);
-    for _ in 0..12 {
-        half_time = half_time.min(time(&half));
-        full_time = full_time.min(time(&full));
+    // Both look up as many items, so that a busy machine slows them alike and `together` takes
+    // about as long as `apart`. Searching the whole trash for each item makes that 20 times.
+    let apart: Vec<_> = (0..20).map(|_| trashed(100)).collect();
+    let together = [trashed(2_000)];
+    let (mut apart_time, mut together_time) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        apart_time = apart_time.min(time(&apart));
+        together_time = together_time.min(time(&together));
     }
     assert!(
-        full_time <= half_time * 5 / 2,
-        "20,000 items take {full_time:?} but 10,000 take {half_time:?}"
+        together_time <= apart_time * 4,
+        "2,000 items take {together_time:?} together but {apart_time:?} in 20 parts"
     );
 }
 
