@@ -5224,6 +5224,9 @@ impl ListView {
         if let Some(rubber_band) = &mut self.rubber_band {
             // The same rows may now be of other files.
             rubber_band.last_touched = None;
+            if let Some(base) = &mut rubber_band.base_selection {
+                Arc::make_mut(base).retain(|loc| state.entry_index_of(loc.path()).is_some());
+            }
         }
         if dir_changed {
             self.rubber_band = None;

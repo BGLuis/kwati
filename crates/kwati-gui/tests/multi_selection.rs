@@ -478,24 +478,30 @@ fn a_rubber_band_does_not_select_a_deleted_file_again(cx: &mut TestAppContext) {
     let root = fixture("rubber_band_deletion");
     let (main, cx) = open_window(cx, &root);
     let secondary = Modifiers::secondary_key();
-    let alpha = row_center(&main, cx, 1);
-    click_at(cx, alpha, Modifiers::none());
-    cx.run_until_parked();
+    for (row, modifiers) in [(1, Modifiers::none()), (2, secondary)] {
+        let row = row_center(&main, cx, row);
+        click_at(cx, row, modifiers);
+        cx.run_until_parked();
+    }
 
     let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
     let end = row_center(&main, cx, 4);
     cx.simulate_mouse_move(start, None, secondary);
     cx.simulate_mouse_down(start, MouseButton::Left, secondary);
     cx.simulate_mouse_move(end, MouseButton::Left, secondary);
-    assert_eq!(selected_names(&main, cx), ["alpha.txt", "delta.txt"]);
+    assert_eq!(
+        selected_names(&main, cx),
+        ["alpha.txt", "bravo.txt", "delta.txt"]
+    );
 
     fs::remove_file(root.join("alpha.txt")).unwrap();
     update_state(&main, cx, AppState::reload_entries);
     cx.simulate_mouse_up(end, MouseButton::Left, secondary);
     // The other files moved up, out of the rectangle.
+    assert_eq!(selected_names(&main, cx), ["bravo.txt"]);
     assert_eq!(
         main.read_with(cx, |main, cx| main.app_state.read(cx).selection.len()),
-        0
+        1
     );
 
     let _ = fs::remove_dir_all(&root);
