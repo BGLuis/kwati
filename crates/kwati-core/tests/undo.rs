@@ -372,17 +372,22 @@ fn trash_ids_scale_with_the_number_of_items() {
     };
 
     // Both look up as many items, so that a busy machine slows them alike and `together` takes
-    // about as long as `apart`. Searching the whole trash for each item makes that 20 times.
-    let apart: Vec<_> = (0..20).map(|_| trashed(100)).collect();
-    let together = [trashed(2_000)];
+    // about as long as `apart`. They are many so that even a cheap search for each item shows.
+    let apart: Vec<_> = (0..20).map(|_| trashed(1_000)).collect();
+    let together = [trashed(20_000)];
     let (mut apart_time, mut together_time) = (Duration::MAX, Duration::MAX);
+    let started = Instant::now();
     for _ in 0..12 {
         apart_time = apart_time.min(time(&apart));
         together_time = together_time.min(time(&together));
+        // A search of the whole trash for each item takes minutes per try.
+        if started.elapsed() > Duration::from_secs(20) {
+            break;
+        }
     }
     assert!(
-        together_time <= apart_time * 4,
-        "2,000 items take {together_time:?} together but {apart_time:?} in 20 parts"
+        together_time <= apart_time * 5 / 2,
+        "20,000 items take {together_time:?} together but {apart_time:?} in 20 parts"
     );
 }
 
