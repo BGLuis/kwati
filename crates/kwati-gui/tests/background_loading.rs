@@ -577,6 +577,7 @@ fn state_with_silent_volume(
             answers.fetch_add(1, Ordering::SeqCst);
             kind
         }));
+        state.never_watch_for_test();
         state.attach(cx);
         state
     });
@@ -1088,6 +1089,7 @@ fn a_share_that_cannot_be_identified_is_connected_only_while_it_lists(cx: &mut T
                 VolumeKind::Network
             }
         }));
+        state.never_watch_for_test();
         state.attach(cx);
         state
     });
@@ -1204,6 +1206,7 @@ fn going_back_to_a_slow_local_folder_ends_the_banner_of_a_share(cx: &mut TestApp
             VolumeKind::Local
         }));
         state.name_network_mount_for_test(share.clone());
+        state.never_watch_for_test();
         state.attach(cx);
         state
     });

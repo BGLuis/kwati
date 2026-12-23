@@ -351,6 +351,7 @@ pub struct AppState {
     quiet_load: bool,
     trash_task: Option<Task<()>>,
     watch_task: Option<Task<()>>,
+    is_never_watching: bool,
     remote_edit_task: Option<Task<()>>,
     pending_settings_save: Arc<Mutex<Option<(PathBuf, Settings)>>>,
     pending_icons_save: Arc<Mutex<Option<(PathBuf, IconConfig)>>>,
@@ -448,6 +449,7 @@ impl AppState {
             quiet_load: false,
             trash_task: None,
             watch_task: None,
+            is_never_watching: false,
             remote_edit_task: None,
             pending_settings_save: Arc::new(Mutex::new(None)),
             pending_icons_save: Arc::new(Mutex::new(None)),
@@ -1374,6 +1376,13 @@ impl AppState {
         self.volume_queries.name_network_mount(mount);
     }
 
+    /// Leaves the folders unwatched. A watcher may report the files a test created just before,
+    /// and the reload that follows asks for the volume once more.
+    #[doc(hidden)]
+    pub fn never_watch_for_test(&mut self) {
+        self.is_never_watching = true;
+    }
+
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
     pub fn current_volume_kind(&self) -> Option<VolumeKind> {
         let Location::Local(current) = &self.current_location else {
@@ -2204,6 +2213,9 @@ impl AppState {
     fn watch_for_changes(&mut self) {
         self.dir_watcher = None;
         self.watch_task = None;
+        if self.is_never_watching {
+            return;
+        }
         let Some(foreground) = &self.foreground else {
             return;
         };
