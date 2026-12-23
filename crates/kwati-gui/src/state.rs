@@ -258,6 +258,47 @@ pub(crate) struct PreparedGroups {
     pub(crate) sections: Vec<EntryGroup>,
 }
 
+/// The folder settings that decide the order of a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListingOrder {
+    column: SortColumn,
+    direction: SortDirection,
+    folders_first: bool,
+    hidden_last: bool,
+    is_grouped: bool,
+}
+
+impl ListingOrder {
+    fn of(settings: &ResolvedFolderSettings) -> Self {
+        Self {
+            column: settings.sort_column,
+            direction: settings.sort_direction,
+            folders_first: settings.folders_first,
+            hidden_last: settings.hidden_last,
+            is_grouped: settings.view_mode == ViewMode::Grid && settings.group_items,
+        }
+    }
+
+    fn sort(self, entries: &mut [Entry]) {
+        let sort = if self.is_grouped {
+            sort_entries_grouped
+        } else {
+            sort_entries_with
+        };
+        sort(
+            entries,
+            self.column,
+            self.direction,
+            self.folders_first,
+            self.hidden_last,
+        );
+    }
+
+    fn group_by(self) -> Option<SortColumn> {
+        self.is_grouped.then_some(self.column)
+    }
+}
+
 impl PreparedListing {
     /// `group_by` is the column that `entries` are grouped and sorted by, if they are grouped.
     pub fn new(entries: Vec<Entry>, group_by: Option<SortColumn>) -> Self {
@@ -281,6 +322,12 @@ impl PreparedListing {
             index: Arc::new(index),
             groups,
         }
+    }
+
+    fn sorted(self, order: ListingOrder) -> Self {
+        let mut entries = Arc::unwrap_or_clone(self.entries);
+        order.sort(&mut entries);
+        Self::new(entries, order.group_by())
     }
 
     /// Takes the entries of `shown` when both list the same, so that
@@ -439,6 +486,11 @@ pub struct AppState {
     paused_reload: Option<(OwedReload, Task<()>)>,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
+    // The listing on screen is not yet in the order of `chosen_folder_settings`.
+    is_sort_owed: bool,
+    // Not the task above, or sorting would cancel a navigation. Never replaced while it runs:
+    // a sort that has started cannot be stopped, and holds a copy of the listing until it ends.
+    sort_task: Option<Task<()>>,
     trash_task: Option<Task<()>>,
     folder_watchers: FolderWatchers,
     // Set from the moment the watcher of the current folder is asked for, so that a reload while
@@ -545,6 +597,8 @@ impl AppState {
             reload_pause_end: None,
             paused_reload: None,
             load_task: None,
+            is_sort_owed: false,
+            sort_task: None,
             trash_task: None,
             folder_watchers: FolderWatchers::default(),
             folder_watch: None,
@@ -731,15 +785,7 @@ impl AppState {
             *settings = Settings::default();
             Ok(())
         })?;
-        let resolved = self
-            .settings
-            .resolve_folder_settings(&self.current_location);
-        self.view_mode = resolved.view_mode;
-        self.sort_column = resolved.sort_column;
-        self.sort_direction = resolved.sort_direction;
-        self.folders_first = resolved.folders_first;
-        self.hidden_last = resolved.hidden_last;
-        self.group_items = resolved.group_items;
+        let resolved = self.chosen_folder_settings();
         if self.show_hidden != resolved.show_hidden {
             self.show_hidden = resolved.show_hidden;
             self.reload_entries();
@@ -1620,6 +1666,7 @@ impl AppState {
         // `exit_trash` reads the folder again.
         self.forget_reloads();
         self.cancel_load();
+        self.is_sort_owed = false;
         self.trash_active = true;
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
@@ -1637,6 +1684,8 @@ impl AppState {
         self.trash_loading = false;
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
+        // Opening the trash may have cancelled a sort, and reading the folder may fail.
+        self.arrange_as_chosen();
         self.reload_entries();
     }
 
@@ -1946,8 +1995,8 @@ impl AppState {
             self.reload_owed = self.reload_owed.max(unread_change);
         }
         let target_settings = self.settings.resolve_folder_settings(&target);
-        let use_grouped_sort =
-            target_settings.view_mode == ViewMode::Grid && target_settings.group_items;
+        let mut order = ListingOrder::of(&target_settings);
+        let use_grouped_sort = order.is_grouped;
         let options = ListOptions {
             show_hidden: target_settings.show_hidden,
             sort_column: target_settings.sort_column,
@@ -2011,7 +2060,7 @@ impl AppState {
             }
         };
 
-        let group_by = use_grouped_sort.then_some(options.sort_column);
+        let group_by = order.group_by();
         let shown = self.listing();
         let read = move |volume| -> io::Result<(PreparedListing, Option<SystemTime>)> {
             let Listing {
@@ -2086,13 +2135,29 @@ impl AppState {
                     (expects_network, volume)
                 }
             };
-            let (volume, result) = match volume {
+            let (volume, mut result) = match volume {
                 Ok(kind) => {
                     let result = background.spawn(async move { read(kind) }).await;
                     (Some(kind), result)
                 }
                 Err(err) => (None, Err(err)),
             };
+            // The order may be chosen again while the folder is read, or while it is sorted here.
+            while let Ok((listing, folder_modified)) = result {
+                let chosen = this.update(cx, |state, _| {
+                    ListingOrder::of(&state.settings.resolve_folder_settings(&target))
+                });
+                let Ok(chosen) = chosen else {
+                    return;
+                };
+                if chosen == order {
+                    result = Ok((listing, folder_modified));
+                    break;
+                }
+                order = chosen;
+                let sorted = background.spawn(async move { listing.sorted(order) }).await;
+                result = Ok((sorted, folder_modified));
+            }
             this.update(cx, |state, cx| {
                 // Finishing may start another reload, which sets its own start.
                 let reload_started = state.reload_started.take();
@@ -2197,7 +2262,7 @@ impl AppState {
                     let cleared_err = self.settle_read_failure(arrival);
                     return cleared_err || self.network_status != prev_net;
                 }
-                self.apply_listing(listing);
+                self.show_as_chosen(listing);
                 self.settle_read_failure(arrival);
                 if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
                     self.run_owed_reload(reload);
@@ -2304,14 +2369,6 @@ impl AppState {
         self.trash_active = false;
         self.trash_task = None;
         self.trash_loading = false;
-        let resolved = self.settings.resolve_folder_settings(&target);
-        self.view_mode = resolved.view_mode;
-        self.sort_column = resolved.sort_column;
-        self.sort_direction = resolved.sort_direction;
-        self.show_hidden = resolved.show_hidden;
-        self.folders_first = resolved.folders_first;
-        self.hidden_last = resolved.hidden_last;
-        self.group_items = resolved.group_items;
         self.current_location = target;
         self.selection.clear();
         self.preview_state = None;
@@ -2461,49 +2518,139 @@ impl AppState {
         self.view_mode == ViewMode::Grid && self.group_items
     }
 
+    /// The settings last chosen for the current folder. The fields of the same names tell how the
+    /// listing on screen is arranged, and follow these when it is sorted again.
+    pub fn chosen_folder_settings(&self) -> ResolvedFolderSettings {
+        self.settings
+            .resolve_folder_settings(&self.current_location)
+    }
+
+    fn take_chosen_settings(&mut self) {
+        let chosen = self.chosen_folder_settings();
+        self.view_mode = chosen.view_mode;
+        self.sort_column = chosen.sort_column;
+        self.sort_direction = chosen.sort_direction;
+        self.show_hidden = chosen.show_hidden;
+        self.folders_first = chosen.folders_first;
+        self.hidden_last = chosen.hidden_last;
+        self.group_items = chosen.group_items;
+    }
+
+    /// Shows a `listing` that is in the order last chosen.
+    fn show_as_chosen(&mut self, listing: PreparedListing) {
+        self.take_chosen_settings();
+        self.apply_listing(listing);
+    }
+
+    /// Takes the settings last chosen for the folder: at once, or with the listing sorted again
+    /// when they change its order.
+    fn arrange_as_chosen(&mut self) {
+        let shown = self.shown_order();
+        let chosen = self.chosen_folder_settings();
+        let order = ListingOrder::of(&chosen);
+        if order.is_grouped == shown.is_grouped {
+            self.view_mode = chosen.view_mode;
+            self.group_items = chosen.group_items;
+        }
+        if order != shown || self.is_sort_owed {
+            self.re_sort_entries();
+        }
+    }
+
+    fn shown_order(&self) -> ListingOrder {
+        ListingOrder {
+            column: self.sort_column,
+            direction: self.sort_direction,
+            folders_first: self.folders_first,
+            hidden_last: self.hidden_last,
+            is_grouped: self.is_grouped_grid(),
+        }
+    }
+
+    /// Sorts the listing in the order last chosen, after any sort still running. The one on
+    /// screen stays as it is until then.
     fn re_sort_entries(&mut self) {
-        let mut entries = (*self.entries).clone();
-        if self.is_grouped_grid() {
-            sort_entries_grouped(
-                &mut entries,
-                self.sort_column,
-                self.sort_direction,
-                self.folders_first,
-                self.hidden_last,
-            );
-        } else {
-            sort_entries_with(
-                &mut entries,
-                self.sort_column,
-                self.sort_direction,
-                self.folders_first,
-                self.hidden_last,
-            );
+        let order = ListingOrder::of(&self.chosen_folder_settings());
+        let Some(foreground) = &self.foreground else {
+            self.show_as_chosen(self.listing().sorted(order));
+            return;
+        };
+        // The last choice may have gone back to the order on screen.
+        if self.is_sort_owed && order == self.shown_order() {
+            self.is_sort_owed = false;
+            self.take_chosen_settings();
+            return;
         }
-        self.set_entries(entries);
-        if self.reload_started.is_some() {
-            // The one being read would bring back the order it was asked for in.
-            self.begin_load(self.current_location.clone(), Arrival::Reload);
+        self.is_sort_owed = true;
+        if self.sort_task.is_some() {
+            return;
         }
+        let this = foreground.this.clone();
+        let background = foreground.cx.background_executor().clone();
+        self.sort_task = Some(foreground.cx.spawn(async move |cx| {
+            while let Ok(Some((order, revision, listing))) =
+                this.update(cx, |state, _| state.next_sort())
+            {
+                let sorted = background.spawn(async move { listing.sorted(order) }).await;
+                let unwanted = this.update(cx, |state, cx| {
+                    let unwanted = state.finish_sort(order, revision, sorted);
+                    if unwanted.is_none() {
+                        cx.notify();
+                    }
+                    unwanted
+                });
+                background.spawn(async move { drop(unwanted) }).detach();
+            }
+        }));
+    }
+
+    /// The order and the listing to sort next, with the revision of that listing. Without any,
+    /// the task that sorts is over.
+    fn next_sort(&mut self) -> Option<(ListingOrder, u64, PreparedListing)> {
+        if !self.is_sort_owed {
+            self.sort_task = None;
+            return None;
+        }
+        let order = ListingOrder::of(&self.chosen_folder_settings());
+        Some((order, self.listing_revision, self.listing()))
+    }
+
+    /// Shows the listing of `revision` in `order`, or returns it if that is no longer what the
+    /// listing on screen waits for.
+    fn finish_sort(
+        &mut self,
+        order: ListingOrder,
+        revision: u64,
+        sorted: PreparedListing,
+    ) -> Option<PreparedListing> {
+        let is_wanted = self.is_sort_owed
+            && revision == self.listing_revision
+            && order == ListingOrder::of(&self.chosen_folder_settings());
+        if !is_wanted {
+            return Some(sorted);
+        }
+        self.show_as_chosen(sorted);
+        None
     }
 
     /// Re-sorts a grid grouped by date, whose groups depend on the current date. Call it when the
     /// local date becomes `today`.
     pub fn regroup_by_date(&mut self, today: NaiveDate) {
-        let grouped_by_date = matches!(
-            self.sort_column,
+        let order = ListingOrder::of(&self.chosen_folder_settings());
+        let is_by_date = matches!(
+            order.column,
             SortColumn::Date | SortColumn::Created | SortColumn::Accessed
         );
-        if !self.is_grouped_grid() || !grouped_by_date {
+        if !order.is_grouped || !is_by_date {
             return;
         }
         let mut entries = (*self.entries).clone();
         sort_entries_grouped_with_date(
             &mut entries,
-            self.sort_column,
-            self.sort_direction,
-            self.folders_first,
-            self.hidden_last,
+            order.column,
+            order.direction,
+            order.folders_first,
+            order.hidden_last,
             today,
             system_time_to_local_date,
         );
@@ -2513,8 +2660,9 @@ impl AppState {
     /// Toggles sorting on the given column for the active scope (current folder or global).
     /// Clicking the active column inverts direction; clicking another resets to Ascending.
     pub fn toggle_sort(&mut self, column: SortColumn) {
-        let direction = if self.sort_column == column {
-            match self.sort_direction {
+        let chosen = self.chosen_folder_settings();
+        let direction = if chosen.sort_column == column {
+            match chosen.sort_direction {
                 SortDirection::Ascending => SortDirection::Descending,
                 SortDirection::Descending => SortDirection::Ascending,
             }
@@ -2570,14 +2718,7 @@ impl AppState {
                 self.set_status(err);
             }
         }
-        let effective = self
-            .settings
-            .resolve_folder_settings(&self.current_location)
-            .folders_first;
-        if self.folders_first != effective {
-            self.folders_first = effective;
-            self.re_sort_entries();
-        }
+        self.arrange_as_chosen();
     }
 
     /// Sets global `hidden_last` placement, persists, and re-sorts when effective for the current folder.
@@ -2595,14 +2736,7 @@ impl AppState {
                 self.set_status(err);
             }
         }
-        let effective = self
-            .settings
-            .resolve_folder_settings(&self.current_location)
-            .hidden_last;
-        if self.hidden_last != effective {
-            self.hidden_last = effective;
-            self.re_sort_entries();
-        }
+        self.arrange_as_chosen();
     }
 
     /// Sets the global sort column and direction, persists when configured, and re-sorts entries
@@ -2622,17 +2756,11 @@ impl AppState {
                 self.set_status(err);
             }
         }
-        let effective = self
-            .settings
-            .resolve_folder_settings(&self.current_location);
-        self.sort_column = effective.sort_column;
-        self.sort_direction = effective.sort_direction;
         self.re_sort_entries();
     }
 
     /// Sets the global listing view mode and persists it when configured.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        let was_grouped_grid = self.is_grouped_grid();
         let clear_overrides =
             self.settings.folder_settings_scope == FolderSettingsScope::AllFolders;
         if self.settings.view_mode != mode || clear_overrides {
@@ -2646,13 +2774,7 @@ impl AppState {
                 self.set_status(err);
             }
         }
-        self.view_mode = self
-            .settings
-            .resolve_folder_settings(&self.current_location)
-            .view_mode;
-        if was_grouped_grid != self.is_grouped_grid() {
-            self.re_sort_entries();
-        }
+        self.arrange_as_chosen();
     }
 
     /// Sets whether explorer view/sort/hidden changes apply per folder or to all folders.
@@ -2684,7 +2806,6 @@ impl AppState {
     pub fn set_current_view_mode(&mut self, mode: ViewMode) {
         match self.settings.folder_settings_scope {
             FolderSettingsScope::PerFolder => {
-                let was_grouped_grid = self.is_grouped_grid();
                 let location = self.current_location.clone();
                 if let Err(err) = self.update_settings(|s| {
                     s.set_folder_view_mode(&location, mode);
@@ -2692,10 +2813,7 @@ impl AppState {
                 }) {
                     self.set_status(err);
                 }
-                self.view_mode = mode;
-                if was_grouped_grid != self.is_grouped_grid() {
-                    self.re_sort_entries();
-                }
+                self.arrange_as_chosen();
             }
             FolderSettingsScope::AllFolders => {
                 self.set_view_mode(mode);
@@ -2714,8 +2832,6 @@ impl AppState {
                 }) {
                     self.set_status(err);
                 }
-                self.sort_column = column;
-                self.sort_direction = direction;
                 self.re_sort_entries();
             }
             FolderSettingsScope::AllFolders => {
@@ -2726,12 +2842,12 @@ impl AppState {
 
     /// Updates only the sort column in the explorer UI while keeping the current direction.
     pub fn set_current_sort_column(&mut self, column: SortColumn) {
-        self.set_current_sort(column, self.sort_direction);
+        self.set_current_sort(column, self.chosen_folder_settings().sort_direction);
     }
 
     /// Updates only the sort direction in the explorer UI while keeping the current column.
     pub fn set_current_sort_direction(&mut self, direction: SortDirection) {
-        self.set_current_sort(self.sort_column, direction);
+        self.set_current_sort(self.chosen_folder_settings().sort_column, direction);
     }
 
     /// Sets hidden-files visibility from the explorer UI according to `folder_settings_scope`.
@@ -2767,10 +2883,7 @@ impl AppState {
                 }) {
                     self.set_status(err);
                 }
-                if self.folders_first != folders_first {
-                    self.folders_first = folders_first;
-                    self.re_sort_entries();
-                }
+                self.arrange_as_chosen();
             }
             FolderSettingsScope::AllFolders => {
                 self.set_folders_first(folders_first);
@@ -2789,10 +2902,7 @@ impl AppState {
                 }) {
                     self.set_status(err);
                 }
-                if self.hidden_last != hidden_last {
-                    self.hidden_last = hidden_last;
-                    self.re_sort_entries();
-                }
+                self.arrange_as_chosen();
             }
             FolderSettingsScope::AllFolders => {
                 self.set_hidden_last(hidden_last);
@@ -2803,7 +2913,6 @@ impl AppState {
     /// Sets global `group_items` (Dolphin-style grouping in Grid view), persists, and re-sorts
     /// when effective for the current folder.
     pub fn set_group_items(&mut self, group_items: bool) {
-        let was_grouped_grid = self.is_grouped_grid();
         let clear_overrides =
             self.settings.folder_settings_scope == FolderSettingsScope::AllFolders;
         if self.settings.group_items != group_items || clear_overrides {
@@ -2817,21 +2926,13 @@ impl AppState {
                 self.set_status(err);
             }
         }
-        let effective = self
-            .settings
-            .resolve_folder_settings(&self.current_location)
-            .group_items;
-        self.group_items = effective;
-        if was_grouped_grid != self.is_grouped_grid() {
-            self.re_sort_entries();
-        }
+        self.arrange_as_chosen();
     }
 
     /// Sets `group_items` from the explorer UI according to `folder_settings_scope`.
     pub fn set_current_group_items(&mut self, group_items: bool) {
         match self.settings.folder_settings_scope {
             FolderSettingsScope::PerFolder => {
-                let was_grouped_grid = self.is_grouped_grid();
                 let location = self.current_location.clone();
                 if let Err(err) = self.update_settings(|s| {
                     s.set_folder_group_items(&location, group_items);
@@ -2839,10 +2940,7 @@ impl AppState {
                 }) {
                     self.set_status(err);
                 }
-                self.group_items = group_items;
-                if was_grouped_grid != self.is_grouped_grid() {
-                    self.re_sort_entries();
-                }
+                self.arrange_as_chosen();
             }
             FolderSettingsScope::AllFolders => {
                 self.set_group_items(group_items);
@@ -2852,31 +2950,23 @@ impl AppState {
 
     /// Toggles `group_items` for the active scope and re-sorts when in Grid view.
     pub fn toggle_group_items(&mut self) {
-        self.set_current_group_items(!self.group_items);
+        self.set_current_group_items(!self.chosen_folder_settings().group_items);
     }
 
     /// Toggles `folders_first` for the active scope and re-sorts the listing.
     pub fn toggle_folders_first(&mut self) {
-        self.set_current_folders_first(!self.folders_first);
+        self.set_current_folders_first(!self.chosen_folder_settings().folders_first);
     }
 
     /// Toggles `hidden_last` for the active scope and re-sorts the listing.
     pub fn toggle_hidden_last(&mut self) {
-        self.set_current_hidden_last(!self.hidden_last);
+        self.set_current_hidden_last(!self.chosen_folder_settings().hidden_last);
     }
 
     /// Promotes the active folder's view, sort, and hidden-file settings to global defaults
     /// and clears per-folder overrides so every folder shares them.
     pub fn apply_current_folder_settings_to_all(&mut self) {
-        let resolved = ResolvedFolderSettings {
-            view_mode: self.view_mode,
-            sort_column: self.sort_column,
-            sort_direction: self.sort_direction,
-            show_hidden: self.show_hidden,
-            folders_first: self.folders_first,
-            hidden_last: self.hidden_last,
-            group_items: self.group_items,
-        };
+        let resolved = self.chosen_folder_settings();
         if let Err(err) = self.update_settings(|s| {
             s.apply_folder_settings_to_all(resolved);
             Ok(())
@@ -3263,6 +3353,9 @@ impl AppState {
     /// selection, not on the size of the listing.
     #[doc(hidden)]
     pub fn apply_listing(&mut self, listing: PreparedListing) {
+        if std::mem::take(&mut self.is_sort_owed) {
+            self.take_chosen_settings();
+        }
         self.listing_revision = self.listing_revision.wrapping_add(1);
         let now = Instant::now();
         self.highlighted_inserts

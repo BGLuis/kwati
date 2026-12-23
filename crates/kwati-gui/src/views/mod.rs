@@ -1330,7 +1330,7 @@ impl MainView {
             }
             ContextMenuAction::ToggleGroupItems => {
                 self.app_state.update(cx, |state, cx| {
-                    if state.view_mode == ViewMode::Grid {
+                    if state.chosen_folder_settings().view_mode == ViewMode::Grid {
                         state.toggle_group_items();
                         cx.notify();
                     }
@@ -1913,7 +1913,7 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|this, _: &ToggleGroupItems, _, cx| {
                 this.app_state.update(cx, |state, cx| {
-                    if state.view_mode == ViewMode::Grid {
+                    if state.chosen_folder_settings().view_mode == ViewMode::Grid {
                         state.toggle_group_items();
                         cx.notify();
                     }

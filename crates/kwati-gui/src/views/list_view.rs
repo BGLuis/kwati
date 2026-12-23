@@ -1682,7 +1682,15 @@ impl ListView {
             return;
         }
         rb.current = event.position;
-        if !rb.is_drag() {
+        self.select_under_rubber_band(cx);
+    }
+
+    fn select_under_rubber_band(&mut self, cx: &mut Context<Self>) {
+        let Some(rb) = self.rubber_band.as_ref().filter(|rb| rb.is_drag()) else {
+            return;
+        };
+        if self.app_state.read(cx).listing_revision != self.last_listing_revision {
+            // Where the new rows are is not known yet. The next frame selects them.
             return;
         }
 
@@ -5220,7 +5228,15 @@ impl ListView {
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
+        if let Some(rubber_band) = &mut self.rubber_band {
+            // The same rows may now be of other files.
+            rubber_band.last_touched = None;
+            if let Some(base) = &mut rubber_band.base_selection {
+                Arc::make_mut(base).retain(|loc| state.entry_index_of(loc.path()).is_some());
+            }
+        }
         if dir_changed {
+            self.rubber_band = None;
             self.pending_icon_probes.clear();
             self.cancel_pending_thumbnails();
             self.rename_state = None;
@@ -5477,6 +5493,7 @@ impl Render for ListView {
         ) = {
             let state: &AppState = self.app_state.read(cx);
             let r = is_reduced_motion(state.settings.motion_preference);
+            let chosen = state.chosen_folder_settings();
             let entry_count = state.entries.len();
             if is_grouped_grid {
                 self.sync_grouped_layout(state, cols, mode_changed);
@@ -5545,8 +5562,8 @@ impl Render for ListView {
             (
                 state.entries.clone(),
                 state.current_location.clone(),
-                state.sort_column,
-                state.sort_direction,
+                chosen.sort_column,
+                chosen.sort_direction,
                 state.show_hidden,
                 r,
                 state.selection.anchor().cloned().or_else(|| {
@@ -5562,6 +5579,10 @@ impl Render for ListView {
             )
         };
         if let Some(listing) = replaced_listing {
+            if self.rubber_band.is_some() {
+                // This frame tells where the new rows are.
+                cx.defer_in(window, |list, _, cx| list.select_under_rubber_band(cx));
+            }
             cx.background_executor()
                 .spawn(async move { drop(listing) })
                 .detach();
@@ -6064,6 +6085,9 @@ impl Render for ListView {
                         .child(
                             div()
                                 .id("col-sort-size")
+                                .debug_selector(|| {
+                                    format!("col-sort-size{}", sort_indicator(SortColumn::Size))
+                                })
                                 .w(SIZE_COLUMN)
                                 .flex()
                                 .justify_end()
@@ -6838,7 +6862,79 @@ impl Render for ListView {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use gpui::TestAppContext;
+
     use super::*;
+
+    /// The window handles a pointer event before it draws, so both may come after a new listing
+    /// that is not on screen yet.
+    #[gpui::test]
+    fn a_rubber_band_selects_nothing_in_rows_not_drawn_yet(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("kwati_rubber_band_{}", std::process::id()));
+        type Change = fn(&mut AppState, &Path);
+        let deletion: Change = |state, root| {
+            fs::remove_file(root.join("a.txt")).unwrap();
+            state.reload_entries();
+        };
+        let navigation: Change =
+            |state, root| state.navigate_to(Location::Local(root.join("folder")));
+
+        for (change, expected) in [(deletion, vec!["b.txt", "d.txt"]), (navigation, vec![])] {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("folder")).unwrap();
+            for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+                fs::write(root.join(name), "").unwrap();
+                fs::write(root.join("folder").join(name), "").unwrap();
+            }
+            let (list, cx) = cx.add_window_view(|_, cx| {
+                let state = cx.new(|_| {
+                    let mut state = AppState::new(Location::Local(root.clone()));
+                    state.reload_entries();
+                    state.select_indices(1..=2, None);
+                    state
+                });
+                ListView::new(state, cx)
+            });
+            let (bounds, row_height) = list.read_with(cx, |list, _| {
+                let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+                (bounds, list.row_height)
+            });
+            let middle_of = |row: f32| {
+                let y = bounds.top() + row_height * (row + 0.5);
+                point(bounds.center().x, y)
+            };
+            let modifiers = Modifiers::secondary_key();
+            cx.simulate_mouse_down(middle_of(6.), MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(middle_of(4.), MouseButton::Left, modifiers);
+
+            cx.update(|window, cx| {
+                list.update(cx, |list, cx| {
+                    list.app_state.update(cx, |state, _| change(state, &root));
+                    let to_row_3 = MouseMoveEvent {
+                        position: middle_of(3.),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers,
+                    };
+                    list.on_list_mouse_move(&to_row_3, window, cx);
+                    list.on_list_mouse_up(&MouseUpEvent::default(), window, cx);
+                })
+            });
+            cx.run_until_parked();
+            let mut selected: Vec<_> = list.read_with(cx, |list, cx| {
+                let selection = &list.app_state.read(cx).selection;
+                let names = selection.iter().filter_map(|loc| loc.path().file_name());
+                names
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .collect()
+            });
+            selected.sort();
+            assert_eq!(selected, expected);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_probe_that_ends_after_a_later_one_does_not_bring_back_the_old_icon() {

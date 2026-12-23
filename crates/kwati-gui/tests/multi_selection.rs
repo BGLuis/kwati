@@ -9,7 +9,7 @@ use gpui::{
     black, font, point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels,
     Point, TestAppContext, TextRun, VisualTestContext,
 };
-use kwati_core::{Entry, ListDensity, Location, ViewMode};
+use kwati_core::{Entry, ListDensity, Location, SortColumn, ViewMode};
 use kwati_gui::actions::operations::{
     clear_clipboard, copy_locations_to_clipboard, cut_location_set, cut_locations_to_clipboard,
     get_location_clipboard,
@@ -407,6 +407,101 @@ fn rubber_band_drag_selects_exact_touched_rows(cx: &mut TestAppContext) {
     assert_eq!(
         selected_names(&main, cx),
         ["bravo.txt", "charlie.txt", "delta.txt"]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_rubber_band_selects_what_a_sort_puts_under_it(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_sort");
+    let (main, cx) = open_window(cx, &root);
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 3);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx), ["charlie.txt", "delta.txt"]);
+
+    update_state(&main, cx, |state| {
+        state.toggle_sort(SortColumn::Name);
+    });
+    // The pointer has not moved since.
+    assert_eq!(selected_names(&main, cx), ["bravo.txt", "alpha.txt"]);
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx), ["bravo.txt", "alpha.txt"]);
+
+    update_state(&main, cx, |state| {
+        state.toggle_sort(SortColumn::Name);
+    });
+    assert_eq!(
+        selected_names(&main, cx),
+        ["alpha.txt", "bravo.txt"],
+        "a rectangle that is gone selects nothing more"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_rubber_band_ends_when_another_folder_opens(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_navigation");
+    for name in ["one.txt", "two.txt", "three.txt", "four.txt"] {
+        fs::write(root.join("sub").join(name), "").unwrap();
+    }
+    let (main, cx) = open_window(cx, &root);
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 1);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx).len(), 4);
+
+    update_state(&main, cx, |state| {
+        state.navigate_to(Location::Local(root.join("sub")));
+    });
+    assert_eq!(
+        main.read_with(cx, |main, cx| main.app_state.read(cx).entries.len()),
+        4
+    );
+    assert!(selected_names(&main, cx).is_empty());
+    let end = end + point(px(6.), px(6.));
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(selected_names(&main, cx).is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_rubber_band_does_not_select_a_deleted_file_again(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_deletion");
+    let (main, cx) = open_window(cx, &root);
+    let secondary = Modifiers::secondary_key();
+    for (row, modifiers) in [(1, Modifiers::none()), (2, secondary)] {
+        let row = row_center(&main, cx, row);
+        click_at(cx, row, modifiers);
+        cx.run_until_parked();
+    }
+
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 4);
+    cx.simulate_mouse_move(start, None, secondary);
+    cx.simulate_mouse_down(start, MouseButton::Left, secondary);
+    cx.simulate_mouse_move(end, MouseButton::Left, secondary);
+    assert_eq!(
+        selected_names(&main, cx),
+        ["alpha.txt", "bravo.txt", "delta.txt"]
+    );
+
+    fs::remove_file(root.join("alpha.txt")).unwrap();
+    update_state(&main, cx, AppState::reload_entries);
+    cx.simulate_mouse_up(end, MouseButton::Left, secondary);
+    // The other files moved up, out of the rectangle.
+    assert_eq!(selected_names(&main, cx), ["bravo.txt"]);
+    assert_eq!(
+        main.read_with(cx, |main, cx| main.app_state.read(cx).selection.len()),
+        1
     );
 
     let _ = fs::remove_dir_all(&root);

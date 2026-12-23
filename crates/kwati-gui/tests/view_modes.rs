@@ -1350,6 +1350,135 @@ fn grouped_grid_virtualizes_large_directory_and_switches_sort_columns(cx: &mut T
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The section headings of the grouped grid at each step until there is nothing left to run.
+fn headings_shown(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<Vec<String>> {
+    let mut shown = Vec::new();
+    loop {
+        shown.push(main.read_with(cx, |main, cx| {
+            if main.app_state.read(cx).is_grouped_grid() {
+                main.list.read(cx).grouped_section_labels()
+            } else {
+                Vec::new()
+            }
+        }));
+        if !cx.executor().tick() {
+            shown.dedup();
+            return shown;
+        }
+    }
+}
+
+#[gpui::test]
+fn a_grouped_grid_changes_its_groups_with_its_order(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_sorts_in_background", 0);
+    let (main, cx) = open_window(cx, &dir);
+    // No two files next to each other by name share an extension, nor do two by type a letter.
+    let entries = ["a.zip", "a.txt", "b.zip", "b.txt", "c.zip", "c.txt"]
+        .map(|name| Entry::new(OsString::from(name), dir.join(name), false));
+    let change = |cx: &mut VisualTestContext, change: fn(&mut AppState)| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                change(state);
+                cx.notify();
+            })
+        })
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries.to_vec());
+            state.set_current_group_items(true);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    let (none, by_name, by_type) = (vec![], vec!["A", "B", "C"], vec!["TXT", "ZIP"]);
+
+    change(cx, |state| state.set_current_view_mode(ViewMode::Grid));
+    assert!(cx.debug_bounds("header-group-items").is_some(), "at once");
+    assert_eq!(headings_shown(&main, cx), [none.clone(), by_name.clone()]);
+
+    change(cx, |state| state.set_current_sort_column(SortColumn::Type));
+    assert_eq!(headings_shown(&main, cx), [by_name, by_type.clone()]);
+
+    change(cx, |state| {
+        state.set_current_sort_direction(SortDirection::Descending)
+    });
+    let descending = vec!["ZIP", "TXT"];
+    assert_eq!(headings_shown(&main, cx), [by_type, descending.clone()]);
+
+    change(cx, |state| state.set_current_view_mode(ViewMode::Details));
+    assert_eq!(headings_shown(&main, cx), [descending, none]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn ctrl_g_works_on_a_grid_whose_groups_are_not_ready(cx: &mut TestAppContext) {
+    let dir = fixture("ungrouped_during_a_sort", 2);
+    let (main, cx) = open_window(cx, &dir);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| state.set_current_group_items(true));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("ctrl-2 ctrl-g");
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_mode, ViewMode::Grid);
+        assert!(!state.group_items);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_header_shows_the_order_clicked_before_the_rows_change(cx: &mut TestAppContext) {
+    let dir = fixture("header_during_a_sort", 2);
+    let (main, cx) = open_window(cx, &dir);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    for arrow in ["col-sort-size ▲", "col-sort-size ▼"] {
+        let shown = state.update(cx, |state, cx| {
+            state.toggle_sort(SortColumn::Size);
+            cx.notify();
+            state.listing_revision
+        });
+        assert!(cx.debug_bounds(arrow).is_some(), "{arrow}");
+        state.read_with(cx, |state, _| assert_eq!(state.listing_revision, shown));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(arrow).is_some(), "{arrow}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_view_that_keeps_the_order_is_shown_at_once(cx: &mut TestAppContext) {
+    let dir = fixture("view_during_a_sort", 0);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_current_sort_column(SortColumn::Size);
+            state.set_current_view_mode(ViewMode::CompactList);
+            assert_eq!(state.view_mode, ViewMode::CompactList);
+            assert_eq!(state.sort_column, SortColumn::Name);
+
+            state.set_current_group_items(true);
+            state.set_current_view_mode(ViewMode::Grid);
+            assert_eq!(state.view_mode, ViewMode::CompactList);
+            assert!(!state.is_grouped_grid());
+            state.toggle_group_items();
+            assert_eq!(state.view_mode, ViewMode::Grid);
+        })
+    });
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.view_mode, ViewMode::Grid);
+        assert_eq!(state.sort_column, SortColumn::Size);
+        assert!(!state.is_grouped_grid());
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn noon(date: NaiveDate) -> SystemTime {
     date.and_hms_opt(12, 0, 0)
         .unwrap()
@@ -1568,6 +1697,35 @@ fn a_list_at_its_start_stays_there_when_date_groups_are_rebuilt(cx: &mut TestApp
     show_on(&main, today.succ_opt().unwrap(), cx);
     assert_eq!(listed_names(&main, cx)[0], "file_000.txt");
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_sort_by_date_that_midnight_interrupts_uses_the_new_day(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_midnight_sort", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = local_today();
+    // Both are from the last week today, and in different groups tomorrow.
+    let entries = vec![
+        saved_on("newer.txt", days_before(today, 5)),
+        saved_on("older.txt", days_before(today, 6)),
+    ];
+    show_grouped(&main, SortColumn::Name, entries, today, cx);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_current_sort(SortColumn::Date, SortDirection::Ascending);
+            state.regroup_by_date(today.succ_opt().unwrap());
+            assert_eq!(state.sort_column, SortColumn::Date);
+            assert_eq!(state.entries[0].name(), "older.txt");
+        })
+    });
+    let revision = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.app_state.read(cx).listing_revision)
+    };
+    let regrouped = revision(cx);
+    cx.run_until_parked();
+    assert_eq!(revision(cx), regrouped, "the sort is over");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1888,6 +2046,45 @@ fn files_that_come_and_go_above_the_screen_do_not_move_a_grouped_grid(cx: &mut T
         assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "one row less", cx);
         land(&main, &with_last, cx);
         assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "the last is back", cx);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_sort_that_is_undone_does_not_move_a_grouped_grid(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_undone_sort", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let with_download = [files_of(today, "download", 1), files.clone()].concat();
+    let sort = |column, cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_current_sort(column, SortDirection::Descending);
+                cx.notify();
+            })
+        })
+    };
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 20, px(30.), cx);
+    let before = grouped_scroll_px(&main, cx);
+
+    // A sort is shown by its third task.
+    for tasks_between in 0..3 {
+        land(&main, &with_download, cx);
+        sort(SortColumn::Name, cx);
+        let shown = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| main.app_state.read(cx).listing_revision)
+        };
+        let revision = shown(cx);
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        assert_eq!(shown(cx), revision, "not shown yet");
+        sort(SortColumn::Date, cx);
+        land(&main, &files, cx);
+        assert_scrolled_to(&main, before, &format!("after {tasks_between}"), cx);
     }
 
     let _ = fs::remove_dir_all(&dir);

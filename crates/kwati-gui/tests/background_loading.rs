@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, BackgroundExecutor, Entity, TestAppContext};
 use kwati_core::{
     call_bounded, is_call_refused, AuthMethod, Backend, BackendError, BoundedCall,
-    ConnectionProfile, Entry, Listing, Location, Protocol, ReconnectingBackend, RetryPolicy,
-    SortColumn, SortDirection, VolumeKind, DEFAULT_MAX_ABANDONED,
+    ConnectionProfile, Entry, FolderSettingsScope, Listing, Location, Protocol,
+    ReconnectingBackend, RetryPolicy, SortColumn, SortDirection, ViewMode, VolumeKind,
+    DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::state::{AppState, EntryChangeOrigin, NavigationDirection, NetworkMountStatus};
 
@@ -419,6 +420,394 @@ fn a_reload_keeps_the_order_chosen_while_it_was_read(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(names(&state, cx), ["c.txt", "b.txt", "a.txt"]);
+}
+
+const BY_NAME: [&str; 3] = ["a.txt", "b.png", "c.zip"];
+const BY_NAME_DESCENDING: [&str; 3] = ["c.zip", "b.png", "a.txt"];
+const BY_TYPE: [&str; 3] = ["b.png", "a.txt", "c.zip"];
+
+/// Like [`state_on_old_folder`], with the files of `BY_NAME` in the folder.
+fn state_on_three_files(cx: &mut TestAppContext) -> (Entity<AppState>, Arc<RecordingBackend>) {
+    let (state, backend) = state_on_old_folder(cx);
+    backend.set_folder("/old", &BY_NAME);
+    change(&state, cx);
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), BY_NAME);
+    backend.take_reads();
+    (state, backend)
+}
+
+fn sort_by(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+    column: SortColumn,
+    direction: SortDirection,
+) {
+    state.update(cx, |state, _| state.set_current_sort(column, direction));
+}
+
+/// Runs everything there is to run, one task at a time, and returns each listing that was on
+/// screen, in order.
+fn listings_shown(state: &Entity<AppState>, cx: &TestAppContext) -> Vec<Vec<String>> {
+    let mut shown = vec![names(state, cx)];
+    while cx.executor().tick() {
+        shown.push(names(state, cx));
+    }
+    shown.dedup();
+    shown
+}
+
+/// More than the number of tasks that a sort or a reload takes.
+const TASKS: usize = 8;
+
+#[gpui::test]
+fn the_last_sort_wins(cx: &mut TestAppContext) {
+    for tasks_between in 0..TASKS {
+        let (state, _) = state_on_three_files(cx);
+        sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+        assert_eq!(names(&state, cx), BY_NAME, "sorted in the background");
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        let before = names(&state, cx);
+
+        sort_by(&state, cx, SortColumn::Type, SortDirection::Ascending);
+        assert_eq!(
+            listings_shown(&state, cx),
+            [before, BY_TYPE.map(String::from).into()]
+        );
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.sort_column, SortColumn::Type);
+            let saved = state.settings.resolve_folder_settings(&remote("/old"));
+            assert_eq!(saved.sort_column, SortColumn::Type);
+        });
+    }
+}
+
+#[gpui::test]
+fn quick_sorts_run_one_at_a_time(cx: &mut TestAppContext) {
+    for tasks_between in 0..TASKS {
+        let (state, _) = state_on_three_files(cx);
+        // Each sort holds the listing that it starts from.
+        let sorts = |cx: &TestAppContext| {
+            state.read_with(cx, |state, _| Arc::strong_count(&state.entries) - 1)
+        };
+        for _ in 0..5 {
+            for column in [SortColumn::Type, SortColumn::Name] {
+                sort_by(&state, cx, column, SortDirection::Descending);
+                for _ in 0..tasks_between {
+                    assert!(sorts(cx) <= 1, "after {tasks_between}: {}", sorts(cx));
+                    cx.executor().tick();
+                }
+            }
+        }
+        assert!(sorts(cx) <= 1, "after {tasks_between}: {}", sorts(cx));
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), BY_NAME_DESCENDING);
+        assert_eq!(sorts(cx), 0);
+    }
+}
+
+#[gpui::test]
+fn a_sort_that_comes_too_late_is_not_shown_and_does_not_stop_the_next(cx: &mut TestAppContext) {
+    for tasks_between in 0..TASKS {
+        let (state, backend) = state_on_three_files(cx);
+        backend.set_folder("/target", &["x.txt", "y.txt"]);
+        state
+            .update(cx, |state, _| {
+                state.set_folder_settings_scope(FolderSettingsScope::AllFolders)
+            })
+            .unwrap();
+        sort_by(&state, cx, SortColumn::Type, SortDirection::Ascending);
+        state.update(cx, |state, _| state.navigate_to(remote("/target")));
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), ["y.txt", "x.txt"], "{tasks_between}");
+
+        sort_by(&state, cx, SortColumn::Type, SortDirection::Ascending);
+        state.update(cx, |state, _| state.open_trash());
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        // The folder does not answer when it is read again.
+        backend.time_out("/target");
+        state.update(cx, |state, _| state.exit_trash());
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), ["x.txt", "y.txt"], "{tasks_between}");
+    }
+}
+
+#[gpui::test]
+fn a_reload_follows_every_order_chosen_until_it_is_shown(cx: &mut TestAppContext) {
+    for tasks_between in 0..2 * TASKS {
+        let (state, backend) = state_on_three_files(cx);
+        backend.set_folder("/old", &["a.txt", "b.png", "c.zip", "d.gif"]);
+        change(&state, cx);
+        read_without_delivering(cx, &backend, "/old");
+        sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+
+        let mut tasks = 0;
+        loop {
+            if tasks == tasks_between {
+                sort_by(&state, cx, SortColumn::Type, SortDirection::Ascending);
+            }
+            let mut shown = names(&state, cx);
+            shown.retain(|name| name != "d.gif");
+            let order = state.read_with(cx, |state, _| (state.sort_column, state.sort_direction));
+            let expected = match order {
+                (SortColumn::Type, _) => BY_TYPE,
+                (_, SortDirection::Ascending) => BY_NAME,
+                (_, SortDirection::Descending) => BY_NAME_DESCENDING,
+            };
+            assert_eq!(
+                shown, expected,
+                "{order:?}, after {tasks} of {tasks_between}"
+            );
+            if !cx.executor().tick() && tasks >= tasks_between {
+                break;
+            }
+            tasks += 1;
+        }
+        assert_eq!(names(&state, cx), ["d.gif", "b.png", "a.txt", "c.zip"]);
+        assert_eq!(backend.take_reads().len(), 1, "read once");
+    }
+}
+
+#[gpui::test]
+fn a_reload_during_a_sort_keeps_both(cx: &mut TestAppContext) {
+    let with_new_file = ["d.gif", "c.zip", "b.png", "a.txt"];
+    for reload_starts_first in [true, false] {
+        for tasks_between in 0..TASKS {
+            let context = format!("reload first: {reload_starts_first}, after {tasks_between}");
+            let (state, backend) = state_on_three_files(cx);
+            backend.set_folder("/old", &["a.txt", "b.png", "c.zip", "d.gif"]);
+            if reload_starts_first {
+                change(&state, cx);
+            } else {
+                sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+            }
+            for _ in 0..tasks_between {
+                cx.executor().tick();
+            }
+            if reload_starts_first {
+                sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+            } else {
+                change(&state, cx);
+            }
+
+            let shown = listings_shown(&state, cx);
+            assert_eq!(shown.last().unwrap(), &with_new_file, "{context}");
+            assert!(shown.len() <= 3, "{context}: {shown:?}");
+            assert_eq!(backend.take_reads().len(), 1, "{context}: read once");
+            state.read_with(cx, |state, _| {
+                assert_eq!(state.sort_direction, SortDirection::Descending);
+            });
+        }
+    }
+}
+
+#[gpui::test]
+fn a_folder_opens_in_the_order_chosen_while_it_was_read(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_three_files(cx);
+    backend.set_folder("/target", &["x.txt", "y.txt"]);
+    state.update(cx, |state, _| {
+        state
+            .set_folder_settings_scope(FolderSettingsScope::AllFolders)
+            .unwrap();
+        state.navigate_to(remote("/target"));
+    });
+    read_without_delivering(cx, &backend, "/target");
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+
+    let shown = listings_shown(&state, cx);
+    assert_eq!(shown.last().unwrap(), &["y.txt", "x.txt"]);
+    assert!(!shown.contains(&vec!["x.txt".into(), "y.txt".into()]));
+}
+
+#[gpui::test]
+fn each_folder_opens_in_its_own_order(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_three_files(cx);
+    backend.set_folder("/target", &["x.txt", "y.txt"]);
+    let open = |path: &str, cx: &mut TestAppContext| {
+        state.update(cx, |state, _| state.navigate_to(remote(path)));
+        listings_shown(&state, cx)
+    };
+    open("/target", cx);
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+    cx.run_until_parked();
+
+    let (old, target) = (BY_NAME.map(String::from), ["y.txt", "x.txt"]);
+    assert_eq!(
+        open("/old", cx),
+        [target.map(String::from).to_vec(), old.to_vec()]
+    );
+    assert_eq!(
+        open("/target", cx),
+        [old.to_vec(), target.map(String::from).to_vec()]
+    );
+}
+
+#[gpui::test]
+fn leaving_the_folder_drops_its_sort(cx: &mut TestAppContext) {
+    for tasks_between in 0..TASKS {
+        let (state, _) = state_on_three_files(cx);
+        state.update(cx, |state, _| state.navigate_to(remote("/target")));
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), ["inside.txt"]);
+    }
+}
+
+#[gpui::test]
+fn a_navigation_that_fails_leaves_the_folder_sorted(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_three_files(cx);
+    backend.time_out("/target");
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+    state.update(cx, |state, _| state.navigate_to(remote("/target")));
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), BY_NAME_DESCENDING);
+}
+
+#[gpui::test]
+fn a_listing_set_during_a_sort_replaces_it(cx: &mut TestAppContext) {
+    for sorts_again in [false, true] {
+        for tasks_between in 0..TASKS {
+            let (state, _) = state_on_three_files(cx);
+            sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+            for _ in 0..tasks_between {
+                cx.executor().tick();
+            }
+            state.update(cx, |state, _| {
+                state.set_entries(vec![Entry::new(
+                    "new.txt".into(),
+                    "/old/new.txt".into(),
+                    false,
+                )]);
+                assert_eq!(state.sort_direction, SortDirection::Descending);
+            });
+            if sorts_again {
+                sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+            }
+            cx.run_until_parked();
+            assert_eq!(names(&state, cx), ["new.txt"], "after {tasks_between}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_folder_sorted_as_the_trash_opens_is_in_order_afterwards(cx: &mut TestAppContext) {
+    for tasks_between in 0..TASKS {
+        let (state, backend) = state_on_three_files(cx);
+        sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+        for _ in 0..tasks_between {
+            cx.executor().tick();
+        }
+        state.update(cx, |state, _| state.open_trash());
+        let revision = state.read_with(cx, |state, _| state.listing_revision);
+        while cx.executor().tick() {}
+        assert_eq!(
+            state.read_with(cx, |state, _| state.listing_revision),
+            revision,
+            "after {tasks_between}"
+        );
+
+        // The folder does not answer when it is read again.
+        backend.time_out("/old");
+        state.update(cx, |state, _| state.exit_trash());
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), BY_NAME_DESCENDING);
+    }
+}
+
+#[gpui::test]
+fn an_item_selected_during_a_sort_stays_selected(cx: &mut TestAppContext) {
+    let (state, _) = state_on_three_files(cx);
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+    state.update(cx, |state, _| {
+        state.select_index(0);
+        state.select_range_to(1, false);
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        let selected: Vec<_> = state.selected_entries().iter().map(|e| e.name()).collect();
+        assert_eq!(selected, ["b.png", "a.txt"]);
+        assert_eq!(state.selection.anchor(), Some(&remote("/old/a.txt")));
+    });
+}
+
+#[gpui::test]
+fn going_back_to_the_order_on_screen_cancels_the_sort(cx: &mut TestAppContext) {
+    let (state, _) = state_on_three_files(cx);
+    let entry = |name: &str, is_dir| Entry::new(name.into(), Path::new("/old").join(name), is_dir);
+    let shown = |cx: &TestAppContext| state.read_with(cx, |state, _| state.listing_revision);
+    state.update(cx, |state, _| {
+        state.set_entries(vec![entry("folder", true), entry("a.txt", false)]);
+    });
+    let before = shown(cx);
+    state.update(cx, |state, _| {
+        state.toggle_folders_first();
+        state.toggle_folders_first();
+    });
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["folder", "a.txt"]);
+    assert_eq!(shown(cx), before, "not sorted again");
+
+    // With the sort already running, it is not shown and no other follows it.
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Descending);
+    while state.read_with(cx, |state, _| Arc::strong_count(&state.entries)) == 1 {
+        assert!(cx.executor().tick(), "the sort never started");
+    }
+    sort_by(&state, cx, SortColumn::Name, SortDirection::Ascending);
+    cx.run_until_parked();
+    assert_eq!(shown(cx), before);
+
+    // What does not depend on the order follows the choice all the same.
+    state.update(cx, |state, _| {
+        state.set_current_view_mode(ViewMode::Grid);
+        state.set_current_sort_direction(SortDirection::Descending);
+        state.reset_settings().unwrap();
+        assert_eq!(state.view_mode, state.chosen_folder_settings().view_mode);
+    });
+}
+
+#[gpui::test]
+fn choices_made_during_a_sort_build_on_the_one_before(cx: &mut TestAppContext) {
+    let (state, _) = state_on_three_files(cx);
+    state.update(cx, |state, _| {
+        state.toggle_sort(SortColumn::Type);
+        state.toggle_sort(SortColumn::Type);
+        let chosen = state.chosen_folder_settings();
+        assert_eq!(chosen.sort_column, SortColumn::Type);
+        assert_eq!(chosen.sort_direction, SortDirection::Descending);
+
+        state.set_current_sort_direction(SortDirection::Ascending);
+        state.set_current_sort_column(SortColumn::Size);
+        state.set_current_sort_direction(SortDirection::Descending);
+        state.set_current_view_mode(ViewMode::Grid);
+        for toggle in [
+            AppState::toggle_folders_first,
+            AppState::toggle_hidden_last,
+            AppState::toggle_group_items,
+        ] {
+            toggle(state);
+            toggle(state);
+        }
+        state.toggle_folders_first();
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.sort_column, SortColumn::Size);
+        assert_eq!(state.sort_direction, SortDirection::Descending);
+        assert!(!state.folders_first);
+        assert!(!state.hidden_last);
+        assert!(!state.group_items);
+    });
 }
 
 #[gpui::test]
