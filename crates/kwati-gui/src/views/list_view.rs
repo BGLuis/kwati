@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     canvas, div, font, img, list, point, prelude::*, px, svg, transparent_black, uniform_list,
@@ -23,7 +23,9 @@ use gpui::{
 use kwati_core::drag_preview::{
     render_drag_preview, DragPreviewLayout, DragPreviewTheme, ImageSlice, TextBitmap,
 };
-use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
+use kwati_core::grouping::{
+    build_entry_groups_with_date, local_today, system_time_to_local_date, EntryGroup,
+};
 use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
 use kwati_core::{
     format_date, format_size, inspect_folder_preview, load_folder_preview_thumbnails,
@@ -66,7 +68,9 @@ use crate::motion::{
     MotionTracker, DELETE_THROW, DELETE_THROW_PX, INSTANT, LIST_CASCADE_CAP, LIST_CASCADE_STEP,
     LIST_ENTER_OFFSET_PX, PRESS_SCALE, QUICK, ROW_INSERT_START_SCALE, SETTLE,
 };
-use crate::state::{entry_location, AppState, EntryChangeOrigin, NavigationDirection};
+use crate::state::{
+    entry_location, AppState, EntryChangeOrigin, NavigationDirection, PreparedListing,
+};
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole, BODY_SIZE};
 use crate::views::drag_drop::{
@@ -166,6 +170,138 @@ struct ExitingRow {
     started_at: Instant,
 }
 
+/// Rows held by [`RowCache`] before the ones that are off screen are dropped.
+const MAX_CACHED_ROWS: usize = 2_048;
+
+/// How many files above the screen a grouped grid looks at, once the listing changed, for one to
+/// follow when none on screen is left. Only a folder of up to as many files is searched whole, to
+/// show its start when none of them is left.
+const MAX_FILES_TO_FOLLOW: usize = 1_000;
+
+/// What the listing tells of an entry that the size, date, or icon of its row depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowStamp {
+    is_dir: bool,
+    size: Option<u64>,
+    modified: Option<SystemTime>,
+}
+
+impl RowStamp {
+    fn of(entry: &Entry) -> Self {
+        Self {
+            is_dir: entry.is_dir(),
+            size: entry.size,
+            modified: entry.modified,
+        }
+    }
+}
+
+struct CachedRow {
+    stamp: RowStamp,
+    last_frame: u64,
+    icon: Option<IconName>,
+    is_icon_checked: bool,
+    // The frame that asked for the check that found the icon.
+    icon_frame: u64,
+    text: Option<(SharedString, SharedString, SharedString)>,
+    grid_label: Option<(SharedString, Option<SharedString>)>,
+}
+
+impl CachedRow {
+    fn new(stamp: RowStamp) -> Self {
+        Self {
+            stamp,
+            last_frame: 0,
+            icon: None,
+            is_icon_checked: false,
+            icon_frame: 0,
+            text: None,
+            grid_label: None,
+        }
+    }
+}
+
+/// What was worked out for the rows drawn so far, by location: a change in the folder moves rows,
+/// but leaves what most of them show as it was.
+#[derive(Default)]
+struct RowCache {
+    rows: HashMap<Location, CachedRow>,
+    frame: u64,
+}
+
+impl RowCache {
+    fn begin_frame(&mut self) {
+        if self.rows.len() > MAX_CACHED_ROWS {
+            let frame = self.frame;
+            self.rows.retain(|_, row| row.last_frame == frame);
+        }
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// The row of `entry`, empty when what the listing tells of it changed.
+    fn row(&mut self, loc: &Location, entry: &Entry) -> &mut CachedRow {
+        let stamp = RowStamp::of(entry);
+        let row = self
+            .rows
+            .entry(loc.clone())
+            .or_insert_with(|| CachedRow::new(stamp.clone()));
+        if row.stamp != stamp {
+            *row = CachedRow::new(stamp);
+        }
+        row.last_frame = self.frame;
+        row
+    }
+
+    /// Has the icons looked up on disk again, and shows the old ones until then: neither a new
+    /// `.git` folder in a repository nor a file made executable shows in what the listing tells.
+    fn listing_changed(&mut self) {
+        self.rows
+            .values_mut()
+            .for_each(|row| row.is_icon_checked = false);
+    }
+
+    fn clear_text(&mut self) {
+        self.rows.values_mut().for_each(|row| row.text = None);
+    }
+
+    fn clear_grid_labels(&mut self) {
+        self.rows.values_mut().for_each(|row| row.grid_label = None);
+    }
+
+    /// Takes the icon that `probe` found, unless the entry changed since or a later probe ended
+    /// first. Returns whether it is another one.
+    fn set_icon(&mut self, probe: &IconProbe, icon: IconName) -> bool {
+        match self.rows.get_mut(&probe.location) {
+            Some(row) if row.stamp == probe.stamp && row.icon_frame <= probe.frame => {
+                row.icon_frame = probe.frame;
+                row.icon.replace(icon) != Some(icon)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether an entry goes in the same place among entries that did not change, given what the
+/// listing told of it before and tells now.
+fn sorts_the_same(before: &Entry, now: &Entry, column: SortColumn) -> bool {
+    before.is_dir == now.is_dir
+        && match column {
+            SortColumn::Name | SortColumn::Type => true,
+            SortColumn::Size => before.size == now.size,
+            SortColumn::Date => before.modified == now.modified,
+            SortColumn::Created => before.created == now.created,
+            SortColumn::Accessed => before.accessed == now.accessed,
+        }
+}
+
+/// An icon that only a look at the disk can tell.
+struct IconProbe {
+    location: Location,
+    stamp: RowStamp,
+    frame: u64,
+    base: IconName,
+}
+
 #[derive(Clone, Debug)]
 struct ReorderOffset {
     from_delta_px: f32,
@@ -182,6 +318,7 @@ enum GroupedGridRow {
 struct GroupedGridLayout {
     revision: u64,
     sort_column: SortColumn,
+    sort_direction: SortDirection,
     cols: usize,
     tile_row_height: f32,
     rows: Vec<GroupedGridRow>,
@@ -191,32 +328,35 @@ struct GroupedGridLayout {
     row_to_tile_row: Vec<Option<usize>>,
 }
 
+/// The file on screen that a grouped grid keeps at the same height when its listing changes. It
+/// stays the same one until something else scrolls the grid: the first file of a row moves by a
+/// whole row when one above it is deleted, so following whichever comes first would add up to more
+/// than the files moved.
+struct FollowedFile {
+    path: PathBuf,
+    /// Where its row starts, measured down from the top of the visible area.
+    y: Pixels,
+    /// How far that scrolls the grid.
+    scroll: Pixels,
+}
+
 impl GroupedGridLayout {
-    fn build(
-        entries: &[Entry],
-        sort_column: SortColumn,
-        revision: u64,
-        cols: usize,
-        grid_row_h: f32,
-        today: NaiveDate,
-    ) -> Self {
+    fn build(sections: &[EntryGroup], state: &AppState, cols: usize, grid_row_h: f32) -> Self {
         let cols = cols.max(1);
-        let groups =
-            build_entry_groups_with_date(entries, sort_column, today, system_time_to_local_date);
         let mut rows = Vec::new();
         let mut tops = Vec::new();
-        let mut entry_pos = vec![(0, 0); entries.len()];
+        let mut entry_pos = vec![(0, 0); state.entries.len()];
         let mut tile_row_indices = Vec::new();
         let mut row_to_tile_row = Vec::new();
         let mut y = 0.0f32;
         let first_hdr_h = GROUP_HEADER_FIRST_HEIGHT / px(1.);
         let hdr_h = GROUP_HEADER_HEIGHT / px(1.);
 
-        for (group_ix, group) in groups.into_iter().enumerate() {
+        for (group_ix, group) in sections.iter().enumerate() {
             let is_first = group_ix == 0;
             tops.push(y);
             rows.push(GroupedGridRow::Header {
-                label: SharedString::from(group.label),
+                label: SharedString::from(&group.label),
                 is_first,
             });
             row_to_tile_row.push(None);
@@ -241,8 +381,9 @@ impl GroupedGridLayout {
         tops.push(y);
 
         Self {
-            revision,
-            sort_column,
+            revision: state.listing_revision,
+            sort_column: state.sort_column,
+            sort_direction: state.sort_direction,
             cols,
             tile_row_height: grid_row_h,
             rows,
@@ -376,6 +517,7 @@ pub struct ListView {
     pub scroll_handle: UniformListScrollHandle,
     pub grouped_list_state: ListState,
     grouped_layout: GroupedGridLayout,
+    followed_file: Option<FollowedFile>,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
     pub row_height: Pixels,
@@ -393,7 +535,8 @@ pub struct ListView {
     hovered_header: Option<u8>,
     last_listing_revision: u64,
     last_location: Option<Location>,
-    prev_entries: Vec<(Location, Entry)>,
+    /// The listing drawn last, which a new one is compared with row by row.
+    drawn_listing: PreparedListing,
     prev_deletion_watermark: Option<Instant>,
     nav_anim: Option<(Instant, NavigationDirection)>,
     reorder_offsets: HashMap<Location, ReorderOffset>,
@@ -403,11 +546,8 @@ pub struct ListView {
     exiting_scroll_top: usize,
     motion: MotionTracker<ListMotionKey>,
     special_folders: SpecialFolders,
-    entry_icon_cache: Vec<Option<IconName>>,
-    queued_icon_probes: HashSet<usize>,
-    pending_icon_probes: Vec<(usize, PathBuf, bool, IconName)>,
-    row_text_cache: Vec<Option<(SharedString, SharedString, SharedString)>>,
-    grid_label_cache: Vec<Option<(SharedString, Option<SharedString>)>>,
+    row_cache: RowCache,
+    pending_icon_probes: Vec<IconProbe>,
     resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
     base_icon_color_cache: HashMap<IconName, Hsla>,
     cached_icon_prefs: IconPreferences,
@@ -443,7 +583,7 @@ impl ListView {
         let (
             initial_rev,
             initial_loc,
-            initial_entries,
+            initial_listing,
             initial_mode,
             initial_grouped,
             initial_icon_prefs,
@@ -454,17 +594,12 @@ impl ListView {
         ) = {
             let state = app_state.read(cx);
             let cur = state.current_location.clone();
-            let snaps = state
-                .entries
-                .iter()
-                .map(|e| (entry_location(&cur, e), e.clone()))
-                .collect();
             let grid_icon_px = state.settings.grid_icon_size;
             let list_icon_px = state.settings.list_icon_size;
             (
                 state.listing_revision,
                 cur,
-                snaps,
+                state.listing(),
                 state.view_mode,
                 state.is_grouped_grid(),
                 state.icon_config.active.clone(),
@@ -487,6 +622,7 @@ impl ListView {
             scroll_handle: UniformListScrollHandle::new(),
             grouped_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
             grouped_layout: GroupedGridLayout::default(),
+            followed_file: None,
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             row_height: initial_row_height,
@@ -504,7 +640,7 @@ impl ListView {
             hovered_header: None,
             last_listing_revision: initial_rev,
             last_location: Some(initial_loc),
-            prev_entries: initial_entries,
+            drawn_listing: initial_listing,
             prev_deletion_watermark: None,
             nav_anim: None,
             reorder_offsets: HashMap::new(),
@@ -514,11 +650,8 @@ impl ListView {
             exiting_scroll_top: 0,
             motion: MotionTracker::new(),
             special_folders: SpecialFolders::from_system(),
-            entry_icon_cache: Vec::new(),
-            queued_icon_probes: HashSet::new(),
+            row_cache: RowCache::default(),
             pending_icon_probes: Vec::new(),
-            row_text_cache: Vec::new(),
-            grid_label_cache: Vec::new(),
             resolved_icon_cache: HashMap::new(),
             base_icon_color_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
@@ -748,8 +881,38 @@ impl ListView {
 
     /// Size and date text held for the row at `ix`, or `None` until that row is rendered.
     pub fn cached_row_details(&self, ix: usize) -> Option<(SharedString, SharedString)> {
-        let (_, size, date) = self.row_text_cache.get(ix)?.as_ref()?;
+        let (_, size, date) = self.cached_row(ix)?.text.as_ref()?;
         Some((size.clone(), date.clone()))
+    }
+
+    /// The icon held for the row at `ix`, or `None` until that row is rendered.
+    #[doc(hidden)]
+    pub fn cached_icon(&self, ix: usize) -> Option<IconName> {
+        self.cached_row(ix)?.icon
+    }
+
+    /// The lines of the label held for the tile at `ix`, or `None` until that tile is rendered.
+    #[doc(hidden)]
+    pub fn cached_label(&self, ix: usize) -> Option<(SharedString, Option<SharedString>)> {
+        self.cached_row(ix)?.grid_label.clone()
+    }
+
+    fn cached_row(&self, ix: usize) -> Option<&CachedRow> {
+        let entry = self.drawn_listing.entries.get(ix)?;
+        let location = entry_location(self.last_location.as_ref()?, entry);
+        let row = self.row_cache.rows.get(&location)?;
+        (row.stamp == RowStamp::of(entry)).then_some(row)
+    }
+
+    #[doc(hidden)]
+    pub fn cached_row_count(&self) -> usize {
+        self.row_cache.rows.len()
+    }
+
+    /// Whether the row of `location` is playing the entrance of a new item.
+    #[doc(hidden)]
+    pub fn is_row_entering(&self, location: &Location) -> bool {
+        self.flash_inserts.contains_key(location) || self.calm_inserts.contains_key(location)
     }
 
     pub fn animation_frame_requests(&self) -> usize {
@@ -784,51 +947,68 @@ impl ListView {
             return;
         }
         self.today = today;
-        self.row_text_cache.clear();
-        let anchor = self.first_file_on_screen(cx);
+        self.row_cache.clear_text();
         self.app_state
             .update(cx, |state, _| state.regroup_by_date(today));
-        let Some((path, y)) = anchor else {
-            return;
-        };
-        let cols = self.active_grid_columns(true);
-        let state = self.app_state.read(cx);
-        self.sync_grouped_layout(state, cols, false);
-        let layout = &self.grouped_layout;
-        let position = state
-            .entry_index_of(&path)
-            .and_then(|ix| layout.entry_pos.get(ix));
-        if let Some(&(row_ix, _)) = position {
-            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
-                .max_scroll_px;
-            let target = (px(layout.row_tops[row_ix]) - y).min(max);
-            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
-        }
     }
 
-    /// The first file in the first row of files that is on screen, and where that row starts (see
-    /// [`Self::grouped_row_y`]). Scrolling the row back there after a rebuild keeps the file at
-    /// the same height, unless it is now too close to either end of the list. `None` when the
-    /// list is at its start, which is where it then stays.
-    fn first_file_on_screen(&self, cx: &gpui::App) -> Option<(PathBuf, Pixels)> {
-        let state = self.app_state.read(cx);
-        let layout = &self.grouped_layout;
-        if !self.last_grouped_grid || layout.revision != state.listing_revision {
-            return None;
+    /// Where to scroll so that what was on screen stays there, now that `self.grouped_layout`
+    /// replaced `old`, which was scrolled by `scroll` with `top_row` first, and the file that this
+    /// follows. That is `followed`, or else the first file on screen that is still in its place
+    /// among the others, or the nearest one above the screen, which is not remembered. `None` when
+    /// none of the files is left and they were at most [`MAX_FILES_TO_FOLLOW`].
+    fn kept_grouped_scroll(
+        &self,
+        old: &GroupedGridLayout,
+        top_row: usize,
+        scroll: Pixels,
+        followed: Option<FollowedFile>,
+        state: &AppState,
+    ) -> Option<(Pixels, Option<FollowedFile>)> {
+        let drawn = &self.drawn_listing;
+        let new = &self.grouped_layout;
+        // Where the row of the file at `ix` starts now, if that file is still in its place.
+        let new_top = |ix: usize| {
+            let entry = drawn.entries.get(ix)?;
+            let new_ix = state.entry_index_of(&entry.path)?;
+            sorts_the_same(entry, state.entries.get(new_ix)?, state.sort_column)
+                .then(|| px(new.row_tops[new.entry_pos[new_ix].0]))
+        };
+        if let Some(followed) = followed {
+            if let Some(top) = drawn.index.get(&followed.path).and_then(|ix| new_top(*ix)) {
+                return Some((top - followed.y, Some(followed)));
+            }
         }
-        let top = self.grouped_list_state.logical_scroll_top();
-        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
-            return None;
+
+        if old.revision != self.last_listing_revision {
+            // Rows of a listing that was itself replaced before it was drawn.
+            return Some((scroll, None));
         }
-        let ix = layout
-            .rows
-            .get(top.item_ix..)?
-            .iter()
-            .find_map(|row| match row {
-                GroupedGridRow::Tiles { start, .. } => Some(*start),
-                GroupedGridRow::Header { .. } => None,
-            })?;
-        Some((state.entries.get(ix)?.path.clone(), self.grouped_row_y(ix)?))
+        let first = old.rows.get(top_row..)?.iter().find_map(|row| match row {
+            GroupedGridRow::Tiles { start, .. } => Some(*start),
+            GroupedGridRow::Header { .. } => None,
+        })?;
+        let old_top = |ix: usize| px(old.row_tops[old.entry_pos[ix].0]);
+        let screen_end = scroll + self.grouped_list_state.viewport_bounds().size.height;
+        let on_screen = (first..old.entry_pos.len()).take_while(|ix| old_top(*ix) < screen_end);
+        let above = (0..first).rev().take(MAX_FILES_TO_FOLLOW);
+        let found = on_screen
+            .chain(above)
+            .find_map(|ix| Some((ix, new_top(ix)?)));
+        if let Some((ix, top)) = found {
+            let y = old_top(ix) - scroll;
+            let path = drawn.entries[ix].path.clone();
+            // A file from above only stands in for those that left the screen. Files created
+            // after it must not push away the ones seen now, so the next one is chosen from them.
+            let followed = (ix >= first).then_some(FollowedFile { path, y, scroll });
+            return Some((top - y, followed));
+        }
+        let is_other_folder = drawn.entries.len() <= MAX_FILES_TO_FOLLOW
+            && !drawn
+                .entries
+                .iter()
+                .any(|entry| state.entry_index_of(&entry.path).is_some());
+        (!is_other_folder).then_some((scroll, None))
     }
 
     /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
@@ -836,9 +1016,13 @@ impl ListView {
     pub fn grouped_row_y(&self, ix: usize) -> Option<Pixels> {
         let layout = &self.grouped_layout;
         let &(row_ix, _) = layout.entry_pos.get(ix)?;
+        Some(px(*layout.row_tops.get(row_ix)?) - self.grouped_scroll_px())
+    }
+
+    fn grouped_scroll_px(&self) -> Pixels {
         let top = self.grouped_list_state.logical_scroll_top();
-        let scrolled = px(*layout.row_tops.get(top.item_ix)?) + top.offset_in_item;
-        Some(px(*layout.row_tops.get(row_ix)?) - scrolled)
+        let row_top = self.grouped_layout.row_tops.get(top.item_ix);
+        px(row_top.copied().unwrap_or(0.)) + top.offset_in_item
     }
 
     fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
@@ -851,16 +1035,50 @@ impl ListView {
             || (self.grouped_layout.tile_row_height - grid_row_h).abs() > f32::EPSILON
             || self.grouped_layout.entry_pos.len() != state.entries.len();
         if needs_rebuild {
-            self.grouped_layout = GroupedGridLayout::build(
-                &state.entries,
-                state.sort_column,
-                state.listing_revision,
-                cols,
-                grid_row_h,
-                self.today,
-            );
+            let is_new_listing = self.grouped_layout.revision != state.listing_revision
+                && self.last_location.as_ref() == Some(&state.current_location)
+                && self.grouped_layout.sort_column == state.sort_column
+                && self.grouped_layout.sort_direction == state.sort_direction;
+            let top_row = self.grouped_list_state.logical_scroll_top().item_ix;
+            let scroll = self.grouped_scroll_px();
+            // Any other scroll since then is a new place to keep, also where the end of a shorter
+            // list stopped the grid: files created there later must not pull it back.
+            let followed = self
+                .followed_file
+                .take()
+                .filter(|followed| (followed.scroll - scroll).abs() < px(0.5));
+            let prepared = state
+                .listing()
+                .groups
+                .filter(|groups| groups.column == state.sort_column && groups.today == self.today);
+            let built;
+            let sections = match &prepared {
+                Some(groups) => &groups.sections,
+                None => {
+                    built = build_entry_groups_with_date(
+                        &state.entries,
+                        state.sort_column,
+                        self.today,
+                        system_time_to_local_date,
+                    );
+                    &built
+                }
+            };
+            let layout = GroupedGridLayout::build(sections, state, cols, grid_row_h);
+            let old = std::mem::replace(&mut self.grouped_layout, layout);
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
+            // A list at its start stays there.
+            if !is_new_listing || scroll <= px(0.) {
+                return;
+            }
+            let kept = self.kept_grouped_scroll(&old, top_row, scroll, followed, state);
+            if let Some((target, followed)) = kept {
+                let row_tops = &self.grouped_layout.row_tops;
+                scroll_list_to_px(&self.grouped_list_state, row_tops, target);
+                let scroll = self.grouped_scroll_px();
+                self.followed_file = followed.map(|file| FollowedFile { scroll, ..file });
+            }
         }
     }
 
@@ -2769,10 +2987,10 @@ impl DragEntries {
         }
     }
 
-    pub(crate) fn resolve_on_drag_start(
+    fn resolve_on_drag_start(
         &self,
         state: &AppState,
-        entry_icon_cache: &[Option<IconName>],
+        row_cache: &RowCache,
         special_folders: &SpecialFolders,
     ) {
         let is_remote = matches!(state.current_location, Location::Remote { .. });
@@ -2786,9 +3004,10 @@ impl DragEntries {
                     .map(|e| {
                         let location = state.location_of(e);
                         let is_dir = e.is_dir();
-                        let icon = state
-                            .entry_index_of(&e.path)
-                            .and_then(|ix| entry_icon_cache.get(ix).copied().flatten())
+                        let icon = row_cache
+                            .rows
+                            .get(&location)
+                            .and_then(|row| row.icon)
                             .unwrap_or_else(|| {
                                 fast_icon_for_entry(&e.path, is_dir, is_remote, special_folders).0
                             });
@@ -3664,22 +3883,27 @@ impl Render for DragEntriesPreview {
 const THUMBNAIL_NOTIFY_COALESCE: Duration = Duration::from_millis(16);
 
 impl ListView {
-    fn cached_entry_icon(&mut self, ix: usize, entry: &Entry, is_remote: bool) -> IconName {
-        if self.entry_icon_cache.len() <= ix {
-            self.entry_icon_cache.resize(ix + 1, None);
-        }
-        if let Some(icon) = self.entry_icon_cache[ix] {
+    fn cached_entry_icon(&mut self, loc: &Location, entry: &Entry, is_remote: bool) -> IconName {
+        let row = self.row_cache.row(loc, entry);
+        if let (Some(icon), true) = (row.icon, row.is_icon_checked) {
             return icon;
         }
-        let is_dir = entry.is_dir();
-        let (icon, needs_probe) =
-            fast_icon_for_entry(&entry.path, is_dir, is_remote, &self.special_folders);
-        self.entry_icon_cache[ix] = Some(icon);
-        if needs_probe && self.queued_icon_probes.insert(ix) {
-            self.pending_icon_probes
-                .push((ix, entry.path.clone(), is_dir, icon));
+        let (base, needs_probe) = fast_icon_for_entry(
+            &entry.path,
+            entry.is_dir(),
+            is_remote,
+            &self.special_folders,
+        );
+        row.is_icon_checked = true;
+        if needs_probe {
+            self.pending_icon_probes.push(IconProbe {
+                location: loc.clone(),
+                stamp: row.stamp.clone(),
+                frame: row.last_frame,
+                base,
+            });
         }
-        icon
+        *row.icon.get_or_insert(base)
     }
 
     fn flush_icon_probes(&mut self, cx: &mut Context<Self>) {
@@ -3687,33 +3911,28 @@ impl ListView {
             return;
         }
         let batch = std::mem::take(&mut self.pending_icon_probes);
-        let rev = self.last_listing_revision;
         cx.spawn(async move |this, cx| {
-            let updates = cx
+            let found = cx
                 .background_executor()
                 .spawn(async move {
                     batch
                         .into_iter()
-                        .filter_map(|(ix, path, is_dir, base)| {
-                            let resolved = probe_entry_icon(&path, is_dir, base);
-                            (resolved != base).then_some((ix, resolved))
+                        .map(|probe| {
+                            let path = probe.location.path();
+                            let icon = probe_entry_icon(path, probe.stamp.is_dir, probe.base);
+                            (probe, icon)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
-            if updates.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                if this.last_listing_revision != rev {
-                    return;
+                let mut changed = false;
+                for (probe, icon) in &found {
+                    changed |= this.row_cache.set_icon(probe, *icon);
                 }
-                for (ix, icon) in updates {
-                    if ix < this.entry_icon_cache.len() {
-                        this.entry_icon_cache[ix] = Some(icon);
-                    }
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -3896,21 +4115,20 @@ impl ListView {
 
     fn cached_row_text(
         &mut self,
-        ix: usize,
+        loc: &Location,
         entry: &Entry,
     ) -> (SharedString, SharedString, SharedString) {
-        if self.row_text_cache.len() <= ix {
-            self.row_text_cache.resize(ix + 1, None);
-        }
-        if let Some(cached) = &self.row_text_cache[ix] {
-            return cached.clone();
-        }
-        let name: SharedString = entry.display_name().into();
-        let size_str: SharedString = size_text(entry).into();
-        let date_str: SharedString = format_date(entry.modified, self.today, &Local).into();
-        let tuple = (name, size_str, date_str);
-        self.row_text_cache[ix] = Some(tuple.clone());
-        tuple
+        let today = self.today;
+        let row = self.row_cache.row(loc, entry);
+        row.text
+            .get_or_insert_with(|| {
+                (
+                    entry.display_name().into(),
+                    size_text(entry).into(),
+                    format_date(entry.modified, today, &Local).into(),
+                )
+            })
+            .clone()
     }
 
     fn cached_resolved_icon(
@@ -3946,27 +4164,20 @@ impl ListView {
 
     fn cached_grid_label(
         &mut self,
-        ix: usize,
+        loc: &Location,
+        entry: &Entry,
         name: &str,
         font: Font,
         window: &Window,
     ) -> (SharedString, Option<SharedString>) {
-        if self.grid_label_cache.len() <= ix {
-            self.grid_label_cache.resize(ix + 1, None);
-        }
-        if let Some(cached) = &self.grid_label_cache[ix] {
-            return cached.clone();
-        }
-        let (l1, l2) = fit_two_line_label(
-            name,
-            self.grid_metrics.label_max_width,
-            font,
-            BODY_SIZE,
-            window,
-        );
-        let pair = (SharedString::from(l1), l2.map(SharedString::from));
-        self.grid_label_cache[ix] = Some(pair.clone());
-        pair
+        let max_width = self.grid_metrics.label_max_width;
+        let row = self.row_cache.row(loc, entry);
+        row.grid_label
+            .get_or_insert_with(|| {
+                let (l1, l2) = fit_two_line_label(name, max_width, font, BODY_SIZE, window);
+                (l1.into(), l2.map(SharedString::from))
+            })
+            .clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4157,7 +4368,7 @@ impl ListView {
         } else {
             IconMotion::Rest
         };
-        let glyph = self.cached_entry_icon(ix, entry, is_remote);
+        let glyph = self.cached_entry_icon(loc, entry, is_remote);
         let resolved_icon = self.cached_resolved_icon(
             glyph,
             base_icon_size * icon_scale,
@@ -4310,7 +4521,7 @@ impl ListView {
                             let state = this.app_state.read(cx);
                             dragged.resolve_on_drag_start(
                                 state,
-                                &this.entry_icon_cache,
+                                &this.row_cache,
                                 &this.special_folders,
                             );
                             this.dragging_locations =
@@ -4330,7 +4541,6 @@ impl ListView {
                                 .first()
                                 .map(|first| {
                                     let entry_opt = state.entry_by_path(first.location.path());
-                                    let entry_ix = state.entry_index_of(first.location.path());
                                     let thumb = if !first.is_dir {
                                         entry_opt.and_then(|entry| {
                                             this.thumbnails.get_cached(&ThumbnailKey::for_entry(
@@ -4358,10 +4568,11 @@ impl ListView {
                                     } else {
                                         None
                                     };
-                                    let (l1, l2) = entry_ix
-                                        .and_then(|i| {
-                                            this.grid_label_cache.get(i).cloned().flatten()
-                                        })
+                                    let (l1, l2) = this
+                                        .row_cache
+                                        .rows
+                                        .get(&first.location)
+                                        .and_then(|row| row.grid_label.clone())
                                         .unwrap_or_else(|| {
                                             (SharedString::from(first.name.clone()), None)
                                         });
@@ -4634,7 +4845,7 @@ impl ListView {
     ) -> gpui::AnyElement {
         let is_renaming = self.is_renaming_location(&loc);
         let drag_entries = if is_renaming { None } else { drag_entries };
-        let (name, size_str, date_str) = self.cached_row_text(ix, entry);
+        let (name, size_str, date_str) = self.cached_row_text(&loc, entry);
         let secondary_col: Hsla = if is_selected {
             theme.text.into()
         } else {
@@ -4742,7 +4953,7 @@ impl ListView {
     ) -> gpui::AnyElement {
         let is_renaming = self.is_renaming_location(&loc);
         let drag_entries = if is_renaming { None } else { drag_entries };
-        let (name, _, _) = self.cached_row_text(ix, entry);
+        let (name, _, _) = self.cached_row_text(&loc, entry);
         let base = div()
             .id(entry_element_id(&loc))
             .relative()
@@ -4818,7 +5029,7 @@ impl ListView {
     ) -> gpui::AnyElement {
         let is_renaming = self.is_renaming_location(&loc);
         let drag_entries = if is_renaming { None } else { drag_entries };
-        let (name, _, _) = self.cached_row_text(ix, entry);
+        let (name, _, _) = self.cached_row_text(&loc, entry);
 
         let base = div()
             .id(entry_element_id(&loc))
@@ -4895,8 +5106,9 @@ impl ListView {
         }
         let is_renaming = self.is_renaming_location(&loc);
         let drag_entries = if is_renaming { None } else { drag_entries };
-        let (name, _, _) = self.cached_row_text(ix, entry);
-        let (line1, line2) = self.cached_grid_label(ix, &name, font(fonts.sans.clone()), window);
+        let (name, _, _) = self.cached_row_text(&loc, entry);
+        let (line1, line2) =
+            self.cached_grid_label(&loc, entry, &name, font(fonts.sans.clone()), window);
         let base = div()
             .id(entry_element_id(&loc))
             .relative()
@@ -4987,6 +5199,7 @@ impl ListView {
     }
 
     /// Detects navigation, sort/filter reorders, user/watcher inserts, and deletions on revision change.
+    /// Returns the listing drawn before, which takes long to free when it is large.
     #[allow(clippy::too_many_arguments)]
     fn sync_listing_transitions(
         &mut self,
@@ -4997,22 +5210,18 @@ impl ListView {
         row_h_px: f32,
         now: Instant,
         reduced: bool,
-    ) {
+    ) -> Option<PreparedListing> {
         if state.listing_revision == self.last_listing_revision
             && self.last_location.as_ref() == Some(&state.current_location)
         {
-            return;
+            return None;
         }
 
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
-        self.entry_icon_cache.clear();
-        self.queued_icon_probes.clear();
-        self.pending_icon_probes.clear();
-        self.row_text_cache.clear();
-        self.grid_label_cache.clear();
         if dir_changed {
+            self.pending_icon_probes.clear();
             self.cancel_pending_thumbnails();
             self.rename_state = None;
             self.rename_generation = self.rename_generation.wrapping_add(1);
@@ -5024,12 +5233,9 @@ impl ListView {
                 self.restore_focus_after_rename = true;
             }
         }
+        self.row_cache.listing_changed();
 
-        let new_entries: Vec<(Location, Entry)> = state
-            .entries
-            .iter()
-            .map(|e| (entry_location(&state.current_location, e), e.clone()))
-            .collect();
+        let previous = std::mem::replace(&mut self.drawn_listing, state.listing());
 
         if dir_changed
             || matches!(
@@ -5055,8 +5261,7 @@ impl ListView {
             } else {
                 Some((now, state.last_arrival))
             };
-            self.prev_entries = new_entries;
-            return;
+            return Some(previous);
         }
 
         // Same directory update (sort, filter, insert, or delete).
@@ -5072,14 +5277,7 @@ impl ListView {
                 64
             };
             let win_start = entry_scroll_top.saturating_sub(32);
-            let win_end = (entry_scroll_top + win_span).min(new_entries.len());
-
-            let prev_index: HashMap<&Location, usize> = self
-                .prev_entries
-                .iter()
-                .enumerate()
-                .map(|(ix, (loc, _))| (loc, ix))
-                .collect();
+            let win_end = (entry_scroll_top + win_span).min(state.entries.len());
 
             // Record recent deletions that were near the visible viewport so they can throw right + fade.
             let del_set: HashSet<&Location> = state
@@ -5095,11 +5293,15 @@ impl ListView {
             if !del_set.is_empty() && view_mode != ViewMode::Grid {
                 let is_remote = matches!(state.current_location, Location::Remote { .. });
                 self.exiting_scroll_top = scroll_top;
-                for (old_ix, (loc, entry)) in self.prev_entries.iter().enumerate() {
-                    if old_ix >= scroll_top.saturating_sub(8)
-                        && old_ix < scroll_top + 48
-                        && del_set.contains(loc)
-                        && state.entry_index_of(loc.path()).is_none()
+                for (old_ix, entry) in previous
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .take(scroll_top + 48)
+                    .skip(scroll_top.saturating_sub(8))
+                {
+                    if del_set.contains(&entry_location(&state.current_location, entry))
+                        && state.entry_index_of(&entry.path).is_none()
                     {
                         let (icon, _) = fast_icon_for_entry(
                             &entry.path,
@@ -5121,8 +5323,15 @@ impl ListView {
                 }
             }
 
-            for (new_ix, (loc, _)) in new_entries.iter().enumerate().take(win_end).skip(win_start) {
-                if let Some(&old_ix) = prev_index.get(loc) {
+            for (new_ix, entry) in state
+                .entries
+                .iter()
+                .enumerate()
+                .take(win_end)
+                .skip(win_start)
+            {
+                let loc = entry_location(&state.current_location, entry);
+                if let Some(&old_ix) = previous.index.get(&entry.path) {
                     if old_ix != new_ix {
                         let delta_rows = if view_mode == ViewMode::Grid {
                             (old_ix / cols) as isize - (new_ix / cols) as isize
@@ -5131,7 +5340,7 @@ impl ListView {
                         };
                         if delta_rows != 0 {
                             self.reorder_offsets.insert(
-                                loc.clone(),
+                                loc,
                                 ReorderOffset {
                                     from_delta_px: delta_rows as f32 * row_h_px,
                                     started_at: now,
@@ -5139,17 +5348,17 @@ impl ListView {
                             );
                         }
                     }
-                } else if state.highlighted_inserts.contains_key(loc)
+                } else if state.highlighted_inserts.contains_key(&loc)
                     || state.last_change_origin == EntryChangeOrigin::UserAction
                 {
-                    self.flash_inserts.insert(loc.clone(), now);
+                    self.flash_inserts.insert(loc, now);
                 } else {
-                    self.calm_inserts.insert(loc.clone(), now);
+                    self.calm_inserts.insert(loc, now);
                 }
             }
         }
 
-        self.prev_entries = new_entries;
+        Some(previous)
     }
 
     fn prune_list_motion(&mut self, now: Instant, reduced: bool) {
@@ -5195,6 +5404,7 @@ impl Render for ListView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
+        self.row_cache.begin_frame();
         self.sync_today(cx);
 
         let (view_mode, is_grouped_grid, grid_icon_px, list_icon_px, row_height) = {
@@ -5216,7 +5426,7 @@ impl Render for ListView {
         };
         let grid_metrics = GridMetrics::for_icon_px(grid_icon_px);
         if grid_metrics.label_max_width != self.grid_metrics.label_max_width {
-            self.grid_label_cache.clear();
+            self.row_cache.clear_grid_labels();
         }
         self.grid_metrics = grid_metrics;
         let pending_width = self.pending_list_width.take();
@@ -5263,6 +5473,7 @@ impl Render for ListView {
             icon_resolver,
             list_item_count,
             scroll_metrics,
+            replaced_listing,
         ) = {
             let state: &AppState = self.app_state.read(cx);
             let r = is_reduced_motion(state.settings.motion_preference);
@@ -5291,7 +5502,7 @@ impl Render for ListView {
                     fallback_visible,
                 )
             };
-            self.sync_listing_transitions(
+            let replaced_listing = self.sync_listing_transitions(
                 state,
                 view_mode,
                 cols,
@@ -5347,8 +5558,14 @@ impl Render for ListView {
                 state.icon_resolver.clone(),
                 list_item_count,
                 scroll_metrics,
+                replaced_listing,
             )
         };
+        if let Some(listing) = replaced_listing {
+            cx.background_executor()
+                .spawn(async move { drop(listing) })
+                .detach();
+        }
         self.drop_evicted_thumbnails(window);
         if mode_changed {
             if let Some(ix) = self.app_state.read(cx).selected_index() {
@@ -5363,7 +5580,7 @@ impl Render for ListView {
         }
         if self.cached_grid_font.as_ref() != Some(&fonts.sans) {
             self.cached_grid_font = Some(fonts.sans.clone());
-            self.grid_label_cache.clear();
+            self.row_cache.clear_grid_labels();
         }
         let entry_count = entries.len();
         let current_top = scroll_metrics.current_top;
@@ -6616,5 +6833,85 @@ impl Render for ListView {
             self.last_frame_requested_view = Some(window.current_view());
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_that_ends_after_a_later_one_does_not_bring_back_the_old_icon() {
+        let entry = Entry::new("repo".into(), "/repo".into(), true);
+        let location = Location::from(&entry);
+        let probe = |frame| IconProbe {
+            location: location.clone(),
+            stamp: RowStamp::of(&entry),
+            frame,
+            base: IconName::Folder,
+        };
+        let mut cache = RowCache::default();
+        cache.row(&location, &entry);
+
+        assert!(cache.set_icon(&probe(2), IconName::Folder));
+        assert!(!cache.set_icon(&probe(1), IconName::FolderProjects));
+        assert_eq!(cache.rows[&location].icon, Some(IconName::Folder));
+    }
+
+    #[test]
+    fn a_probe_of_a_folder_is_not_shown_for_the_file_that_replaced_it() {
+        let folder = Entry::new("repo".into(), "/repo".into(), true);
+        let file = Entry::new("repo".into(), "/repo".into(), false);
+        let location = Location::from(&folder);
+        let mut cache = RowCache::default();
+        cache.row(&location, &folder);
+        let probe = IconProbe {
+            location: location.clone(),
+            stamp: RowStamp::of(&folder),
+            frame: 1,
+            base: IconName::Folder,
+        };
+
+        cache.row(&location, &file);
+        assert!(!cache.set_icon(&probe, IconName::FolderProjects));
+        assert_eq!(cache.rows[&location].icon, None);
+    }
+
+    #[test]
+    fn only_the_value_a_column_sorts_by_moves_an_entry() {
+        let entry = Entry::new("a.txt".into(), "/a.txt".into(), false);
+        let time = Some(SystemTime::UNIX_EPOCH);
+        type Change = fn(&mut Entry, Option<SystemTime>);
+        let changes: [(Option<SortColumn>, Change); 5] = [
+            (Some(SortColumn::Size), |entry, _| entry.size = Some(1)),
+            (Some(SortColumn::Date), |entry, time| entry.modified = time),
+            (Some(SortColumn::Created), |entry, time| {
+                entry.created = time
+            }),
+            (Some(SortColumn::Accessed), |entry, time| {
+                entry.accessed = time
+            }),
+            // Folders have their own place in every order.
+            (None, |entry, _| entry.is_dir = true),
+        ];
+        for (sorted_by, change) in changes {
+            let mut changed = entry.clone();
+            change(&mut changed, time);
+            for column in [
+                SortColumn::Name,
+                SortColumn::Size,
+                SortColumn::Date,
+                SortColumn::Created,
+                SortColumn::Accessed,
+                SortColumn::Type,
+            ] {
+                let moves = sorted_by.is_none_or(|sorted_by| sorted_by == column);
+                assert_eq!(
+                    sorts_the_same(&entry, &changed, column),
+                    !moves,
+                    "{column:?}"
+                );
+            }
+        }
     }
 }

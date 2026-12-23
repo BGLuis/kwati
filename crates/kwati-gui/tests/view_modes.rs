@@ -10,20 +10,22 @@ use gpui::{
     point, px, size, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
-use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
+use kwati_core::grouping::{
+    local_today, sort_entries_grouped_with_date, system_time_to_local_date,
+};
 use kwati_core::{
-    Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate, Settings,
-    SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    format_date, Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate,
+    Settings, SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
     GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE,
     MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 use kwati_gui::actions::register_keybindings;
-use kwati_gui::components::register_text_input_keybindings;
-use kwati_gui::state::AppState;
+use kwati_gui::components::{register_text_input_keybindings, IconName};
+use kwati_gui::state::{AppState, PreparedListing};
 use kwati_gui::tokens::{size as token_size, Fonts, BODY_SIZE};
 use kwati_gui::views::list_view::{
     fit_two_line_label, grid_columns_for_width, COMPACT_ROW_HEIGHT, GRID_GAP, GRID_PAD_X,
-    GRID_ROW_HEIGHT, GRID_TILE_HEIGHT, GRID_TILE_WIDTH,
+    GRID_ROW_HEIGHT, GRID_TILE_HEIGHT, GRID_TILE_WIDTH, GROUP_HEADER_FIRST_HEIGHT,
 };
 use kwati_gui::views::settings_view::SettingsView;
 use kwati_gui::views::{format_status_selection_metadata, MainView};
@@ -648,6 +650,199 @@ fn grid_mode_virtualizes_100k_entries(cx: &mut TestAppContext) {
     assert_eq!(selected_names(&main, cx), ["entry_000000.txt"]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn entry_in(dir: &Path, name: &str, is_dir: bool) -> Entry {
+    Entry::new(name.into(), dir.join(name), is_dir)
+}
+
+/// Lists `entries` and draws them. Nothing that runs in the background gets a turn.
+fn show_entries(main: &Entity<MainView>, entries: Vec<Entry>, cx: &mut VisualTestContext) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        });
+    });
+}
+
+#[gpui::test]
+fn a_change_keeps_the_cache_of_other_rows(cx: &mut TestAppContext) {
+    let dir = fixture("row_cache", 3);
+    fs::create_dir(dir.join("a_sub").join(".git")).unwrap();
+    let (main, cx) = open_window(cx, &dir);
+    let listed = main.read_with(cx, |main, cx| main.app_state.read(cx).entries.to_vec());
+    let icon = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_icon(ix))
+    };
+    let details = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_row_details(ix))
+            .unwrap()
+    };
+    // Only a look at the disk tells a repository from any other folder.
+    assert_eq!(icon(0, cx), Some(IconName::FolderProjects));
+    let (size, date) = details(1, cx);
+
+    // The new row moves every other one down.
+    let mut entries = listed.clone();
+    entries.insert(0, entry_in(&dir, "0_new", true));
+    entries[3].size = Some(4_096);
+    let days_400 = Duration::from_secs(400 * 24 * 60 * 60);
+    entries[4].modified = Some(SystemTime::now() - days_400);
+    let expected_date = format_date(entries[4].modified, local_today(), &Local);
+    show_entries(&main, entries, cx);
+
+    assert_eq!(icon(0, cx), Some(IconName::Folder));
+    assert_eq!(icon(1, cx), Some(IconName::FolderProjects));
+    let (size_after, date_after) = details(2, cx);
+    assert_eq!(size_after.as_ptr(), size.as_ptr(), "not worked out again");
+    assert_eq!(date_after.as_ptr(), date.as_ptr(), "not worked out again");
+    assert_eq!(details(3, cx).0, "4,0 KB");
+    assert_eq!(details(4, cx).1, expected_date);
+    assert_ne!(expected_date, date);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn an_icon_found_after_the_listing_changed_is_shown(cx: &mut TestAppContext) {
+    let dir = fixture("late_icon", 0);
+    fs::create_dir_all(dir.join("repo").join(".git")).unwrap();
+    let (main, cx) = open_window(cx, &dir);
+    let icon = |ix: usize, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).cached_icon(ix))
+    };
+
+    let repo = entry_in(&dir, "repo", true);
+    show_entries(&main, vec![repo.clone()], cx);
+    show_entries(&main, vec![entry_in(&dir, "0_new", true), repo.clone()], cx);
+    cx.run_until_parked();
+    assert_eq!(icon(1, cx), Some(IconName::FolderProjects));
+
+    // A folder that is no longer a repository, which its listed metadata does not tell.
+    fs::remove_dir(dir.join("repo").join(".git")).unwrap();
+    show_entries(&main, vec![repo], cx);
+    assert_eq!(
+        icon(0, cx),
+        Some(IconName::FolderProjects),
+        "until it is known"
+    );
+    cx.run_until_parked();
+    assert_eq!(icon(0, cx), Some(IconName::Folder));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn rows_far_from_the_screen_leave_the_cache(cx: &mut TestAppContext) {
+    let dir = fixture("row_cache_bound", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let names = (0..4_000).map(|i| format!("file_{i:04}.txt"));
+    let entries = names.map(|name| entry_in(&dir, &name, false)).collect();
+    show_entries(&main, entries, cx);
+
+    for top in (0..4_000).step_by(15) {
+        main.update(cx, |main, cx| {
+            main.list.update(cx, |list, cx| {
+                list.scroll_to_item(top);
+                cx.notify();
+            })
+        });
+    }
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(list.cached_row_details(3_990).is_some(), "still on screen");
+        let count = list.cached_row_count();
+        assert!(count < 2_500, "{count} rows are cached");
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_reload_keeps_selection_and_scroll(cx: &mut TestAppContext) {
+    type Reload = fn(&mut AppState);
+    let automatic: Reload = |state| state.reload_entries_from_background();
+    let by_the_user: Reload = |state| state.reload_entries();
+    for (grouped, reload) in [
+        (false, automatic),
+        (false, by_the_user),
+        (true, automatic),
+        (true, by_the_user),
+    ] {
+        let dir = fixture("reload_keeps_place", 90);
+        let (main, cx) = open_window(&mut *cx, &dir);
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.settings.motion_preference = MotionPreference::Full;
+                if grouped {
+                    state.set_group_items(true);
+                    state.set_view_mode(ViewMode::Grid);
+                }
+                // Ends the entrance of the rows that opening the window listed.
+                state.navigate_to(dir.clone().into());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        main.update(cx, |main, cx| {
+            let selected = Location::Local(dir.join("file_60.txt"));
+            main.app_state
+                .update(cx, |state, _| state.select_location(selected));
+            main.list.update(cx, |list, cx| {
+                list.scroll_to_item(60);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let top = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| {
+                let list = main.list.read(cx);
+                match grouped {
+                    true => list.grouped_list_state.logical_scroll_top().item_ix,
+                    false => list.scrollbar_state.current_offset,
+                }
+            })
+        };
+        let top_before = top(cx);
+        assert!(top_before > 3, "scrolled to {top_before}");
+
+        fs::write(dir.join("file_61_new.txt"), "x").unwrap();
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                reload(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(selected_names(&main, cx), ["file_60.txt"]);
+        assert_eq!(top(cx), top_before, "grouped: {grouped}");
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let entries = &main.app_state.read(cx).entries;
+            assert_eq!(entries.len(), 92);
+            let entering: Vec<_> = entries
+                .iter()
+                .filter(|entry| list.is_row_entering(&Location::from(*entry)))
+                .map(|entry| entry.display_name())
+                .collect();
+            assert_eq!(entering, ["file_61_new.txt"]);
+        });
+
+        // Now nothing changed.
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                reload(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_names(&main, cx), ["file_60.txt"]);
+        assert_eq!(top(cx), top_before, "grouped: {grouped}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[gpui::test]
@@ -1378,6 +1573,32 @@ fn a_list_at_its_start_stays_there_when_date_groups_are_rebuilt(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_folder_read_before_midnight_is_grouped_by_the_new_day(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_read_before_midnight", 2);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_group_items(true);
+            state.set_view_mode(ViewMode::Grid);
+            state.set_sort(SortColumn::Date, SortDirection::Descending);
+        });
+        main.list.update(cx, |list, cx| {
+            list.clock = Box::new(|| local_today().succ_opt().unwrap());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| state.reload_entries())
+    });
+    cx.run_until_parked();
+    let labels = main.read_with(cx, |main, cx| main.list.read(cx).grouped_section_labels());
+    assert!(labels[0].starts_with("Ontem"), "{labels:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn a_listing_that_arrives_with_the_new_day_opens_at_its_start(cx: &mut TestAppContext) {
     let dir = fixture("grouped_grid_midnight_listing", 0);
     let (main, cx) = open_window(cx, &dir);
@@ -1396,6 +1617,572 @@ fn a_listing_that_arrives_with_the_new_day_opens_at_its_start(cx: &mut TestAppCo
     });
     show_on(&main, today.succ_opt().unwrap(), cx);
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_folder_with_the_paths_of_the_one_before_opens_at_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_same_paths", 60);
+    let (main, cx) = open_window(cx, &dir);
+    let today = local_today();
+    let entries = main.read_with(cx, |main, cx| (*main.app_state.read(cx).entries).clone());
+    show_grouped(&main, SortColumn::Name, entries.clone(), today, cx);
+    scroll_grouped_to(&main, 5, px(0.), cx);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.current_location = Location::Remote {
+                profile_id: "srv".into(),
+                path: dir.clone(),
+            };
+            state.set_entries(entries);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A grid grouped by date of 60 files, one a day, scrolled down.
+fn show_scrolled_groups(
+    main: &Entity<MainView>,
+    today: NaiveDate,
+    cx: &mut VisualTestContext,
+) -> Vec<Entry> {
+    let entries: Vec<_> = (0..60)
+        .map(|i| saved_on(&format!("old_{i:02}.txt"), days_before(today, i)))
+        .collect();
+    show_grouped(main, SortColumn::Date, entries, today, cx);
+    scroll_grouped_to(main, 14, px(0.), cx);
+    main.read_with(cx, |main, cx| main.app_state.read(cx).entries.to_vec())
+}
+
+/// The names of the files whose tiles are at least partly on screen, and where their rows start.
+fn grouped_files_on_screen(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, Pixels)> {
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let height = list.grouped_list_state.viewport_bounds().size.height;
+        let entries = main.app_state.read(cx).entries.iter().enumerate();
+        entries
+            .map(|(ix, entry)| (entry.display_name(), list.grouped_row_y(ix).unwrap()))
+            .filter(|(_, y)| *y + GRID_ROW_HEIGHT > px(0.) && *y < height)
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_grouped_grid_keeps_its_place_when_the_first_files_on_screen_leave_it(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_first_leaves", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    type Change = fn(&mut Entry, NaiveDate) -> bool;
+    let deleted: Change = |_, _| false;
+    let written_today: Change = |entry, today| {
+        entry.modified = Some(noon(today));
+        true
+    };
+
+    for change in [deleted, written_today] {
+        for changed_files in [1, 2] {
+            let mut entries = show_scrolled_groups(&main, today, cx);
+            let before = grouped_files_on_screen(&main, cx);
+            let changed: Vec<_> = before[..changed_files]
+                .iter()
+                .map(|(name, _)| name)
+                .collect();
+            entries.retain_mut(|entry| {
+                !changed.contains(&&entry.display_name()) || change(entry, today)
+            });
+            // Those written today come first, under the heading of the day.
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
+            show_entries(&main, entries, cx);
+            cx.run_until_parked();
+
+            let (name, y) = &before[changed_files];
+            let after = grouped_files_on_screen(&main, cx);
+            let y_after = after
+                .iter()
+                .find(|(other, _)| other == name)
+                .map(|(_, y)| *y);
+            assert!(
+                y_after.is_some_and(|after| (after - *y).abs() < px(0.5)),
+                "{name} moved from {y} to {y_after:?}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_grouped_grid_keeps_its_offset_when_every_file_on_screen_leaves_it(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_all_leave", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let height_of = |name: &str, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let entries = &main.app_state.read(cx).entries;
+            let ix = entries.iter().position(|e| e.display_name() == name);
+            main.list.read(cx).grouped_row_y(ix.unwrap()).unwrap()
+        })
+    };
+
+    // Those on screen are deleted. The ones below take their place, and the one above stays,
+    // whether or not files arrive at the start.
+    for new_files in [0, 40] {
+        let old = show_scrolled_groups(&main, today, cx);
+        let on_screen = grouped_files_on_screen(&main, cx);
+        let first = old.iter().position(|e| e.display_name() == on_screen[0].0);
+        let above = old[first.unwrap() - 1].display_name();
+        let before = height_of(&above, cx);
+        let new = (0..new_files).map(|i| saved_on(&format!("new_{i:02}.txt"), today));
+        let kept = old.into_iter().filter(|entry| {
+            !on_screen
+                .iter()
+                .any(|(name, _)| *name == entry.display_name())
+        });
+        show_entries(&main, new.chain(kept).collect(), cx);
+        cx.run_until_parked();
+        let after = height_of(&above, cx);
+        assert!((after - before).abs() < px(0.5), "{before} became {after}");
+    }
+
+    // All the files are written again, in the opposite order.
+    let mut entries = show_scrolled_groups(&main, today, cx);
+    let scrolled = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| -main.list.read(cx).grouped_row_y(0).unwrap())
+    };
+    let before = scrolled(cx);
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.modified = Some(noon(days_before(today, 60 - i)));
+    }
+    entries.reverse();
+    show_entries(&main, entries, cx);
+    cx.run_until_parked();
+    let after = scrolled(cx);
+    assert!((after - before).abs() < px(0.5), "{before} became {after}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_grouped_grid_keeps_its_place_when_two_listings_arrive_before_a_frame(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_two_listings", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let old = show_scrolled_groups(&main, today, cx);
+    let before = grouped_files_on_screen(&main, cx);
+    let new = (0..30).map(|i| saved_on(&format!("new_{i:02}.txt"), today));
+    let entries: Vec<_> = new.chain(old).collect();
+
+    main.update(cx, |main, cx| {
+        let selected = entries.iter().position(|e| e.display_name() == before[0].0);
+        main.app_state
+            .update(cx, |state, _| state.set_entries(entries.clone()));
+        main.list.update(cx, |list, cx| {
+            list.app_state
+                .update(cx, |state, _| state.select_index(selected.unwrap()));
+            // A key works out the rows of the first listing, which is never drawn.
+            list.select_next(cx);
+        });
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(grouped_files_on_screen(&main, cx)[0], before[0]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn sorting_a_grouped_grid_shows_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_sorted", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    for (column, direction) in [
+        (SortColumn::Date, SortDirection::Ascending),
+        (SortColumn::Name, SortDirection::Descending),
+    ] {
+        show_scrolled_groups(&main, today, cx);
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_current_sort(column, direction);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)), "{column:?}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `count` files of `today`, in the order of a grouped grid.
+fn files_of(today: NaiveDate, prefix: &str, count: usize) -> Vec<Entry> {
+    (0..count)
+        .map(|i| saved_on(&format!("{prefix}_{i:04}.txt"), today))
+        .collect()
+}
+
+fn grouped_scroll_px(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Pixels {
+    main.read_with(cx, |main, cx| {
+        GROUP_HEADER_FIRST_HEIGHT - main.list.read(cx).grouped_row_y(0).unwrap()
+    })
+}
+
+/// Lists `entries` and lets everything that follows from it end.
+fn land(main: &Entity<MainView>, entries: &[Entry], cx: &mut VisualTestContext) {
+    show_entries(main, entries.to_vec(), cx);
+    cx.run_until_parked();
+}
+
+fn assert_scrolled_to(
+    main: &Entity<MainView>,
+    expected: Pixels,
+    when: &str,
+    cx: &mut VisualTestContext,
+) {
+    let scroll = grouped_scroll_px(main, cx);
+    assert!(
+        (scroll - expected).abs() < px(0.5),
+        "{when}: at {scroll} instead of {expected}"
+    );
+}
+
+#[gpui::test]
+fn files_that_come_and_go_above_the_screen_do_not_move_a_grouped_grid(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_come_and_go", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let with_download = [files_of(today, "download", 1), files.clone()].concat();
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+
+    let tops = [(20, px(0.)), (20, px(30.)), (usize::MAX, px(0.))];
+    for (top_row, hidden_part) in tops {
+        // The second time, the user has scrolled since the file to follow was chosen.
+        scroll_grouped_to(&main, top_row, hidden_part, cx);
+        let before = grouped_scroll_px(&main, cx);
+        for _ in 0..8 {
+            land(&main, &with_download, cx);
+            land(&main, &files, cx);
+        }
+        assert_scrolled_to(&main, before, &format!("{top_row} + {hidden_part}"), cx);
+    }
+
+    // The end of the list takes a row away once, and the grid stays there.
+    let with_last = [files.clone(), files_of(today, "last", 1)].concat();
+    land(&main, &with_last, cx);
+    scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+    let before = grouped_scroll_px(&main, cx);
+    for _ in 0..8 {
+        land(&main, &files, cx);
+        assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "one row less", cx);
+        land(&main, &with_last, cx);
+        assert_scrolled_to(&main, before - GRID_ROW_HEIGHT, "the last is back", cx);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_deleted_above_the_screen_move_a_grouped_grid_as_much_as_its_files(
+    cx: &mut TestAppContext,
+) {
+    let dir = fixture("grouped_grid_deleted_above", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let mut files = files_of(today, "file", 300);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    let cols = main.read_with(cx, |main, cx| main.list.read(cx).grid_columns());
+    assert!(cols > 1);
+
+    for top_row in [30, 20] {
+        scroll_grouped_to(&main, top_row, px(0.), cx);
+        let before = grouped_scroll_px(&main, cx);
+        for _ in 0..2 * cols {
+            files.remove(0);
+            land(&main, &files, cx);
+        }
+        assert_scrolled_to(&main, before - GRID_ROW_HEIGHT * 2., "two rows deleted", cx);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_created_at_the_end_do_not_pull_a_grouped_grid_along(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_new_end", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let new = files_of(today, "new", 100);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    let cols = main.read_with(cx, |main, cx| main.list.read(cx).grid_columns());
+
+    // How many files each listing still has: none of those on screen, some of them, and fewer
+    // and fewer.
+    let one_by_one: Vec<usize> = (200..300).rev().collect();
+    for listings in [&[200][..], &[300 - 2 * cols], &[290, 200], &one_by_one] {
+        land(&main, &files, cx);
+        scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+        let at_end = grouped_scroll_px(&main, cx);
+        for left in listings {
+            land(&main, &files[..*left], cx);
+        }
+        let left = *listings.last().unwrap();
+        let shorter = grouped_scroll_px(&main, cx);
+        let rows_gone = (300_usize.div_ceil(cols) - left.div_ceil(cols)) as f32;
+        let expected = at_end - GRID_ROW_HEIGHT * rows_gone;
+        assert_scrolled_to(&main, expected, "at the new end", cx);
+        for count in 1..=100 {
+            land(&main, &[&files[..left], &new[..count]].concat(), cx);
+            let when = format!("{} listings, {left} left, {count} created", listings.len());
+            assert_scrolled_to(&main, shorter, &when, cx);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn files_created_where_the_ones_on_screen_were_do_not_push_those_seen_now(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_new_middle", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 20, px(0.), cx);
+    let gone = grouped_files_on_screen(&main, cx);
+    let first = files
+        .iter()
+        .position(|entry| entry.display_name() == gone[0].0)
+        .unwrap();
+    let (above, below) = (&files[..first], &files[first + gone.len()..]);
+    land(&main, &[above, below].concat(), cx);
+
+    let seen = grouped_files_on_screen(&main, cx);
+    let new = files_of(today, "new", 40);
+    land(&main, &[above, &new[..], below].concat(), cx);
+    assert_eq!(grouped_files_on_screen(&main, cx), seen);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_grouped_grid_forgets_the_file_it_followed_once_it_was_at_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_forgets", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 20, px(0.), cx);
+    let before = grouped_scroll_px(&main, cx);
+    land(&main, &files, cx);
+
+    scroll_grouped_to(&main, 0, px(0.), cx);
+    let more = [files_of(today, "a_new", 100), files].concat();
+    land(&main, &more, cx);
+    scroll_grouped_to(&main, 20, px(0.), cx);
+    land(&main, &more, cx);
+    assert_scrolled_to(&main, before, "at the same height as the first time", cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_grouped_grid_follows_its_file_past_a_listing_that_was_never_drawn(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_never_drawn", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let with_download = [files_of(today, "download", 1), files.clone()].concat();
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 20, px(0.), cx);
+    let before = grouped_scroll_px(&main, cx);
+    let on_screen = grouped_files_on_screen(&main, cx)[0].0.clone();
+    let selected = files.iter().position(|e| e.display_name() == on_screen);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_entries(with_download);
+            state.select_index(selected.unwrap() + 1);
+        });
+        // A key works out the rows of the first listing, which is never drawn.
+        main.list.update(cx, |list, cx| list.select_next(cx));
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(files.clone());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_scrolled_to(&main, before, "the file is where it was", cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_key_pressed_between_two_listings_keeps_what_it_shows(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_key_between", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    scroll_grouped_to(&main, 5, px(0.), cx);
+
+    let more = [files_of(today, "a_new", 100), files].concat();
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_entries(more.clone());
+            state.select_index(250);
+        });
+        main.list.update(cx, |list, cx| list.select_next(cx));
+        main.app_state.update(cx, |state, cx| {
+            state.set_entries(more);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let selected = selected_names(&main, cx);
+    let on_screen = grouped_files_on_screen(&main, cx);
+    assert!(
+        on_screen.iter().any(|(name, _)| *name == selected[0]),
+        "{selected:?} is not among {on_screen:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Looking for a file to follow must not cost more in a larger folder.
+#[gpui::test]
+fn a_grouped_grid_looks_for_a_file_to_follow_only_nearby(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_far_files", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 6_000);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    let cols = main.read_with(cx, |main, cx| main.list.read(cx).grid_columns());
+    scroll_grouped_to(&main, 2_500 / cols, px(0.), cx);
+    let before = grouped_scroll_px(&main, cx);
+
+    // The nearest file left above the screen moved down, but it is too far away to be followed.
+    let new = files_of(today, "a_new", 10 * cols);
+    land(
+        &main,
+        &[&new[..], &files[..1_400], &files[2_700..]].concat(),
+        cx,
+    );
+    assert_scrolled_to(&main, before, "1,300 files deleted", cx);
+
+    land(&main, &files_of(today, "other", 6_000), cx);
+    assert_scrolled_to(&main, before, "all of them replaced", cx);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Only a change of the listing keeps the place.
+#[gpui::test]
+fn a_grouped_grid_drawn_in_another_way_shows_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_other_way", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    type Change = fn(&mut AppState);
+    let change = |change: Change, cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                change(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+
+    show_scrolled_groups(&main, today, cx);
+    change(
+        |state| state.settings.grid_icon_size = MAX_GRID_ICON_SIZE,
+        cx,
+    );
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)), "tile size");
+
+    let mut entries = show_scrolled_groups(&main, today, cx);
+    change(|state| state.set_current_view_mode(ViewMode::Details), cx);
+    entries.pop();
+    show_entries(&main, entries, cx);
+    change(|state| state.set_current_view_mode(ViewMode::Grid), cx);
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)), "view mode");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grid_labels_are_cut_again_for_another_width_or_font(cx: &mut TestAppContext) {
+    let dir = fixture("grid_labels_again", 1);
+    let (main, cx) = open_window(cx, &dir);
+    let label = |cx: &mut VisualTestContext| {
+        main.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let label = main.read_with(cx, |main, cx| main.list.read(cx).cached_label(1));
+        // Held by the caller, so that no later label can take its address.
+        label.unwrap().0
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        })
+    });
+    let first = label(cx);
+    assert_eq!(label(cx).as_ptr(), first.as_ptr(), "nothing changed");
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.settings.grid_icon_size = MAX_GRID_ICON_SIZE;
+            cx.notify();
+        })
+    });
+    let wider = label(cx);
+    assert_ne!(wider.as_ptr(), first.as_ptr());
+
+    cx.update(|_, cx| {
+        let mut fonts = Fonts::get(cx);
+        fonts.sans = "Another Font".into();
+        cx.set_global(fonts);
+    });
+    assert_ne!(label(cx).as_ptr(), wider.as_ptr());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn groups_prepared_for_another_column_are_not_shown(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_other_column", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let entries = vec![
+        entry_in(&dir, "b.txt", false),
+        entry_in(&dir, "a.txt", false),
+    ];
+    show_grouped(&main, SortColumn::Name, entries.clone(), local_today(), cx);
+    let labels = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).grouped_section_labels())
+    };
+    let by_name = labels(cx);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.apply_listing(PreparedListing::new(entries, Some(SortColumn::Size)));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(labels(cx), by_name);
 
     let _ = fs::remove_dir_all(&dir);
 }

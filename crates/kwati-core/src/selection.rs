@@ -228,13 +228,14 @@ impl Selection {
 
     /// Reconciles the selection against a slice of [`Location`]s directly.
     pub fn reload_locations(&mut self, locations: &[Location]) {
-        let valid_locations: HashSet<Location> = locations.iter().cloned().collect();
-        self.selected.retain(|loc| valid_locations.contains(loc));
-        if let Some(ref anchor) = self.anchor {
-            if !valid_locations.contains(anchor) {
-                self.anchor = None;
-            }
-        }
+        let valid_locations: HashSet<&Location> = locations.iter().collect();
+        self.retain(|loc| valid_locations.contains(loc));
+    }
+
+    /// Drops every selected location, and the anchor, for which `is_listed` is false.
+    pub fn retain(&mut self, is_listed: impl Fn(&Location) -> bool) {
+        self.selected.retain(&is_listed);
+        self.anchor = self.anchor.take().filter(&is_listed);
         self.bump_revision();
     }
 

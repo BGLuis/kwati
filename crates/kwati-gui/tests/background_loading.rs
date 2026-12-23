@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::ThreadId;
@@ -8,11 +10,11 @@ use std::thread::ThreadId;
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{AppContext as _, BackgroundExecutor, Entity, TestAppContext};
 use kwati_core::{
     call_bounded, is_call_refused, AuthMethod, Backend, BackendError, BoundedCall,
     ConnectionProfile, Entry, Listing, Location, Protocol, ReconnectingBackend, RetryPolicy,
-    VolumeKind, DEFAULT_MAX_ABANDONED,
+    SortColumn, SortDirection, VolumeKind, DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::state::{AppState, EntryChangeOrigin, NavigationDirection, NetworkMountStatus};
 
@@ -101,6 +103,8 @@ fn a_refresh_does_not_cancel_a_navigation_still_loading(cx: &mut TestAppContext)
 struct RecordingBackend {
     folders: Mutex<HashMap<PathBuf, Vec<&'static str>>>,
     timing_out: Mutex<HashSet<PathBuf>>,
+    // How long the next read takes on the clock of the test.
+    next_delay: Mutex<Option<(BackgroundExecutor, Duration)>>,
     reads: Mutex<Vec<PathBuf>>,
 }
 
@@ -114,6 +118,10 @@ impl RecordingBackend {
 
     fn time_out(&self, path: &str) {
         self.timing_out.lock().unwrap().insert(PathBuf::from(path));
+    }
+
+    fn delay_next_read(&self, cx: &TestAppContext, delay: Duration) {
+        *self.next_delay.lock().unwrap() = Some((cx.executor(), delay));
     }
 
     fn answer(&self, path: &str) {
@@ -139,6 +147,10 @@ impl Backend for SharedBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         let path = location.path().to_path_buf();
         self.0.reads.lock().unwrap().push(path.clone());
+        let delay = self.0.next_delay.lock().unwrap().take();
+        if let Some((executor, delay)) = delay {
+            executor.advance_clock(delay);
+        }
         if self.0.timing_out.lock().unwrap().contains(&path) {
             return Err(BackendError::Io(io::ErrorKind::TimedOut.into()));
         }
@@ -233,6 +245,253 @@ fn background_changes_do_not_restart_a_navigation(cx: &mut TestAppContext) {
 
     assert_eq!(names(&state, cx), ["inside.txt"]);
     assert_eq!(backend.take_reads(), [PathBuf::from("/target")]);
+}
+
+/// Tells `state` that its folder changed.
+fn change(state: &Entity<AppState>, cx: &mut TestAppContext) {
+    state.update(cx, |state, _| state.reload_entries_from_background());
+}
+
+/// Reads the folder again after a change, in 100 ms, so the next change waits for 400 ms.
+fn reload_in_100_ms(state: &Entity<AppState>, cx: &mut TestAppContext, backend: &RecordingBackend) {
+    backend.delay_next_read(cx, Duration::from_millis(100));
+    change(state, cx);
+    cx.run_until_parked();
+    assert_eq!(backend.take_reads(), [PathBuf::from("/old")]);
+}
+
+#[gpui::test]
+fn the_last_change_of_a_burst_is_listed(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    let bursts: [&[&'static str]; 4] = [&["1"], &["1", "2"], &["1", "2", "3"], &["4"]];
+    let mut listed = Vec::new();
+
+    for files in bursts {
+        backend.set_folder("/old", files);
+        change(&state, cx);
+        // The folder changes again before what was read is shown.
+        read_without_delivering(cx, &backend, "/old");
+        backend.take_reads();
+        listed.push(names(&state, cx));
+    }
+    assert_eq!(listed[1..3], [vec!["1"], vec!["1", "2"]], "none restarts");
+
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["4"]);
+}
+
+#[gpui::test]
+fn changes_after_a_reload_wait_for_a_multiple_of_its_time(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    reload_in_100_ms(&state, cx, &backend);
+
+    backend.set_folder("/old", &["b.txt"]);
+    for _ in 0..10 {
+        change(&state, cx);
+        cx.executor().advance_clock(Duration::from_millis(39));
+        cx.run_until_parked();
+    }
+    assert!(backend.take_reads().is_empty());
+    assert_eq!(names(&state, cx), ["a.txt"]);
+
+    cx.executor().advance_clock(Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["b.txt"]);
+    assert_eq!(backend.take_reads(), [PathBuf::from("/old")], "one for all");
+
+    // The user does not wait, and what waited needs no reload of its own any more.
+    reload_in_100_ms(&state, cx, &backend);
+    backend.set_folder("/old", &["c.txt"]);
+    change(&state, cx);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["c.txt"]);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(backend.take_reads(), [PathBuf::from("/old")]);
+}
+
+#[gpui::test]
+fn one_slow_reload_does_not_hide_changes_for_long(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    backend.delay_next_read(cx, Duration::from_secs(9));
+    change(&state, cx);
+    cx.run_until_parked();
+
+    backend.set_folder("/old", &["b.txt"]);
+    change(&state, cx);
+    cx.executor().advance_clock(Duration::from_millis(4_990));
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["a.txt"]);
+    cx.executor().advance_clock(Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["b.txt"]);
+}
+
+#[gpui::test]
+fn a_reload_stuck_for_longer_than_a_listing_may_take_is_replaced(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    let timeout = state.read_with(cx, |state, _| state.list_timeout());
+    backend.delay_next_read(cx, timeout);
+    change(&state, cx);
+    read_without_delivering(cx, &backend, "/old");
+    backend.take_reads();
+    backend.set_folder("/old", &["b.txt"]);
+
+    change(&state, cx);
+    read_without_delivering(cx, &backend, "/old");
+    assert_eq!(names(&state, cx), ["a.txt"], "the first one was given up");
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["b.txt"]);
+}
+
+#[gpui::test]
+fn a_change_that_waits_is_read_unless_the_folder_is_left(cx: &mut TestAppContext) {
+    type Action = fn(&mut AppState);
+    let actions: [(Action, &[&str]); 5] = [
+        (|state| state.cancel_load(), &["/old"]),
+        (
+            |state| state.navigate_to(remote("/missing")),
+            &["/missing", "/old"],
+        ),
+        (|state| state.navigate_to(remote("/target")), &["/target"]),
+        (|state| state.disconnect_profile("srv"), &[]),
+        (|state| state.open_trash(), &[]),
+    ];
+    for (action, reads) in actions {
+        let (state, backend) = state_on_old_folder(cx);
+        reload_in_100_ms(&state, cx, &backend);
+        change(&state, cx);
+        state.update(cx, |state, _| action(state));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            backend.take_reads(),
+            reads.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[gpui::test]
+fn a_reload_that_never_ends_does_not_hide_later_changes(cx: &mut TestAppContext) {
+    type Interrupt = fn(&mut AppState, &Arc<RecordingBackend>);
+    let interrupts: [(Interrupt, &str); 3] = [
+        (|state, _| state.cancel_load(), "/old"),
+        (|state, _| state.navigate_to(remote("/target")), "/target"),
+        (
+            |state, backend| {
+                state.disconnect_profile("srv");
+                connect(state, backend);
+            },
+            "/old",
+        ),
+    ];
+    for (interrupt, folder) in interrupts {
+        let (state, backend) = state_on_old_folder(cx);
+        backend.delay_next_read(cx, Duration::from_millis(100));
+        change(&state, cx);
+        read_without_delivering(cx, &backend, "/old");
+        change(&state, cx);
+        state.update(cx, |state, _| interrupt(state, &backend));
+        cx.run_until_parked();
+        backend.take_reads();
+
+        backend.set_folder(folder, &["b.txt"]);
+        change(&state, cx);
+        cx.run_until_parked();
+        assert_eq!(names(&state, cx), ["b.txt"]);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(backend.take_reads(), [PathBuf::from(folder)], "only once");
+    }
+}
+
+#[gpui::test]
+fn a_reload_keeps_the_order_chosen_while_it_was_read(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    backend.set_folder("/old", &["a.txt", "b.txt", "c.txt"]);
+    change(&state, cx);
+    read_without_delivering(cx, &backend, "/old");
+
+    state.update(cx, |state, _| {
+        state.set_current_sort(SortColumn::Name, SortDirection::Descending);
+    });
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["c.txt", "b.txt", "a.txt"]);
+}
+
+#[gpui::test]
+fn a_change_that_waits_does_not_bring_back_a_cancelled_banner(cx: &mut TestAppContext) {
+    for is_cancelled in [false, true] {
+        let (state, backend) = state_on_old_folder(cx);
+        backend.time_out("/old");
+        backend.delay_next_read(cx, Duration::from_millis(100));
+        change(&state, cx);
+        read_without_delivering(cx, &backend, "/old");
+        change(&state, cx);
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
+        });
+
+        if is_cancelled {
+            state.update(cx, |state, _| state.cancel_load());
+        }
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&shown);
+        cx.update(|cx| {
+            cx.observe(&state, move |state, cx| {
+                log.borrow_mut().push(state.read(cx).network_status);
+            })
+            .detach();
+        });
+        backend.answer("/old");
+        backend.set_folder("/old", &["b.txt"]);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+
+        assert_eq!(names(&state, cx), ["b.txt"]);
+        let shows_connecting = shown.borrow().contains(&NetworkMountStatus::Connecting);
+        assert_eq!(shows_connecting, !is_cancelled);
+    }
+}
+
+#[gpui::test]
+fn a_reload_keeps_only_the_selected_files_that_it_lists(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    backend.set_folder("/old", &["a.txt", "b.txt"]);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    let on_server = remote("/old/a.txt");
+    state.update(cx, |state, _| {
+        state.select_location(on_server.clone());
+        state.toggle_select_location(remote("/old/b.txt"));
+        // A file of this computer with the path of one on the server.
+        state.toggle_select_location(Location::Local("/old/a.txt".into()));
+        assert_eq!(state.selected_count(), 3);
+    });
+
+    backend.set_folder("/old", &["a.txt"]);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.selected_locations(), [on_server]);
+        assert_eq!(state.selected_count(), 1);
+    });
+}
+
+#[gpui::test]
+fn a_folder_just_opened_does_not_wait_for_the_one_before(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    reload_in_100_ms(&state, cx, &backend);
+    state.update(cx, |state, _| state.navigate_to(remote("/target")));
+    cx.run_until_parked();
+
+    backend.set_folder("/target", &["b.txt"]);
+    change(&state, cx);
+    cx.run_until_parked();
+    assert_eq!(names(&state, cx), ["b.txt"]);
 }
 
 #[gpui::test]
