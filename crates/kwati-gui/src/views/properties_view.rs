@@ -761,7 +761,7 @@ impl PropertiesView {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let sections = inspect_content_details(&path);
+                let sections = inspect_content_details(&path, &cancel);
                 let _ = tx.unbounded_send(sections);
             });
 
