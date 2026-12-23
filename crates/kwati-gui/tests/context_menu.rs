@@ -23,7 +23,7 @@ use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
 use kwati_gui::views::{
-    menu_action_icon, ContextMenuAction, ContextMenuEntry, DialogKind, MainView,
+    menu_action_icon, ContextMenuAction, ContextMenuEntry, ContextMenuEvent, DialogKind, MainView,
 };
 
 fn clipboard() -> MutexGuard<'static, ()> {
@@ -2618,6 +2618,32 @@ fn the_menu_marks_the_order_clicked_before_the_rows_change(cx: &mut TestAppConte
         })
         .collect();
     assert_eq!(checked, [SortColumn::Size]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_menu_ungroups_a_grid_whose_groups_are_not_ready(cx: &mut TestAppContext) {
+    let root = fixture("menu_ungroups_during_a_sort");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root);
+    let (state, menu) = main.read_with(cx, |main, _| {
+        (main.app_state.clone(), main.context_menu.clone())
+    });
+    state.update(cx, |state, _| state.set_current_group_items(true));
+    cx.run_until_parked();
+
+    for action in [
+        ContextMenuAction::SetViewMode(ViewMode::Grid),
+        ContextMenuAction::ToggleGroupItems,
+    ] {
+        menu.update(cx, |_, cx| cx.emit(ContextMenuEvent::Execute(action)));
+    }
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_mode, ViewMode::Grid);
+        assert!(!state.group_items);
+    });
 
     let _ = fs::remove_dir_all(&root);
 }

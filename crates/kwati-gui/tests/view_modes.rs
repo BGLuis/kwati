@@ -1408,6 +1408,43 @@ fn a_grouped_grid_changes_its_groups_with_its_order(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn ctrl_g_works_on_a_grid_whose_groups_are_not_ready(cx: &mut TestAppContext) {
+    let dir = fixture("ungrouped_during_a_sort", 2);
+    let (main, cx) = open_window(cx, &dir);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| state.set_current_group_items(true));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("ctrl-2 ctrl-g");
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.view_mode, ViewMode::Grid);
+        assert!(!state.group_items);
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_header_shows_the_order_clicked_before_the_rows_change(cx: &mut TestAppContext) {
+    let dir = fixture("header_during_a_sort", 2);
+    let (main, cx) = open_window(cx, &dir);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    for arrow in ["col-sort-size ▲", "col-sort-size ▼"] {
+        let shown = state.update(cx, |state, cx| {
+            state.toggle_sort(SortColumn::Size);
+            cx.notify();
+            state.listing_revision
+        });
+        assert!(cx.debug_bounds(arrow).is_some(), "{arrow}");
+        state.read_with(cx, |state, _| assert_eq!(state.listing_revision, shown));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(arrow).is_some(), "{arrow}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn a_view_that_keeps_the_order_is_shown_at_once(cx: &mut TestAppContext) {
     let dir = fixture("view_during_a_sort", 0);
     let (main, cx) = open_window(cx, &dir);

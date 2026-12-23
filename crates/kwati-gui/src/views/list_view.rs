@@ -6006,6 +6006,9 @@ impl Render for ListView {
                         .child(
                             div()
                                 .id("col-sort-size")
+                                .debug_selector(|| {
+                                    format!("col-sort-size{}", sort_indicator(SortColumn::Size))
+                                })
                                 .w(SIZE_COLUMN)
                                 .flex()
                                 .justify_end()
