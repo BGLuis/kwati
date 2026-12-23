@@ -1535,6 +1535,13 @@ impl AppState {
         self.volume_queries.name_network_mount(mount);
     }
 
+    /// Leaves the folders unwatched. A watcher may report the files a test created just before,
+    /// and the reload that follows asks for the volume once more.
+    #[doc(hidden)]
+    pub fn never_watch_for_test(&mut self) {
+        self.set_watcher_factory_for_test(Arc::new(|_, _, _| None));
+    }
+
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
     pub fn current_volume_kind(&self) -> Option<VolumeKind> {
         let Location::Local(current) = &self.current_location else {
@@ -3981,5 +3988,15 @@ mod tests {
 
         assert_eq!(removed.path(), Some(Path::new("/kwati-gone")));
         assert_eq!(state.places()[0].path(), Some(Path::new("/kwati-kept")));
+    }
+
+    #[test]
+    fn a_listing_equal_to_the_one_shown_brings_its_own_groups() {
+        let entries = vec![Entry::new("a.txt".into(), "/a.txt".into(), false)];
+        let shown = PreparedListing::new(entries.clone(), None);
+        let listing = PreparedListing::new(entries, Some(SortColumn::Name)).or_shown(&shown);
+
+        assert!(listing.has_entries_of(&shown));
+        assert!(listing.groups.is_some());
     }
 }

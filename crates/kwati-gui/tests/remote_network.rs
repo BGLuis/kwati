@@ -938,6 +938,7 @@ fn a_network_folder_connects_or_times_out(cx: &mut gpui::TestAppContext) {
             }
             VolumeKind::Network
         }));
+        state.never_watch_for_test();
         state.attach(cx);
         state
     });

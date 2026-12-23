@@ -439,29 +439,63 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     );
 }
 
+/// Like [`warmed_up_window`], but the listing is `count` files of which `dir` may hold only the
+/// first ones. The folder is never read nor watched, so nothing replaces them.
+fn warmed_up_window_in_memory<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    count: usize,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let entries = (0..count)
+        .map(|i| {
+            let name = format!("file_{i:05}.txt");
+            Entry::new(name.clone().into(), dir.join(name), false).with_size(1)
+        })
+        .collect();
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir.to_path_buf()));
+            state.never_watch_for_test();
+            state.attach(cx);
+            state.set_entries(entries);
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+    select(&main, cx, FIRST_FILE);
+    cx.simulate_keystrokes("down down down");
+    (main, cx)
+}
+
 #[gpui::test]
 fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
-    let small = Fixture::with_files("extending_small", 50);
-    let huge = Fixture::with_files("extending_huge", 20_000);
+    // Searching the listing for the end of the selection takes about 1.7 times as long with
+    // 20,000 entries, too close to the limit below to fail every time.
+    const HUGE: usize = 60_000;
+    let fixture = Fixture::with_files("extending", 50);
     cx.update(|cx| {
         register_keybindings(cx);
         register_text_input_keybindings(cx);
     });
 
     let mut small_cx = cx.clone();
-    let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
-    let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
+    let (small_main, small_cx) = warmed_up_window_in_memory(&mut small_cx, &fixture.root, 50);
+    let (huge_main, huge_cx) = warmed_up_window_in_memory(cx, &fixture.root, HUGE);
 
     let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "shift-down");
-    let selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
-        main.read_with(cx, |main, cx| main.app_state.read(cx).selected_count())
+    let listed_and_selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let state = main.app_state.read(cx);
+            (state.entries.len(), state.selected_count())
+        })
     };
-    assert_eq!(selected(&small_main, small_cx), 1 + 15);
-    assert_eq!(selected(&huge_main, huge_cx), 1 + 15);
+    assert_eq!(listed_and_selected(&small_main, small_cx), (50, 1 + 15));
+    assert_eq!(listed_and_selected(&huge_main, huge_cx), (HUGE, 1 + 15));
 
     assert!(
         huge_step <= small_step * 3 / 2,
-        "one step takes {huge_step:?} with 20,000 entries but {small_step:?} with 50"
+        "one step takes {huge_step:?} with 60,000 entries but {small_step:?} with 50"
     );
 }
 
@@ -514,7 +548,6 @@ struct RemovalList<'a> {
     all: Vec<Entry>,
     kept: Vec<Entry>,
     removed: Vec<Location>,
-    marking: Duration,
     drawing: Duration,
     cx: &'a mut VisualTestContext,
 }
@@ -537,7 +570,6 @@ impl<'a> RemovalList<'a> {
             kept: all.iter().skip(1).step_by(2).cloned().collect(),
             removed: all.iter().step_by(2).map(Location::from).collect(),
             all,
-            marking: Duration::MAX,
             drawing: Duration::MAX,
             cx,
         }
@@ -553,19 +585,14 @@ impl<'a> RemovalList<'a> {
         start.elapsed()
     }
 
-    /// Removes half of the rows once and keeps the best times.
+    /// Removes half of the rows once and keeps the best time.
     fn remove_half(&mut self) {
         self.show(self.all.clone());
-        // Marking takes little of a round, so it is repeated until a busy machine spares one try.
-        for _ in 0..5 {
-            let removed = self.removed.clone();
-            self.state.update(self.cx, |state, _| {
-                state.recent_deletions.clear();
-                let start = Instant::now();
-                state.mark_recent_deletions(removed);
-                self.marking = self.marking.min(start.elapsed());
-            });
-        }
+        let removed = self.removed.clone();
+        self.state.update(self.cx, |state, _| {
+            state.recent_deletions.clear();
+            state.mark_recent_deletions(removed);
+        });
         self.drawing = self.drawing.min(self.show(self.kept.clone()));
     }
 }
@@ -580,12 +607,6 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
         full.remove_half();
     }
 
-    assert!(
-        full.marking <= half.marking * 5 / 2,
-        "marking 20,000 deletions takes {:?} but 10,000 take {:?}",
-        full.marking,
-        half.marking
-    );
     assert!(
         full.drawing <= half.drawing * 5 / 2,
         "listing without 20,000 rows takes {:?} but without 10,000 {:?}",
@@ -692,31 +713,56 @@ fn a_replaced_listing_is_freed_in_the_background(cx: &mut TestAppContext) {
     assert_eq!(drawn.strong_count(), 0);
 }
 
-/// Time to mark `count` new items, one at a time as every caller does.
-fn marking_time(count: usize) -> Duration {
-    let items: Vec<Location> = (0..count)
-        .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
+const MARKED_ITEMS: usize = 1_000;
+
+/// Time to `mark` 1,000 items, `per_state` in each state.
+fn marking_time(per_state: usize, mark: fn(&mut AppState, Vec<Location>)) -> Duration {
+    let batches: Vec<(AppState, Vec<Location>)> = (0..MARKED_ITEMS / per_state)
+        .map(|_| {
+            let items = (0..per_state)
+                .map(|i| Location::Local(format!("/kwati-marks/file_{i:05}.txt").into()))
+                .collect();
+            (AppState::new(Location::Local("/kwati-marks".into())), items)
+        })
         .collect();
-    let mut state = AppState::new(Location::Local("/kwati-new".into()));
+    let mut marked = Vec::with_capacity(batches.len());
     let start = Instant::now();
-    for item in items {
-        state.mark_highlighted_insert(item);
+    for (mut state, items) in batches {
+        mark(&mut state, items);
+        marked.push(state);
     }
     start.elapsed()
 }
 
+/// Both times are for as many items, so `together` is about `apart`. Searching the marked items
+/// for each new one makes it 20 times as long.
+fn assert_marking_searches_nothing(mark: fn(&mut AppState, Vec<Location>)) {
+    let (mut apart, mut together) = (Duration::MAX, Duration::MAX);
+    // A try is short, so that on a busy machine some of them run without an interruption.
+    for _ in 0..40 {
+        apart = apart.min(marking_time(MARKED_ITEMS / 20, mark));
+        together = together.min(marking_time(MARKED_ITEMS, mark));
+    }
+
+    assert!(
+        together <= apart * 4,
+        "marking 1,000 items takes {together:?} together but {apart:?} in 20 parts"
+    );
+}
+
+#[test]
+fn marking_deletions_scales_with_their_number() {
+    assert_marking_searches_nothing(|state, items| state.mark_recent_deletions(items));
+}
+
 #[test]
 fn marking_new_items_scales_with_their_number() {
-    // Each pair is timed back to back, so that a busy machine slows both halves of one alike.
-    let mut pairs = Vec::new();
-    for _ in 0..5 {
-        let (half, full) = (marking_time(10_000), marking_time(20_000));
-        if full <= half * 5 / 2 {
-            return;
+    // One at a time, as every caller does.
+    assert_marking_searches_nothing(|state, items| {
+        for item in items {
+            state.mark_highlighted_insert(item);
         }
-        pairs.push((half, full));
-    }
-    panic!("times to mark 10,000 and 20,000 new items: {pairs:?}");
+    });
 }
 
 #[gpui::test]
