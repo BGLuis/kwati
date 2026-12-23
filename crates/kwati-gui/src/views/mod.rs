@@ -37,9 +37,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, App, Bounds, Context, CursorStyle, DragMoveEvent,
-    EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels, Rgba, SharedString, Task,
-    Window, WindowBackgroundAppearance,
+    canvas, div, img, point, prelude::*, px, AnyElement, AnyView, App, Bounds, Context,
+    CursorStyle, DragMoveEvent, EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels,
+    Rgba, SharedString, StyleRefinement, Task, Window, WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
@@ -1537,6 +1537,17 @@ impl MainView {
     }
 }
 
+/// Draws `pane` again only when it is notified, its place changes or the whole window is
+/// refreshed. Whatever changes what it shows must notify it. Its place comes from `place` alone.
+fn drawn_when_changed<V: Render>(
+    pane: &Entity<V>,
+    place: impl FnOnce(StyleRefinement) -> StyleRefinement,
+) -> AnyElement {
+    AnyView::from(pane.clone())
+        .cached(place(StyleRefinement::default()))
+        .into_any_element()
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1984,7 +1995,7 @@ impl Render for MainView {
                                 div()
                                     .w(shown_sidebar_width)
                                     .h_full()
-                                    .child(self.sidebar.clone()),
+                                    .child(drawn_when_changed(&self.sidebar, Styled::size_full)),
                             )
                             .when(panels.sidebar > px(0.), |pane| {
                                 pane.child(resize_handle(
