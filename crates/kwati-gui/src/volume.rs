@@ -3,14 +3,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::BackgroundExecutor;
-use kwati_core::{
-    all_local_volumes, call_bounded, is_call_refused, is_named_on_network, volume_kind, VolumeKind,
-};
+use kwati_core::{all_local_volumes, call_bounded, is_named_on_network, volume_kind, VolumeKind};
 
 /// How long a question waits while too many others, given up on, are still unanswered. A volume
 /// that is only slow answers them in the meantime.
@@ -95,31 +93,41 @@ impl VolumeQueries {
         question: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<T> {
         let (sender, answer) = oneshot::channel();
-        let reply = move |found| {
-            let _ = sender.send(found);
+        // A refused call never runs its work, which leaves the question for the next try.
+        let unasked = Arc::new(Mutex::new(Some((question, sender))));
+        let ask = move || {
+            let taken = unasked.lock().unwrap_or_else(|e| e.into_inner()).take();
+            taken.map(|(question, sender)| (question(), sender))
+        };
+        let reply = |answered: Option<(T, oneshot::Sender<T>)>| {
+            if let Some((found, sender)) = answered {
+                let _ = sender.send(found);
+            }
         };
         let own_threads = self.own_threads;
         let started = background.now();
-        while own_threads && background.now() - started < patience {
-            let path = path.clone();
-            if !background
-                .spawn(async move { is_call_refused(&path) })
-                .await
-            {
-                break;
-            }
-            background.timer(REFUSAL_RETRY).await;
-        }
         // The call is kept until the answer arrives: dropping it gives up.
-        let _call = background
-            .spawn(async move {
-                if own_threads {
-                    return call_bounded(&path, question, reply).map(Some);
+        let _call = loop {
+            let (path, ask) = (path.clone(), ask.clone());
+            let call = background
+                .spawn(async move {
+                    if own_threads {
+                        return call_bounded(&path, ask, reply).map(Some);
+                    }
+                    reply(ask());
+                    Ok(None)
+                })
+                .await;
+            match call {
+                Err(err)
+                    if err.kind() == io::ErrorKind::ResourceBusy
+                        && background.now() - started < patience =>
+                {
+                    background.timer(REFUSAL_RETRY).await
                 }
-                reply(question());
-                Ok(None)
-            })
-            .await?;
+                call => break call?,
+            }
+        };
         answer.await.map_err(io::Error::other)
     }
 }
