@@ -441,8 +441,10 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
 
 #[gpui::test]
 fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
+    // Searching the listing for the end of the selection takes about 1.7 times as long with
+    // 20,000 entries, too close to the limit below to fail every time.
     let small = Fixture::with_files("extending_small", 50);
-    let huge = Fixture::with_files("extending_huge", 20_000);
+    let huge = Fixture::with_files("extending_huge", 60_000);
     cx.update(|cx| {
         register_keybindings(cx);
         register_text_input_keybindings(cx);
@@ -461,7 +463,7 @@ fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppCon
 
     assert!(
         huge_step <= small_step * 3 / 2,
-        "one step takes {huge_step:?} with 20,000 entries but {small_step:?} with 50"
+        "one step takes {huge_step:?} with 60,000 entries but {small_step:?} with 50"
     );
 }
 
