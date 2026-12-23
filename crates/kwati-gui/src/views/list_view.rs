@@ -173,6 +173,10 @@ struct ExitingRow {
 /// Rows held by [`RowCache`] before the ones that are off screen are dropped.
 const MAX_CACHED_ROWS: usize = 2_048;
 
+/// How many files a grouped grid looks at in each direction, once the listing changed, for one to
+/// keep on screen.
+const MAX_FILES_TO_FOLLOW: usize = 1_000;
+
 /// What the listing tells of an entry that the size, date, or icon of its row depends on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RowStamp {
@@ -276,6 +280,19 @@ impl RowCache {
             _ => false,
         }
     }
+}
+
+/// Whether an entry goes in the same place among entries that did not change, given what the
+/// listing told of it before and tells now.
+fn sorts_the_same(before: &Entry, now: &Entry, column: SortColumn) -> bool {
+    before.is_dir == now.is_dir
+        && match column {
+            SortColumn::Name | SortColumn::Type => true,
+            SortColumn::Size => before.size == now.size,
+            SortColumn::Date => before.modified == now.modified,
+            SortColumn::Created => before.created == now.created,
+            SortColumn::Accessed => before.accessed == now.accessed,
+        }
 }
 
 /// An icon that only a look at the disk can tell.
@@ -916,29 +933,47 @@ impl ListView {
             .update(cx, |state, _| state.regroup_by_date(today));
     }
 
-    /// The first file in the first row of files that is on screen, and where that row starts (see
-    /// [`Self::grouped_row_y`]). Scrolling the row back there after a rebuild keeps the file at
-    /// the same height, unless it is now too close to either end of the list. `None` when the
-    /// list is at its start, which is where it then stays.
-    fn first_file_on_screen(&self) -> Option<(PathBuf, Pixels)> {
-        let layout = &self.grouped_layout;
-        if layout.revision != self.last_listing_revision {
-            return None;
+    /// Where to scroll so that what was on screen stays there, now that `self.grouped_layout`
+    /// replaced `old`, which was scrolled by `scroll` with `top_row` first. This follows the first
+    /// file on screen that is still in its place among the others, or the nearest one above the
+    /// screen. `None` when no file around is listed any more.
+    fn kept_grouped_scroll(
+        &self,
+        old: &GroupedGridLayout,
+        top_row: usize,
+        scroll: Pixels,
+        state: &AppState,
+    ) -> Option<Pixels> {
+        if old.revision != self.last_listing_revision {
+            // Rows of a listing that was itself replaced before it was drawn.
+            return Some(scroll);
         }
-        let top = self.grouped_list_state.logical_scroll_top();
-        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
-            return None;
+        let first = old.rows.get(top_row..)?.iter().find_map(|row| match row {
+            GroupedGridRow::Tiles { start, .. } => Some(*start),
+            GroupedGridRow::Header { .. } => None,
+        })?;
+        let above = (0..first).rev().take(MAX_FILES_TO_FOLLOW);
+        let screen_end = scroll + self.grouped_list_state.viewport_bounds().size.height;
+        let new = &self.grouped_layout;
+        let mut is_any_listed = false;
+        for ix in (first..old.entry_pos.len())
+            .take(MAX_FILES_TO_FOLLOW)
+            .chain(above)
+        {
+            let drawn = self.drawn_listing.entries.get(ix)?;
+            let Some(new_ix) = state.entry_index_of(&drawn.path) else {
+                continue;
+            };
+            let old_top = old.row_tops[old.entry_pos[ix].0];
+            if px(old_top) < screen_end
+                && sorts_the_same(drawn, state.entries.get(new_ix)?, state.sort_column)
+            {
+                let new_top = new.row_tops[new.entry_pos[new_ix].0];
+                return Some(scroll + px(new_top - old_top));
+            }
+            is_any_listed = true;
         }
-        let ix = layout
-            .rows
-            .get(top.item_ix..)?
-            .iter()
-            .find_map(|row| match row {
-                GroupedGridRow::Tiles { start, .. } => Some(*start),
-                GroupedGridRow::Header { .. } => None,
-            })?;
-        let entry = self.drawn_listing.entries.get(ix)?;
-        Some((entry.path.clone(), self.grouped_row_y(ix)?))
+        is_any_listed.then_some(scroll)
     }
 
     /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
@@ -946,9 +981,13 @@ impl ListView {
     pub fn grouped_row_y(&self, ix: usize) -> Option<Pixels> {
         let layout = &self.grouped_layout;
         let &(row_ix, _) = layout.entry_pos.get(ix)?;
+        Some(px(*layout.row_tops.get(row_ix)?) - self.grouped_scroll_px())
+    }
+
+    fn grouped_scroll_px(&self) -> Pixels {
         let top = self.grouped_list_state.logical_scroll_top();
-        let scrolled = px(*layout.row_tops.get(top.item_ix)?) + top.offset_in_item;
-        Some(px(*layout.row_tops.get(row_ix)?) - scrolled)
+        let row_top = self.grouped_layout.row_tops.get(top.item_ix);
+        px(row_top.copied().unwrap_or(0.)) + top.offset_in_item
     }
 
     fn sync_grouped_layout(&mut self, state: &AppState, cols: usize, force_reset: bool) {
@@ -961,14 +1000,12 @@ impl ListView {
             || (self.grouped_layout.tile_row_height - grid_row_h).abs() > f32::EPSILON
             || self.grouped_layout.entry_pos.len() != state.entries.len();
         if needs_rebuild {
-            let is_new_listing = !force_reset
-                && self.grouped_layout.revision != state.listing_revision
+            let is_new_listing = self.grouped_layout.revision != state.listing_revision
                 && self.last_location.as_ref() == Some(&state.current_location)
                 && self.grouped_layout.sort_column == state.sort_column
                 && self.grouped_layout.sort_direction == state.sort_direction;
-            let anchor = is_new_listing
-                .then(|| self.first_file_on_screen())
-                .flatten();
+            let top_row = self.grouped_list_state.logical_scroll_top().item_ix;
+            let scroll = self.grouped_scroll_px();
             let prepared = state
                 .listing()
                 .groups
@@ -986,26 +1023,18 @@ impl ListView {
                     &built
                 }
             };
-            self.grouped_layout = GroupedGridLayout::build(sections, state, cols, grid_row_h);
+            let layout = GroupedGridLayout::build(sections, state, cols, grid_row_h);
+            let old = std::mem::replace(&mut self.grouped_layout, layout);
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
-            if let Some((path, y)) = anchor {
-                self.scroll_grouped_row_to(state, &path, y);
+            // A list at its start stays there.
+            if !is_new_listing || scroll <= px(0.) {
+                return;
             }
-        }
-    }
-
-    /// Scrolls the row of the file at `path` to `y`, if the file is still listed.
-    fn scroll_grouped_row_to(&self, state: &AppState, path: &Path, y: Pixels) {
-        let layout = &self.grouped_layout;
-        let position = state
-            .entry_index_of(path)
-            .and_then(|ix| layout.entry_pos.get(ix));
-        if let Some(&(row_ix, _)) = position {
-            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
-                .max_scroll_px;
-            let target = (px(layout.row_tops[row_ix]) - y).min(max);
-            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
+            if let Some(target) = self.kept_grouped_scroll(&old, top_row, scroll, state) {
+                let row_tops = &self.grouped_layout.row_tops;
+                scroll_list_to_px(&self.grouped_list_state, row_tops, target);
+            }
         }
     }
 
@@ -6785,5 +6814,43 @@ mod tests {
         assert!(cache.set_icon(&probe(2), IconName::Folder));
         assert!(!cache.set_icon(&probe(1), IconName::FolderProjects));
         assert_eq!(cache.rows[&location].icon, Some(IconName::Folder));
+    }
+
+    #[test]
+    fn only_the_value_a_column_sorts_by_moves_an_entry() {
+        let entry = Entry::new("a.txt".into(), "/a.txt".into(), false);
+        let time = Some(SystemTime::UNIX_EPOCH);
+        type Change = fn(&mut Entry, Option<SystemTime>);
+        let changes: [(Option<SortColumn>, Change); 5] = [
+            (Some(SortColumn::Size), |entry, _| entry.size = Some(1)),
+            (Some(SortColumn::Date), |entry, time| entry.modified = time),
+            (Some(SortColumn::Created), |entry, time| {
+                entry.created = time
+            }),
+            (Some(SortColumn::Accessed), |entry, time| {
+                entry.accessed = time
+            }),
+            // Folders have their own place in every order.
+            (None, |entry, _| entry.is_dir = true),
+        ];
+        for (sorted_by, change) in changes {
+            let mut changed = entry.clone();
+            change(&mut changed, time);
+            for column in [
+                SortColumn::Name,
+                SortColumn::Size,
+                SortColumn::Date,
+                SortColumn::Created,
+                SortColumn::Accessed,
+                SortColumn::Type,
+            ] {
+                let moves = sorted_by.is_none_or(|sorted_by| sorted_by == column);
+                assert_eq!(
+                    sorts_the_same(&entry, &changed, column),
+                    !moves,
+                    "{column:?}"
+                );
+            }
+        }
     }
 }
