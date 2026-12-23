@@ -16,12 +16,12 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, default_place_entries_with, is_named_on_network, list_dir_on_volume,
-    list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
-    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
-    DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
-    IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
-    Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
+    default_icons_path, default_place_entries_with, is_call_refused, is_named_on_network,
+    list_dir_on_volume, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
+    standard_places, volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile,
+    ConnectionState, DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History,
+    HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions,
+    LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
     RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
     SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
     VolumeKind,
@@ -3448,6 +3448,13 @@ async fn find_volume(
             answer = answer => return answer,
             _ = patience => on_slow(),
             _ = deadline => {
+                let path = path.to_path_buf();
+                if background.spawn(async move { is_call_refused(&path) }).await {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "too many earlier reads are still unanswered",
+                    ));
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("its volume did not answer in {timeout:?}"),

@@ -827,6 +827,47 @@ fn a_dropped_slow_folder_leaves_nothing_to_the_next_banner(cx: &mut TestAppConte
     }
 }
 
+const IMPATIENT_CLICKS: usize = DEFAULT_MAX_ABANDONED + 1;
+
+/// Navigates to `target` until its last question is refused for the ones given up on.
+fn click_impatiently(state: &Entity<AppState>, cx: &mut TestAppContext, target: &Path) {
+    for _ in 0..IMPATIENT_CLICKS {
+        state.update(cx, |state, _| {
+            state.navigate_to(target.to_path_buf().into())
+        });
+        cx.run_until_parked();
+    }
+}
+
+fn pass_time(cx: &mut TestAppContext) {
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_folder_that_was_never_asked_is_not_reported_as_silent(cx: &mut TestAppContext) {
+    let root = fixture("refused_clicks");
+    let target = root.join("second");
+    let (state, _silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        target.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    click_impatiently(&state, cx, &target);
+    for _ in 0..310 {
+        pass_time(cx);
+    }
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::MountBusy);
+        assert!(!state.is_banner_about_network());
+        assert_eq!(state.current_location, root.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[gpui::test]
 fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppContext) {
     let root = fixture("impatient_clicks");
@@ -838,21 +879,13 @@ fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppCo
         VolumeKind::Local,
         VolumeKind::Local,
     );
-    let clicks = DEFAULT_MAX_ABANDONED + 1;
-    for _ in 0..clicks {
-        state.update(cx, |state, _| state.navigate_to(target.clone().into()));
-        cx.run_until_parked();
-    }
-    let pass_time = |cx: &mut TestAppContext| {
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
-    };
+    click_impatiently(&state, cx, &target);
     for _ in 0..80 {
         pass_time(cx);
     }
     state.read_with(cx, |state, _| assert_eq!(state.status_message, None));
 
-    for _ in 0..clicks {
+    for _ in 0..IMPATIENT_CLICKS {
         sleeping.release.send(()).unwrap();
     }
     for _ in 0..100 {
