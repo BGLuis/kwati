@@ -329,14 +329,14 @@ struct GroupedGridLayout {
 }
 
 /// The file on screen that a grouped grid keeps at the same height when its listing changes. It
-/// stays the same one until the user scrolls: the first file of a row moves by a whole row when
-/// one above it is deleted, so following whichever comes first would add up to more than the files
-/// moved.
+/// stays the same one until something else scrolls the grid: the first file of a row moves by a
+/// whole row when one above it is deleted, so following whichever comes first would add up to more
+/// than the files moved.
 struct FollowedFile {
     path: PathBuf,
     /// Where its row starts, measured down from the top of the visible area.
     y: Pixels,
-    /// How far the grid was scrolled when it was last put there.
+    /// How far that scrolls the grid.
     scroll: Pixels,
 }
 
@@ -998,7 +998,8 @@ impl ListView {
         if let Some((ix, top)) = found {
             let y = old_top(ix) - scroll;
             let path = drawn.entries[ix].path.clone();
-            // The end of a shorter list may never let a file from above reach its height again.
+            // A file from above only stands in for those that left the screen. Files created
+            // after it must not push away the ones seen now, so the next one is chosen from them.
             let followed = (ix >= first).then_some(FollowedFile { path, y, scroll });
             return Some((top - y, followed));
         }
@@ -1040,7 +1041,8 @@ impl ListView {
                 && self.grouped_layout.sort_direction == state.sort_direction;
             let top_row = self.grouped_list_state.logical_scroll_top().item_ix;
             let scroll = self.grouped_scroll_px();
-            // Any other scroll since then is a new place to keep.
+            // Any other scroll since then is a new place to keep, also where the end of a shorter
+            // list stopped the grid: files created there later must not pull it back.
             let followed = self
                 .followed_file
                 .take()
@@ -1073,10 +1075,7 @@ impl ListView {
             let kept = self.kept_grouped_scroll(&old, top_row, scroll, followed, state);
             if let Some((target, followed)) = kept {
                 let row_tops = &self.grouped_layout.row_tops;
-                // The list would stop there too, but only once it is painted.
-                let max = variable_list_scroll_metrics(&self.grouped_list_state, row_tops, 6)
-                    .max_scroll_px;
-                scroll_list_to_px(&self.grouped_list_state, row_tops, target.min(max));
+                scroll_list_to_px(&self.grouped_list_state, row_tops, target);
                 let scroll = self.grouped_scroll_px();
                 self.followed_file = followed.map(|file| FollowedFile { scroll, ..file });
             }
