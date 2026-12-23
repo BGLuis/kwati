@@ -661,6 +661,17 @@ fn a_folder_that_takes_long_to_answer_shows_it_until_it_opens(cx: &mut TestAppCo
         let (state, silent) =
             state_with_silent_volume(cx, root.clone(), target.clone(), answer, VolumeKind::Local);
         let seen = record_statuses(&state, cx);
+        cx.update(|cx| {
+            cx.observe(&state, |state, cx| {
+                let state = state.read(cx);
+                assert!(
+                    state.network_status != NetworkMountStatus::Connecting
+                        || !state.is_banner_about_network(),
+                    "a folder not known to be on the network was announced as a share"
+                );
+            })
+            .detach()
+        });
 
         state.update(cx, |state, _| state.navigate_to(target.clone().into()));
         cx.run_until_parked();
@@ -670,7 +681,7 @@ fn a_folder_that_takes_long_to_answer_shows_it_until_it_opens(cx: &mut TestAppCo
         cx.run_until_parked();
         state.read_with(cx, |state, _| {
             assert_eq!(state.network_status, NetworkMountStatus::Connecting);
-            assert!(state.is_awaiting_volume());
+            assert!(!state.is_banner_about_network());
         });
 
         silent.answer(cx);
@@ -678,7 +689,6 @@ fn a_folder_that_takes_long_to_answer_shows_it_until_it_opens(cx: &mut TestAppCo
             state.network_status == NetworkMountStatus::Disconnected
         });
         state.read_with(cx, |state, _| {
-            assert!(!state.is_awaiting_volume());
             assert_eq!(state.current_location == target.clone().into(), opens);
         });
         let _ = std::fs::remove_dir_all(&root);
@@ -723,6 +733,171 @@ fn a_cancelled_banner_stays_away_when_the_volume_answers(cx: &mut TestAppContext
         .lock()
         .unwrap()
         .contains(&NetworkMountStatus::Connecting));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_folder_opens_when_its_volume_answers_after_the_listing_timeout(cx: &mut TestAppContext) {
+    for (folder, opens) in [("second", true), ("gone", false)] {
+        let root = fixture("late_volume");
+        let target = root.join(folder);
+        let (state, silent) = state_with_silent_volume(
+            cx,
+            root.clone(),
+            target.clone(),
+            VolumeKind::Network,
+            VolumeKind::Local,
+        );
+        state.update(cx, |state, _| state.navigate_to(target.clone().into()));
+        cx.run_until_parked();
+        let timeout = state.read_with(cx, |state, _| state.list_timeout());
+        cx.executor()
+            .advance_clock(timeout + Duration::from_secs(2));
+        cx.run_until_parked();
+
+        silent.answer(cx);
+        wait_until(&state, cx, "the end of the navigation", |state| {
+            state.network_status != NetworkMountStatus::Connecting
+        });
+        state.read_with(cx, |state, _| {
+            assert_ne!(state.network_status, NetworkMountStatus::TimedOut);
+            assert_eq!(state.current_location == target.clone().into(), opens);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
+fn a_failed_navigation_leaves_the_volume_of_the_open_folder(cx: &mut TestAppContext) {
+    let root = fixture("volume_of_open_folder");
+    let gone = root.join("gone");
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        gone.clone(),
+        VolumeKind::Local,
+        VolumeKind::Network,
+    );
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the first read", |state| {
+        !state.entries.is_empty()
+    });
+
+    state.update(cx, |state, _| state.navigate_to(gone.into()));
+    cx.run_until_parked();
+    silent.answer(cx);
+    wait_until(&state, cx, "the failure", |state| {
+        state.status_message.is_some()
+    });
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network));
+        assert!(state.is_current_network_location());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_dropped_slow_folder_leaves_nothing_to_the_next_banner(cx: &mut TestAppContext) {
+    let disconnect: fn(&mut AppState) = |state| state.disconnect_profile("srv");
+    let open_unconnected: fn(&mut AppState) = |state| {
+        state.navigate_to(Location::Remote {
+            profile_id: "other".into(),
+            path: "/".into(),
+        })
+    };
+    for drop_load in [disconnect, open_unconnected] {
+        let (state, _) = state_on_old_folder(cx);
+        let (_release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        state.update(cx, |state, _| {
+            state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+                let _ = gate.lock().unwrap().recv();
+                VolumeKind::Local
+            }));
+            state.navigate_to(std::env::temp_dir().join("kwati_slow").into());
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+
+        state.update(cx, |state, _| {
+            assert!(!state.is_banner_about_network());
+            drop_load(state);
+            assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+            assert!(state.is_banner_about_network());
+        });
+    }
+}
+
+const IMPATIENT_CLICKS: usize = DEFAULT_MAX_ABANDONED + 1;
+
+/// Navigates to `target` until its last question is refused for the ones given up on.
+fn click_impatiently(state: &Entity<AppState>, cx: &mut TestAppContext, target: &Path) {
+    for _ in 0..IMPATIENT_CLICKS {
+        state.update(cx, |state, _| {
+            state.navigate_to(target.to_path_buf().into())
+        });
+        cx.run_until_parked();
+    }
+}
+
+fn pass_time(cx: &mut TestAppContext) {
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_folder_that_was_never_asked_is_not_reported_as_silent(cx: &mut TestAppContext) {
+    let root = fixture("refused_clicks");
+    let target = root.join("second");
+    let (state, _silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        target.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    click_impatiently(&state, cx, &target);
+    for _ in 0..310 {
+        pass_time(cx);
+    }
+
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::MountBusy);
+        assert!(!state.is_banner_about_network());
+        assert_eq!(state.current_location, root.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppContext) {
+    let root = fixture("impatient_clicks");
+    let target = root.join("second");
+    let (state, sleeping) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        target.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    click_impatiently(&state, cx, &target);
+    for _ in 0..80 {
+        pass_time(cx);
+    }
+    state.read_with(cx, |state, _| assert_eq!(state.status_message, None));
+
+    for _ in 0..IMPATIENT_CLICKS {
+        sleeping.release.send(()).unwrap();
+    }
+    for _ in 0..100 {
+        pass_time(cx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, target.clone().into());
+    });
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use crate::volumes::GVFS_FS;
+
 /// Whether a path lives on a local disk or on a network mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeKind {
@@ -55,7 +58,9 @@ pub(crate) fn mount_key(path: &Path) -> PathBuf {
 /// The mount served by another machine or program that `path` names, taken from the mount table
 /// or the name alone: reading `path` itself would hang on a mount that stopped answering.
 ///
-/// Reading a path that names none only hangs when a link in it points to such a mount.
+/// `None` does not mean that `path` is on a local disk. A link in it may lead to such a mount, and
+/// some mounts are not recognised: every one on macOS, and drives mapped to a letter on Windows.
+/// On Linux every `fuse.*` filesystem counts, also one that serves files of this machine.
 pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -74,11 +79,34 @@ pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether the name of `path` alone puts it on the network, as in `served_mount`: never waits for
+/// the volume. `false` means that only [`volume_kind`] can tell.
+pub fn is_named_on_network(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .is_ok_and(|mountinfo| linux_kind(&mountinfo, path) == VolumeKind::Network)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        served_mount(path).is_some()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
     let (mount_point, fstype) = linux_mount(mountinfo, path)?;
     let is_served = is_network_fs(fstype) || fstype.starts_with("fuse.") || fstype == "ceph";
-    is_served.then(|| mount_point.into())
+    if !is_served {
+        return None;
+    }
+    let mount = PathBuf::from(mount_point);
+    if fstype == GVFS_FS {
+        // GNOME keeps every share below one mount, and each has a server of its own.
+        let share = path.strip_prefix(&mount).ok()?.components().next();
+        return Some(share.map_or_else(|| mount.clone(), |share| mount.join(share)));
+    }
+    Some(mount)
 }
 
 /// What a read of `path` counts against: its [`served_mount`], or `path` alone, so that a link to
@@ -292,6 +320,7 @@ mod tests {
 30 24 0:27 / /mnt/nas rw,relatime shared:2 - cifs //nas/share rw,vers=3.1.1
 31 30 0:28 / /mnt/nas/local\\040disk rw shared:3 - ext4 /dev/sdb1 rw
 32 24 0:29 / /mnt/sshfs rw - fuse.sshfs me@host:/ rw
+33 24 0:30 / /run/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
 ";
 
     #[test]
@@ -327,6 +356,8 @@ mod tests {
         assert_eq!(mount("/mnt/nas"), Some("/mnt/nas".into()));
         assert_eq!(mount("/mnt/sshfs/x"), Some("/mnt/sshfs".into()));
         assert_eq!(mount("/mnt/nas/local disk"), None);
+        assert_eq!(mount("/run/gvfs"), Some("/run/gvfs".into()));
+        assert_eq!(mount("/run/gvfs/a/dir"), Some("/run/gvfs/a".into()));
         assert_eq!(mount("/home/user"), None);
     }
 

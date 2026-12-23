@@ -499,6 +499,8 @@ fn a_volume_that_does_not_answer_is_not_asked_forever(cx: &mut TestAppContext) {
         );
     });
     assert!(asked.load(Ordering::SeqCst) <= DEFAULT_MAX_ABANDONED);
+    // The item may be a link to a dead mount in a folder that is fine.
+    assert!(!kwati_core::is_call_refused(&test_dir));
     let _ = fs::remove_dir_all(test_dir);
 }
 

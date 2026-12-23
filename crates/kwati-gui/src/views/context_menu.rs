@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::{
@@ -1295,7 +1295,12 @@ impl ContextMenuView {
                             move || menu_applications_for(&target_path)
                         };
                         let Ok(apps) = queries
-                            .ask(cx.background_executor(), target_path, question)
+                            .ask_within(
+                                Duration::MAX,
+                                cx.background_executor(),
+                                target_path,
+                                question,
+                            )
                             .await
                         else {
                             return;
@@ -1353,7 +1358,12 @@ impl ContextMenuView {
                             }
                         };
                         let Ok((trash_available, apps, exec_kind)) = queries
-                            .ask(cx.background_executor(), target_path, question)
+                            .ask_within(
+                                Duration::MAX,
+                                cx.background_executor(),
+                                target_path,
+                                question,
+                            )
                             .await
                         else {
                             return;
@@ -1398,8 +1408,9 @@ impl ContextMenuView {
                             let (queries, dir) = (queries.clone(), dir.clone());
                             move || all_local && queries.kind(&dir) == VolumeKind::Local
                         };
-                        let Ok(trash_available) =
-                            queries.ask(cx.background_executor(), dir, question).await
+                        let Ok(trash_available) = queries
+                            .ask_within(Duration::MAX, cx.background_executor(), dir, question)
+                            .await
                         else {
                             return;
                         };

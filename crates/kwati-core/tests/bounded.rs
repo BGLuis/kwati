@@ -1,7 +1,7 @@
 use kwati_core::{
-    list_dir, list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options,
-    list_dir_finding_volume, volume_timeout, ListOptions, Listing, VolumeKind,
-    DEFAULT_MAX_ABANDONED,
+    call_bounded, is_call_refused, list_dir, list_dir_bounded, list_dir_bounded_with,
+    list_dir_bounded_with_options, list_dir_finding_volume, volume_timeout, ListOptions, Listing,
+    VolumeKind, DEFAULT_MAX_ABANDONED,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -201,4 +201,85 @@ fn a_sleeping_disk_gets_time_to_wake() {
     let dir = TestDir::new("sleeping_disk");
     let short = Duration::from_secs(1);
     assert!(volume_timeout(&dir.path, short) >= Duration::from_secs(20));
+}
+
+#[test]
+fn reads_that_answer_are_never_refused() {
+    let mount = PathBuf::from("mount_healthy");
+    std::thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    list_dir_bounded_with(
+                        Path::new("/unused"),
+                        mount.clone(),
+                        Duration::from_secs(30),
+                        1,
+                        |_| Ok(Listing::new(Vec::new())),
+                    )
+                    .expect("no read was ever left unanswered");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_volume_that_answers_late_still_has_its_folder_listed() {
+    let dir = TestDir::new("late_volume");
+    let timeout = Duration::from_secs(1);
+    let list = |path: &Path| {
+        list_dir_finding_volume(
+            path,
+            Duration::from_secs(30),
+            timeout,
+            ListOptions::default(),
+            move |_| {
+                std::thread::sleep(timeout + Duration::from_millis(100));
+                VolumeKind::Network
+            },
+        )
+    };
+
+    assert!(list(&dir.path).is_ok());
+    let err = list(&dir.path.join("missing")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_read_that_panics_does_not_count_as_unanswered() {
+    let dir = TestDir::new("panicking_volume");
+    let timeout = Duration::from_secs(5);
+    for _ in 0..=DEFAULT_MAX_ABANDONED {
+        let _ =
+            list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+                panic!("the volume lookup failed")
+            });
+    }
+    list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+        VolumeKind::Local
+    })
+    .unwrap();
+}
+
+#[test]
+fn questions_given_up_on_do_not_refuse_a_listing() {
+    let dir = TestDir::new("impatient_clicks");
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    for _ in 0..DEFAULT_MAX_ABANDONED {
+        let gate = Arc::clone(&gate);
+        let question = move || {
+            let _ = gate.lock().unwrap().recv();
+        };
+        drop(call_bounded(&dir.path, question, |()| {}).unwrap());
+    }
+
+    assert!(is_call_refused(&dir.path));
+    let timeout = Duration::from_secs(30);
+    list_dir_finding_volume(&dir.path, timeout, timeout, ListOptions::default(), |_| {
+        VolumeKind::Local
+    })
+    .unwrap();
+    drop(release);
 }

@@ -31,8 +31,8 @@ pub(crate) enum WatchEvent {
 /// The threads that watch folders, each until it is told to stop and then for as long as its
 /// folder takes to let go.
 ///
-/// They have the limits of [`kwati_core::call_bounded`] but do not count with its calls: leaving
-/// a few folders of a slow share must not keep the next one from being listed.
+/// They have the limits of [`kwati_core::call_bounded`] but count apart from its calls, as the
+/// listings do: a few folders of a slow share just left must not keep the next one from opening.
 #[derive(Clone)]
 pub(crate) struct FolderWatchers {
     create: WatcherFactory,
