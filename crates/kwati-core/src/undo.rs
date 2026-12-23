@@ -347,21 +347,20 @@ impl UndoStack {
         Ok(CopyOutcome::Completed)
     }
 
-    /// Records already-completed copy pairs `(source, destination)`.
-    pub fn record_copy(&mut self, pairs: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
+    /// Records already-completed copies `(source, destination, snapshot of the destination)`.
+    pub fn record_copy(&mut self, copied: Vec<(PathBuf, PathBuf, PathSnapshot)>) {
+        if copied.is_empty() {
+            return;
         }
-        let mut entries = Vec::with_capacity(pairs.len());
-        for (source_path, destination_path) in pairs {
-            entries.push(CopiedEntry {
-                source_path: source_path.clone(),
-                destination_path: destination_path.clone(),
-                snapshot: PathSnapshot::capture(destination_path)?,
-            });
-        }
+        let entries = copied
+            .into_iter()
+            .map(|(source_path, destination_path, snapshot)| CopiedEntry {
+                source_path,
+                destination_path,
+                snapshot,
+            })
+            .collect();
         self.push(UndoAction::Copy { entries });
-        Ok(())
     }
 
     /// Moves each path in `sources` into `dest_dir` and records the transfers on completion.
@@ -406,21 +405,20 @@ impl UndoStack {
         Ok(CopyOutcome::Completed)
     }
 
-    /// Records already-completed move pairs `(original_path, current_path)`.
-    pub fn record_move(&mut self, pairs: &[(PathBuf, PathBuf)]) -> io::Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
+    /// Records already-completed moves `(original_path, current_path, snapshot of the latter)`.
+    pub fn record_move(&mut self, moved: Vec<(PathBuf, PathBuf, PathSnapshot)>) {
+        if moved.is_empty() {
+            return;
         }
-        let mut entries = Vec::with_capacity(pairs.len());
-        for (original_path, current_path) in pairs {
-            entries.push(MovedEntry {
-                original_path: original_path.clone(),
-                current_path: current_path.clone(),
-                snapshot: PathSnapshot::capture(current_path)?,
-            });
-        }
+        let entries = moved
+            .into_iter()
+            .map(|(original_path, current_path, snapshot)| MovedEntry {
+                original_path,
+                current_path,
+                snapshot,
+            })
+            .collect();
         self.push(UndoAction::Move { entries });
-        Ok(())
     }
 
     /// Moves each path in `paths` to the system trash and records the operation for undo.

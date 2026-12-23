@@ -13,7 +13,8 @@ use kwati_core::{
     copy_between, copy_entry, find_trashed, is_already_in, move_between, move_entry,
     purge_trash_items_report, restore_conflict, restore_trash_items, Backend, BackendError,
     Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location,
-    Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget, UndoAction, UndoStack,
+    PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget,
+    UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -407,8 +408,9 @@ struct TransferReport {
     transferred: usize,
     // Only local entries whose target did not exist before: undoing anything else would delete or
     // move a file the user already had under that name, and remote operations are not undoable.
-    undo_from: Vec<PathBuf>,
-    undo_to: Vec<PathBuf>,
+    // Each is fingerprinted as soon as it arrives, so that undo refuses it if it changes later.
+    // `None` once that failed for one of them: a batch has all of these entries recorded or none.
+    undo: Option<Vec<(PathBuf, PathBuf, PathSnapshot)>>,
     error: Option<String>,
 }
 
@@ -478,8 +480,7 @@ fn run_transfer(
     let mut report = TransferReport {
         outcome: CopyOutcome::Completed,
         transferred: 0,
-        undo_from: Vec::new(),
-        undo_to: Vec::new(),
+        undo: Some(Vec::new()),
         error: None,
     };
 
@@ -589,8 +590,12 @@ fn run_transfer(
                     }
                     if both_local && !target_existed {
                         if let (Location::Local(from), Location::Local(to)) = (src, target) {
-                            report.undo_from.push(from.clone());
-                            report.undo_to.push(to);
+                            if let Some(undo) = &mut report.undo {
+                                match PathSnapshot::capture(&to) {
+                                    Ok(snapshot) => undo.push((from.clone(), to, snapshot)),
+                                    Err(_) => report.undo = None,
+                                }
+                            }
                         }
                     }
                 }
@@ -653,17 +658,11 @@ fn finish_transfer(
             state.mark_recent_deletions(transfer.sources.iter().cloned());
         }
 
-        if !report.undo_to.is_empty() {
-            let pairs: Vec<(PathBuf, PathBuf)> = report
-                .undo_from
-                .iter()
-                .cloned()
-                .zip(report.undo_to.iter().cloned())
-                .collect();
+        if let Some(undo) = report.undo {
             if transfer.is_move() {
-                let _ = state.undo_stack.record_move(&pairs);
+                state.undo_stack.record_move(undo);
             } else {
-                let _ = state.undo_stack.record_copy(&pairs);
+                state.undo_stack.record_copy(undo);
             }
         }
 
@@ -722,20 +721,28 @@ pub fn start_transfer(state: &mut AppState, mut transfer: Transfer) {
 }
 
 /// Runs `transfer` synchronously on the calling thread and updates `state`.
-pub fn execute_transfer(
-    state: &mut AppState,
-    mut transfer: Transfer,
-) -> Result<CopyOutcome, String> {
+pub fn execute_transfer(state: &mut AppState, transfer: Transfer) -> Result<CopyOutcome, String> {
     if transfer.sources.is_empty() {
         return Ok(CopyOutcome::Completed);
     }
+    let finish = execute_transfer_unfinished(state, transfer)?;
+    finish(state)
+}
+
+/// The part of [`execute_transfer`] that [`start_transfer`] runs in the background. Returns the
+/// part that it runs on the main thread.
+#[doc(hidden)]
+pub fn execute_transfer_unfinished(
+    state: &mut AppState,
+    mut transfer: Transfer,
+) -> Result<impl FnOnce(&mut AppState) -> Result<CopyOutcome, String>, String> {
     if let Err(err) = transfer.resolve_backends(state) {
         state.set_status(err.clone());
         return Err(err);
     }
     let job_id = begin_transfer(state, &transfer);
     let report = run_transfer(&transfer, &AtomicU64::new(0), &AtomicU64::new(0));
-    finish_transfer(state, job_id, &transfer, report)
+    Ok(move |state: &mut AppState| finish_transfer(state, job_id, &transfer, report))
 }
 
 /// Copies locations into `dest_dir` on the calling thread and waits for the result.

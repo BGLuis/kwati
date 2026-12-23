@@ -288,7 +288,7 @@ pub struct AppState {
     pub last_arrival: NavigationDirection,
     pub last_change_origin: EntryChangeOrigin,
     pending_change_origin: EntryChangeOrigin,
-    pub highlighted_inserts: Vec<(Location, Instant)>,
+    pub highlighted_inserts: HashMap<Location, Instant>,
     pub recent_deletions: HashMap<Location, Instant>,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
@@ -386,7 +386,7 @@ impl AppState {
             last_arrival: NavigationDirection::Initial,
             last_change_origin: EntryChangeOrigin::UserAction,
             pending_change_origin: EntryChangeOrigin::UserAction,
-            highlighted_inserts: Vec::new(),
+            highlighted_inserts: HashMap::new(),
             recent_deletions: HashMap::new(),
             sort_column: resolved.sort_column,
             sort_direction: resolved.sort_direction,
@@ -2817,7 +2817,7 @@ impl AppState {
         self.listing_revision = self.listing_revision.wrapping_add(1);
         let now = Instant::now();
         self.highlighted_inserts
-            .retain(|(_, ts)| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
+            .retain(|_, ts| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
         self.recent_deletions
             .retain(|_, ts| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
         self.entry_index = entries
@@ -2857,9 +2857,7 @@ impl AppState {
 
     /// Marks user-created, renamed, or pasted locations to receive the `accent` entrance flash.
     pub fn mark_highlighted_insert(&mut self, location: Location) {
-        let now = Instant::now();
-        self.highlighted_inserts.retain(|(loc, _)| loc != &location);
-        self.highlighted_inserts.push((location, now));
+        self.highlighted_inserts.insert(location, Instant::now());
     }
 
     /// Marks user-trashed or deleted locations so `ListView` animates their departure throw.

@@ -558,6 +558,33 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
     );
 }
 
+/// Time to mark `count` new items, one at a time as every caller does.
+fn marking_time(count: usize) -> Duration {
+    let items: Vec<Location> = (0..count)
+        .map(|i| Location::Local(format!("/kwati-new/file_{i:05}.txt").into()))
+        .collect();
+    let mut state = AppState::new(Location::Local("/kwati-new".into()));
+    let start = Instant::now();
+    for item in items {
+        state.mark_highlighted_insert(item);
+    }
+    start.elapsed()
+}
+
+#[test]
+fn marking_new_items_scales_with_their_number() {
+    // Each pair is timed back to back, so that a busy machine slows both halves of one alike.
+    let mut pairs = Vec::new();
+    for _ in 0..5 {
+        let (half, full) = (marking_time(10_000), marking_time(20_000));
+        if full <= half * 5 / 2 {
+            return;
+        }
+        pairs.push((half, full));
+    }
+    panic!("times to mark 10,000 and 20,000 new items: {pairs:?}");
+}
+
 #[gpui::test]
 fn only_rows_that_left_the_list_are_thrown_out(cx: &mut TestAppContext) {
     let dir = PathBuf::from("/kwati-thrown");

@@ -5140,12 +5140,6 @@ impl ListView {
                 }
             }
 
-            let flash_set: HashSet<&Location> = state
-                .highlighted_inserts
-                .iter()
-                .map(|(loc, _)| loc)
-                .collect();
-
             for (new_ix, (loc, _)) in new_entries.iter().enumerate().take(win_end).skip(win_start) {
                 if let Some(&old_ix) = prev_index.get(loc) {
                     if old_ix != new_ix {
@@ -5164,7 +5158,7 @@ impl ListView {
                             );
                         }
                     }
-                } else if flash_set.contains(loc)
+                } else if state.highlighted_inserts.contains_key(loc)
                     || state.last_change_origin == EntryChangeOrigin::UserAction
                 {
                     self.flash_inserts.insert(loc.clone(), now);
