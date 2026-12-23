@@ -1870,7 +1870,7 @@ impl Render for MainView {
                             div()
                                 .w(inner_preview_width)
                                 .h_full()
-                                .child(self.preview.clone()),
+                                .child(drawn_when_changed(&self.preview, Styled::size_full)),
                         )
                         .child(resize_handle(
                             "preview-edge",
