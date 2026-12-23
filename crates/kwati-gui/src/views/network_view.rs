@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, relative, App, Context, Entity, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Subscription, Window,
+    canvas, div, point, prelude::*, px, relative, App, Context, Div, Entity, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Stateful, Subscription, Window,
 };
 use kwati_core::{ConnectionState, Location};
 
@@ -166,16 +166,11 @@ impl NetworkView {
     fn report_text(&self, text: String, cx: &mut Context<Self>) -> impl IntoElement {
         let text = SharedString::from(text);
         let fitted_report = Rc::clone(&self.fitted_report);
-        div()
-            // Named after the text, so that a new one closes the tooltip still showing the old.
-            .id(text.clone())
+        with_whole_text_in_tooltip(text.clone(), cx)
             .debug_selector(|| "network-report".into())
             .flex_1()
             .min_w_0()
             .h(TEXT_LINE_HEIGHT * 2.)
-            .tooltip(Tooltip::wrapping(text.clone()))
-            // An open tooltip only closes on the next frame.
-            .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
             .child(
                 canvas(
                     move |bounds, window, _| {
@@ -299,6 +294,15 @@ impl NetworkView {
     }
 }
 
+fn with_whole_text_in_tooltip(text: SharedString, cx: &mut Context<NetworkView>) -> Stateful<Div> {
+    div()
+        // Named after the text, so that a new one closes the tooltip still showing the old.
+        .id(text.clone())
+        .tooltip(Tooltip::wrapping(text))
+        // An open tooltip only closes on the next frame.
+        .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+}
+
 impl Render for NetworkView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -341,6 +345,11 @@ impl Render for NetworkView {
             status == NetworkMountStatus::Connecting || self.motion.has_active(now, reduced);
         request_frame_if_active(animating, window);
 
+        let path = with_whole_text_in_tooltip(path.clone(), cx)
+            .flex_1()
+            .ellipsize()
+            .text_data(&fonts)
+            .child(path);
         let row = div()
             .debug_selector(|| "network-row".into())
             .relative()
@@ -358,16 +367,7 @@ impl Render for NetworkView {
                         .gap(space::S8)
                         .child(animated_icon(IconName::Network, icon_motion, theme.text))
                         .child("Compartilhamento de rede")
-                        .child(
-                            div()
-                                .id("network-path")
-                                .flex_1()
-                                .ellipsize()
-                                .tooltip(Tooltip::wrapping(path.clone()))
-                                .text_data(&fonts)
-                                .text_color(theme.text_muted)
-                                .child(path),
-                        )
+                        .child(path.text_color(theme.text_muted))
                 } else {
                     row
                 }
@@ -444,16 +444,7 @@ impl Render for NetworkView {
                         .gap(space::S8)
                         .child(animated_icon(IconName::Check, icon_motion, theme.secondary))
                         .child("Conectado:")
-                        .child(
-                            div()
-                                .id("network-path")
-                                .flex_1()
-                                .ellipsize()
-                                .tooltip(Tooltip::wrapping(path.clone()))
-                                .text_data(&fonts)
-                                .text_color(theme.text)
-                                .child(path),
-                        )
+                        .child(path.text_color(theme.text))
                 } else {
                     row
                 }

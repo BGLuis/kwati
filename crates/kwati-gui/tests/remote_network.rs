@@ -1433,3 +1433,36 @@ fn the_row_of_a_slow_share_stays_where_it_is_when_the_volume_is_found(
     );
     let _ = std::fs::remove_dir_all(&share);
 }
+
+#[gpui::test]
+fn the_tooltip_of_a_share_names_the_folder_on_screen(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, Modifiers};
+
+    let (state, vcx) = open_window("//nas/a/b".into(), 3, cx);
+    let row = vcx.debug_bounds("network-row").expect("the row");
+    vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a/b").is_some());
+
+    state.update(vcx, |state, cx| {
+        state.current_location = "//nas/a".into();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a/b").is_none());
+
+    vcx.simulate_mouse_move(
+        row.center() + point(px(1.), px(0.)),
+        None,
+        Modifiers::none(),
+    );
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a").is_some());
+    // On its icon, which has nothing else that would draw the window again.
+    let icon = point(row.left() + px(10.), row.center().y);
+    vcx.simulate_mouse_move(icon, None, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a").is_none());
+}
