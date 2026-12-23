@@ -382,6 +382,109 @@ impl Drop for TrashTestDir {
     }
 }
 
+fn undo_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    }
+}
+
+#[gpui::test]
+fn closing_the_dialog_while_items_are_trashed_keeps_the_undo(cx: &mut TestAppContext) {
+    let test_dir = TrashTestDir::new("trash_escape");
+    let root = test_dir.path.clone();
+    if volume_kind(&root) != VolumeKind::Local {
+        return;
+    }
+    let (main, cx) = open_window(cx, &root);
+    select(&main, cx, "notes.txt");
+    cx.simulate_keystrokes("delete");
+    assert!(matches!(dialog(&main, cx), DialogKind::ConfirmTrash { .. }));
+
+    cx.simulate_keystrokes("enter escape");
+
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    assert!(!root.join("notes.txt").exists());
+    assert_eq!(status(&main, cx), "Moved 1 item(s) to trash");
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.undo_stack.len(), 1);
+        assert!(!state
+            .entries
+            .iter()
+            .any(|entry| entry.name() == "notes.txt"));
+    });
+    if is_trash_browsing_supported() {
+        cx.simulate_keystrokes(undo_shortcut());
+        assert_eq!(fs::read_to_string(root.join("notes.txt")).unwrap(), "notes");
+    }
+}
+
+/// The keys of one call are all handled before the volumes are known.
+#[gpui::test]
+fn keys_pressed_before_the_deletion_prompt_do_not_reach_the_list(cx: &mut TestAppContext) {
+    let test_dir = TrashTestDir::new("delete_early_keys");
+    let root = test_dir.path.clone();
+    let (main, cx) = open_window(cx, &root);
+    select(&main, cx, "sub");
+
+    cx.simulate_keystrokes("delete enter down delete");
+    match dialog(&main, cx) {
+        DialogKind::ConfirmTrash { locations } | DialogKind::ConfirmDelete { locations } => {
+            assert_eq!(locations, [Location::Local(root.join("sub"))]);
+        }
+        other => panic!("expected the deletion prompt, got {other:?}"),
+    }
+    assert!(root.join("sub").exists());
+    assert_eq!(selected_names(&main, cx), ["sub"]);
+    main.read_with(cx, |main, cx| {
+        assert_eq!(
+            main.app_state.read(cx).current_location,
+            Location::Local(root.clone()),
+            "Enter opened the folder"
+        );
+    });
+
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("delete escape");
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_names(&main, cx), ["notes.txt"]);
+}
+
+#[gpui::test]
+fn the_deletion_prompt_does_not_open_for_a_folder_already_left(cx: &mut TestAppContext) {
+    let root = fixture("delete_left");
+    let (main, cx) = open_window(cx, &root);
+    let ask = |main: &mut MainView, cx: &mut gpui::Context<MainView>| {
+        let target = Location::Local(root.join("notes.txt"));
+        main.dialogs.update(cx, |dialogs, cx| {
+            dialogs.open_remove_confirmation([target], cx)
+        });
+    };
+
+    main.update(cx, |main, cx| {
+        ask(main, cx);
+        main.app_state.update(cx, |state, _| {
+            state.current_location = Location::Local(root.join("sub"))
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(dialog(&main, cx), DialogKind::None);
+
+    main.update(cx, |main, cx| {
+        ask(main, cx);
+        main.dialogs
+            .update(cx, |dialogs, cx| dialogs.open_new_folder(root.clone(), cx));
+    });
+    cx.run_until_parked();
+    assert!(matches!(dialog(&main, cx), DialogKind::NewFolder { .. }));
+
+    assert!(root.join("notes.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[gpui::test]
 fn ctrl_z_undoes_the_last_rename_and_says_so(cx: &mut TestAppContext) {
     let root = fixture("undo");

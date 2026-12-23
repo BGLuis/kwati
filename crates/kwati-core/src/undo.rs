@@ -7,8 +7,8 @@ use crate::trash::{
     trash_with, TrashItem,
 };
 use crate::volume::{volume_kind, VolumeKind};
-use std::collections::{HashSet, VecDeque};
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
@@ -127,8 +127,30 @@ pub struct CopiedEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashedTarget {
     pub original_path: PathBuf,
-    /// Specific trash item ID if captured at delete time (unused on platforms without `list_trash`).
+    /// Specific trash item ID if captured at delete time. Without it the deletion cannot be undone:
+    /// another item deleted from the same path may be a different file.
     pub trash_id: Option<OsString>,
+    /// When the file named by `trash_id` was written, on platforms where the ID is a file of the
+    /// trash. There the ID of an item that left the trash is given to the next one of that name.
+    trash_info_written: Option<SystemTime>,
+}
+
+impl TrashedTarget {
+    fn new(original_path: PathBuf, trash_id: Option<OsString>) -> Self {
+        Self {
+            original_path,
+            trash_info_written: trash_id.as_deref().and_then(trash_info_written),
+            trash_id,
+        }
+    }
+}
+
+/// Unlike the deletion date of a [`TrashItem`], this does not move with the system's time zone.
+fn trash_info_written(id: &OsStr) -> Option<SystemTime> {
+    if cfg!(windows) {
+        return None;
+    }
+    fs::symlink_metadata(id).ok()?.modified().ok()
 }
 
 /// A reversible file operation recorded by [`UndoStack`].
@@ -421,31 +443,17 @@ impl UndoStack {
     }
 
     /// Records paths that were sent to the system trash.
+    ///
+    /// Reads the whole trash; see [`UndoStack::record_trashed`] to do that part elsewhere.
     pub fn record_trash(&mut self, paths: &[PathBuf]) {
-        if paths.is_empty() {
-            return;
+        self.record_trashed(find_trashed(paths));
+    }
+
+    /// Records items that were sent to the system trash and already looked up by [`find_trashed`].
+    pub fn record_trashed(&mut self, targets: Vec<TrashedTarget>) {
+        if !targets.is_empty() {
+            self.push(UndoAction::Trash { targets });
         }
-        let trash_snapshot = if is_trash_browsing_supported() {
-            list_trash().ok()
-        } else {
-            None
-        };
-        let mut assigned_ids = HashSet::with_capacity(paths.len());
-        let targets = paths
-            .iter()
-            .map(|path| {
-                let trash_id = trash_snapshot.as_deref().and_then(|items| {
-                    let entry = newest_matching_trash_entry(items, path, &assigned_ids)?;
-                    assigned_ids.insert(entry.id.clone());
-                    Some(entry.id)
-                });
-                TrashedTarget {
-                    original_path: path.clone(),
-                    trash_id,
-                }
-            })
-            .collect();
-        self.push(UndoAction::Trash { targets });
     }
 
     /// Deletes `paths` permanently without adding anything to the undo stack.
@@ -682,32 +690,29 @@ fn undo_trash(targets: &[TrashedTarget]) -> io::Result<()> {
             format!("cannot undo trash: failed to inspect trash ({err})"),
         )
     })?;
+    let by_id: HashMap<&OsStr, &TrashItem> = items
+        .iter()
+        .map(|item| (item.id.as_os_str(), item))
+        .collect();
     let mut to_restore = Vec::with_capacity(targets.len());
-    let mut used_ids = HashSet::with_capacity(targets.len());
 
     for target in targets {
-        let found = target
-            .trash_id
-            .as_ref()
-            .and_then(|id| {
-                items
-                    .iter()
-                    .find(|item| &item.id == id && !used_ids.contains(&item.id))
-                    .cloned()
-            })
-            .or_else(|| newest_matching_trash_entry(&items, &target.original_path, &used_ids));
-
+        let found = target.trash_id.as_deref().and_then(|id| {
+            by_id
+                .get(id)
+                .copied()
+                .filter(|_| trash_info_written(id) == target.trash_info_written)
+        });
         let Some(entry) = found else {
             return Err(UndoRefused::error(
                 io::ErrorKind::NotFound,
                 format!(
-                    "cannot undo trash: {} is no longer in the trash",
+                    "cannot undo trash: {} was not found in the trash",
                     target.original_path.display()
                 ),
             ));
         };
-        used_ids.insert(entry.id.clone());
-        to_restore.push(entry);
+        to_restore.push(entry.clone());
     }
 
     restore_trash_items(&to_restore)
@@ -761,49 +766,104 @@ fn resolve_created_dest(
     }
 }
 
-fn canonical_original_path(path: &Path) -> PathBuf {
-    let Some(name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let Some(parent) = path.parent() else {
-        return path.to_path_buf();
-    };
-    match parent.canonicalize() {
-        Ok(canon) => {
-            #[cfg(windows)]
-            let canon = {
-                let s = canon.to_string_lossy();
-                if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                    PathBuf::from(format!(r"\\{rest}"))
-                } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-                    PathBuf::from(rest)
-                } else {
-                    canon
-                }
-            };
-            canon.join(name)
+fn canonical_dir(dir: &Path) -> Option<PathBuf> {
+    let canon = dir.canonicalize().ok()?;
+    #[cfg(windows)]
+    let canon = {
+        let s = canon.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            canon
         }
-        Err(_) => path.to_path_buf(),
-    }
+    };
+    Some(canon)
 }
 
-fn newest_matching_trash_entry(
-    items: &[TrashItem],
-    original_path: &Path,
-    excluded_ids: &HashSet<OsString>,
-) -> Option<TrashItem> {
-    let canon_path = canonical_original_path(original_path);
-    items
+/// Looks up the entry that each of `paths`, just sent to the system trash, became there.
+///
+/// Reads the whole trash and resolves the parent folders, so keep it off the UI thread. Entries
+/// stay unknown where the trash cannot be listed.
+pub fn find_trashed(paths: &[PathBuf]) -> Vec<TrashedTarget> {
+    let items = if paths.is_empty() || !is_trash_browsing_supported() {
+        Vec::new()
+    } else {
+        list_trash().unwrap_or_default()
+    };
+    match_trashed(paths, &items)
+}
+
+/// Pairs each of `paths` with the newest of `items` deleted from it, using no item twice.
+#[doc(hidden)]
+pub fn match_trashed(paths: &[PathBuf], items: &[TrashItem]) -> Vec<TrashedTarget> {
+    let mut by_path = TrashByPath::new(items);
+    paths
         .iter()
-        .filter(|item| {
-            if excluded_ids.contains(&item.id) {
-                return false;
-            }
-            let item_orig = item.original_path();
-            item_orig == original_path || item_orig == canon_path
+        .map(|path| {
+            let item = by_path.take_newest(path);
+            TrashedTarget::new(path.clone(), item.map(|item| item.id.clone()))
         })
-        .max_by_key(|item| item.time_deleted)
-        .cloned()
+        .collect()
+}
+
+/// Trash items grouped by the path they were deleted from.
+struct TrashByPath<'a> {
+    items: HashMap<PathBuf, Vec<&'a TrashItem>>,
+    canonical_dirs: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<'a> TrashByPath<'a> {
+    fn new(items: &'a [TrashItem]) -> Self {
+        let mut by_path: HashMap<PathBuf, Vec<&TrashItem>> = HashMap::new();
+        for item in items {
+            by_path.entry(item.original_path()).or_default().push(item);
+        }
+        Self {
+            items: by_path,
+            canonical_dirs: HashMap::new(),
+        }
+    }
+
+    /// Takes the newest item deleted from `path`. The trash may know it by the path as given or
+    /// by the one with its parent folder resolved.
+    fn take_newest(&mut self, path: &Path) -> Option<&'a TrashItem> {
+        let canonical = self
+            .canonical_path(path)
+            .filter(|canonical| canonical != path);
+        let mut candidates: Vec<(&Path, usize, &TrashItem)> = [Some(path), canonical.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| Some((path, self.items.get(path)?)))
+            .flat_map(|(path, items)| {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, item)| (path, i, *item))
+            })
+            .collect();
+        let (path, index, item) = if candidates.len() > 1 {
+            // Deletion dates come second: they have a resolution of one second, and they are stored
+            // in local time without its zone, so a change of zone can reorder them.
+            candidates
+                .into_iter()
+                .max_by_key(|(_, _, item)| (trash_info_written(&item.id), item.time_deleted))?
+        } else {
+            candidates.pop()?
+        };
+        self.items.get_mut(path)?.remove(index);
+        Some(item)
+    }
+
+    fn canonical_path(&mut self, path: &Path) -> Option<PathBuf> {
+        let (parent, name) = (path.parent()?, path.file_name()?);
+        if !self.canonical_dirs.contains_key(parent) {
+            self.canonical_dirs
+                .insert(parent.to_path_buf(), canonical_dir(parent));
+        }
+        Some(self.canonical_dirs[parent].as_ref()?.join(name))
+    }
 }
 
 #[cfg(test)]

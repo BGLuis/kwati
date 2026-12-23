@@ -289,7 +289,7 @@ pub struct AppState {
     pub last_change_origin: EntryChangeOrigin,
     pending_change_origin: EntryChangeOrigin,
     pub highlighted_inserts: Vec<(Location, Instant)>,
-    pub recent_deletions: Vec<(Location, Instant)>,
+    pub recent_deletions: HashMap<Location, Instant>,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
     pub show_hidden: bool,
@@ -387,7 +387,7 @@ impl AppState {
             last_change_origin: EntryChangeOrigin::UserAction,
             pending_change_origin: EntryChangeOrigin::UserAction,
             highlighted_inserts: Vec::new(),
-            recent_deletions: Vec::new(),
+            recent_deletions: HashMap::new(),
             sort_column: resolved.sort_column,
             sort_direction: resolved.sort_direction,
             show_hidden: resolved.show_hidden,
@@ -2819,7 +2819,7 @@ impl AppState {
         self.highlighted_inserts
             .retain(|(_, ts)| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
         self.recent_deletions
-            .retain(|(_, ts)| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
+            .retain(|_, ts| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
         self.entry_index = entries
             .iter()
             .enumerate()
@@ -2865,11 +2865,8 @@ impl AppState {
     /// Marks user-trashed or deleted locations so `ListView` animates their departure throw.
     pub fn mark_recent_deletions(&mut self, locations: impl IntoIterator<Item = Location>) {
         let now = Instant::now();
-        for loc in locations {
-            self.recent_deletions
-                .retain(|(existing, _)| existing != &loc);
-            self.recent_deletions.push((loc, now));
-        }
+        self.recent_deletions
+            .extend(locations.into_iter().map(|loc| (loc, now)));
     }
 
     /// Returns selected entries in listing order, working correctly for both local and remote

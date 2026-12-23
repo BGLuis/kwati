@@ -17,8 +17,8 @@ use gpui::{
     Subscription, Task, Window,
 };
 use kwati_core::{
-    is_already_in, suggested_archive_name, volume_kind, ArchiveFormat, Backend, Confirmed,
-    ConflictPolicy, ExecutableOpenPolicy, Location, TrashItem, VolumeKind,
+    all_local_volumes, is_already_in, suggested_archive_name, ArchiveFormat, Backend, Confirmed,
+    ConflictPolicy, ExecutableOpenPolicy, Location, TrashItem,
 };
 
 use crate::actions::archive::{start_compress, start_extract};
@@ -66,6 +66,10 @@ pub enum DialogKind {
         source: Location,
         current_name: String,
         error: Option<String>,
+    },
+    /// Asked to remove local items; whether all of them have a trash is still being read.
+    CheckingTrash {
+        locations: Vec<Location>,
     },
     ConfirmTrash {
         locations: Vec<Location>,
@@ -929,6 +933,10 @@ impl DialogsView {
 
     /// Chooses the appropriate deletion confirmation prompt: trash for local-disk entries,
     /// or permanent-delete confirmation when any target is remote or on a non-local volume.
+    ///
+    /// The volumes are read in the background. [`DialogKind::CheckingTrash`] holds the keyboard
+    /// and the pointer meanwhile, so nothing pressed after Delete reaches the list, and closing
+    /// it drops the answer.
     pub fn open_remove_confirmation(
         &mut self,
         targets: impl IntoIterator<Item = impl Into<Location>>,
@@ -938,14 +946,54 @@ impl DialogsView {
         if locations.is_empty() {
             return;
         }
-        let trash_available = locations.iter().all(
-            |loc| matches!(loc, Location::Local(path) if volume_kind(path) == VolumeKind::Local),
-        );
-        if trash_available {
-            self.open_confirm_trash(locations, cx);
-        } else {
+        let local_paths: Option<Vec<PathBuf>> = locations
+            .iter()
+            .map(|loc| match loc {
+                Location::Local(path) => Some(path.clone()),
+                Location::Remote { .. } => None,
+            })
+            .collect();
+        let Some(local_paths) = local_paths else {
             self.open_confirm_delete(locations, cx);
-        }
+            return;
+        };
+
+        self.show(DialogKind::CheckingTrash { locations }, cx);
+        let gen = self.op_generation;
+        let shown_folder = self.shown_folder(cx);
+        cx.spawn(async move |this, cx| {
+            let trash_available = cx
+                .background_executor()
+                .spawn(async move {
+                    let paths: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+                    all_local_volumes(&paths)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.op_generation != gen {
+                    return;
+                }
+                let DialogKind::CheckingTrash { locations } = &mut this.current_dialog else {
+                    return;
+                };
+                let locations = std::mem::take(locations);
+                if this.shown_folder(cx) != shown_folder {
+                    this.close(cx);
+                } else if trash_available {
+                    this.open_confirm_trash(locations, cx);
+                } else {
+                    this.open_confirm_delete(locations, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The folder on screen, or `None` while the trash is.
+    fn shown_folder(&self, cx: &App) -> Option<Location> {
+        let state = self.app_state.read(cx);
+        (!state.trash_active).then(|| state.current_location.clone())
     }
 
     /// Opens the conflict resolution dialog when paste encounters an existing target.
@@ -1751,13 +1799,15 @@ impl DialogsView {
                         .await;
 
                     let _ = this.update(cx, |this, cx| {
+                        // The items are in the trash even if the dialog was closed meanwhile.
+                        let outcome = this.app_state.update(cx, |state, cx| {
+                            cx.notify();
+                            apply_trash_report(state, report)
+                        });
                         if this.op_generation != gen {
                             return;
                         }
                         this.pending_op = false;
-                        let outcome = this
-                            .app_state
-                            .update(cx, |state, _| apply_trash_report(state, report));
                         match outcome {
                             TrashOutcome::Unavailable(unavailable) => {
                                 // Only TrashUnavailable opens the second ConfirmDelete modal;
@@ -1985,7 +2035,7 @@ impl DialogsView {
                 });
                 self.close(cx);
             }
-            DialogKind::None => {}
+            DialogKind::CheckingTrash { .. } | DialogKind::None => {}
         }
     }
 }
@@ -2292,6 +2342,7 @@ impl Render for DialogsView {
             matches!(self.current_dialog, DialogKind::ConfirmEmptyTrash { .. });
         let is_restore_conflict_dialog =
             matches!(self.current_dialog, DialogKind::RestoreConflict { .. });
+        let is_checking_trash = matches!(self.current_dialog, DialogKind::CheckingTrash { .. });
         let is_trash_dialog = matches!(self.current_dialog, DialogKind::ConfirmTrash { .. });
         let is_open_with = matches!(self.current_dialog, DialogKind::OpenWith { .. });
         let is_confirm_exec = matches!(self.current_dialog, DialogKind::ConfirmExecutable { .. });
@@ -2303,6 +2354,10 @@ impl Render for DialogsView {
             DialogKind::NewFolder { error, .. } => ("Nova pasta", error.clone(), true, None),
             DialogKind::NewFile { error, .. } => ("Novo arquivo", error.clone(), true, None),
             DialogKind::Rename { error, .. } => ("Renomear item", error.clone(), true, None),
+            DialogKind::CheckingTrash { locations } => {
+                let msg = format!("Para remover {}.", format_item_names(locations));
+                ("Verificando a lixeira…", None, false, Some(msg))
+            }
             DialogKind::ConfirmTrash { locations } => {
                 let msg = format!(
                     "Mover {} para a lixeira do sistema?",
@@ -2392,7 +2447,7 @@ impl Render for DialogsView {
             DialogKind::None => ("", None, false, None),
         };
 
-        let trash_icon = if is_destructive_dialog || is_trash_dialog {
+        let trash_icon = if is_destructive_dialog || is_trash_dialog || is_checking_trash {
             Some(animated_icon(
                 IconName::Trash,
                 IconMotion::State(confirm_hover_t),
@@ -3101,10 +3156,12 @@ impl Render for DialogsView {
                 None
             };
             let confirm_h = self.ensure_focus_handle(DialogFocusKey::Confirm, cx);
-            self.register_focus(&confirm_h);
+            if !is_checking_trash {
+                self.register_focus(&confirm_h);
+            }
             let confirm_focused = confirm_h.is_focused(window);
 
-            let confirm_label = if is_delete_dialog {
+            let confirm_label = if is_delete_dialog || is_checking_trash {
                 "Excluir permanentemente"
             } else if is_empty_trash_dialog {
                 "Esvaziar lixeira"
@@ -3135,17 +3192,20 @@ impl Render for DialogsView {
                 .gap(space::S8)
                 .when_some(cancel_h, |row, h| {
                     let focused = h.is_focused(window);
-                    row.child(ui_button(
-                        "dialog-cancel-btn",
-                        "Cancelar",
-                        UiButtonTone::Ghost,
-                        &h,
-                        focused,
-                        &theme,
-                        move |_, cx| {
-                            e_cancel.update(cx, |this, cx| this.close(cx));
-                        },
-                    ))
+                    row.child(
+                        ui_button(
+                            "dialog-cancel-btn",
+                            "Cancelar",
+                            UiButtonTone::Ghost,
+                            &h,
+                            focused,
+                            &theme,
+                            move |_, cx| {
+                                e_cancel.update(cx, |this, cx| this.close(cx));
+                            },
+                        )
+                        .debug_selector(|| "dialog-cancel-btn".into()),
+                    )
                 })
                 .child(
                     ui_button(
@@ -3168,7 +3228,15 @@ impl Render for DialogsView {
                             });
                         },
                     )
-                    .children(trash_icon)
+                    .children(trash_icon.map(|icon| {
+                        div()
+                            .debug_selector(|| "dialog-confirm-icon".into())
+                            .child(icon)
+                    }))
+                    .debug_selector(|| "dialog-confirm-btn".into())
+                    // Keeps "Cancelar" away from where either prompt will have its confirm button,
+                    // so that a click already on its way when the prompt arrives confirms nothing.
+                    .when(is_checking_trash, |button| button.invisible())
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                         this.confirm_hovered = *hovered;
                         cx.notify();

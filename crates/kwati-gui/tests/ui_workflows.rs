@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use kwati_core::{Location, ViewMode};
+use kwati_core::{Entry, Location, MotionPreference, ViewMode};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
 use kwati_gui::views::dialogs::DialogsView;
+use kwati_gui::views::list_view::ListView;
 use kwati_gui::views::{DialogKind, MainView};
 
 /// What a user may wait for one keystroke to be handled and drawn. A debug build takes about
@@ -469,4 +470,122 @@ fn the_deletion_dialog_does_not_depend_on_the_selection_size(cx: &mut TestAppCon
         huge_frame <= small_frame * 3 / 2,
         "one frame takes {huge_frame:?} with 10,000 items but {small_frame:?} with 1,000"
     );
+}
+
+/// The list of a folder from which half of the rows are removed, over and over.
+struct RemovalList<'a> {
+    state: Entity<AppState>,
+    all: Vec<Entry>,
+    kept: Vec<Entry>,
+    removed: Vec<Location>,
+    marking: Duration,
+    drawing: Duration,
+    cx: &'a mut VisualTestContext,
+}
+
+impl<'a> RemovalList<'a> {
+    fn new(cx: &'a mut TestAppContext, count: usize) -> Self {
+        let dir = PathBuf::from("/kwati-removal");
+        let all: Vec<Entry> = (0..count)
+            .map(|i| {
+                let name = format!("file_{i:05}.txt");
+                Entry::new(name.clone().into(), dir.join(name), false)
+            })
+            .collect();
+        let (list, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| AppState::new(Location::Local(dir)));
+            ListView::new(state, cx)
+        });
+        Self {
+            state: list.read_with(cx, |list, _| list.app_state.clone()),
+            kept: all.iter().skip(1).step_by(2).cloned().collect(),
+            removed: all.iter().step_by(2).map(Location::from).collect(),
+            all,
+            marking: Duration::MAX,
+            drawing: Duration::MAX,
+            cx,
+        }
+    }
+
+    fn show(&mut self, entries: Vec<Entry>) -> Duration {
+        let start = Instant::now();
+        self.state.update(self.cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        });
+        self.cx.run_until_parked();
+        start.elapsed()
+    }
+
+    /// Removes half of the rows once and keeps the best times.
+    fn remove_half(&mut self) {
+        self.show(self.all.clone());
+        // Marking takes little of a round, so it is repeated until a busy machine spares one try.
+        for _ in 0..5 {
+            let removed = self.removed.clone();
+            self.state.update(self.cx, |state, _| {
+                state.recent_deletions.clear();
+                let start = Instant::now();
+                state.mark_recent_deletions(removed);
+                self.marking = self.marking.min(start.elapsed());
+            });
+        }
+        self.drawing = self.drawing.min(self.show(self.kept.clone()));
+    }
+}
+
+#[gpui::test]
+fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
+    let mut half_cx = cx.clone();
+    let mut half = RemovalList::new(&mut half_cx, 20_000);
+    let mut full = RemovalList::new(cx, 40_000);
+    for _ in 0..12 {
+        half.remove_half();
+        full.remove_half();
+    }
+
+    assert!(
+        full.marking <= half.marking * 5 / 2,
+        "marking 20,000 deletions takes {:?} but 10,000 take {:?}",
+        full.marking,
+        half.marking
+    );
+    assert!(
+        full.drawing <= half.drawing * 5 / 2,
+        "listing without 20,000 rows takes {:?} but without 10,000 {:?}",
+        full.drawing,
+        half.drawing
+    );
+}
+
+#[gpui::test]
+fn only_rows_that_left_the_list_are_thrown_out(cx: &mut TestAppContext) {
+    let dir = PathBuf::from("/kwati-thrown");
+    let entry = |name: &str| Entry::new(name.into(), dir.join(name), false);
+    let (list, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Full;
+            state
+        });
+        ListView::new(state, cx)
+    });
+    let state = list.read_with(cx, |list, _| list.app_state.clone());
+    let show = |cx: &mut VisualTestContext, entries: Vec<Entry>| {
+        state.update(cx, |state, cx| {
+            state.set_entries(entries);
+            cx.notify();
+        })
+    };
+    show(cx, vec![entry("back.txt"), entry("gone.txt")]);
+    cx.run_until_parked();
+
+    // Another program creates the file again before the folder is read.
+    state.update(cx, |state, _| {
+        state.mark_recent_deletions(["back.txt", "gone.txt"].map(|name| (&entry(name)).into()))
+    });
+    show(cx, vec![entry("back.txt")]);
+
+    assert!(cx.debug_bounds("exiting-row-gone.txt").is_some());
+    assert_eq!(cx.debug_bounds("exiting-row-back.txt"), None);
 }

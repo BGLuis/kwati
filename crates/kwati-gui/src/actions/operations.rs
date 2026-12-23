@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, is_already_in, move_between, move_entry, purge_trash_items_report,
-    restore_conflict, restore_trash_items, Backend, BackendError, Confirmed, ConflictPolicy,
-    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Progress, PurgeTrashFailure,
-    PurgeTrashReport, TrashItem, UndoAction, UndoStack,
+    copy_between, copy_entry, find_trashed, is_already_in, move_between, move_entry,
+    purge_trash_items_report, restore_conflict, restore_trash_items, Backend, BackendError,
+    Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location,
+    Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget, UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -986,6 +986,8 @@ pub fn apply_create_file_result(state: &mut AppState, parent: &Location, target:
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashReport {
     pub trashed: Vec<Location>,
+    /// The local ones of `trashed`, ready for the undo stack.
+    pub undo_targets: Vec<TrashedTarget>,
     pub unavailable: Vec<Location>,
     pub error: Option<String>,
 }
@@ -1001,10 +1003,12 @@ pub enum TrashOutcome {
     Failed(String),
 }
 
-/// Moves locations to the system trash via their [`Backend`]s without touching [`AppState`].
+/// Moves locations to the system trash via their [`Backend`]s without touching [`AppState`], and
+/// finds there what undo needs, which reads the whole trash.
 pub fn trash_locations_on_backends(items: &[(Location, Arc<dyn Backend>)]) -> TrashReport {
     let mut report = TrashReport {
         trashed: Vec::new(),
+        undo_targets: Vec::new(),
         unavailable: Vec::new(),
         error: None,
     };
@@ -1020,23 +1024,22 @@ pub fn trash_locations_on_backends(items: &[(Location, Arc<dyn Backend>)]) -> Tr
         }
     }
 
+    let local_paths: Vec<PathBuf> = report
+        .trashed
+        .iter()
+        .filter_map(|loc| match loc {
+            Location::Local(p) => Some(p.clone()),
+            Location::Remote { .. } => None,
+        })
+        .collect();
+    report.undo_targets = find_trashed(&local_paths);
     report
 }
 
 /// Applies a [`TrashReport`] to `state`, updating selection, listing, undo stack, and status.
 pub fn apply_trash_report(state: &mut AppState, report: TrashReport) -> TrashOutcome {
     if !report.trashed.is_empty() {
-        let local_paths: Vec<PathBuf> = report
-            .trashed
-            .iter()
-            .filter_map(|loc| match loc {
-                Location::Local(p) => Some(p.clone()),
-                Location::Remote { .. } => None,
-            })
-            .collect();
-        if !local_paths.is_empty() {
-            state.undo_stack.record_trash(&local_paths);
-        }
+        state.undo_stack.record_trashed(report.undo_targets);
         state.mark_recent_deletions(report.trashed.iter().cloned());
         for loc in &report.trashed {
             state.selection.deselect(loc);

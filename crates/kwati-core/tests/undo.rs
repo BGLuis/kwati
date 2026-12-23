@@ -1,10 +1,14 @@
 use kwati_core::{
-    is_trash_browsing_supported, is_undo_refused, list_trash, purge_trash_items, Confirmed,
-    ConflictPolicy, CopyOptions, CopyOutcome, TrashItem, UndoAction, UndoStack,
+    is_trash_browsing_supported, is_undo_refused, list_trash, match_trashed, purge_trash_items,
+    trash, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, TrashItem, UndoAction, UndoStack,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Deletion dates in the trash have a resolution of one second.
+const NEXT_DELETION_DATE: Duration = Duration::from_millis(1_100);
 
 fn normalize_test_dir(raw: PathBuf) -> PathBuf {
     let canon = raw.canonicalize().unwrap_or(raw);
@@ -185,6 +189,196 @@ fn undo_trash() {
         assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         assert!(!doomed.exists());
     }
+}
+
+fn trash_item(id: &str, original: &Path, time_deleted: i64) -> TrashItem {
+    TrashItem {
+        id: id.into(),
+        name: original.file_name().unwrap().into(),
+        original_parent: original.parent().unwrap().into(),
+        time_deleted,
+    }
+}
+
+fn matched_ids(paths: &[PathBuf], items: &[TrashItem]) -> Vec<Option<String>> {
+    match_trashed(paths, items)
+        .into_iter()
+        .map(|target| Some(target.trash_id?.into_string().unwrap()))
+        .collect()
+}
+
+#[test]
+fn undo_picks_the_newest_item_of_a_path() {
+    let path = PathBuf::from("/kwati-nowhere/notes.txt");
+    let other = PathBuf::from("/kwati-nowhere/other.txt");
+    let items = [
+        trash_item("older", &path, 10),
+        trash_item("newest", &path, 30),
+        trash_item("other", &other, 40),
+        trash_item("middle", &path, 20),
+    ];
+    assert_eq!(
+        matched_ids(&[path.clone(), path], &items),
+        [Some("newest".into()), Some("middle".into())]
+    );
+
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_newest");
+    let doomed = dir.path.join("notes.txt");
+    std::fs::write(&doomed, b"older").unwrap();
+    trash(&doomed).unwrap();
+    std::thread::sleep(NEXT_DELETION_DATE);
+    std::fs::write(&doomed, b"just trashed").unwrap();
+    let mut stack = UndoStack::new();
+    stack
+        .trash_and_record(std::slice::from_ref(&doomed))
+        .unwrap();
+
+    stack.undo().unwrap();
+    assert_eq!(std::fs::read(&doomed).unwrap(), b"just trashed");
+}
+
+#[test]
+#[cfg(unix)]
+fn trash_items_match_a_path_through_a_symlink() {
+    let dir = TestDir::new("undo_symlink");
+    let real = dir.path.join("real");
+    let link = dir.path.join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let through_link = link.join("a.txt");
+    let items = [
+        trash_item("as given", &through_link, 10),
+        trash_item("resolved", &real.join("a.txt"), 20),
+        trash_item("resolved b", &real.join("b.txt"), 20),
+    ];
+    assert_eq!(
+        matched_ids(
+            &[
+                through_link.clone(),
+                link.join("b.txt"),
+                through_link,
+                link.join("c.txt")
+            ],
+            &items
+        ),
+        [
+            Some("resolved".into()),
+            Some("resolved b".into()),
+            Some("as given".into()),
+            None
+        ]
+    );
+}
+
+#[test]
+fn undo_refuses_when_the_trashed_item_is_gone() {
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_item_gone");
+    // A name no other test trashes, so that the ID is free again once this item is purged.
+    let doomed = dir.path.join(format!("gone_{}.txt", std::process::id()));
+    std::fs::write(&doomed, b"trashed here").unwrap();
+    let mut stack = UndoStack::new();
+    stack
+        .trash_and_record(std::slice::from_ref(&doomed))
+        .unwrap();
+
+    let recorded: Vec<TrashItem> = list_trash()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.original_path() == doomed)
+        .collect();
+    assert_eq!(recorded.len(), 1);
+    purge_trash_items(&recorded, Confirmed::user_confirmed()).unwrap();
+    std::thread::sleep(NEXT_DELETION_DATE);
+    // On Linux this one gets the ID that the purged item had.
+    std::fs::write(&doomed, b"trashed by another program").unwrap();
+    trash(&doomed).unwrap();
+
+    let err = stack.undo().unwrap_err();
+    assert!(is_undo_refused(&err), "got: {err}");
+    assert!(!doomed.exists(), "another file was restored");
+    assert_eq!(stack.len(), 1);
+}
+
+#[test]
+fn undo_refuses_when_the_deletion_was_not_found_in_the_trash() {
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_not_found");
+    let doomed = dir.path.join("notes.txt");
+    let mut stack = UndoStack::new();
+    stack.record_trash(std::slice::from_ref(&doomed));
+
+    std::fs::write(&doomed, b"trashed by another program").unwrap();
+    trash(&doomed).unwrap();
+
+    let err = stack.undo().unwrap_err();
+    assert!(is_undo_refused(&err), "got: {err}");
+    assert!(!doomed.exists(), "another file was restored");
+}
+
+#[test]
+#[cfg(unix)]
+fn undo_tells_apart_items_trashed_in_the_same_second() {
+    if !is_trash_browsing_supported() {
+        return;
+    }
+    let dir = TestDir::new("undo_same_second");
+    let doomed = dir.path.join("notes.txt");
+    let mut stack = UndoStack::new();
+    for content in ["first", "second", "third"] {
+        std::fs::write(&doomed, content).unwrap();
+        stack
+            .trash_and_record(std::slice::from_ref(&doomed))
+            .unwrap();
+        // Longer than the resolution of file times, far shorter than that of deletion dates.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for content in ["third", "second", "first"] {
+        stack.undo().unwrap();
+        assert_eq!(std::fs::read_to_string(&doomed).unwrap(), content);
+        std::fs::remove_file(&doomed).unwrap();
+    }
+}
+
+#[test]
+fn trash_ids_scale_with_the_number_of_items() {
+    let trashed = |count: usize| -> (Vec<PathBuf>, Vec<TrashItem>) {
+        (0..count)
+            .map(|i| {
+                let path = PathBuf::from(format!("/kwati-nowhere/file_{i:05}.txt"));
+                let item = trash_item(&format!("id {i}"), &path, 10);
+                (path, item)
+            })
+            .unzip()
+    };
+    let time = |(paths, items): &(Vec<PathBuf>, Vec<TrashItem>)| {
+        let start = Instant::now();
+        let targets = match_trashed(paths, items);
+        let elapsed = start.elapsed();
+        assert!(targets.iter().all(|target| target.trash_id.is_some()));
+        elapsed
+    };
+
+    // Alternating the sizes and keeping the best times leaves out what other processes take.
+    let (half, full) = (trashed(10_000), trashed(20_000));
+    let (mut half_time, mut full_time) = (Duration::MAX, Duration::MAX);
+    for _ in 0..12 {
+        half_time = half_time.min(time(&half));
+        full_time = full_time.min(time(&full));
+    }
+    assert!(
+        full_time <= half_time * 5 / 2,
+        "20,000 items take {full_time:?} but 10,000 take {half_time:?}"
+    );
 }
 
 #[test]

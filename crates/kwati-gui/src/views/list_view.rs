@@ -5104,10 +5104,10 @@ impl ListView {
             let del_set: HashSet<&Location> = state
                 .recent_deletions
                 .iter()
-                .filter(|(_, ts)| self.prev_deletion_watermark.is_none_or(|wm| *ts > wm))
+                .filter(|(_, ts)| self.prev_deletion_watermark.is_none_or(|wm| **ts > wm))
                 .map(|(loc, _)| loc)
                 .collect();
-            if let Some(max_ts) = state.recent_deletions.iter().map(|(_, ts)| *ts).max() {
+            if let Some(max_ts) = state.recent_deletions.values().copied().max() {
                 self.prev_deletion_watermark = Some(max_ts);
             }
 
@@ -5115,10 +5115,10 @@ impl ListView {
                 let is_remote = matches!(state.current_location, Location::Remote { .. });
                 self.exiting_scroll_top = scroll_top;
                 for (old_ix, (loc, entry)) in self.prev_entries.iter().enumerate() {
-                    if del_set.contains(loc)
-                        && !new_entries.iter().any(|(nloc, _)| nloc == loc)
-                        && old_ix >= scroll_top.saturating_sub(8)
+                    if old_ix >= scroll_top.saturating_sub(8)
                         && old_ix < scroll_top + 48
+                        && del_set.contains(loc)
+                        && state.entry_index_of(loc.path()).is_none()
                     {
                         let (icon, _) = fast_icon_for_entry(
                             &entry.path,
@@ -5519,6 +5519,7 @@ impl Render for ListView {
                     );
 
                     div()
+                        .debug_selector(|| format!("exiting-row-{}", ex.name))
                         .absolute()
                         .left(size::ROW_INSET + px(x_throw))
                         .right(size::ROW_INSET - px(x_throw))
