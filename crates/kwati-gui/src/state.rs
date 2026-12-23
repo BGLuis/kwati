@@ -486,8 +486,10 @@ pub struct AppState {
     paused_reload: Option<(OwedReload, Task<()>)>,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
-    // Not the task above, or sorting would cancel a navigation. While it is set, the listing on
-    // screen is not yet in the order of `chosen_folder_settings`.
+    // The listing on screen is not yet in the order of `chosen_folder_settings`.
+    is_sort_owed: bool,
+    // Not the task above, or sorting would cancel a navigation. Never replaced while it runs:
+    // a sort that has started cannot be stopped, and holds a copy of the listing until it ends.
     sort_task: Option<Task<()>>,
     trash_task: Option<Task<()>>,
     folder_watchers: FolderWatchers,
@@ -595,6 +597,7 @@ impl AppState {
             reload_pause_end: None,
             paused_reload: None,
             load_task: None,
+            is_sort_owed: false,
             sort_task: None,
             trash_task: None,
             folder_watchers: FolderWatchers::default(),
@@ -1656,7 +1659,7 @@ impl AppState {
         // `exit_trash` reads the folder again.
         self.forget_reloads();
         self.cancel_load();
-        self.sort_task = None;
+        self.is_sort_owed = false;
         self.trash_active = true;
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
@@ -2535,46 +2538,87 @@ impl AppState {
     /// Takes the settings last chosen for the folder: at once, or with the listing sorted again
     /// when they change its order.
     fn arrange_as_chosen(&mut self) {
-        let shown = ListingOrder {
-            column: self.sort_column,
-            direction: self.sort_direction,
-            folders_first: self.folders_first,
-            hidden_last: self.hidden_last,
-            is_grouped: self.is_grouped_grid(),
-        };
+        let shown = self.shown_order();
         let chosen = self.chosen_folder_settings();
         let order = ListingOrder::of(&chosen);
         if order.is_grouped == shown.is_grouped {
             self.view_mode = chosen.view_mode;
             self.group_items = chosen.group_items;
         }
-        if order != shown || self.sort_task.is_some() {
+        if order != shown || self.is_sort_owed {
             self.re_sort_entries();
         }
     }
 
-    /// Sorts the listing in the order last chosen, instead of any sort still running. The one on
+    fn shown_order(&self) -> ListingOrder {
+        ListingOrder {
+            column: self.sort_column,
+            direction: self.sort_direction,
+            folders_first: self.folders_first,
+            hidden_last: self.hidden_last,
+            is_grouped: self.is_grouped_grid(),
+        }
+    }
+
+    /// Sorts the listing in the order last chosen, after any sort still running. The one on
     /// screen stays as it is until then.
     fn re_sort_entries(&mut self) {
         let order = ListingOrder::of(&self.chosen_folder_settings());
-        let listing = self.listing();
         let Some(foreground) = &self.foreground else {
-            self.show_as_chosen(listing.sorted(order));
+            self.show_as_chosen(self.listing().sorted(order));
             return;
         };
+        // The last choice may have gone back to the order on screen.
+        self.is_sort_owed = !self.is_sort_owed || order != self.shown_order();
+        if !self.is_sort_owed || self.sort_task.is_some() {
+            return;
+        }
         let this = foreground.this.clone();
-        let sorting = foreground
-            .cx
-            .background_executor()
-            .spawn(async move { listing.sorted(order) });
+        let background = foreground.cx.background_executor().clone();
         self.sort_task = Some(foreground.cx.spawn(async move |cx| {
-            let sorted = sorting.await;
-            this.update(cx, |state, cx| {
-                state.show_as_chosen(sorted);
-                cx.notify();
-            })
-            .ok();
+            while let Ok(Some((order, revision, listing))) =
+                this.update(cx, |state, _| state.next_sort())
+            {
+                let sorted = background.spawn(async move { listing.sorted(order) }).await;
+                let unwanted = this.update(cx, |state, cx| {
+                    let unwanted = state.finish_sort(order, revision, sorted);
+                    if unwanted.is_none() {
+                        cx.notify();
+                    }
+                    unwanted
+                });
+                background.spawn(async move { drop(unwanted) }).detach();
+            }
         }));
+    }
+
+    /// The order and the listing to sort next, with the revision of that listing. Without any,
+    /// the task that sorts is over.
+    fn next_sort(&mut self) -> Option<(ListingOrder, u64, PreparedListing)> {
+        if !self.is_sort_owed {
+            self.sort_task = None;
+            return None;
+        }
+        let order = ListingOrder::of(&self.chosen_folder_settings());
+        Some((order, self.listing_revision, self.listing()))
+    }
+
+    /// Shows the listing of `revision` in `order`, or returns it if that is no longer what the
+    /// listing on screen waits for.
+    fn finish_sort(
+        &mut self,
+        order: ListingOrder,
+        revision: u64,
+        sorted: PreparedListing,
+    ) -> Option<PreparedListing> {
+        let is_wanted = self.is_sort_owed
+            && revision == self.listing_revision
+            && order == ListingOrder::of(&self.chosen_folder_settings());
+        if !is_wanted {
+            return Some(sorted);
+        }
+        self.show_as_chosen(sorted);
+        None
     }
 
     /// Re-sorts a grid grouped by date, whose groups depend on the current date. Call it when the
@@ -3297,7 +3341,7 @@ impl AppState {
     /// selection, not on the size of the listing.
     #[doc(hidden)]
     pub fn apply_listing(&mut self, listing: PreparedListing) {
-        if self.sort_task.take().is_some() {
+        if std::mem::take(&mut self.is_sort_owed) {
             self.take_chosen_settings();
         }
         self.listing_revision = self.listing_revision.wrapping_add(1);
