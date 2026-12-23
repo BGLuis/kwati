@@ -755,6 +755,92 @@ fn rows_far_from_the_screen_leave_the_cache(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_reload_keeps_selection_and_scroll(cx: &mut TestAppContext) {
+    type Reload = fn(&mut AppState);
+    let automatic: Reload = |state| state.reload_entries_from_background();
+    let by_the_user: Reload = |state| state.reload_entries();
+    for (grouped, reload) in [
+        (false, automatic),
+        (false, by_the_user),
+        (true, automatic),
+        (true, by_the_user),
+    ] {
+        let dir = fixture("reload_keeps_place", 90);
+        let (main, cx) = open_window(&mut *cx, &dir);
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.settings.motion_preference = MotionPreference::Full;
+                if grouped {
+                    state.set_group_items(true);
+                    state.set_view_mode(ViewMode::Grid);
+                }
+                // Ends the entrance of the rows that opening the window listed.
+                state.navigate_to(dir.clone().into());
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        main.update(cx, |main, cx| {
+            let selected = Location::Local(dir.join("file_60.txt"));
+            main.app_state
+                .update(cx, |state, _| state.select_location(selected));
+            main.list.update(cx, |list, cx| {
+                list.scroll_to_item(60);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        let top = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| {
+                let list = main.list.read(cx);
+                match grouped {
+                    true => list.grouped_list_state.logical_scroll_top().item_ix,
+                    false => list.scrollbar_state.current_offset,
+                }
+            })
+        };
+        let top_before = top(cx);
+        assert!(top_before > 3, "scrolled to {top_before}");
+
+        fs::write(dir.join("file_61_new.txt"), "x").unwrap();
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                reload(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+
+        assert_eq!(selected_names(&main, cx), ["file_60.txt"]);
+        assert_eq!(top(cx), top_before, "grouped: {grouped}");
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let entries = &main.app_state.read(cx).entries;
+            assert_eq!(entries.len(), 92);
+            let entering: Vec<_> = entries
+                .iter()
+                .filter(|entry| list.is_row_entering(&Location::from(*entry)))
+                .map(|entry| entry.display_name())
+                .collect();
+            assert_eq!(entering, ["file_61_new.txt"]);
+        });
+
+        // Now nothing changed.
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                reload(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(selected_names(&main, cx), ["file_60.txt"]);
+        assert_eq!(top(cx), top_before, "grouped: {grouped}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
 fn grid_two_line_labels_fit_within_tile_width_and_ellipsize_on_overflow(cx: &mut TestAppContext) {
     let dir = fixture("grid_labels", 0);
     let (_main, cx) = open_window(cx, &dir);
@@ -1525,6 +1611,31 @@ fn a_listing_that_arrives_with_the_new_day_opens_at_its_start(cx: &mut TestAppCo
             .update(cx, |state, _| state.set_entries(files("new")))
     });
     show_on(&main, today.succ_opt().unwrap(), cx);
+    assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_folder_with_the_paths_of_the_one_before_opens_at_its_start(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_same_paths", 60);
+    let (main, cx) = open_window(cx, &dir);
+    let today = local_today();
+    let entries = main.read_with(cx, |main, cx| (*main.app_state.read(cx).entries).clone());
+    show_grouped(&main, SortColumn::Name, entries.clone(), today, cx);
+    scroll_grouped_to(&main, 5, px(0.), cx);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.current_location = Location::Remote {
+                profile_id: "srv".into(),
+                path: dir.clone(),
+            };
+            state.set_entries(entries);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
 
     let _ = fs::remove_dir_all(&dir);

@@ -302,6 +302,7 @@ enum GroupedGridRow {
 struct GroupedGridLayout {
     revision: u64,
     sort_column: SortColumn,
+    sort_direction: SortDirection,
     cols: usize,
     tile_row_height: f32,
     rows: Vec<GroupedGridRow>,
@@ -312,18 +313,11 @@ struct GroupedGridLayout {
 }
 
 impl GroupedGridLayout {
-    fn build(
-        sections: &[EntryGroup],
-        entry_count: usize,
-        sort_column: SortColumn,
-        revision: u64,
-        cols: usize,
-        grid_row_h: f32,
-    ) -> Self {
+    fn build(sections: &[EntryGroup], state: &AppState, cols: usize, grid_row_h: f32) -> Self {
         let cols = cols.max(1);
         let mut rows = Vec::new();
         let mut tops = Vec::new();
-        let mut entry_pos = vec![(0, 0); entry_count];
+        let mut entry_pos = vec![(0, 0); state.entries.len()];
         let mut tile_row_indices = Vec::new();
         let mut row_to_tile_row = Vec::new();
         let mut y = 0.0f32;
@@ -359,8 +353,9 @@ impl GroupedGridLayout {
         tops.push(y);
 
         Self {
-            revision,
-            sort_column,
+            revision: state.listing_revision,
+            sort_column: state.sort_column,
+            sort_direction: state.sort_direction,
             cols,
             tile_row_height: grid_row_h,
             rows,
@@ -878,6 +873,12 @@ impl ListView {
         self.row_cache.rows.len()
     }
 
+    /// Whether the row of `location` is playing the entrance of a new item.
+    #[doc(hidden)]
+    pub fn is_row_entering(&self, location: &Location) -> bool {
+        self.flash_inserts.contains_key(location) || self.calm_inserts.contains_key(location)
+    }
+
     pub fn animation_frame_requests(&self) -> usize {
         self.animation_frame_requests
     }
@@ -911,35 +912,17 @@ impl ListView {
         }
         self.today = today;
         self.row_cache.clear_text();
-        let anchor = self.first_file_on_screen(cx);
         self.app_state
             .update(cx, |state, _| state.regroup_by_date(today));
-        let Some((path, y)) = anchor else {
-            return;
-        };
-        let cols = self.active_grid_columns(true);
-        let state = self.app_state.read(cx);
-        self.sync_grouped_layout(state, cols, false);
-        let layout = &self.grouped_layout;
-        let position = state
-            .entry_index_of(&path)
-            .and_then(|ix| layout.entry_pos.get(ix));
-        if let Some(&(row_ix, _)) = position {
-            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
-                .max_scroll_px;
-            let target = (px(layout.row_tops[row_ix]) - y).min(max);
-            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
-        }
     }
 
     /// The first file in the first row of files that is on screen, and where that row starts (see
     /// [`Self::grouped_row_y`]). Scrolling the row back there after a rebuild keeps the file at
     /// the same height, unless it is now too close to either end of the list. `None` when the
     /// list is at its start, which is where it then stays.
-    fn first_file_on_screen(&self, cx: &gpui::App) -> Option<(PathBuf, Pixels)> {
-        let state = self.app_state.read(cx);
+    fn first_file_on_screen(&self) -> Option<(PathBuf, Pixels)> {
         let layout = &self.grouped_layout;
-        if !self.last_grouped_grid || layout.revision != state.listing_revision {
+        if layout.revision != self.last_listing_revision {
             return None;
         }
         let top = self.grouped_list_state.logical_scroll_top();
@@ -954,7 +937,8 @@ impl ListView {
                 GroupedGridRow::Tiles { start, .. } => Some(*start),
                 GroupedGridRow::Header { .. } => None,
             })?;
-        Some((state.entries.get(ix)?.path.clone(), self.grouped_row_y(ix)?))
+        let entry = self.drawn_listing.entries.get(ix)?;
+        Some((entry.path.clone(), self.grouped_row_y(ix)?))
     }
 
     /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
@@ -977,6 +961,14 @@ impl ListView {
             || (self.grouped_layout.tile_row_height - grid_row_h).abs() > f32::EPSILON
             || self.grouped_layout.entry_pos.len() != state.entries.len();
         if needs_rebuild {
+            let is_new_listing = !force_reset
+                && self.grouped_layout.revision != state.listing_revision
+                && self.last_location.as_ref() == Some(&state.current_location)
+                && self.grouped_layout.sort_column == state.sort_column
+                && self.grouped_layout.sort_direction == state.sort_direction;
+            let anchor = is_new_listing
+                .then(|| self.first_file_on_screen())
+                .flatten();
             let prepared = state
                 .listing()
                 .groups
@@ -994,16 +986,26 @@ impl ListView {
                     &built
                 }
             };
-            self.grouped_layout = GroupedGridLayout::build(
-                sections,
-                state.entries.len(),
-                state.sort_column,
-                state.listing_revision,
-                cols,
-                grid_row_h,
-            );
+            self.grouped_layout = GroupedGridLayout::build(sections, state, cols, grid_row_h);
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
+            if let Some((path, y)) = anchor {
+                self.scroll_grouped_row_to(state, &path, y);
+            }
+        }
+    }
+
+    /// Scrolls the row of the file at `path` to `y`, if the file is still listed.
+    fn scroll_grouped_row_to(&self, state: &AppState, path: &Path, y: Pixels) {
+        let layout = &self.grouped_layout;
+        let position = state
+            .entry_index_of(path)
+            .and_then(|ix| layout.entry_pos.get(ix));
+        if let Some(&(row_ix, _)) = position {
+            let max = variable_list_scroll_metrics(&self.grouped_list_state, &layout.row_tops, 6)
+                .max_scroll_px;
+            let target = (px(layout.row_tops[row_ix]) - y).min(max);
+            scroll_list_to_px(&self.grouped_list_state, &layout.row_tops, target);
         }
     }
 
