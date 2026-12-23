@@ -1230,3 +1230,24 @@ fn going_back_to_a_slow_local_folder_ends_the_banner_of_a_share(cx: &mut TestApp
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[gpui::test]
+fn a_share_mounted_over_a_known_local_folder_shows_the_banner(cx: &mut TestAppContext) {
+    let root = fixture("mounted_over");
+    let (state, _silent) = state_on_a_folder_gone_silent(cx, &root, VolumeKind::Local);
+    let seen = record_banner(&state, cx);
+
+    state.update(cx, |state, _| {
+        state.name_network_mount_for_test(root.clone());
+        state.reload_entries();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(NetworkMountStatus::Connecting, true)]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
