@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::mpsc;
 use futures::{select_biased, FutureExt, StreamExt};
@@ -19,12 +19,11 @@ use kwati_core::{
     default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
     list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
     volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
-    DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
-    IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
-    Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
-    RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
-    SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
-    VolumeKind,
+    Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor,
+    IconConfig, IconGroup, IconResolver, IconSource, ListOptions, Listing, LocalBackend, Location,
+    NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
+    RemoteStreamServer, ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn,
+    SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -39,6 +38,7 @@ use crate::motion::{
 use crate::remote::{start_location, RemoteSessions};
 use crate::theme::Theme;
 use crate::volume::{VolumeKindQuery, VolumeQueries};
+use crate::watch::{FolderWatchers, WatchEvent, WatcherFactory};
 
 /// A question the user must answer before a connection can go on.
 #[derive(Debug, Clone)]
@@ -213,6 +213,15 @@ enum Arrival {
     Reload,
 }
 
+/// Whether a reload of the current folder shows that it is connecting. How it ends always shows.
+/// One asked for in both ways is `Shown`, the greater of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OwedReload {
+    /// It only catches up with the watcher, or follows a navigation that was cancelled.
+    Quiet,
+    Shown,
+}
+
 /// What the failed read shown in the status bar was for, which decides what clears it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadFailure {
@@ -226,6 +235,12 @@ enum ReadFailure {
 struct Foreground {
     cx: AsyncApp,
     this: WeakEntity<AppState>,
+}
+
+struct FolderWatch {
+    // Dropping it tells the thread of the watcher to stop, or not to start.
+    _stop: std::sync::mpsc::Sender<()>,
+    _task: Task<()>,
 }
 
 /// Decoded and blurred frame background image with its precomputed theme contrast floors.
@@ -308,7 +323,6 @@ pub struct AppState {
     pub group_items: bool,
     pub view_mode: ViewMode,
     pub panels: PanelLayout,
-    pub dir_watcher: Option<DirWatcher>,
     pub volume_mounts: Arc<Vec<PathBuf>>,
     volume_mounts_locked: bool,
     volume_queries: VolumeQueries,
@@ -344,14 +358,16 @@ pub struct AppState {
     read_failure_shown: Option<ReadFailure>,
     // A reload of the current folder was asked for and has not finished. A navigation can take
     // its place, and one that stays in the folder leaves it still to be read again.
-    reload_owed: bool,
+    reload_owed: Option<OwedReload>,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
-    // Set when the load now running follows a cancelled one, and must not bring its banner back.
-    quiet_load: bool,
     trash_task: Option<Task<()>>,
-    watch_task: Option<Task<()>>,
-    is_never_watching: bool,
+    folder_watchers: FolderWatchers,
+    // Set from the moment the watcher of the current folder is asked for, so that a reload while
+    // it starts does not ask for another. Dropping it is what stops the watcher.
+    folder_watch: Option<FolderWatch>,
+    // The folder's own modification time, as of just before it was last listed.
+    folder_modified: Option<SystemTime>,
     remote_edit_task: Option<Task<()>>,
     pending_settings_save: Arc<Mutex<Option<(PathBuf, Settings)>>>,
     pending_icons_save: Arc<Mutex<Option<(PathBuf, IconConfig)>>>,
@@ -418,7 +434,6 @@ impl AppState {
             group_items: resolved.group_items,
             view_mode: resolved.view_mode,
             panels: PanelLayout::default(),
-            dir_watcher: None,
             volume_mounts: Arc::new(Vec::new()),
             volume_mounts_locked: false,
             volume_queries: VolumeQueries::default(),
@@ -444,12 +459,12 @@ impl AppState {
             reconnect_target: None,
             connect_generation: 0,
             read_failure_shown: None,
-            reload_owed: false,
+            reload_owed: None,
             load_task: None,
-            quiet_load: false,
             trash_task: None,
-            watch_task: None,
-            is_never_watching: false,
+            folder_watchers: FolderWatchers::default(),
+            folder_watch: None,
+            folder_modified: None,
             remote_edit_task: None,
             pending_settings_save: Arc::new(Mutex::new(None)),
             pending_icons_save: Arc::new(Mutex::new(None)),
@@ -1369,6 +1384,20 @@ impl AppState {
         self.volume_queries = VolumeQueries::with_kind(query);
     }
 
+    #[doc(hidden)]
+    pub fn set_watcher_factory_for_test(&mut self, create: WatcherFactory) {
+        self.folder_watchers = FolderWatchers::with_factory(create);
+    }
+
+    #[doc(hidden)]
+    pub fn set_watcher_release_timeout_for_test(&mut self, timeout: Duration) {
+        self.folder_watchers.release_timeout = timeout;
+    }
+
+    pub(crate) fn folder_watchers(&self) -> FolderWatchers {
+        self.folder_watchers.clone()
+    }
+
     /// Makes the mount table name `mount` as a network mount. Call it after
     /// [`Self::set_volume_query_for_test`].
     #[doc(hidden)]
@@ -1380,7 +1409,7 @@ impl AppState {
     /// and the reload that follows asks for the volume once more.
     #[doc(hidden)]
     pub fn never_watch_for_test(&mut self) {
-        self.is_never_watching = true;
+        self.set_watcher_factory_for_test(Arc::new(|_, _, _| None));
     }
 
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
@@ -1406,17 +1435,6 @@ impl AppState {
         self.entries.get(ix)
     }
 
-    /// Starts watching the current directory for filesystem changes.
-    pub fn watch_current_directory(&mut self, on_change: impl FnMut() + Send + 'static) {
-        if let Location::Local(path) = &self.current_location {
-            if let Ok(watcher) =
-                DirWatcher::new(path, std::time::Duration::from_millis(50), on_change)
-            {
-                self.dir_watcher = Some(watcher);
-            }
-        }
-    }
-
     /// Reloads the entries of the current location using current sort and hidden options,
     /// preserving selection by `Location`.
     pub fn reload_entries(&mut self) {
@@ -1429,6 +1447,7 @@ impl AppState {
             self.read_failure_shown = Some(ReadFailure::OnScreen);
         }
         self.pending_change_origin = EntryChangeOrigin::UserAction;
+        self.reload_owed = Some(OwedReload::Shown);
         self.begin_load(self.current_location.clone(), Arrival::Reload);
     }
 
@@ -1436,8 +1455,12 @@ impl AppState {
     /// While a navigation is pending the reload waits, and runs only if that navigation does
     /// not leave the current folder.
     pub fn reload_entries_from_background(&mut self) {
+        self.reload_from_background(OwedReload::Shown);
+    }
+
+    fn reload_from_background(&mut self, reload: OwedReload) {
+        self.reload_owed = self.reload_owed.max(Some(reload));
         if self.pending_navigation.is_some() {
-            self.reload_owed = true;
             return;
         }
         self.pending_change_origin = EntryChangeOrigin::WatcherOrPoll;
@@ -1452,7 +1475,7 @@ impl AppState {
     /// Opens the in-app trash browser and starts loading trashed items.
     pub fn open_trash(&mut self) {
         // `exit_trash` reads the folder again.
-        self.reload_owed = false;
+        self.reload_owed = None;
         self.cancel_load();
         self.trash_active = true;
         self.trash_selection.clear();
@@ -1704,11 +1727,10 @@ impl AppState {
     pub fn cancel_load(&mut self) {
         self.load_task = None;
         let was_navigating = self.pending_navigation.take().is_some();
-        if std::mem::take(&mut self.reload_owed) && was_navigating {
-            self.run_owed_reload();
-            self.quiet_load = true;
+        if self.reload_owed.take().is_some() && was_navigating {
+            // Any other would bring back the banner that was just cancelled.
+            self.run_owed_reload(OwedReload::Quiet);
         }
-        // After the reload, which would bring back the banner that was just cancelled.
         self.end_connecting();
     }
 
@@ -1762,9 +1784,6 @@ impl AppState {
     }
 
     fn begin_load(&mut self, target: Location, arrival: Arrival) {
-        if arrival == Arrival::Reload {
-            self.reload_owed = true;
-        }
         // A reload must not cancel a navigation still being read; restart that navigation
         // instead so it picks up the current listing options.
         let (target, arrival) = match (arrival, self.pending_navigation.take()) {
@@ -1786,23 +1805,22 @@ impl AppState {
             .then(|| self.current_volume_kind())
             .flatten();
         let is_network = is_network_location(&target) || known_volume == Some(VolumeKind::Network);
-        type Read = Box<dyn FnOnce(VolumeKind) -> io::Result<Vec<Entry>> + Send>;
+        type Read = Box<dyn FnOnce(VolumeKind) -> io::Result<Listing> + Send>;
         let read: Read = match &target {
             Location::Local(path) => {
                 let path = path.clone();
                 Box::new(move |volume| {
-                    let mut entries =
-                        list_dir_on_volume(&path, volume, timeout, options)?.into_entries();
+                    let mut listing = list_dir_on_volume(&path, volume, timeout, options)?;
                     if use_grouped_sort {
                         sort_entries_grouped(
-                            &mut entries,
+                            &mut listing.entries,
                             options.sort_column,
                             options.sort_direction,
                             options.folders_first,
                             options.hidden_last,
                         );
                     }
-                    Ok(entries)
+                    Ok(listing)
                 })
             }
             Location::Remote { profile_id, .. } => {
@@ -1814,32 +1832,30 @@ impl AppState {
                         name.as_deref().unwrap_or("this server")
                     ));
                     self.load_task = None;
-                    if std::mem::take(&mut self.reload_owed) {
-                        self.run_owed_reload();
+                    if let Some(reload) = self.reload_owed.take() {
+                        self.run_owed_reload(reload);
                     }
                     return;
                 };
                 let location = target.clone();
                 Box::new(move |_| {
-                    let mut entries = backend
+                    let mut listing = backend
                         .list_with_options(&location, &options)
-                        .map(|listing| listing.into_entries())
                         .map_err(into_io)?;
                     if use_grouped_sort {
                         sort_entries_grouped(
-                            &mut entries,
+                            &mut listing.entries,
                             options.sort_column,
                             options.sort_direction,
                             options.folders_first,
                             options.hidden_last,
                         );
                     }
-                    Ok(entries)
+                    Ok(listing)
                 })
             }
         };
 
-        self.quiet_load = false;
         if self.foreground.is_some() && is_network {
             self.show_connecting(arrival, true);
         }
@@ -1921,8 +1937,10 @@ impl AppState {
     /// Shows that the folder being read is not reached yet, returning whether that is news.
     /// `on_network` is whether it is known to be on the network.
     fn show_connecting(&mut self, arrival: Arrival, on_network: bool) -> bool {
-        let keeps_banner = arrival == Arrival::Reload && self.banner_reports_failed_navigation();
-        if self.quiet_load || keeps_banner {
+        if arrival == Arrival::Reload
+            && (self.reload_owed == Some(OwedReload::Quiet)
+                || self.banner_reports_failed_navigation())
+        {
             return false;
         }
         let shown = (self.network_status, self.banner_off_network);
@@ -1967,30 +1985,42 @@ impl AppState {
         arrival: Arrival,
         volume: Option<VolumeKind>,
         expects_network: bool,
-        result: io::Result<Vec<Entry>>,
+        result: io::Result<Listing>,
     ) -> bool {
         self.pending_navigation = None;
-        let reload_owed = std::mem::take(&mut self.reload_owed) && arrival != Arrival::Reload;
+        let reload_owed = self
+            .reload_owed
+            .take()
+            .filter(|_| arrival != Arrival::Reload);
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
-            Ok(entries) => {
+            Ok(Listing {
+                entries,
+                folder_modified,
+            }) => {
                 let reads_same_folder = self.current_location == target;
                 let is_noop_background_reload = arrival == Arrival::Reload
                     && origin == EntryChangeOrigin::WatcherOrPoll
                     && reads_same_folder
                     && entries == *self.entries;
-                self.last_arrival = match arrival {
-                    Arrival::Visit => NavigationDirection::Visit,
-                    Arrival::Back => NavigationDirection::Back,
-                    Arrival::Forward => NavigationDirection::Forward,
-                    Arrival::Reload => NavigationDirection::Reload,
-                };
+                if !is_noop_background_reload {
+                    self.last_arrival = match arrival {
+                        Arrival::Visit => NavigationDirection::Visit,
+                        Arrival::Back => NavigationDirection::Back,
+                        Arrival::Forward => NavigationDirection::Forward,
+                        Arrival::Reload => NavigationDirection::Reload,
+                    };
+                }
                 self.last_change_origin = origin;
                 self.arrive(target, arrival);
                 if is_on_network(volume, expects_network) {
                     self.record_current_volume(VolumeKind::Network);
                 } else if let Some(kind) = volume {
                     self.record_current_volume(kind);
+                }
+                self.folder_modified = folder_modified;
+                if arrival != Arrival::Reload || self.folder_watch.is_none() {
+                    self.watch_for_changes();
                 }
                 if is_noop_background_reload {
                     let prev_net = self.network_status;
@@ -1999,8 +2029,8 @@ impl AppState {
                 }
                 self.set_entries(entries);
                 self.settle_read_failure(arrival);
-                if reload_owed && reads_same_folder {
-                    self.run_owed_reload();
+                if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
+                    self.run_owed_reload(reload);
                 }
                 true
             }
@@ -2043,8 +2073,8 @@ impl AppState {
                     }
                     self.end_connecting();
                 }
-                if reload_owed {
-                    self.run_owed_reload();
+                if let Some(reload) = reload_owed {
+                    self.run_owed_reload(reload);
                 }
                 true
             }
@@ -2053,13 +2083,13 @@ impl AppState {
 
     /// Reads the current folder again after a navigation that did not leave it. A folder whose
     /// server is disconnected is skipped: that message would hide why the navigation failed.
-    fn run_owed_reload(&mut self) {
+    fn run_owed_reload(&mut self, reload: OwedReload) {
         let readable = match &self.current_location {
             Location::Remote { profile_id, .. } => self.remote.is_connected(profile_id),
             Location::Local(_) => true,
         };
         if readable {
-            self.reload_entries_from_background();
+            self.reload_from_background(reload);
         }
     }
 
@@ -2091,12 +2121,7 @@ impl AppState {
 
     fn arrive(&mut self, target: Location, arrival: Arrival) {
         match arrival {
-            Arrival::Reload => {
-                if self.dir_watcher.is_none() {
-                    self.watch_for_changes();
-                }
-                return;
-            }
+            Arrival::Reload => return,
             Arrival::Visit => self.history.visit(target.clone()),
             Arrival::Back => {
                 self.history.back();
@@ -2119,7 +2144,6 @@ impl AppState {
         self.current_location = target;
         self.selection.clear();
         self.preview_state = None;
-        self.watch_for_changes();
     }
 
     pub(crate) fn has_foreground(&self) -> bool {
@@ -2210,34 +2234,55 @@ impl AppState {
             .detach();
     }
 
+    /// Starts watching the current folder, letting go of the one watched before.
     fn watch_for_changes(&mut self) {
-        self.dir_watcher = None;
-        self.watch_task = None;
-        if self.is_never_watching {
-            return;
-        }
-        let Some(foreground) = &self.foreground else {
+        self.folder_watch = None;
+        let (Some(foreground), Location::Local(folder)) =
+            (&self.foreground, &self.current_location)
+        else {
             return;
         };
+        let folder = folder.clone();
+        // Polling, which an unknown volume gets, sees the changes of any of them.
+        let kind = self.current_volume_kind().unwrap_or(VolumeKind::Unknown);
         let this = foreground.this.clone();
-        let cx = foreground.cx.clone();
-        let (changed, mut changes) = mpsc::unbounded();
-        self.watch_current_directory(move || {
-            let _ = changed.unbounded_send(());
-        });
-        if self.dir_watcher.is_none() {
-            return;
-        }
-        self.watch_task = Some(cx.spawn(async move |cx| {
-            while changes.next().await.is_some() {
-                if this
-                    .update(cx, |state, _| state.reload_entries_from_background())
-                    .is_err()
-                {
-                    break;
+        let background = foreground.cx.background_executor().clone();
+        let watchers = self.folder_watchers();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let task = foreground.cx.spawn(async move |cx| {
+            let mut events = watchers.watch(&background, folder, kind, stopped).await;
+            while let Some(event) = events.next().await {
+                let told = this.update(cx, |state, _| match event {
+                    WatchEvent::Ready(modified) => state.catch_up_with_watcher(modified),
+                    WatchEvent::Changed => state.reload_entries_from_background(),
+                });
+                if told.is_err() {
+                    return;
                 }
             }
-        }));
+            // The watcher could not start. The next reload asks for another.
+            this.update(cx, |state, _| state.folder_watch = None).ok();
+        });
+        self.folder_watch = Some(FolderWatch {
+            _stop: stop,
+            _task: task,
+        });
+    }
+
+    /// Lets go of the current folder without waiting; see [`FolderWatchers::wait_released`].
+    pub(crate) fn stop_watching(&mut self) {
+        self.folder_watch = None;
+    }
+
+    /// Reads the current folder again if it changed after it was listed and before its watcher
+    /// started, when its modification time was `modified`, or if that cannot be told. The time
+    /// tells of entries created, removed, or renamed, but not of an edit inside one: finding
+    /// those takes another look at every file. The folder is already on screen, so this
+    /// brings no banner that says that it is being reached.
+    fn catch_up_with_watcher(&mut self, modified: Option<SystemTime>) {
+        if self.folder_modified.is_none() || modified != self.folder_modified {
+            self.reload_from_background(OwedReload::Quiet);
+        }
     }
 
     /// Returns `true` when the active view displays entries in grouped grid sections.
@@ -2993,7 +3038,7 @@ impl AppState {
         {
             self.load_task = None;
             self.pending_navigation = None;
-            self.reload_owed = false;
+            self.reload_owed = None;
             self.set_network_status(NetworkMountStatus::Disconnected);
             let name = self
                 .remote

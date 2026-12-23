@@ -62,6 +62,8 @@ struct MockDriveState {
     mounted_ids: Vec<String>,
     remove_on_eject: bool,
     mounted_volume_on_mount: Option<Volume>,
+    /// Watchers that hold a folder of the drive open: ejecting fails as busy while there are any.
+    open_watchers: Arc<AtomicU64>,
 }
 
 impl Default for MockDriveState {
@@ -76,6 +78,7 @@ impl Default for MockDriveState {
             mounted_ids: Vec::new(),
             remove_on_eject: false,
             mounted_volume_on_mount: None,
+            open_watchers: Arc::default(),
         }
     }
 }
@@ -137,6 +140,9 @@ impl DriveBackend for MockDriveBackend {
     fn eject(&self, mount_point: &Path) -> Result<(), DriveError> {
         let mut guard = self.state.lock().unwrap();
         guard.ejected_paths.push(mount_point.to_path_buf());
+        if guard.open_watchers.load(Ordering::SeqCst) > 0 {
+            return Err(DriveError::Busy("target is busy".into()));
+        }
         let res = guard.eject_result.clone().unwrap_or(Ok(()));
         if res.is_ok() && guard.remove_on_eject {
             guard.mounted.retain(|v| v.mount_point != mount_point);
@@ -304,6 +310,87 @@ fn ejecting_idle_removable_drive_navigates_home_first_removes_drive_and_sets_saf
             "status should clearly state safe to remove: {msg}"
         );
     });
+}
+
+/// Holds its folder open from before it is ready until it is dropped, which takes a while.
+struct SlowWatcher(Arc<AtomicU64>, Duration);
+
+impl Drop for SlowWatcher {
+    fn drop(&mut self) {
+        std::thread::sleep(self.1);
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[gpui::test]
+fn a_drive_is_ejected_only_after_its_watchers_let_go(cx: &mut TestAppContext) {
+    // Its folder on screen and watched, its watcher still starting, its folder just left, and a
+    // watcher that takes longer than the eject may wait, which then goes ahead.
+    for case in ["watched", "starting", "left", "stuck"] {
+        let release = Duration::from_millis(if case == "stuck" { 2000 } else { 100 });
+        let temp = TempDir::new(case);
+        let usb = temp.path().join("usb");
+        let folder = usb.join("DCIM");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let open_watchers = Arc::<AtomicU64>::default();
+        let (starting, started) = std::sync::mpsc::channel();
+        let backend = MockDriveBackend::new(MockDriveState {
+            mounted: vec![removable_volume("USB", usb.clone(), 16, 10)],
+            open_watchers: Arc::clone(&open_watchers),
+            ..Default::default()
+        });
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(elsewhere.clone()));
+            let (open, usb) = (Arc::clone(&open_watchers), usb.clone());
+            state.set_watcher_factory_for_test(Arc::new(move |path, _, _| {
+                if !path.starts_with(&usb) {
+                    return Some(Box::new(()));
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let watcher = SlowWatcher(Arc::clone(&open), release);
+                let _ = starting.send(());
+                if case == "starting" {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Some(Box::new(watcher))
+            }));
+            if case == "stuck" {
+                state.set_watcher_release_timeout_for_test(Duration::from_millis(50));
+            }
+            state.attach(cx);
+            state.navigate_to(Location::Local(folder.clone()));
+            state
+        });
+        let sidebar =
+            cx.new(|cx| SidebarView::with_drive_backend(state.clone(), backend.clone(), cx));
+        cx.run_until_parked();
+        started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the drive was never watched");
+        if case == "left" {
+            state.update(cx, |state, _| state.navigate_to(elsewhere.clone().into()));
+            cx.run_until_parked();
+        }
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.eject_drive(usb.clone(), "USB".into(), cx)
+        });
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            let status = state.status_message.as_deref().unwrap_or("");
+            assert_eq!(
+                state.status_is_completion,
+                case != "stuck",
+                "{case}: {status}"
+            );
+            assert_eq!(status.contains("busy"), case == "stuck", "{case}: {status}");
+        });
+        assert_eq!(backend.state.lock().unwrap().ejected_paths, [usb]);
+    }
 }
 
 #[gpui::test]

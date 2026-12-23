@@ -142,7 +142,7 @@ pub use undo::{
     find_trashed, is_undo_refused, match_trashed, CopiedEntry, MovedEntry, PathSnapshot,
     TrashedTarget, UndoAction, UndoRefused, UndoStack, DEFAULT_MAX_UNDO,
 };
-pub use volume::{all_local_volumes, is_named_on_network, volume_kind, VolumeKind};
+pub use volume::{all_local_volumes, call_key, is_named_on_network, volume_kind, VolumeKind};
 pub use volumes::{
     device_volumes, filter_volumes, gvfs_share_name, is_pseudo_filesystem, list_volumes,
     mounted_volumes, network_mounts, parse_network_mounts, user_facing_volumes, NetworkMount,
@@ -441,12 +441,19 @@ pub fn sort_entries_with(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub entries: Vec<Entry>,
+    /// When the folder itself last changed, as of just before its entries were read, so another
+    /// time later means that they changed since. `None` when that cannot be told, as for a remote
+    /// folder.
+    pub folder_modified: Option<std::time::SystemTime>,
 }
 
 impl Listing {
     pub fn new(mut entries: Vec<Entry>) -> Self {
         sort_entries(&mut entries);
-        Self { entries }
+        Self {
+            entries,
+            folder_modified: None,
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -507,6 +514,10 @@ pub fn list_dir(path: &Path) -> io::Result<Listing> {
 }
 
 pub fn list_dir_with_options(path: &Path, options: &ListOptions) -> io::Result<Listing> {
+    let folder_modified = fs::metadata(path)
+        .and_then(|folder| folder.modified())
+        .ok()
+        .filter(|modified| !may_repeat(*modified, std::time::SystemTime::now()));
     let read_dir = fs::read_dir(path)?;
     let mut entries = Vec::new();
 
@@ -553,7 +564,26 @@ pub fn list_dir_with_options(path: &Path, options: &ListOptions) -> io::Result<L
         options.folders_first,
         options.hidden_last,
     );
-    Ok(Listing { entries })
+    Ok(Listing {
+        entries,
+        folder_modified,
+    })
+}
+
+/// Whether a change after `now` may leave the same modification time as the last one: some
+/// filesystems keep whole seconds, FAT only the even ones, and the root of a FAT drive none at
+/// all, which Linux reports as the epoch.
+fn may_repeat(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    if modified <= std::time::UNIX_EPOCH {
+        return true;
+    }
+    let whole_seconds = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|time| time.subsec_nanos() == 0);
+    let settled = now
+        .duration_since(modified)
+        .is_ok_and(|age| age >= std::time::Duration::from_secs(2));
+    whole_seconds && !settled
 }
 
 fn contains_path_separator(path: &Path) -> bool {
@@ -951,7 +981,10 @@ pub trait Backend: Send + Sync {
                     options.folders_first,
                     options.hidden_last,
                 );
-                Ok(Listing { entries })
+                Ok(Listing {
+                    entries,
+                    folder_modified: None,
+                })
             }
         }
     }
@@ -1177,6 +1210,25 @@ pub use history::History;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recent_time_in_whole_seconds_may_repeat() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let written = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        // The coarsest step below a second, that of exFAT. Windows drops one of a nanosecond.
+        let fine = written + Duration::from_millis(10);
+        for (modified, now, expected) in [
+            (written, written + Duration::from_millis(1_999), true),
+            (written, written + Duration::from_secs(2), false),
+            // The clock of a server that is ahead does not tell how old the time is.
+            (written, written - Duration::from_secs(1), true),
+            (fine, fine, false),
+            (UNIX_EPOCH, written, true),
+        ] {
+            assert_eq!(may_repeat(modified, now), expected, "{modified:?} {now:?}");
+        }
+    }
 
     #[test]
     fn entry_new_marks_dotfiles_hidden_across_platforms() {
