@@ -1009,3 +1009,471 @@ fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
         assert!(!elsewhere.contains("10"), "{elsewhere}");
     }
 }
+
+/// What the connection row may go through over a folder, starting and ending with `at_rest`.
+fn statuses_around(at_rest: NetworkMountStatus) -> [NetworkMountStatus; 5] {
+    use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
+    [at_rest, Connecting, TimedOut, MountBusy, at_rest]
+}
+
+fn open_window(
+    folder: Location,
+    files: usize,
+    cx: &mut gpui::TestAppContext,
+) -> (gpui::Entity<AppState>, &mut gpui::VisualTestContext) {
+    let (main, vcx) = open_main_view(folder, files, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    (state, vcx)
+}
+
+/// A window on `folder`, listing `files` made-up files.
+fn open_main_view(
+    folder: Location,
+    files: usize,
+    cx: &mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<kwati_gui::views::MainView>,
+    &mut gpui::VisualTestContext,
+) {
+    use gpui::AppContext as _;
+    use kwati_gui::views::MainView;
+
+    let (main, vcx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(folder.clone());
+            state.never_watch_for_test();
+            state.attach(cx);
+            let entry = |ix| {
+                let name = format!("file{ix:03}.txt");
+                kwati_core::Entry::new(name.clone().into(), folder.path().join(name), false)
+            };
+            state.set_entries((0..files).map(entry).collect());
+            state.sync_network_status();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    vcx.run_until_parked();
+    (main, vcx)
+}
+
+fn show_status(
+    state: &gpui::Entity<AppState>,
+    status: NetworkMountStatus,
+    vcx: &mut gpui::VisualTestContext,
+) {
+    state.update(vcx, |state, cx| {
+        state.set_network_status(status);
+        // Long enough for the progress bar to show.
+        state.connecting_since = state
+            .connecting_since
+            .and_then(|start| start.checked_sub(Duration::from_secs(1)));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+}
+
+/// The bounds of `selector` in every status, over a local folder and over a share.
+fn bounds_in_every_status(
+    selector: &'static str,
+    view_mode: kwati_core::ViewMode,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<[gpui::Bounds<gpui::Pixels>; 5]> {
+    use NetworkMountStatus::{Connected, Disconnected};
+
+    let share = "//nas.local/shared";
+    [
+        ("/", Disconnected),
+        (share, Connected),
+        (share, Disconnected),
+    ]
+    .into_iter()
+    .map(|(folder, at_rest)| {
+        let (state, vcx) = open_window(folder.into(), 200, cx);
+        state.update(vcx, |state, _| state.view_mode = view_mode);
+        statuses_around(at_rest).map(|status| {
+            show_status(&state, status, vcx);
+            vcx.debug_bounds(selector).expect("it is on screen")
+        })
+    })
+    .collect()
+}
+
+#[gpui::test]
+fn the_connection_row_never_moves_the_sidebar(cx: &mut gpui::TestAppContext) {
+    for bounds in bounds_in_every_status("place-row-0", kwati_core::ViewMode::Details, cx) {
+        assert_eq!(bounds, [bounds[0]; 5]);
+    }
+}
+
+#[gpui::test]
+fn the_previous_listing_stays_in_place_while_connecting(cx: &mut gpui::TestAppContext) {
+    use kwati_core::ViewMode;
+
+    for view_mode in [ViewMode::Details, ViewMode::Grid, ViewMode::CompactList] {
+        for bounds in bounds_in_every_status("list-drop-zone", view_mode, cx) {
+            let corners = bounds.map(|bounds| (bounds.origin, bounds.top_right()));
+            assert_eq!(corners, [corners[0]; 5], "{view_mode:?}");
+            let [at_rest, connecting, ..] = bounds;
+            assert_eq!(connecting, at_rest, "{view_mode:?}");
+        }
+    }
+}
+
+/// Starts opening a share that answers only when the returned function is called, which waits
+/// until that answer was taken.
+fn open_slow_share(
+    state: &gpui::Entity<AppState>,
+    share: &Path,
+    vcx: &mut gpui::VisualTestContext,
+) -> impl FnOnce(&mut gpui::VisualTestContext) {
+    let (release, gate) = mpsc::channel::<()>();
+    let (answering, answered) = mpsc::channel::<()>();
+    let (gate, slow) = (Mutex::new(gate), share.to_path_buf());
+    state.update(vcx, |state, cx| {
+        state.set_volume_query_for_test(Arc::new(move |path: &Path| {
+            if path != slow {
+                return VolumeKind::Local;
+            }
+            let _ = gate.lock().unwrap().recv();
+            let _ = answering.send(());
+            VolumeKind::Network
+        }));
+        state.navigate_to(share.into());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting)
+    });
+    move |vcx| {
+        release.send(()).unwrap();
+        answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        vcx.run_until_parked();
+    }
+}
+
+fn click(selector: &'static str, vcx: &mut gpui::VisualTestContext) {
+    let bounds = vcx.debug_bounds(selector).expect("it is on screen");
+    vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_connection_row_can_be_cancelled(cx: &mut gpui::TestAppContext) {
+    let share = std::env::temp_dir().join(format!("kwati_test_net_cancel_{}", std::process::id()));
+    std::fs::create_dir_all(&share).unwrap();
+    let (state, vcx) = open_window("/".into(), 200, cx);
+    let selection = state.update(vcx, |state, _| {
+        state.view_mode = kwati_core::ViewMode::Details;
+        state.select_index(20);
+        state.selection.clone()
+    });
+    let answer = open_slow_share(&state, &share, vcx);
+
+    let row = vcx.debug_bounds("network-row").expect("the row");
+    let list = vcx.debug_bounds("list-drop-zone").expect("the listing");
+    assert!(list.contains(&row.center()), "{row:?} is not over {list:?}");
+    click("network-row", vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+        assert_eq!(state.selection, selection, "the click reached the listing");
+    });
+
+    click("network-connecting-cancel", vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert_eq!(state.selection, selection, "the click reached the listing");
+    });
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    answer(vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.current_location, "/".into());
+    });
+    let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn a_navigation_begun_in_the_trash_can_be_cancelled(cx: &mut gpui::TestAppContext) {
+    let share = std::env::temp_dir().join(format!("kwati_test_net_trash_{}", std::process::id()));
+    std::fs::create_dir_all(&share).unwrap();
+    let (state, vcx) = open_window("//nas.local/shared".into(), 200, cx);
+    // Not `open_trash`, which would list the real one.
+    state.update(vcx, |state, cx| {
+        state.trash_active = true;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    // The folder behind the trash is not what is on screen.
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    let answer = open_slow_share(&state, &share, vcx);
+    click("network-connecting-cancel", vcx);
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    answer(vcx);
+    state.read_with(vcx, |state, _| {
+        assert!(state.trash_active);
+        assert_eq!(state.current_location, "//nas.local/shared".into());
+    });
+    let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn a_folder_found_to_be_on_the_network_keeps_its_rows_in_place(cx: &mut gpui::TestAppContext) {
+    let folder = std::env::temp_dir().join(format!("kwati_test_net_found_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    let on_network = Arc::new(AtomicBool::new(false));
+    let answer = Arc::clone(&on_network);
+    let (state, vcx) = open_window(Location::Local(folder.clone()), 0, cx);
+    state.update(vcx, |state, _| {
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            if answer.load(Ordering::SeqCst) {
+                VolumeKind::Network
+            } else {
+                VolumeKind::Local
+            }
+        }));
+    });
+    let reload = |on_share: bool, vcx: &mut gpui::VisualTestContext| {
+        on_network.store(on_share, Ordering::SeqCst);
+        state.update(vcx, |state, _| state.reload_entries_from_background());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.read_with(vcx, |state, _| {
+            state.entries.is_empty() || state.is_current_network_location() != on_share
+        }) {
+            assert!(Instant::now() < deadline, "never read");
+            std::thread::sleep(Duration::from_millis(2));
+            vcx.run_until_parked();
+        }
+        vcx.debug_bounds("list-drop-zone").expect("the listing")
+    };
+
+    let on_disk = reload(false, vcx);
+    assert_eq!(reload(true, vcx), on_disk);
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    // With no rows left on screen, nothing is under the pointer to keep in place.
+    state.update(vcx, |state, cx| {
+        state.set_entries(Vec::new());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let on_share = reload(true, vcx);
+    assert!(on_share.top() > on_disk.top());
+    assert!(vcx.debug_bounds("network-row").is_some());
+    assert_eq!(reload(false, vcx), on_share);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[gpui::test]
+fn a_double_click_on_the_connection_row_opens_nothing_beneath(cx: &mut gpui::TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    use kwati_core::ViewMode;
+    use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
+
+    let root = std::env::temp_dir().join(format!("kwati_test_net_double_{}", std::process::id()));
+    for ix in 0..100 {
+        std::fs::create_dir_all(root.join(format!("folder{ix:03}"))).unwrap();
+    }
+    for (button, status) in [
+        ("network-connecting-cancel", Connecting),
+        ("network-timeout-cancel", TimedOut),
+        ("network-timeout-retry", TimedOut),
+        ("network-busy-cancel", MountBusy),
+        ("network-busy-retry", MountBusy),
+    ] {
+        let (state, vcx) = open_window(Location::Local(root.clone()), 0, cx);
+        state.update(vcx, |state, _| {
+            state.view_mode = ViewMode::CompactList;
+            state.reload_entries();
+        });
+        vcx.run_until_parked();
+        show_status(&state, status, vcx);
+        let position = vcx.debug_bounds(button).expect("the button").center();
+        let press = |click_count: usize, vcx: &mut gpui::VisualTestContext| {
+            vcx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            vcx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+            vcx.run_until_parked();
+        };
+
+        press(1, vcx);
+        assert!(vcx.debug_bounds("network-row").is_none(), "{button}");
+        press(2, vcx);
+        state.read_with(vcx, |state, _| {
+            assert_eq!(state.current_location, (&root).into(), "{button}");
+            assert!(state.selection.is_empty(), "{button}");
+        });
+
+        // The row left no trace: the entries that were beneath answer at once.
+        press(1, vcx);
+        state.read_with(vcx, |state, _| assert_eq!(state.selection.len(), 1));
+        press(2, vcx);
+        state.read_with(vcx, |state, _| {
+            assert_ne!(state.current_location, (&root).into(), "{button}")
+        });
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_end_of_the_listing_is_above_a_report_that_waits_for_an_answer(
+    cx: &mut gpui::TestAppContext,
+) {
+    use kwati_core::ViewMode;
+
+    for status in [NetworkMountStatus::TimedOut, NetworkMountStatus::MountBusy] {
+        for view_mode in [ViewMode::Details, ViewMode::Grid, ViewMode::CompactList] {
+            let (main, vcx) = open_main_view("/".into(), 200, cx);
+            let state = main.read_with(vcx, |main, _| main.app_state.clone());
+            state.update(vcx, |state, _| state.view_mode = view_mode);
+            show_status(&state, status, vcx);
+            vcx.simulate_keystrokes("end");
+            vcx.run_until_parked();
+
+            state.read_with(vcx, |state, _| {
+                assert_eq!(state.selected_index(), Some(199))
+            });
+            let end_of_listing = main.read_with(vcx, |main, cx| {
+                let scroll = main.list.read(cx).scroll_handle.0.borrow();
+                let listed = scroll.last_item_size.expect("it was drawn").contents.height;
+                scroll.base_handle.bounds().top() + scroll.base_handle.offset().y + listed
+            });
+            let row = vcx.debug_bounds("network-row").expect("the row");
+            assert!(
+                end_of_listing <= row.top(),
+                "{view_mode:?}: the last entry ends at {end_of_listing:?}, under {row:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn a_report_that_does_not_fit_ends_in_an_ellipsis_and_is_whole_in_its_tooltip(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{px, size, Modifiers};
+
+    let (main, vcx) = open_main_view("/".into(), 200, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    let report = banner_text(NetworkMountStatus::TimedOut, true, 10).unwrap();
+    let lines = |status: NetworkMountStatus, vcx: &mut gpui::VisualTestContext| {
+        show_status(&state, status, vcx);
+        main.read_with(vcx, |main, cx| main.network.read(cx).report_lines())
+            .expect("the report was drawn")
+    };
+
+    assert_eq!(
+        lines(NetworkMountStatus::TimedOut, vcx),
+        (report.clone().into(), None)
+    );
+    // It has the same buttons, so the text is as wide as before.
+    let busy = banner_text(NetworkMountStatus::MountBusy, true, 10).unwrap();
+    assert_eq!(
+        lines(NetworkMountStatus::MountBusy, vcx),
+        (busy.into(), None)
+    );
+
+    vcx.simulate_resize(size(px(540.), px(500.)));
+    let (first, second) = lines(NetworkMountStatus::TimedOut, vcx);
+    let second = second.expect("a second line");
+    assert!(report.starts_with(first.as_ref()), "{first}");
+    assert!(second.ends_with('…'), "{second}");
+
+    let text = vcx.debug_bounds("network-report").expect("the report");
+    vcx.simulate_mouse_move(text.center(), None, Modifiers::none());
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    let tooltip: &'static str = Box::leak(format!("tooltip: {report}").into_boxed_str());
+    assert!(vcx.debug_bounds(tooltip).is_some());
+}
+
+#[gpui::test]
+fn the_row_of_a_slow_share_stays_where_it_is_when_the_volume_is_found(
+    cx: &mut gpui::TestAppContext,
+) {
+    use NetworkMountStatus::{Connected, Connecting};
+
+    let share = std::env::temp_dir().join(format!("kwati_test_net_start_{}", std::process::id()));
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("a.txt"), "a").unwrap();
+    let (main, vcx) = open_main_view((&share).into(), 0, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    vcx.update(|_, cx| {
+        let network = main.read(cx).network.clone();
+        cx.observe(&state, move |state, cx| {
+            let is_known = state.read(cx).is_current_network_location();
+            let status = state.read(cx).network_status;
+            let is_above = network.read(cx).is_above_listing(cx);
+            record.lock().unwrap().push((is_known, status, is_above));
+        })
+        .detach();
+    });
+
+    state.update(vcx, |state, _| {
+        state.set_volume_query_for_test(Arc::new(|_: &Path| VolumeKind::Network));
+        state.reload_entries();
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.read_with(vcx, |state, _| state.entries.is_empty()) {
+        assert!(Instant::now() < deadline, "never read");
+        std::thread::sleep(Duration::from_millis(2));
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(true, Connecting, false), (true, Connected, true)]
+    );
+    let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn the_tooltip_of_a_share_names_the_folder_on_screen(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, Modifiers};
+
+    let (state, vcx) = open_window("//nas/a/b".into(), 3, cx);
+    let row = vcx.debug_bounds("network-row").expect("the row");
+    vcx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a/b").is_some());
+
+    state.update(vcx, |state, cx| {
+        state.current_location = "//nas/a".into();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a/b").is_none());
+
+    vcx.simulate_mouse_move(
+        row.center() + point(px(1.), px(0.)),
+        None,
+        Modifiers::none(),
+    );
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a").is_some());
+    // On its icon, which has nothing else that would draw the window again.
+    let icon = point(row.left() + px(10.), row.center().y);
+    vcx.simulate_mouse_move(icon, None, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("tooltip: //nas/a").is_none());
+}
