@@ -376,7 +376,7 @@ fn trash_ids_scale_with_the_number_of_items() {
     let apart: Vec<_> = (0..20).map(|_| trashed(100)).collect();
     let together = [trashed(2_000)];
     let (mut apart_time, mut together_time) = (Duration::MAX, Duration::MAX);
-    for _ in 0..5 {
+    for _ in 0..12 {
         apart_time = apart_time.min(time(&apart));
         together_time = together_time.min(time(&together));
     }
