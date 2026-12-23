@@ -1041,6 +1041,7 @@ fn open_main_view(
     let (main, vcx) = cx.add_window_view(|window, cx| {
         let state = cx.new(|cx| {
             let mut state = AppState::new(folder.clone());
+            state.never_watch_for_test();
             state.attach(cx);
             let entry = |ix| {
                 let name = format!("file{ix:03}.txt");
