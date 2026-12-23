@@ -1861,7 +1861,7 @@ impl AppState {
                             .spawn(async move { queries.is_named_on_network(&path) })
                             .await
                     };
-                    let limit = if expects_network {
+                    let limit = if known_volume == Some(VolumeKind::Network) {
                         timeout
                     } else {
                         let path = path.clone();
@@ -1932,10 +1932,12 @@ impl AppState {
         expects_network: bool,
     ) -> bool {
         let was_network = self.is_current_network_location();
-        if *target == self.current_location {
+        let on_network = is_on_network(Some(kind), expects_network);
+        // A share that cannot be identified stays one until its listing fails too.
+        let is_undecided = kind == VolumeKind::Unknown && on_network;
+        if *target == self.current_location && !is_undecided {
             self.record_current_volume(kind);
         }
-        let on_network = is_on_network(Some(kind), expects_network);
         let shows_connecting = (on_network
             || self.network_status == NetworkMountStatus::Connecting)
             && self.show_connecting(arrival, on_network);
@@ -2023,6 +2025,11 @@ impl AppState {
                     self.set_network_status(status);
                     self.banner_off_network = !is_on_network(volume, expects_network);
                 } else {
+                    if target == self.current_location {
+                        if let Some(kind) = volume {
+                            self.record_current_volume(kind);
+                        }
+                    }
                     self.end_connecting();
                 }
                 if reload_owed {

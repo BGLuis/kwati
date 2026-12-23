@@ -1096,6 +1096,15 @@ fn a_share_that_cannot_be_identified_is_connected_only_while_it_lists(cx: &mut T
         !state.entries.is_empty()
     });
 
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&kinds);
+    cx.update(|cx| {
+        cx.observe(&state, move |state, cx| {
+            let kind = state.read(cx).current_volume_kind();
+            seen.lock().unwrap().push(kind)
+        })
+        .detach()
+    });
     fails.store(true, Ordering::SeqCst);
     std::fs::create_dir(root.join("made_later")).unwrap();
     state.update(cx, |state, _| state.reload_entries());
@@ -1107,6 +1116,13 @@ fn a_share_that_cannot_be_identified_is_connected_only_while_it_lists(cx: &mut T
         assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network));
         assert_eq!(state.network_status, NetworkMountStatus::Connected);
     });
+
+    let kinds = std::mem::take(&mut *kinds.lock().unwrap());
+    assert!(!kinds.is_empty());
+    assert!(
+        kinds.iter().all(|kind| *kind == Some(VolumeKind::Network)),
+        "{kinds:?}"
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
     state.update(cx, |state, _| state.reload_entries());
