@@ -352,7 +352,8 @@ pub struct AppState {
     reload_owed: bool,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
-    // Set when the load now running follows a cancelled one, and must not bring its banner back.
+    // Set when the load now running must not show that it is connecting: it only catches up with
+    // the watcher, or follows a cancelled one.
     quiet_load: bool,
     trash_task: Option<Task<()>>,
     folder_watchers: FolderWatchers,
@@ -1441,12 +1442,20 @@ impl AppState {
     /// While a navigation is pending the reload waits, and runs only if that navigation does
     /// not leave the current folder.
     pub fn reload_entries_from_background(&mut self) {
+        self.reload_from_background(true);
+    }
+
+    fn reload_from_background(&mut self, shows_connecting: bool) {
         if self.pending_navigation.is_some() {
             self.reload_owed = true;
             return;
         }
         self.pending_change_origin = EntryChangeOrigin::WatcherOrPoll;
-        self.begin_load(self.current_location.clone(), Arrival::Reload);
+        self.begin_load_with_banner(
+            self.current_location.clone(),
+            Arrival::Reload,
+            shows_connecting,
+        );
     }
 
     /// Refreshes the current listing (alias for [`Self::reload_entries`]).
@@ -1767,6 +1776,16 @@ impl AppState {
     }
 
     fn begin_load(&mut self, target: Location, arrival: Arrival) {
+        self.begin_load_with_banner(target, arrival, true);
+    }
+
+    /// Without `shows_connecting`, the load still reports how it ended.
+    fn begin_load_with_banner(
+        &mut self,
+        target: Location,
+        arrival: Arrival,
+        shows_connecting: bool,
+    ) {
         if arrival == Arrival::Reload {
             self.reload_owed = true;
         }
@@ -1842,7 +1861,7 @@ impl AppState {
             }
         };
 
-        self.quiet_load = false;
+        self.quiet_load = !shows_connecting;
         if self.foreground.is_some() && is_network {
             self.show_connecting(arrival, true);
         }
@@ -2257,10 +2276,11 @@ impl AppState {
     /// Reads the current folder again if it changed after it was listed and before its watcher
     /// started, when its modification time was `modified`, or if that cannot be told. The time
     /// tells of entries created, removed, or renamed, but not of an edit inside one: finding
-    /// those takes another look at every file.
+    /// those takes another look at every file. The folder is already on screen, so no banner says
+    /// that it is being reached.
     fn catch_up_with_watcher(&mut self, modified: Option<SystemTime>) {
         if self.folder_modified.is_none() || modified != self.folder_modified {
-            self.reload_entries_from_background();
+            self.reload_from_background(false);
         }
     }
 

@@ -1373,6 +1373,110 @@ fn changes_before_the_watcher_are_not_lost(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Makes the volume of `folder` answer only once the sender it returns is dropped, from the
+/// question after the first `answered` on. Counts them.
+fn silence_volume(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+    folder: PathBuf,
+    answered: usize,
+) -> (mpsc::Sender<()>, Arc<AtomicUsize>) {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let query = move |path: &Path| {
+        if path == folder && count.fetch_add(1, Ordering::SeqCst) >= answered {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+        VolumeKind::Network
+    };
+    state.update(cx, |state, _| {
+        state.set_volume_query_for_test(Arc::new(query))
+    });
+    (release, asked)
+}
+
+#[gpui::test]
+fn catching_up_with_the_watcher_shows_only_how_it_ended(cx: &mut TestAppContext) {
+    for ending in ["read", "asked by the user", "timed out"] {
+        let root = fixture("quiet_catch_up");
+        let second = root.join("second");
+        let (state, _log) =
+            state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, |folder: &Path| {
+                std::thread::sleep(Duration::from_millis(30));
+                std::fs::write(folder.join("created.txt"), "x").unwrap();
+            });
+        let (release, asked) = silence_volume(&state, cx, second.clone(), 1);
+        state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+        wait_until(&state, cx, "the read that catches up", |_| {
+            asked.load(Ordering::SeqCst) == 2
+        });
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.current_location, second.clone().into());
+            assert_eq!(state.network_status, NetworkMountStatus::Connected);
+        });
+
+        let (status, items) = match ending {
+            "read" => (NetworkMountStatus::Connected, 2),
+            "asked by the user" => {
+                state.update(cx, |state, _| {
+                    state.reload_entries();
+                    assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+                });
+                (NetworkMountStatus::Connected, 2)
+            }
+            _ => {
+                cx.executor().advance_clock(Duration::from_secs(30));
+                (NetworkMountStatus::TimedOut, 1)
+            }
+        };
+        if status == NetworkMountStatus::Connected {
+            drop(release);
+        }
+        wait_until(&state, cx, ending, |state| {
+            state.network_status == status && state.entries.len() == items
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
+fn a_catch_up_put_off_by_a_navigation_leaves_its_banner(cx: &mut TestAppContext) {
+    let root = fixture("catch_up_in_navigation");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let (start, hold) = held_back(second.clone());
+    let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, hold);
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the start of the watcher", |_| {
+        log.starts(&second) == 1
+    });
+
+    let (release, asked) = silence_volume(&state, cx, first.clone(), 0);
+    std::fs::write(second.join("created.txt"), "x").unwrap();
+    state.update(cx, |state, _| state.navigate_to(first.clone().into()));
+    wait_until(&state, cx, "the navigation", |_| {
+        asked.load(Ordering::SeqCst) == 1
+    });
+    drop(start);
+    wait_until(&state, cx, "the watcher to be ready", |_| {
+        log.on_change.lock().unwrap().is_some()
+    });
+    settle(cx);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, second.clone().into());
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+    });
+
+    drop(release);
+    wait_until(&state, cx, "the end of the navigation", |state| {
+        state.current_location == first.clone().into()
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Opening a folder to change its times works on Unix only.
 #[cfg(unix)]
 #[gpui::test]
