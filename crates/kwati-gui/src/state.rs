@@ -1489,6 +1489,13 @@ impl AppState {
         self.volume_queries.name_network_mount(mount);
     }
 
+    /// Leaves the folders unwatched. A watcher may report the files a test created just before,
+    /// and the reload that follows asks for the volume once more.
+    #[doc(hidden)]
+    pub fn never_watch_for_test(&mut self) {
+        self.set_watcher_factory_for_test(Arc::new(|_, _, _| None));
+    }
+
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
     pub fn current_volume_kind(&self) -> Option<VolumeKind> {
         let Location::Local(current) = &self.current_location else {

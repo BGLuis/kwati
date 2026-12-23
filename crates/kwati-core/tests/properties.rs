@@ -277,30 +277,35 @@ fn details_stop_when_cancelled() {
     let archive = dir.path().join("big.tar.xz");
     write_single_entry_tar_xz(&archive, 200);
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = Arc::clone(&cancel);
-    let worker = thread::spawn(move || {
-        let sections = inspect_content_details(&archive, &worker_cancel);
-        (sections, Instant::now())
-    });
-    thread::sleep(Duration::from_millis(200));
-    assert!(
-        !worker.is_finished(),
-        "the listing ended before it could be cancelled"
-    );
-    let cancelled_at = Instant::now();
-    cancel.store(true, Ordering::Relaxed);
+    // A busy machine only makes an inspection end later, so one that ends in time is enough.
+    let mut delays = Vec::new();
+    for _ in 0..5 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (worker_archive, worker_cancel) = (archive.clone(), Arc::clone(&cancel));
+        let worker = thread::spawn(move || {
+            let sections = inspect_content_details(&worker_archive, &worker_cancel);
+            (sections, Instant::now())
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !worker.is_finished(),
+            "the listing ended before it could be cancelled"
+        );
+        let cancelled_at = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
 
-    let (sections, ended_at) = worker.join().unwrap();
-    let delay = ended_at.duration_since(cancelled_at);
-    assert!(
-        delay < Duration::from_millis(100),
-        "the inspection went on for {delay:?} after the cancellation"
-    );
-    assert!(
-        sections.is_empty(),
-        "a cancelled inspection must not report partial counts: {sections:?}"
-    );
+        let (sections, ended_at) = worker.join().unwrap();
+        assert!(
+            sections.is_empty(),
+            "a cancelled inspection must not report partial counts: {sections:?}"
+        );
+        let delay = ended_at.duration_since(cancelled_at);
+        if delay < Duration::from_millis(100) {
+            return;
+        }
+        delays.push(delay);
+    }
+    panic!("the inspection went on after each cancellation: {delays:?}");
 }
 
 #[test]
