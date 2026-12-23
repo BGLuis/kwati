@@ -1547,13 +1547,23 @@ fn state_before_its_watcher(
 
 #[gpui::test]
 fn catching_up_does_not_silence_a_reload_it_replaces(cx: &mut TestAppContext) {
-    // The banner of a folder of unknown volume comes only after 300 ms.
-    for user_reloads in [true, false] {
+    // The banner of either folder comes only after 300 ms. The local one is now a mount point.
+    for (kind, user_reloads) in [
+        (VolumeKind::Unknown, true),
+        (VolumeKind::Unknown, false),
+        (VolumeKind::Local, true),
+        (VolumeKind::Local, false),
+    ] {
         let root = fixture("catch_up_in_reload");
         let second = root.join("second");
-        let (state, _log, start) = state_before_its_watcher(cx, &root, VolumeKind::Unknown);
+        let (state, _log, start) = state_before_its_watcher(cx, &root, kind);
 
-        let (_release, asked) = silence_volume(&state, cx, second.clone(), VolumeKind::Unknown, 0);
+        let (_release, asked) = silence_volume(&state, cx, second.clone(), kind, 0);
+        if kind == VolumeKind::Local {
+            state.update(cx, |state, _| {
+                state.name_network_mount_for_test(root.clone())
+            });
+        }
         if user_reloads {
             state.update(cx, |state, _| state.reload_entries());
             wait_until(&state, cx, "the reload", |_| {
@@ -1570,7 +1580,7 @@ fn catching_up_does_not_silence_a_reload_it_replaces(cx: &mut TestAppContext) {
         cx.run_until_parked();
         state.read_with(cx, |state, _| {
             let is_shown = state.network_status == NetworkMountStatus::Connecting;
-            assert_eq!(is_shown, user_reloads);
+            assert_eq!(is_shown, user_reloads, "{kind:?}");
         });
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1617,11 +1627,17 @@ fn a_reload_put_off_by_a_navigation_is_shown_unless_it_only_catches_up(cx: &mut 
         (&["user", "catch-up"], true),
         (&["interrupted reload", "catch-up"], true),
     ];
-    for ending in ["fails", "stays in the folder", "is cancelled"] {
+    // The folder known as local is now a mount point.
+    let kinds = [VolumeKind::Network, VolumeKind::Unknown, VolumeKind::Local];
+    let endings = ["fails", "stays in the folder", "is cancelled"];
+    for (kind, ending) in kinds
+        .iter()
+        .flat_map(|kind| endings.map(|ending| (*kind, ending)))
+    {
         for (requests, is_asked) in all_requests {
             let root = fixture("put_off_reload");
             let second = root.join("second");
-            let (state, log, start) = state_before_its_watcher(cx, &root, VolumeKind::Network);
+            let (state, log, start) = state_before_its_watcher(cx, &root, kind);
             let mut start = Some(start);
             std::thread::sleep(Duration::from_millis(30));
             std::fs::write(second.join("created.txt"), "x").unwrap();
@@ -1630,7 +1646,12 @@ fn a_reload_put_off_by_a_navigation_is_shown_unless_it_only_catches_up(cx: &mut 
                 "stays in the folder" => second.clone(),
                 _ => root.join("missing"),
             };
-            let (release, asked) = silence_volume(&state, cx, root.clone(), VolumeKind::Network, 0);
+            let (release, asked) = silence_volume(&state, cx, root.clone(), kind, 0);
+            if kind == VolumeKind::Local {
+                state.update(cx, |state, _| {
+                    state.name_network_mount_for_test(root.clone())
+                });
+            }
             state.update(cx, |state, _| {
                 if requests[0] == "interrupted reload" {
                     state.reload_entries();
@@ -1672,7 +1693,7 @@ fn a_reload_put_off_by_a_navigation_is_shown_unless_it_only_catches_up(cx: &mut 
                 assert_eq!(
                     state.network_status == NetworkMountStatus::Connecting,
                     is_asked && ending != "is cancelled",
-                    "{requests:?}, and the navigation {ending}"
+                    "{kind:?}: {requests:?}, and the navigation {ending}"
                 );
             });
 
