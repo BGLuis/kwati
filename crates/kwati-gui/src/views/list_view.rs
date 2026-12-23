@@ -23,7 +23,9 @@ use gpui::{
 use kwati_core::drag_preview::{
     render_drag_preview, DragPreviewLayout, DragPreviewTheme, ImageSlice, TextBitmap,
 };
-use kwati_core::grouping::{build_entry_groups_with_date, local_today, system_time_to_local_date};
+use kwati_core::grouping::{
+    build_entry_groups_with_date, local_today, system_time_to_local_date, EntryGroup,
+};
 use kwati_core::thumbnail::{generate_thumbnail, has_embedded_icon_path, wants_thumbnail};
 use kwati_core::{
     format_date, format_size, inspect_folder_preview, load_folder_preview_thumbnails,
@@ -66,7 +68,9 @@ use crate::motion::{
     MotionTracker, DELETE_THROW, DELETE_THROW_PX, INSTANT, LIST_CASCADE_CAP, LIST_CASCADE_STEP,
     LIST_ENTER_OFFSET_PX, PRESS_SCALE, QUICK, ROW_INSERT_START_SCALE, SETTLE,
 };
-use crate::state::{entry_location, AppState, EntryChangeOrigin, NavigationDirection};
+use crate::state::{
+    entry_location, AppState, EntryChangeOrigin, NavigationDirection, PreparedListing,
+};
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole, BODY_SIZE};
 use crate::views::drag_drop::{
@@ -309,30 +313,28 @@ struct GroupedGridLayout {
 
 impl GroupedGridLayout {
     fn build(
-        entries: &[Entry],
+        sections: &[EntryGroup],
+        entry_count: usize,
         sort_column: SortColumn,
         revision: u64,
         cols: usize,
         grid_row_h: f32,
-        today: NaiveDate,
     ) -> Self {
         let cols = cols.max(1);
-        let groups =
-            build_entry_groups_with_date(entries, sort_column, today, system_time_to_local_date);
         let mut rows = Vec::new();
         let mut tops = Vec::new();
-        let mut entry_pos = vec![(0, 0); entries.len()];
+        let mut entry_pos = vec![(0, 0); entry_count];
         let mut tile_row_indices = Vec::new();
         let mut row_to_tile_row = Vec::new();
         let mut y = 0.0f32;
         let first_hdr_h = GROUP_HEADER_FIRST_HEIGHT / px(1.);
         let hdr_h = GROUP_HEADER_HEIGHT / px(1.);
 
-        for (group_ix, group) in groups.into_iter().enumerate() {
+        for (group_ix, group) in sections.iter().enumerate() {
             let is_first = group_ix == 0;
             tops.push(y);
             rows.push(GroupedGridRow::Header {
-                label: SharedString::from(group.label),
+                label: SharedString::from(&group.label),
                 is_first,
             });
             row_to_tile_row.push(None);
@@ -509,7 +511,8 @@ pub struct ListView {
     hovered_header: Option<u8>,
     last_listing_revision: u64,
     last_location: Option<Location>,
-    prev_entries: Vec<(Location, Entry)>,
+    /// The listing drawn last, which a new one is compared with row by row.
+    drawn_listing: PreparedListing,
     prev_deletion_watermark: Option<Instant>,
     nav_anim: Option<(Instant, NavigationDirection)>,
     reorder_offsets: HashMap<Location, ReorderOffset>,
@@ -556,7 +559,7 @@ impl ListView {
         let (
             initial_rev,
             initial_loc,
-            initial_entries,
+            initial_listing,
             initial_mode,
             initial_grouped,
             initial_icon_prefs,
@@ -567,17 +570,12 @@ impl ListView {
         ) = {
             let state = app_state.read(cx);
             let cur = state.current_location.clone();
-            let snaps = state
-                .entries
-                .iter()
-                .map(|e| (entry_location(&cur, e), e.clone()))
-                .collect();
             let grid_icon_px = state.settings.grid_icon_size;
             let list_icon_px = state.settings.list_icon_size;
             (
                 state.listing_revision,
                 cur,
-                snaps,
+                state.listing(),
                 state.view_mode,
                 state.is_grouped_grid(),
                 state.icon_config.active.clone(),
@@ -617,7 +615,7 @@ impl ListView {
             hovered_header: None,
             last_listing_revision: initial_rev,
             last_location: Some(initial_loc),
-            prev_entries: initial_entries,
+            drawn_listing: initial_listing,
             prev_deletion_watermark: None,
             nav_anim: None,
             reorder_offsets: HashMap::new(),
@@ -869,8 +867,9 @@ impl ListView {
     }
 
     fn cached_row(&self, ix: usize) -> Option<&CachedRow> {
-        let (location, entry) = self.prev_entries.get(ix)?;
-        let row = self.row_cache.rows.get(location)?;
+        let entry = self.drawn_listing.entries.get(ix)?;
+        let location = entry_location(self.last_location.as_ref()?, entry);
+        let row = self.row_cache.rows.get(&location)?;
         (row.stamp == RowStamp::of(entry)).then_some(row)
     }
 
@@ -978,13 +977,30 @@ impl ListView {
             || (self.grouped_layout.tile_row_height - grid_row_h).abs() > f32::EPSILON
             || self.grouped_layout.entry_pos.len() != state.entries.len();
         if needs_rebuild {
+            let prepared = state
+                .listing()
+                .groups
+                .filter(|groups| groups.column == state.sort_column && groups.today == self.today);
+            let built;
+            let sections = match &prepared {
+                Some(groups) => &groups.sections,
+                None => {
+                    built = build_entry_groups_with_date(
+                        &state.entries,
+                        state.sort_column,
+                        self.today,
+                        system_time_to_local_date,
+                    );
+                    &built
+                }
+            };
             self.grouped_layout = GroupedGridLayout::build(
-                &state.entries,
+                sections,
+                state.entries.len(),
                 state.sort_column,
                 state.listing_revision,
                 cols,
                 grid_row_h,
-                self.today,
             );
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
@@ -5108,6 +5124,7 @@ impl ListView {
     }
 
     /// Detects navigation, sort/filter reorders, user/watcher inserts, and deletions on revision change.
+    /// Returns the listing drawn before, which takes long to free when it is large.
     #[allow(clippy::too_many_arguments)]
     fn sync_listing_transitions(
         &mut self,
@@ -5118,11 +5135,11 @@ impl ListView {
         row_h_px: f32,
         now: Instant,
         reduced: bool,
-    ) {
+    ) -> Option<PreparedListing> {
         if state.listing_revision == self.last_listing_revision
             && self.last_location.as_ref() == Some(&state.current_location)
         {
-            return;
+            return None;
         }
 
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
@@ -5145,11 +5162,7 @@ impl ListView {
         self.row_cache
             .listing_changed(|loc| state.entry_index_of(loc.path()).is_some());
 
-        let new_entries: Vec<(Location, Entry)> = state
-            .entries
-            .iter()
-            .map(|e| (entry_location(&state.current_location, e), e.clone()))
-            .collect();
+        let previous = std::mem::replace(&mut self.drawn_listing, state.listing());
 
         if dir_changed
             || matches!(
@@ -5175,8 +5188,7 @@ impl ListView {
             } else {
                 Some((now, state.last_arrival))
             };
-            self.prev_entries = new_entries;
-            return;
+            return Some(previous);
         }
 
         // Same directory update (sort, filter, insert, or delete).
@@ -5192,14 +5204,7 @@ impl ListView {
                 64
             };
             let win_start = entry_scroll_top.saturating_sub(32);
-            let win_end = (entry_scroll_top + win_span).min(new_entries.len());
-
-            let prev_index: HashMap<&Location, usize> = self
-                .prev_entries
-                .iter()
-                .enumerate()
-                .map(|(ix, (loc, _))| (loc, ix))
-                .collect();
+            let win_end = (entry_scroll_top + win_span).min(state.entries.len());
 
             // Record recent deletions that were near the visible viewport so they can throw right + fade.
             let del_set: HashSet<&Location> = state
@@ -5215,11 +5220,15 @@ impl ListView {
             if !del_set.is_empty() && view_mode != ViewMode::Grid {
                 let is_remote = matches!(state.current_location, Location::Remote { .. });
                 self.exiting_scroll_top = scroll_top;
-                for (old_ix, (loc, entry)) in self.prev_entries.iter().enumerate() {
-                    if old_ix >= scroll_top.saturating_sub(8)
-                        && old_ix < scroll_top + 48
-                        && del_set.contains(loc)
-                        && state.entry_index_of(loc.path()).is_none()
+                for (old_ix, entry) in previous
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .take(scroll_top + 48)
+                    .skip(scroll_top.saturating_sub(8))
+                {
+                    if del_set.contains(&entry_location(&state.current_location, entry))
+                        && state.entry_index_of(&entry.path).is_none()
                     {
                         let (icon, _) = fast_icon_for_entry(
                             &entry.path,
@@ -5241,8 +5250,15 @@ impl ListView {
                 }
             }
 
-            for (new_ix, (loc, _)) in new_entries.iter().enumerate().take(win_end).skip(win_start) {
-                if let Some(&old_ix) = prev_index.get(loc) {
+            for (new_ix, entry) in state
+                .entries
+                .iter()
+                .enumerate()
+                .take(win_end)
+                .skip(win_start)
+            {
+                let loc = entry_location(&state.current_location, entry);
+                if let Some(&old_ix) = previous.index.get(&entry.path) {
                     if old_ix != new_ix {
                         let delta_rows = if view_mode == ViewMode::Grid {
                             (old_ix / cols) as isize - (new_ix / cols) as isize
@@ -5251,7 +5267,7 @@ impl ListView {
                         };
                         if delta_rows != 0 {
                             self.reorder_offsets.insert(
-                                loc.clone(),
+                                loc,
                                 ReorderOffset {
                                     from_delta_px: delta_rows as f32 * row_h_px,
                                     started_at: now,
@@ -5259,17 +5275,17 @@ impl ListView {
                             );
                         }
                     }
-                } else if state.highlighted_inserts.contains_key(loc)
+                } else if state.highlighted_inserts.contains_key(&loc)
                     || state.last_change_origin == EntryChangeOrigin::UserAction
                 {
-                    self.flash_inserts.insert(loc.clone(), now);
+                    self.flash_inserts.insert(loc, now);
                 } else {
-                    self.calm_inserts.insert(loc.clone(), now);
+                    self.calm_inserts.insert(loc, now);
                 }
             }
         }
 
-        self.prev_entries = new_entries;
+        Some(previous)
     }
 
     fn prune_list_motion(&mut self, now: Instant, reduced: bool) {
@@ -5384,6 +5400,7 @@ impl Render for ListView {
             icon_resolver,
             list_item_count,
             scroll_metrics,
+            replaced_listing,
         ) = {
             let state: &AppState = self.app_state.read(cx);
             let r = is_reduced_motion(state.settings.motion_preference);
@@ -5412,7 +5429,7 @@ impl Render for ListView {
                     fallback_visible,
                 )
             };
-            self.sync_listing_transitions(
+            let replaced_listing = self.sync_listing_transitions(
                 state,
                 view_mode,
                 cols,
@@ -5468,8 +5485,14 @@ impl Render for ListView {
                 state.icon_resolver.clone(),
                 list_item_count,
                 scroll_metrics,
+                replaced_listing,
             )
         };
+        if let Some(listing) = replaced_listing {
+            cx.background_executor()
+                .spawn(async move { drop(listing) })
+                .detach();
+        }
         self.drop_evicted_thumbnails(window);
         if mode_changed {
             if let Some(ix) = self.app_state.read(cx).selected_index() {

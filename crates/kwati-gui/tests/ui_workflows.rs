@@ -11,7 +11,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kwati_core::{Entry, Location, MotionPreference, ViewMode};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
-use kwati_gui::state::AppState;
+use kwati_gui::state::{AppState, PreparedListing};
 use kwati_gui::views::dialogs::DialogsView;
 use kwati_gui::views::list_view::ListView;
 use kwati_gui::views::{DialogKind, MainView};
@@ -592,6 +592,104 @@ fn removing_many_rows_scales_with_their_number(cx: &mut TestAppContext) {
         full.drawing,
         half.drawing
     );
+}
+
+/// A list of `count` files that a change to one of them reaches.
+struct ChangingList<'a> {
+    entries: Vec<Entry>,
+    state: Entity<AppState>,
+    cx: &'a mut VisualTestContext,
+    fastest: Duration,
+}
+
+impl<'a> ChangingList<'a> {
+    fn new(cx: &'a mut TestAppContext, count: usize) -> Self {
+        let dir = PathBuf::from("/kwati-changing");
+        let entries: Vec<Entry> = (0..count)
+            .map(|i| {
+                let name = format!("file_{i:06}.txt");
+                Entry::new(name.clone().into(), dir.join(name), false).with_size(0)
+            })
+            .collect();
+        let (list, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(Location::Local(dir));
+                state.attach(cx);
+                state.set_entries(entries.clone());
+                state.select_index(2);
+                state
+            });
+            ListView::new(state, cx)
+        });
+        cx.run_until_parked();
+        Self {
+            state: list.read_with(cx, |list, _| list.app_state.clone()),
+            entries,
+            cx,
+            fastest: Duration::MAX,
+        }
+    }
+
+    /// Times what the UI thread does for a changed file: showing the listing that was prepared
+    /// for it, and the next frame.
+    fn change_one_file(&mut self) {
+        self.entries[1].size = self.entries[1].size.map(|size| size + 1);
+        let listing = PreparedListing::new(self.entries.clone(), None);
+        let start = Instant::now();
+        self.state.update(self.cx, |state, cx| {
+            state.apply_listing(listing);
+            cx.notify();
+        });
+        self.fastest = self.fastest.min(start.elapsed());
+        // The background, where the replaced listing is freed.
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn applying_a_change_does_not_depend_on_folder_size(cx: &mut TestAppContext) {
+    let mut small_cx = cx.clone();
+    let mut small = ChangingList::new(&mut small_cx, 1_000);
+    let mut huge = ChangingList::new(cx, 100_000);
+    for _ in 0..15 {
+        small.change_one_file();
+        huge.change_one_file();
+    }
+
+    assert_eq!(
+        huge.state
+            .read_with(huge.cx, |state, _| state.selected_index()),
+        Some(2)
+    );
+    assert!(
+        huge.fastest <= small.fastest * 3 / 2,
+        "a change takes {:?} with 100,000 entries but {:?} with 1,000",
+        huge.fastest,
+        small.fastest
+    );
+}
+
+#[gpui::test]
+fn a_replaced_listing_is_freed_in_the_background(cx: &mut TestAppContext) {
+    let list = ChangingList::new(cx, 10);
+    let drawn = list
+        .state
+        .read_with(list.cx, |state, _| Arc::downgrade(&state.entries));
+    // This one is replaced before a frame shows it.
+    let never_drawn = list.state.update(list.cx, |state, _| {
+        state.set_entries(list.entries[1..].to_vec());
+        let never_drawn = Arc::downgrade(&state.entries);
+        state.set_entries(list.entries[2..].to_vec());
+        never_drawn
+    });
+    assert!(never_drawn.strong_count() > 0, "freed while applying");
+    list.cx.run_until_parked();
+    assert_eq!(never_drawn.strong_count(), 0);
+
+    list.state.update(list.cx, |_, cx| cx.notify());
+    assert!(drawn.strong_count() > 0, "freed while drawing");
+    list.cx.run_until_parked();
+    assert_eq!(drawn.strong_count(), 0);
 }
 
 /// Time to mark `count` new items, one at a time as every caller does.

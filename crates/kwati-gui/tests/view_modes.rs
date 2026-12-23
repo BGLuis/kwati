@@ -10,7 +10,9 @@ use gpui::{
     point, px, size, AppContext as _, Entity, ListOffset, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext,
 };
-use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
+use kwati_core::grouping::{
+    local_today, sort_entries_grouped_with_date, system_time_to_local_date,
+};
 use kwati_core::{
     Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate, Settings,
     SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
@@ -1475,6 +1477,32 @@ fn a_list_at_its_start_stays_there_when_date_groups_are_rebuilt(cx: &mut TestApp
     show_on(&main, today.succ_opt().unwrap(), cx);
     assert_eq!(listed_names(&main, cx)[0], "file_000.txt");
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_folder_read_before_midnight_is_grouped_by_the_new_day(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_read_before_midnight", 2);
+    let (main, cx) = open_window(cx, &dir);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_group_items(true);
+            state.set_view_mode(ViewMode::Grid);
+            state.set_sort(SortColumn::Date, SortDirection::Descending);
+        });
+        main.list.update(cx, |list, cx| {
+            list.clock = Box::new(|| local_today().succ_opt().unwrap());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| state.reload_entries())
+    });
+    cx.run_until_parked();
+    let labels = main.read_with(cx, |main, cx| main.list.read(cx).grouped_section_labels());
+    assert!(labels[0].starts_with("Ontem"), "{labels:?}");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::channel::mpsc;
 use futures::{select_biased, FutureExt, StreamExt};
 use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
-use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
+use kwati_core::grouping::{
+    build_entry_groups_with_date, local_today, sort_entries_grouped_with_date,
+    system_time_to_local_date, EntryGroup,
+};
 use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
@@ -232,6 +235,64 @@ enum ReadFailure {
     Navigation,
 }
 
+/// A listing with what the window looks up in it, worked out before it is shown.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PreparedListing {
+    pub(crate) entries: Arc<Vec<Entry>>,
+    pub(crate) index: Arc<HashMap<PathBuf, usize>>,
+    pub(crate) groups: Option<Arc<PreparedGroups>>,
+}
+
+/// The sections of a grid grouped by `column` on the day `today`.
+pub(crate) struct PreparedGroups {
+    pub(crate) column: SortColumn,
+    pub(crate) today: NaiveDate,
+    pub(crate) sections: Vec<EntryGroup>,
+}
+
+impl PreparedListing {
+    /// `group_by` is the column that `entries` are grouped and sorted by, if they are grouped.
+    pub fn new(entries: Vec<Entry>, group_by: Option<SortColumn>) -> Self {
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| (entry.path.clone(), ix))
+            .collect();
+        let groups = group_by.map(|column| {
+            let today = local_today();
+            let sections =
+                build_entry_groups_with_date(&entries, column, today, system_time_to_local_date);
+            Arc::new(PreparedGroups {
+                column,
+                today,
+                sections,
+            })
+        });
+        Self {
+            entries: Arc::new(entries),
+            index: Arc::new(index),
+            groups,
+        }
+    }
+
+    /// Takes the entries of `shown` when both list the same, so that
+    /// [`Self::has_entries_of`] tells it without comparing them.
+    fn or_shown(self, shown: &Self) -> Self {
+        if *self.entries != *shown.entries {
+            return self;
+        }
+        Self {
+            groups: self.groups,
+            ..shown.clone()
+        }
+    }
+
+    fn has_entries_of(&self, shown: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &shown.entries)
+    }
+}
+
 struct Foreground {
     cx: AsyncApp,
     this: WeakEntity<AppState>,
@@ -275,7 +336,8 @@ pub enum TrashSortColumn {
 pub struct AppState {
     pub current_location: Location,
     pub entries: Arc<Vec<Entry>>,
-    entry_index: HashMap<PathBuf, usize>,
+    entry_index: Arc<HashMap<PathBuf, usize>>,
+    entry_groups: Option<Arc<PreparedGroups>>,
     pub selection: Selection,
     /// Where the last range ended, and the selection revision this holds for.
     selection_cursor: Option<(Location, u64)>,
@@ -391,7 +453,8 @@ impl AppState {
             history: History::with_initial(initial_location.clone()),
             current_location: initial_location,
             entries: Arc::new(Vec::new()),
-            entry_index: HashMap::new(),
+            entry_index: Arc::default(),
+            entry_groups: None,
             selection: Selection::new(),
             selection_cursor: None,
             trash_active: false,
@@ -1852,6 +1915,17 @@ impl AppState {
             }
         };
 
+        let group_by = use_grouped_sort.then_some(options.sort_column);
+        let shown = self.listing();
+        let read = move |volume| -> io::Result<(PreparedListing, Option<SystemTime>)> {
+            let Listing {
+                entries,
+                folder_modified,
+            } = read(volume)?;
+            let listing = PreparedListing::new(entries, group_by).or_shown(&shown);
+            Ok((listing, folder_modified))
+        };
+
         if self.foreground.is_some() && is_network {
             self.show_connecting(arrival, true);
         }
@@ -1981,7 +2055,7 @@ impl AppState {
         arrival: Arrival,
         volume: Option<VolumeKind>,
         expects_network: bool,
-        result: io::Result<Listing>,
+        result: io::Result<(PreparedListing, Option<SystemTime>)>,
     ) -> bool {
         self.pending_navigation = None;
         let reload_owed = self
@@ -1990,15 +2064,12 @@ impl AppState {
             .filter(|_| arrival != Arrival::Reload);
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
-            Ok(Listing {
-                entries,
-                folder_modified,
-            }) => {
+            Ok((listing, folder_modified)) => {
                 let reads_same_folder = self.current_location == target;
                 let is_noop_background_reload = arrival == Arrival::Reload
                     && origin == EntryChangeOrigin::WatcherOrPoll
                     && reads_same_folder
-                    && entries == *self.entries;
+                    && listing.has_entries_of(&self.listing());
                 if !is_noop_background_reload {
                     self.last_arrival = match arrival {
                         Arrival::Visit => NavigationDirection::Visit,
@@ -2023,7 +2094,7 @@ impl AppState {
                     let cleared_err = self.settle_read_failure(arrival);
                     return cleared_err || self.network_status != prev_net;
                 }
-                self.set_entries(entries);
+                self.apply_listing(listing);
                 self.settle_read_failure(arrival);
                 if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
                     self.run_owed_reload(reload);
@@ -3076,20 +3147,40 @@ impl AppState {
 
     /// Replaces the listed entries while preserving selection by `Location`.
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.apply_listing(PreparedListing::new(entries, None));
+    }
+
+    /// Shows `listing`, preserving selection by `Location`. What this costs depends on the
+    /// selection, not on the size of the listing.
+    #[doc(hidden)]
+    pub fn apply_listing(&mut self, listing: PreparedListing) {
         self.listing_revision = self.listing_revision.wrapping_add(1);
         let now = Instant::now();
         self.highlighted_inserts
             .retain(|_, ts| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
         self.recent_deletions
             .retain(|_, ts| now.saturating_duration_since(*ts) < JOB_COMPLETE_HOLD);
-        self.entry_index = entries
-            .iter()
-            .enumerate()
-            .map(|(ix, e)| (e.path.clone(), ix))
-            .collect();
-        self.entries = Arc::new(entries);
-        let listed: Vec<Location> = self.entries.iter().map(|e| self.location_of(e)).collect();
-        self.selection.reload_locations(&listed);
+        let replaced = self.listing();
+        self.entries = listing.entries;
+        self.entry_index = listing.index;
+        self.entry_groups = listing.groups;
+        if let Some(foreground) = &self.foreground {
+            let background = foreground.cx.background_executor();
+            background.spawn(async move { drop(replaced) }).detach();
+        }
+        let mut selection = std::mem::take(&mut self.selection);
+        selection.retain(|location| {
+            self.matches_current_backend(location) && self.entry_index.contains_key(location.path())
+        });
+        self.selection = selection;
+    }
+
+    pub(crate) fn listing(&self) -> PreparedListing {
+        PreparedListing {
+            entries: Arc::clone(&self.entries),
+            index: Arc::clone(&self.entry_index),
+            groups: self.entry_groups.clone(),
+        }
     }
 
     fn matches_current_backend(&self, loc: &Location) -> bool {
