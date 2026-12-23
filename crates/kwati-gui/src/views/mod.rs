@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, App, Bounds, Context, CursorStyle, DragMoveEvent,
-    EmptyView, Entity, ObjectFit, PathBuilder, Pixels, Rgba, SharedString, Task, Window,
-    WindowBackgroundAppearance,
+    EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels, Rgba, SharedString, Task,
+    Window, WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
@@ -71,6 +71,7 @@ use crate::motion::{
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::views::network_view::ROW_HEIGHT;
 use crate::views::search_view::ToggleSearch;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -86,6 +87,8 @@ struct StatusSummaryKey {
 
 /// A timer of zero is ready at once, so waiting on it in a loop would never yield the UI thread.
 const MIN_MIDNIGHT_WAIT: Duration = Duration::from_secs(1);
+
+const NETWORK_ROW_BORDER: Pixels = px(1.);
 
 /// The narrowest the view details of the status bar are shown: a few letters and an ellipsis.
 const STATUS_DETAILS_MIN: Pixels = px(40.);
@@ -119,6 +122,8 @@ pub struct MainView {
     applied_window_transparency: bool,
     applied_blur_supported: bool,
     moved_while_inactive: Vec<Location>,
+    /// The last press on the listing was on the connection row over it.
+    pressed_network_row: bool,
     _midnight_refresh: Task<()>,
 }
 
@@ -522,6 +527,7 @@ impl MainView {
             applied_window_transparency: initial_transparency,
             applied_blur_supported: initial_blur_supported,
             moved_while_inactive: Vec::new(),
+            pressed_network_row: false,
             _midnight_refresh: midnight_refresh,
         }
     }
@@ -1736,6 +1742,13 @@ impl Render for MainView {
         let network = self.network.read(cx);
         let is_network_above_listing = network.is_above_listing(cx);
         let is_network_over_listing = network.is_over_listing(cx);
+        // A row that waits for an answer may stay for long, so the end of the listing must be
+        // within reach above it. One that is only connecting leaves the listing as it is.
+        let room_for_network = if is_network_over_listing && network.awaits_answer(cx) {
+            ROW_HEIGHT + NETWORK_ROW_BORDER * 2. + size::ROW_INSET
+        } else {
+            px(0.)
+        };
         let sheet_el = div()
             .debug_selector(|| "sheet".into())
             .flex()
@@ -1770,6 +1783,18 @@ impl Render for MainView {
                             .flex_col()
                             .flex_1()
                             .min_h_0()
+                            .pb(room_for_network)
+                            // A press on the row may take it away, and the next press of a double
+                            // click must not open the entry that was beneath.
+                            .capture_any_mouse_down(cx.listener(
+                                |this, event: &MouseDownEvent, _, cx| {
+                                    if event.click_count > 1 && this.pressed_network_row {
+                                        cx.stop_propagation();
+                                    } else {
+                                        this.pressed_network_row = false;
+                                    }
+                                },
+                            ))
                             .child(if trash_active {
                                 self.trash.clone().into_any_element()
                             } else {
@@ -1784,10 +1809,13 @@ impl Render for MainView {
                                         .right(size::ROW_INSET)
                                         .bottom(size::ROW_INSET)
                                         .rounded(radius::CONTROL)
-                                        .border_1()
+                                        .border(NETWORK_ROW_BORDER)
                                         .border_color(theme.border)
                                         .bg(theme.surface)
                                         .occlude()
+                                        .on_any_mouse_down(cx.listener(|this, _, _, _| {
+                                            this.pressed_network_row = true
+                                        }))
                                         .child(self.network.clone()),
                                 )
                             }),
