@@ -16,6 +16,7 @@
 //!   on location transitions if desired.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -25,16 +26,16 @@ use futures::channel::mpsc;
 use futures::StreamExt;
 
 use gpui::{
-    actions, div, prelude::*, px, transparent_black, App, Context, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, KeyDownEvent, MouseButton, Pixels, ScrollHandle, Subscription, Task,
-    Window,
+    actions, div, prelude::*, px, transparent_black, uniform_list, AnyElement, App, Context,
+    Entity, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, MouseButton, Pixels,
+    ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window,
 };
 use kwati_core::{Location, RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 
 use crate::components::interactive::hover_bg;
 use crate::components::{
     animated_icon_sized, icon_for_entry, rescale_scroll_y, resolve_icon_color, resolved_icon,
-    scroll_handle_scrollbar, ui_icon_button, Ellipsize, IconMotion, IconName, ScrollbarDrag,
+    ui_icon_button, uniform_list_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag,
     SpecialFolders, TextInput,
 };
 use crate::motion::{
@@ -60,6 +61,7 @@ actions!(
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(50);
 const SEARCH_NOTIFY_COALESCE: Duration = Duration::from_millis(16);
 const MAX_LISTED_RESULTS: usize = 100;
+const RESULTS_MAX_HEIGHT: Pixels = px(220.);
 
 /// Registers search-specific keybindings.
 pub fn register_search_keybindings(cx: &mut App) {
@@ -127,7 +129,7 @@ pub struct SearchView {
     pending_reveal: Option<(Location, Location)>,
     hovered_row: Option<usize>,
     lens_hovered: bool,
-    results_scroll: ScrollHandle,
+    results_scroll: UniformListScrollHandle,
     row_height: Pixels,
     results_scroll_drag: Rc<RefCell<ScrollbarDrag>>,
     ignore_focus_handle: FocusHandle,
@@ -198,7 +200,7 @@ impl SearchView {
             pending_reveal: None,
             hovered_row: None,
             lens_hovered: false,
-            results_scroll: ScrollHandle::new(),
+            results_scroll: UniformListScrollHandle::new(),
             row_height,
             results_scroll_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
             ignore_focus_handle: cx.focus_handle(),
@@ -483,7 +485,7 @@ impl SearchView {
             _ => 0,
         };
         self.selected_index = Some(next);
-        self.results_scroll.scroll_to_item(next);
+        self.reveal_result(next);
         cx.notify();
     }
 
@@ -498,8 +500,19 @@ impl SearchView {
             _ => max_len - 1,
         };
         self.selected_index = Some(prev);
-        self.results_scroll.scroll_to_item(prev);
+        self.reveal_result(prev);
         cx.notify();
+    }
+
+    /// Scrolls just enough to show the result at `ix`.
+    fn reveal_result(&self, ix: usize) {
+        let scrolled = -self.results_scroll.0.borrow().base_handle.offset().y;
+        let strategy = if self.row_height * (ix as f32) < scrolled {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Bottom
+        };
+        self.results_scroll.scroll_to_item(ix, strategy);
     }
 
     /// Opens the currently selected search result, navigating to its folder and selecting it.
@@ -562,23 +575,185 @@ fn location_with_path(base: &Location, path: PathBuf) -> Location {
     }
 }
 
+impl SearchView {
+    /// Starts the fade-out of the row the pointer left right away: if that row is off screen,
+    /// [`Self::render_results`] does not reach it, and it would come back still highlighted.
+    fn set_hovered_row(&mut self, row: Option<usize>, cx: &App) {
+        let left = std::mem::replace(&mut self.hovered_row, row);
+        if let Some(ix) = left.filter(|_| left != row) {
+            self.motion.step_scalar_or_zero(
+                SearchMotionKey::RowHover(ix),
+                0.0,
+                INSTANT,
+                Curve::EaseOut,
+                MotionKind::OpacityOrColor,
+                Instant::now(),
+                is_reduced_motion(self.app_state.read(cx).settings.motion_preference),
+            );
+        }
+    }
+
+    fn render_results(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = Theme::get(cx);
+        let (is_remote, reduced, icon_prefs, icon_resolver) = {
+            let state = self.app_state.read(cx);
+            (
+                matches!(state.current_location(), Location::Remote { .. }),
+                is_reduced_motion(state.settings.motion_preference),
+                state.icon_config.active.clone(),
+                state.icon_resolver.clone(),
+            )
+        };
+        let now = Instant::now();
+        let no_specials = SpecialFolders::default();
+        let row_height = self.row_height;
+
+        let mut results_elements = Vec::with_capacity(range.len());
+        for ix in range {
+            let Some(hit) = self.results.get(ix) else {
+                break;
+            };
+            let is_selected = self.selected_index == Some(ix);
+            let hover_t = self.motion.step_scalar_or_zero(
+                SearchMotionKey::RowHover(ix),
+                if self.hovered_row == Some(ix) {
+                    1.0
+                } else {
+                    0.0
+                },
+                INSTANT,
+                Curve::EaseOut,
+                MotionKind::OpacityOrColor,
+                now,
+                reduced,
+            );
+            let row_bg: gpui::Hsla = if is_selected {
+                color_lerp(theme.selection, theme.surface_raised, hover_t * 0.25)
+            } else {
+                hover_bg(transparent_black(), hover_t, &theme)
+            };
+            let hit_path = hit.path.clone();
+            let display_name = hit_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| hit_path.to_string_lossy().to_string());
+
+            let rel_path = self
+                .current_root
+                .as_ref()
+                .and_then(|r| hit_path.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| hit_path.to_string_lossy().to_string());
+            let hit_icon = icon_for_entry(&hit_path, false, is_remote, &no_specials);
+            let hit_icon_color = resolve_icon_color(hit_icon.key_name(), &icon_prefs, &theme);
+
+            results_elements.push(
+                div()
+                    .id(ix)
+                    .debug_selector(move || format!("search-result-{ix}"))
+                    .flex()
+                    .flex_none()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .w_full()
+                    .h(row_height)
+                    .px(space::S8)
+                    .cursor_pointer()
+                    .bg(row_bg)
+                    .text_body()
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        if *hovered {
+                            this.set_hovered_row(Some(ix), cx);
+                            cx.notify();
+                        } else if this.hovered_row == Some(ix) {
+                            this.set_hovered_row(None, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(space::S8)
+                            .child(resolved_icon(
+                                hit_icon,
+                                IconMotion::Rest,
+                                size::ICON,
+                                hit_icon_color,
+                                &icon_prefs,
+                                &icon_resolver,
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink()
+                                    .ellipsize()
+                                    .text_color(theme.text)
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(display_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .ellipsize()
+                                    .text_label()
+                                    .text_color(theme.text_muted)
+                                    .child(format!("({})", rel_path)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child(format!("{} pts", hit.score)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_result_at(ix, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        request_frame_if_active(self.motion.has_active(now, reduced), window);
+        results_elements
+    }
+}
+
 impl Render for SearchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
         let now = Instant::now();
-        let (is_remote, max_depth, reduced, icon_prefs, icon_resolver, row_height) = {
+        let (is_remote, max_depth, reduced, row_height) = {
             let state = self.app_state.read(cx);
             (
                 matches!(state.current_location(), Location::Remote { .. }),
                 state.settings.remote_search_depth.max(1),
                 is_reduced_motion(state.settings.motion_preference),
-                state.icon_config.active.clone(),
-                state.icon_resolver.clone(),
                 size::list_row(state.settings.list_density),
             )
         };
         if row_height != self.row_height {
-            rescale_scroll_y(&self.results_scroll, self.row_height, row_height);
+            rescale_scroll_y(
+                &self.results_scroll.0.borrow().base_handle,
+                self.row_height,
+                row_height,
+            );
             self.row_height = row_height;
         }
 
@@ -598,7 +773,7 @@ impl Render for SearchView {
         );
 
         if !self.is_active && open_t <= 0.001 {
-            self.hovered_row = None;
+            self.set_hovered_row(None, cx);
             self.motion.prune_settled(now, reduced);
             return div()
                 .key_context("SearchView")
@@ -659,125 +834,10 @@ impl Render for SearchView {
             "Digite para buscar nesta pasta...".to_string()
         };
 
-        let selected_idx = self.selected_index;
-        let root_path = self.current_root.clone();
-        let no_specials = SpecialFolders::default();
-
-        let mut results_elements = Vec::new();
-        for (ix, hit) in self.results.iter().enumerate() {
-            let is_selected = selected_idx == Some(ix);
-            let hover_t = self.motion.step_scalar(
-                SearchMotionKey::RowHover(ix),
-                0.0,
-                if self.hovered_row == Some(ix) {
-                    1.0
-                } else {
-                    0.0
-                },
-                INSTANT,
-                Curve::EaseOut,
-                MotionKind::OpacityOrColor,
-                now,
-                reduced,
-            );
-            let row_bg: gpui::Hsla = if is_selected {
-                color_lerp(theme.selection, theme.surface_raised, hover_t * 0.25)
-            } else {
-                hover_bg(transparent_black(), hover_t, &theme)
-            };
-            let hit_path = hit.path.clone();
-            let display_name = hit_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| hit_path.to_string_lossy().to_string());
-
-            let rel_path = root_path
-                .as_ref()
-                .and_then(|r| hit_path.strip_prefix(r).ok())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| hit_path.to_string_lossy().to_string());
-            let hit_icon = icon_for_entry(&hit_path, false, is_remote, &no_specials);
-            let hit_icon_color = resolve_icon_color(hit_icon.key_name(), &icon_prefs, &theme);
-
-            results_elements.push(
-                div()
-                    .id(ix)
-                    .debug_selector(move || format!("search-result-{ix}"))
-                    .flex()
-                    .flex_none()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .h(row_height)
-                    .px(space::S8)
-                    .cursor_pointer()
-                    .bg(row_bg)
-                    .text_body()
-                    .on_hover(cx.listener(move |this, hovered, _, cx| {
-                        if *hovered {
-                            this.hovered_row = Some(ix);
-                            cx.notify();
-                        } else if this.hovered_row == Some(ix) {
-                            this.hovered_row = None;
-                            cx.notify();
-                        }
-                    }))
-                    .gap(space::S8)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(space::S8)
-                            .child(resolved_icon(
-                                hit_icon,
-                                IconMotion::Rest,
-                                size::ICON,
-                                hit_icon_color,
-                                &icon_prefs,
-                                &icon_resolver,
-                            ))
-                            .child(
-                                div()
-                                    .flex_shrink()
-                                    .ellipsize()
-                                    .text_color(theme.text)
-                                    .font_weight(if is_selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .ellipsize()
-                                    .text_label()
-                                    .text_color(theme.text_muted)
-                                    .child(format!("({})", rel_path)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_label()
-                            .text_color(theme.text_muted)
-                            .child(format!("{} pts", hit.score)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_result_at(ix, cx);
-                        }),
-                    ),
-            );
-        }
-
         let animating = self.motion.has_active(now, reduced);
         self.motion.prune_settled(now, reduced);
         request_frame_if_active(animating, window);
+        let result_count = self.results.len();
 
         let ignore_focused = self.ignore_focus_handle.is_focused(window);
         let cancel_focused = self.cancel_focus_handle.is_focused(window);
@@ -962,32 +1022,48 @@ impl Render for SearchView {
                     .border_t_1()
                     .border_color(theme.border)
                     .child(status_text)
-                    .when(!results_elements.is_empty(), |row| {
+                    .when(result_count > 0, |row| {
                         row.child("↑↓ navegar · Enter abrir · Esc fechar")
                     }),
             )
-            .child(if !results_elements.is_empty() {
+            .child(if result_count > 0 {
+                let border = px(1.);
                 div()
-                    .max_h(px(220.))
-                    .border_t_1()
+                    .h((row_height * (result_count as f32) + border).min(RESULTS_MAX_HEIGHT))
+                    .border_t(border)
                     .border_color(theme.border)
                     .flex()
                     .flex_row()
                     .overflow_hidden()
                     .child(
                         div()
-                            .id("search-results-scroll")
+                            .id("search-results")
                             .flex_1()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.results_scroll)
-                            .flex()
-                            .flex_col()
-                            .children(results_elements),
+                            // A row that scrolled out from under the pointer is no longer there
+                            // to report that the pointer left.
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !*hovered && this.hovered_row.is_some() {
+                                    this.set_hovered_row(None, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                uniform_list(
+                                    "search-results-scroll",
+                                    result_count,
+                                    cx.processor(Self::render_results),
+                                )
+                                .track_scroll(self.results_scroll.clone())
+                                .size_full(),
+                            ),
                     )
-                    .child(scroll_handle_scrollbar(
+                    .child(uniform_list_scrollbar(
                         self.results_scroll.clone(),
                         Rc::clone(&self.results_scroll_drag),
+                        row_height,
+                        result_count,
+                        1,
                         px(10.),
                         &theme,
                     ))
@@ -1005,5 +1081,64 @@ impl Render for SearchView {
             } else {
                 div().into_any_element()
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext};
+    use kwati_core::MotionPreference;
+
+    #[gpui::test]
+    fn a_row_scrolled_away_loses_its_highlight_when_the_pointer_leaves(cx: &mut TestAppContext) {
+        let dir = PathBuf::from("/kwati-search-hover");
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state
+        });
+        let (search, cx) = cx.add_window_view(|_, cx| SearchView::new(state, cx));
+        search.update(cx, |search, cx| {
+            search.is_active = true;
+            search.results = (0..100)
+                .map(|i| SearchHit {
+                    path: dir.join(format!("hit_{i}.txt")),
+                    score: 1,
+                })
+                .collect();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        // Where the fade ends, whatever the time this test takes.
+        let highlight = |search: &SearchView| {
+            let settled = Instant::now() + INSTANT * 2;
+            let key = SearchMotionKey::RowHover(2);
+            search.motion.scalar_or(&key, 0.0, settled, true)
+        };
+        let row = cx.debug_bounds("search-result-2").unwrap();
+        cx.simulate_mouse_move(row.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        search.read_with(cx, |search, _| {
+            assert_eq!(search.hovered_row, Some(2));
+            assert_eq!(highlight(search), 1.0);
+        });
+
+        cx.simulate_event(ScrollWheelEvent {
+            position: row.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), row.size.height * -40.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("search-result-2"), None);
+
+        let scrollbar = point(row.right() + px(5.), row.center().y);
+        cx.simulate_mouse_move(scrollbar, None, Modifiers::default());
+        cx.run_until_parked();
+        search.read_with(cx, |search, _| {
+            assert_eq!(search.hovered_row, None);
+            assert_eq!(highlight(search), 0.0);
+        });
     }
 }

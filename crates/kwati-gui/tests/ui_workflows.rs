@@ -12,6 +12,7 @@ use kwati_core::{Location, ViewMode};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
+use kwati_gui::views::dialogs::DialogsView;
 use kwati_gui::views::{DialogKind, MainView};
 
 /// What a user may wait for one keystroke to be handled and drawn. A debug build takes about
@@ -424,5 +425,48 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     assert!(
         huge_step <= small_step * 3 / 2,
         "one step takes {huge_step:?} with 20,000 entries but {small_step:?} with 50"
+    );
+}
+
+/// The permanent deletion dialog for `count` items, alone in its window so that the rest of the
+/// interface does not hide what it costs.
+fn deletion_dialog_window(
+    cx: &mut TestAppContext,
+    count: usize,
+) -> (Entity<DialogsView>, &mut VisualTestContext) {
+    let (dialogs, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| AppState::new(Location::Local("/kwati-delete".into())));
+        DialogsView::new(state, cx)
+    });
+    let items: Vec<Location> = (0..count)
+        .map(|i| Location::Local(format!("/kwati-delete/file_{i:05}.txt").into()))
+        .collect();
+    dialogs.update(cx, |dialogs, cx| dialogs.open_confirm_delete(items, cx));
+    cx.run_until_parked();
+    (dialogs, cx)
+}
+
+fn timed_frame(dialogs: &Entity<DialogsView>, cx: &mut VisualTestContext) -> Duration {
+    let start = Instant::now();
+    dialogs.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    start.elapsed()
+}
+
+#[gpui::test]
+fn the_deletion_dialog_does_not_depend_on_the_selection_size(cx: &mut TestAppContext) {
+    let mut small_cx = cx.clone();
+    let (small, small_cx) = deletion_dialog_window(&mut small_cx, 1_000);
+    let (huge, huge_cx) = deletion_dialog_window(cx, 10_000);
+
+    let (mut small_frame, mut huge_frame) = (Duration::MAX, Duration::MAX);
+    for _ in 0..15 {
+        small_frame = small_frame.min(timed_frame(&small, small_cx));
+        huge_frame = huge_frame.min(timed_frame(&huge, huge_cx));
+    }
+
+    assert!(
+        huge_frame <= small_frame * 3 / 2,
+        "one frame takes {huge_frame:?} with 10,000 items but {small_frame:?} with 1,000"
     );
 }
