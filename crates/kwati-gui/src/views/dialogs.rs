@@ -17,8 +17,8 @@ use gpui::{
     Subscription, Task, Window,
 };
 use kwati_core::{
-    all_local_volumes, is_already_in, suggested_archive_name, ArchiveFormat, Backend, Confirmed,
-    ConflictPolicy, ExecutableOpenPolicy, Location, TrashItem,
+    is_already_in, suggested_archive_name, ArchiveFormat, Backend, Confirmed, ConflictPolicy,
+    ExecutableOpenPolicy, Location, TrashItem,
 };
 
 use crate::actions::archive::{start_compress, start_extract};
@@ -210,6 +210,8 @@ pub struct DialogsView {
     last_open_with_custom_empty: bool,
     pending_op: bool,
     op_generation: u64,
+    // Dropped with its dialog, which gives up on a volume that does not answer.
+    trash_check: Option<Task<()>>,
     open_with_load: Option<Task<()>>,
     app_icons: AppIconCache,
     app_icon_inflight: Vec<String>,
@@ -563,6 +565,7 @@ impl DialogsView {
             last_open_with_custom_empty: true,
             pending_op: false,
             op_generation: 0,
+            trash_check: None,
             open_with_load: None,
             app_icons: AppIconCache::default(),
             app_icon_inflight: Vec::new(),
@@ -735,6 +738,7 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.trash_check = None;
         self.open_with_rows = None;
         self.focus_order.clear();
         self.current_dialog = dialog;
@@ -745,6 +749,7 @@ impl DialogsView {
         self.pending_op = false;
         self.op_generation = self.op_generation.wrapping_add(1);
         self.open_with_load = None;
+        self.trash_check = None;
         self.password_input.update(cx, |input, cx| input.clear(cx));
         self.open_with_rows = None;
         self.focus_order.clear();
@@ -961,19 +966,34 @@ impl DialogsView {
         self.show(DialogKind::CheckingTrash { locations }, cx);
         let gen = self.op_generation;
         let shown_folder = self.shown_folder(cx);
-        cx.spawn(async move |this, cx| {
-            let trash_available = cx
-                .background_executor()
-                .spawn(async move {
-                    let paths: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
-                    all_local_volumes(&paths)
-                })
-                .await;
+        let queries = self.app_state.read(cx).volume_queries();
+        // Not their folder: a link to a dead mount must not hold back the items next to it.
+        let asked = local_paths[0].clone();
+        let question = {
+            let queries = queries.clone();
+            move || {
+                let paths: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+                queries.all_local(&paths)
+            }
+        };
+        self.trash_check = Some(cx.spawn(async move |this, cx| {
+            let answer = queries.ask(cx.background_executor(), asked, question).await;
 
             let _ = this.update(cx, |this, cx| {
                 if this.op_generation != gen {
                     return;
                 }
+                let trash_available = match answer {
+                    Ok(available) => available,
+                    Err(_) => {
+                        this.app_state.update(cx, |state, cx| {
+                            state.set_status("O volume destes itens não responde");
+                            cx.notify();
+                        });
+                        this.close(cx);
+                        return;
+                    }
+                };
                 let DialogKind::CheckingTrash { locations } = &mut this.current_dialog else {
                     return;
                 };
@@ -986,8 +1006,7 @@ impl DialogsView {
                     this.open_confirm_delete(locations, cx);
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// The folder on screen, or `None` while the trash is.

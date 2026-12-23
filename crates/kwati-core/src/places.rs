@@ -241,12 +241,17 @@ pub fn ensure_trash_present(entries: &mut Vec<PlaceEntry>) {
 /// Builds the default unified Places list from OS standard places, any legacy bookmarks not
 /// already present, and [`PlaceEntry::Trash`].
 pub fn default_place_entries(legacy_bookmarks: &[Bookmark]) -> Vec<PlaceEntry> {
-    let mut entries: Vec<PlaceEntry> = standard_places()
-        .into_iter()
-        .map(|p| PlaceEntry::Folder {
-            name: p.name,
-            path: p.path,
-        })
+    default_place_entries_with(&standard_places(), legacy_bookmarks)
+}
+
+/// [`default_place_entries`] with the standard places already read from disk.
+pub fn default_place_entries_with(
+    standard: &[Place],
+    legacy_bookmarks: &[Bookmark],
+) -> Vec<PlaceEntry> {
+    let mut entries: Vec<PlaceEntry> = standard
+        .iter()
+        .map(|p| PlaceEntry::folder(&p.name, &p.path))
         .collect();
     if entries.is_empty() {
         entries.push(PlaceEntry::folder("Root", PathBuf::from("/")));

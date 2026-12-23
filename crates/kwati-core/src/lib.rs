@@ -48,7 +48,9 @@ pub use archive::{
     DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_MEMORY_KB, DEFAULT_MAX_TOTAL_BYTES,
 };
 pub use bounded::{
-    list_dir_bounded, list_dir_bounded_with, list_dir_bounded_with_options, DEFAULT_MAX_ABANDONED,
+    call_bounded, is_call_refused, list_dir_bounded, list_dir_bounded_with,
+    list_dir_bounded_with_options, list_dir_finding_volume, list_dir_on_volume, volume_timeout,
+    BoundedCall, DEFAULT_MAX_ABANDONED, MAX_ABANDONED_TOTAL,
 };
 pub use connection::{is_dropped_connection, ConnectionState, ReconnectingBackend, RetryPolicy};
 pub use copy::{
@@ -85,8 +87,9 @@ pub use open_with::{
     ExecutableKind, MimeDefaultEntry, MimeResolution,
 };
 pub use places::{
-    default_place_entries, ensure_trash_present, list_places, resolve_bookmarks, standard_places,
-    standard_places_from, Bookmark, Place, PlaceEntry, PlaceKind, ResolvedBookmark, SidebarPlaces,
+    default_place_entries, default_place_entries_with, ensure_trash_present, list_places,
+    resolve_bookmarks, standard_places, standard_places_from, Bookmark, Place, PlaceEntry,
+    PlaceKind, ResolvedBookmark, SidebarPlaces,
 };
 pub use prefetch::{
     PrefetchReader, RangeSource, ReadSeekRangeSource, DEFAULT_PREFETCH_BLOCK_SIZE,
@@ -139,7 +142,7 @@ pub use undo::{
     find_trashed, is_undo_refused, match_trashed, CopiedEntry, MovedEntry, PathSnapshot,
     TrashedTarget, UndoAction, UndoRefused, UndoStack, DEFAULT_MAX_UNDO,
 };
-pub use volume::{all_local_volumes, volume_kind, VolumeKind};
+pub use volume::{all_local_volumes, is_named_on_network, volume_kind, VolumeKind};
 pub use volumes::{
     device_volumes, filter_volumes, gvfs_share_name, is_pseudo_filesystem, list_volumes,
     mounted_volumes, network_mounts, parse_network_mounts, user_facing_volumes, NetworkMount,
@@ -1092,13 +1095,13 @@ impl Backend for LocalBackend {
         options: &ListOptions,
     ) -> Result<Listing, BackendError> {
         let path = local_path(location)?;
-        let listing = match volume_kind(path) {
-            VolumeKind::Local => list_dir_with_options(path, options)?,
-            VolumeKind::Network | VolumeKind::Unknown => {
-                list_dir_bounded_with_options(path, self.list_timeout, *options)?
-            }
-        };
-        Ok(listing)
+        Ok(list_dir_finding_volume(
+            path,
+            volume_timeout(path, self.list_timeout),
+            self.list_timeout,
+            *options,
+            volume_kind,
+        )?)
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {

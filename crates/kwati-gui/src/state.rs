@@ -1,26 +1,30 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
-use futures::StreamExt;
-use gpui::{App, AsyncApp, Context, RenderImage, Task, WeakEntity, Window};
+use futures::{select_biased, FutureExt, StreamExt};
+use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
 use kwati_core::grouping::{sort_entries_grouped_with_date, system_time_to_local_date};
 use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
-    volume_kind, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
+    default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
+    list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
+    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
     DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
     IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
-    Location, NaiveDate, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
-    RemoteStreamServer, ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn,
-    SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
+    Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
+    RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
+    SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
+    VolumeKind,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -29,9 +33,12 @@ use crate::actions::remote_files::{
 };
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::layout::PanelLayout;
-use crate::motion::{set_active_motion_preference, JOB_COMPLETE_HOLD, QUICK};
+use crate::motion::{
+    set_active_motion_preference, JOB_COMPLETE_HOLD, MOUNT_INDETERMINATE_DELAY, QUICK,
+};
 use crate::remote::{start_location, RemoteSessions};
 use crate::theme::Theme;
+use crate::volume::{VolumeKindQuery, VolumeQueries};
 
 /// A question the user must answer before a connection can go on.
 #[derive(Debug, Clone)]
@@ -192,6 +199,9 @@ pub enum NetworkMountStatus {
     MountBusy,
 }
 
+/// How long the volume of a folder may take to answer before the window says it is waiting.
+const VOLUME_PATIENCE: Duration = MOUNT_INDETERMINATE_DELAY;
+
 const JOB_TICK: Duration = Duration::from_millis(100);
 
 /// How a finished directory load updates the browsing position.
@@ -301,6 +311,15 @@ pub struct AppState {
     pub dir_watcher: Option<DirWatcher>,
     pub volume_mounts: Arc<Vec<PathBuf>>,
     volume_mounts_locked: bool,
+    volume_queries: VolumeQueries,
+    // The volume of the folder it names, as of the last time that folder was read. Answers for
+    // no other folder, and may be stale: nothing that deletes may rely on it.
+    volume: Option<(PathBuf, VolumeKind)>,
+    // The banner is about a folder not known to be on the network, so it must not mention one.
+    // Every new status clears this.
+    banner_off_network: bool,
+    // Read from disk in the background after the first time: see [`Self::places`].
+    standard_places: RefCell<Option<Vec<Place>>>,
     pub remote_cache: Arc<RemoteFileCache>,
     remote_stream_server: Arc<OnceLock<Result<RemoteStreamServer, String>>>,
     remote_edit_watchers: HashMap<Location, RemoteEditWatcher>,
@@ -328,8 +347,11 @@ pub struct AppState {
     reload_owed: bool,
     // Replacing either task drops, and so cancels, the one it supersedes.
     load_task: Option<Task<()>>,
+    // Set when the load now running follows a cancelled one, and must not bring its banner back.
+    quiet_load: bool,
     trash_task: Option<Task<()>>,
     watch_task: Option<Task<()>>,
+    is_never_watching: bool,
     remote_edit_task: Option<Task<()>>,
     pending_settings_save: Arc<Mutex<Option<(PathBuf, Settings)>>>,
     pending_icons_save: Arc<Mutex<Option<(PathBuf, IconConfig)>>>,
@@ -399,6 +421,10 @@ impl AppState {
             dir_watcher: None,
             volume_mounts: Arc::new(Vec::new()),
             volume_mounts_locked: false,
+            volume_queries: VolumeQueries::default(),
+            volume: None,
+            banner_off_network: false,
+            standard_places: RefCell::new(None),
             remote_cache: Arc::new(RemoteFileCache::new()),
             remote_stream_server: Arc::new(OnceLock::new()),
             remote_edit_watchers: HashMap::new(),
@@ -420,8 +446,10 @@ impl AppState {
             read_failure_shown: None,
             reload_owed: false,
             load_task: None,
+            quiet_load: false,
             trash_task: None,
             watch_task: None,
+            is_never_watching: false,
             remote_edit_task: None,
             pending_settings_save: Arc::new(Mutex::new(None)),
             pending_icons_save: Arc::new(Mutex::new(None)),
@@ -436,6 +464,7 @@ impl AppState {
     /// Creates state backed by the user's native settings, profiles, known hosts, and keyring.
     pub fn load_native(initial_location: Location) -> Self {
         let mut state = Self::new(initial_location);
+        state.volume_queries = VolumeQueries::on_own_threads();
         if let Some(path) = settings_path() {
             state.settings_path = Some(path.clone());
             match Settings::load_from(&path) {
@@ -861,7 +890,32 @@ impl AppState {
     }
 
     pub fn places(&self) -> Vec<PlaceEntry> {
-        self.settings.resolved_places()
+        if self.settings.places.is_some() {
+            return self.settings.resolved_places();
+        }
+        let mut standard = self.standard_places.borrow_mut();
+        let standard = standard.get_or_insert_with(standard_places);
+        default_place_entries_with(standard, &self.settings.bookmarks)
+    }
+
+    /// Takes the standard folders found on disk now, returning whether the places changed.
+    pub(crate) fn set_standard_places(&mut self, standard: Vec<Place>) -> bool {
+        let shown = self.places();
+        self.standard_places.replace(Some(standard));
+        self.places() != shown
+    }
+
+    /// Changes the places the user sees: an index into them must not be applied to the default
+    /// places read again from disk.
+    fn update_places(
+        &mut self,
+        change: impl FnOnce(&mut Settings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let shown = self.places();
+        self.update_settings(|settings| {
+            settings.places.get_or_insert(shown);
+            change(settings)
+        })
     }
 
     pub fn is_place_pinned(&self, path: &Path) -> bool {
@@ -875,7 +929,7 @@ impl AppState {
         if name.trim().is_empty() {
             return Err("Place name cannot be empty.".into());
         }
-        self.update_settings(|s| {
+        self.update_places(|s| {
             s.add_place(name, path);
             Ok(())
         })
@@ -886,7 +940,7 @@ impl AppState {
         if name.trim().is_empty() {
             return Err("Place name cannot be empty.".into());
         }
-        self.update_settings(|s| {
+        self.update_places(|s| {
             if s.rename_place(index, name) {
                 Ok(())
             } else {
@@ -897,7 +951,7 @@ impl AppState {
 
     pub fn remove_place(&mut self, index: usize) -> Result<PlaceEntry, String> {
         let mut removed = None;
-        self.update_settings(|s| {
+        self.update_places(|s| {
             removed = Some(s.remove_place(index).map_err(str::to_string)?);
             Ok(())
         })?;
@@ -905,7 +959,7 @@ impl AppState {
     }
 
     pub fn reorder_places(&mut self, from: usize, to: usize) -> Result<(), String> {
-        self.update_settings(|s| {
+        self.update_places(|s| {
             if s.reorder_places(from, to) {
                 Ok(())
             } else {
@@ -1306,6 +1360,46 @@ impl AppState {
         self.volume_mounts = Arc::new(mounts);
     }
 
+    pub(crate) fn volume_queries(&self) -> VolumeQueries {
+        self.volume_queries.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn set_volume_query_for_test(&mut self, query: VolumeKindQuery) {
+        self.volume_queries = VolumeQueries::with_kind(query);
+    }
+
+    /// Makes the mount table name `mount` as a network mount. Call it after
+    /// [`Self::set_volume_query_for_test`].
+    #[doc(hidden)]
+    pub fn name_network_mount_for_test(&mut self, mount: PathBuf) {
+        self.volume_queries.name_network_mount(mount);
+    }
+
+    /// Leaves the folders unwatched. A watcher may report the files a test created just before,
+    /// and the reload that follows asks for the volume once more.
+    #[doc(hidden)]
+    pub fn never_watch_for_test(&mut self) {
+        self.is_never_watching = true;
+    }
+
+    /// The volume of the current folder, or `None` until it was found. Never asks the disk.
+    pub fn current_volume_kind(&self) -> Option<VolumeKind> {
+        let Location::Local(current) = &self.current_location else {
+            return None;
+        };
+        let (path, kind) = self.volume.as_ref()?;
+        (path == current).then_some(*kind)
+    }
+
+    /// Whether what the banner reports is known to be on the network: by its name or by the last
+    /// answer of its volume. A folder that is only slow is not.
+    pub fn is_banner_about_network(&self) -> bool {
+        let is_connecting =
+            self.network_status == NetworkMountStatus::Connecting && self.connecting.is_some();
+        !self.banner_off_network || is_connecting
+    }
+
     /// Returns a reference to the first currently selected entry, if any.
     pub fn selected_entry(&self) -> Option<&Entry> {
         let ix = self.selected_index()?;
@@ -1612,13 +1706,19 @@ impl AppState {
         let was_navigating = self.pending_navigation.take().is_some();
         if std::mem::take(&mut self.reload_owed) && was_navigating {
             self.run_owed_reload();
+            self.quiet_load = true;
         }
         // After the reload, which would bring back the banner that was just cancelled.
+        self.end_connecting();
+    }
+
+    /// Ends the `Connecting` status of a read that is over without reaching its folder.
+    fn end_connecting(&mut self) {
         if self.connecting.is_none() && self.network_status == NetworkMountStatus::Connecting {
             self.sync_network_status();
             // A dropped read may still be reconnecting the session, but its outcome is
-            // discarded, so nothing would end that status. A reload started above sets its own
-            // when it finishes.
+            // discarded, so nothing would end that status. A reload started meanwhile sets its
+            // own when it finishes.
             if self.network_status == NetworkMountStatus::Connecting {
                 self.set_network_status(NetworkMountStatus::Disconnected);
             }
@@ -1682,15 +1782,17 @@ impl AppState {
             hidden_last: target_settings.hidden_last,
         };
         let timeout = self.list_timeout();
-        let is_network = is_network_location(&target);
-        let read: Box<dyn FnOnce() -> io::Result<Vec<Entry>> + Send> = match &target {
-            Location::Local(_) => {
-                let location = target.clone();
-                Box::new(move || {
-                    let mut entries = LocalBackend::with_list_timeout(timeout)
-                        .list_with_options(&location, &options)
-                        .map(|l| l.into_entries())
-                        .map_err(into_io)?;
+        let known_volume = (target == self.current_location)
+            .then(|| self.current_volume_kind())
+            .flatten();
+        let is_network = is_network_location(&target) || known_volume == Some(VolumeKind::Network);
+        type Read = Box<dyn FnOnce(VolumeKind) -> io::Result<Vec<Entry>> + Send>;
+        let read: Read = match &target {
+            Location::Local(path) => {
+                let path = path.clone();
+                Box::new(move |volume| {
+                    let mut entries =
+                        list_dir_on_volume(&path, volume, timeout, options)?.into_entries();
                     if use_grouped_sort {
                         sort_entries_grouped(
                             &mut entries,
@@ -1706,7 +1808,7 @@ impl AppState {
             Location::Remote { profile_id, .. } => {
                 let Some(backend) = self.remote.backend(profile_id) else {
                     let name = self.remote.profile(profile_id).map(|p| p.name.clone());
-                    self.network_status = NetworkMountStatus::Disconnected;
+                    self.set_network_status(NetworkMountStatus::Disconnected);
                     self.set_status(format!(
                         "Not connected to {}",
                         name.as_deref().unwrap_or("this server")
@@ -1718,7 +1820,7 @@ impl AppState {
                     return;
                 };
                 let location = target.clone();
-                Box::new(move || {
+                Box::new(move |_| {
                     let mut entries = backend
                         .list_with_options(&location, &options)
                         .map(|listing| listing.into_entries())
@@ -1737,13 +1839,19 @@ impl AppState {
             }
         };
 
-        let keeps_banner = arrival == Arrival::Reload && self.banner_reports_failed_navigation();
-        if self.foreground.is_some() && is_network && !keeps_banner {
-            self.set_network_status(NetworkMountStatus::Connecting);
+        self.quiet_load = false;
+        if self.foreground.is_some() && is_network {
+            self.show_connecting(arrival, true);
         }
 
+        let queries = self.volume_queries();
         let Some(foreground) = &self.foreground else {
-            self.finish_load(target, arrival, read());
+            let volume = match &target {
+                Location::Local(path) => queries.kind(path),
+                Location::Remote { .. } => VolumeKind::Network,
+            };
+            let result = read(volume);
+            self.finish_load(target, arrival, Some(volume), is_network, result);
             return;
         };
         let this = foreground.this.clone();
@@ -1752,9 +1860,57 @@ impl AppState {
             self.pending_navigation = Some((target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
-            let result = background.spawn(async move { read() }).await;
+            let (expects_network, volume) = match &target {
+                Location::Remote { .. } => (true, Ok(VolumeKind::Network)),
+                Location::Local(path) => {
+                    // By its name or by the last answer. It holds until the volume says otherwise.
+                    let expects_network = is_network || {
+                        let (queries, path) = (queries.clone(), path.clone());
+                        background
+                            .spawn(async move { queries.is_named_on_network(&path) })
+                            .await
+                    };
+                    let limit = if known_volume == Some(VolumeKind::Network) {
+                        timeout
+                    } else {
+                        let path = path.clone();
+                        background
+                            .spawn(async move { volume_timeout(&path, timeout) })
+                            .await
+                    };
+                    let volume = find_volume(&queries, &background, path, limit, || {
+                        this.update(cx, |state, cx| {
+                            // A banner that is already up may be about another folder.
+                            let needs_banner = known_volume != Some(VolumeKind::Local)
+                                || expects_network
+                                || state.network_status == NetworkMountStatus::Connecting;
+                            if needs_banner && state.show_connecting(arrival, expects_network) {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    })
+                    .await;
+                    if let Ok(kind) = volume {
+                        this.update(cx, |state, cx| {
+                            if state.volume_answered(&target, arrival, kind, expects_network) {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }
+                    (expects_network, volume)
+                }
+            };
+            let (volume, result) = match volume {
+                Ok(kind) => {
+                    let result = background.spawn(async move { read(kind) }).await;
+                    (Some(kind), result)
+                }
+                Err(err) => (None, Err(err)),
+            };
             this.update(cx, |state, cx| {
-                if state.finish_load(target, arrival, result) {
+                if state.finish_load(target, arrival, volume, expects_network, result) {
                     cx.notify();
                 }
             })
@@ -1762,10 +1918,55 @@ impl AppState {
         }));
     }
 
+    /// Shows that the folder being read is not reached yet, returning whether that is news.
+    /// `on_network` is whether it is known to be on the network.
+    fn show_connecting(&mut self, arrival: Arrival, on_network: bool) -> bool {
+        let keeps_banner = arrival == Arrival::Reload && self.banner_reports_failed_navigation();
+        if self.quiet_load || keeps_banner {
+            return false;
+        }
+        let shown = (self.network_status, self.banner_off_network);
+        if self.network_status != NetworkMountStatus::Connecting {
+            self.set_network_status(NetworkMountStatus::Connecting);
+        }
+        self.banner_off_network = !on_network;
+        shown != (self.network_status, self.banner_off_network)
+    }
+
+    /// Takes the volume of the folder being read, returning whether anything shown changed. The
+    /// banner of a slow local folder stays until its listing ends.
+    fn volume_answered(
+        &mut self,
+        target: &Location,
+        arrival: Arrival,
+        kind: VolumeKind,
+        expects_network: bool,
+    ) -> bool {
+        let was_network = self.is_current_network_location();
+        let on_network = is_on_network(Some(kind), expects_network);
+        // A share that cannot be identified stays one until its listing fails too.
+        let is_undecided = kind == VolumeKind::Unknown && on_network;
+        if *target == self.current_location && !is_undecided {
+            self.record_current_volume(kind);
+        }
+        let shows_connecting = (on_network
+            || self.network_status == NetworkMountStatus::Connecting)
+            && self.show_connecting(arrival, on_network);
+        shows_connecting || was_network != self.is_current_network_location()
+    }
+
+    fn record_current_volume(&mut self, kind: VolumeKind) {
+        if let Location::Local(path) = &self.current_location {
+            self.volume = Some((path.clone(), kind));
+        }
+    }
+
     fn finish_load(
         &mut self,
         target: Location,
         arrival: Arrival,
+        volume: Option<VolumeKind>,
+        expects_network: bool,
         result: io::Result<Vec<Entry>>,
     ) -> bool {
         self.pending_navigation = None;
@@ -1786,6 +1987,11 @@ impl AppState {
                 };
                 self.last_change_origin = origin;
                 self.arrive(target, arrival);
+                if is_on_network(volume, expects_network) {
+                    self.record_current_volume(VolumeKind::Network);
+                } else if let Some(kind) = volume {
+                    self.record_current_volume(kind);
+                }
                 if is_noop_background_reload {
                     let prev_net = self.network_status;
                     let cleared_err = self.settle_read_failure(arrival);
@@ -1805,10 +2011,12 @@ impl AppState {
                 } else {
                     ReadFailure::Navigation
                 });
+                let is_known_network =
+                    is_network_location(&target) || volume == Some(VolumeKind::Network);
                 let next_net = match err.kind() {
                     io::ErrorKind::TimedOut => Some(NetworkMountStatus::TimedOut),
                     io::ErrorKind::ResourceBusy => Some(NetworkMountStatus::MountBusy),
-                    _ if is_network_location(&target) => Some(match &target {
+                    _ if is_known_network => Some(match &target {
                         Location::Remote { profile_id, .. } => {
                             match self.remote.state(profile_id) {
                                 Some(ConnectionState::Connected) => NetworkMountStatus::Connected,
@@ -1826,6 +2034,14 @@ impl AppState {
                 };
                 if let Some(status) = next_net {
                     self.set_network_status(status);
+                    self.banner_off_network = !is_on_network(volume, expects_network);
+                } else {
+                    if target == self.current_location {
+                        if let Some(kind) = volume {
+                            self.record_current_volume(kind);
+                        }
+                    }
+                    self.end_connecting();
                 }
                 if reload_owed {
                     self.run_owed_reload();
@@ -1997,6 +2213,9 @@ impl AppState {
     fn watch_for_changes(&mut self) {
         self.dir_watcher = None;
         self.watch_task = None;
+        if self.is_never_watching {
+            return;
+        }
         let Some(foreground) = &self.foreground else {
             return;
         };
@@ -2502,9 +2721,11 @@ impl AppState {
         matches!(self.current_location, Location::Remote { .. })
     }
 
-    /// Whether the current location is a remote backend or a local OS network mount.
+    /// Whether the current location is a remote backend or a local OS network mount. A mount
+    /// counts once its volume was found, see [`Self::current_volume_kind`].
     pub fn is_current_network_location(&self) -> bool {
         is_network_location(&self.current_location)
+            || self.current_volume_kind() == Some(VolumeKind::Network)
     }
 
     /// Saved profile for the current remote location, if any.
@@ -2558,7 +2779,7 @@ impl AppState {
                 Some(ConnectionState::Disconnected) | None => NetworkMountStatus::Disconnected,
             },
             Location::Local(_) => {
-                if is_network_location(&self.current_location) {
+                if self.is_current_network_location() {
                     NetworkMountStatus::Connected
                 } else {
                     NetworkMountStatus::Disconnected
@@ -2773,7 +2994,7 @@ impl AppState {
             self.load_task = None;
             self.pending_navigation = None;
             self.reload_owed = false;
-            self.network_status = NetworkMountStatus::Disconnected;
+            self.set_network_status(NetworkMountStatus::Disconnected);
             let name = self
                 .remote
                 .profile(profile_id)
@@ -2804,7 +3025,7 @@ impl AppState {
                 self.connect(&id, None, false);
                 true
             }
-            Location::Local(_) if is_network_location(&self.current_location) => {
+            Location::Local(_) if self.is_current_network_location() => {
                 self.reload_entries();
                 true
             }
@@ -3241,17 +3462,64 @@ impl AppState {
             self.connecting_since = None;
         }
         self.network_status = status;
+        self.banner_off_network = false;
     }
 }
 
-/// Whether `location` refers to a remote backend or an OS-mounted network volume / UNC path.
+/// Asks for the volume of `path` until `timeout`, calling `on_slow` once if it takes long.
+async fn find_volume(
+    queries: &VolumeQueries,
+    background: &BackgroundExecutor,
+    path: &Path,
+    timeout: Duration,
+    mut on_slow: impl FnMut(),
+) -> io::Result<VolumeKind> {
+    let question = {
+        let (queries, path) = (queries.clone(), path.to_path_buf());
+        move || queries.kind(&path)
+    };
+    // Clicking a folder again while its disk wakes must not make it fail, so only the deadline
+    // below ends the wait.
+    let mut answer = pin!(queries
+        .ask_within(Duration::MAX, background, path.to_path_buf(), question)
+        .fuse());
+    let mut patience = background.timer(VOLUME_PATIENCE).fuse();
+    let mut deadline = background.timer(timeout).fuse();
+    loop {
+        select_biased! {
+            answer = answer => return answer,
+            _ = patience => on_slow(),
+            _ = deadline => {
+                let path = path.to_path_buf();
+                if background.spawn(async move { is_call_refused(&path) }).await {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "too many earlier reads are still unanswered",
+                    ));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("its volume did not answer in {timeout:?}"),
+                ));
+            }
+        }
+    }
+}
+
+/// Whether a folder is on the network: what its volume answered, or else what is expected of it.
+fn is_on_network(volume: Option<VolumeKind>, expected: bool) -> bool {
+    match volume {
+        None | Some(VolumeKind::Unknown) => expected,
+        Some(kind) => kind == VolumeKind::Network,
+    }
+}
+
+/// Whether the name alone of `location` puts it on the network: a remote backend or a UNC path.
+/// [`AppState::is_current_network_location`] also knows the folders under a network mount.
 pub fn is_network_location(location: &Location) -> bool {
     match location {
         Location::Remote { .. } => true,
         Location::Local(path) => {
-            if volume_kind(path) == VolumeKind::Network {
-                return true;
-            }
             let raw = path.to_string_lossy();
             raw.starts_with(r"\\") || raw.starts_with("//")
         }
@@ -3335,5 +3603,23 @@ fn describe(err: &BackendError) -> String {
     match err {
         BackendError::Io(err) => err.to_string(),
         BackendError::Unsupported => "the server does not support this".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kwati_core::PlaceKind;
+
+    #[test]
+    fn a_default_place_gone_from_disk_is_the_one_removed() {
+        let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+        let shown = ["/kwati-gone", "/kwati-kept"];
+        state.set_standard_places(shown.map(|p| Place::new(PlaceKind::Music, p, p)).into());
+
+        let removed = state.remove_place(0).unwrap();
+
+        assert_eq!(removed.path(), Some(Path::new("/kwati-gone")));
+        assert_eq!(state.places()[0].path(), Some(Path::new("/kwati-kept")));
     }
 }

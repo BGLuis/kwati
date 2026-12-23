@@ -8,31 +8,47 @@ use gpui::{
     div, prelude::*, px, relative, Context, Entity, MouseButton, MouseDownEvent, Subscription,
     Window,
 };
-use kwati_core::{volume_kind, ConnectionState, Location, VolumeKind};
+use kwati_core::ConnectionState;
 
 use crate::components::{animated_icon, icon, IconMotion, IconName};
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
     MOUNT_INDETERMINATE_DELAY, QUICK,
 };
+pub use crate::state::is_network_location;
 use crate::state::{AppState, NetworkMountStatus};
 use crate::theme::Theme;
 use crate::tokens::{radius, space, Fonts, TextRole};
 
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u32 = 10;
 
-/// Checks if a location lives on a network mount or remote share.
-pub fn is_network_location(location: &Location) -> bool {
-    match location {
-        Location::Remote { .. } => true,
-        Location::Local(path) => {
-            let path_str = path.to_string_lossy();
-            if path_str.starts_with("\\\\") || path_str.starts_with("//") {
-                return true;
-            }
-            volume_kind(path) == VolumeKind::Network
+/// What the banner says about a folder that is being opened or could not be. A folder not known
+/// to be on the network may be on any slow disk, so its text does not mention one.
+pub fn banner_text(
+    status: NetworkMountStatus,
+    is_about_network: bool,
+    timeout_secs: u32,
+) -> Option<String> {
+    let text = match (status, is_about_network) {
+        (NetworkMountStatus::Connecting, true) => "Conectando ao compartilhamento de rede…",
+        (NetworkMountStatus::Connecting, false) => "Aguardando a pasta responder…",
+        (NetworkMountStatus::TimedOut, true) => {
+            return Some(format!(
+                "Tempo limite de conexão de rede esgotado ({timeout_secs} s). Montagem lenta ou sem resposta."
+            ))
         }
-    }
+        (NetworkMountStatus::TimedOut, false) => {
+            "A pasta não respondeu a tempo. Disco ou montagem sem resposta."
+        }
+        (NetworkMountStatus::MountBusy, true) => {
+            "Montagem de rede ocupada. Aguardando resposta do servidor…"
+        }
+        (NetworkMountStatus::MountBusy, false) => {
+            "A pasta está ocupada ou não respondeu a leituras anteriores."
+        }
+        (NetworkMountStatus::Connected | NetworkMountStatus::Disconnected, _) => return None,
+    };
+    Some(text.to_owned())
 }
 
 pub struct NetworkView {
@@ -88,12 +104,17 @@ impl NetworkView {
         cx.notify();
     }
 
-    /// Cancels an in-progress or timed-out network operation.
+    /// Cancels an in-progress or timed-out read or connection.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, _cx| {
+            let message = if state.is_banner_about_network() {
+                "Operação de rede cancelada"
+            } else {
+                "Leitura da pasta cancelada"
+            };
             state.cancel_connect();
             state.cancel_load();
-            state.set_status("Operação de rede cancelada");
+            state.set_status(message);
         });
         cx.notify();
     }
@@ -136,19 +157,28 @@ impl Render for NetworkView {
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();
-        let (status, current_loc, timeout_secs, connecting_since, reduced) = {
+        let (
+            status,
+            current_loc,
+            is_network,
+            is_about_network,
+            timeout_secs,
+            connecting_since,
+            reduced,
+        ) = {
             let state = self.app_state.read(cx);
             (
                 state.network_status,
                 state.current_location.clone(),
+                state.is_current_network_location(),
+                state.is_banner_about_network(),
                 self.effective_timeout_secs(state),
                 state.connecting_since,
                 is_reduced_motion(state.settings.motion_preference),
             )
         };
         self.timeout_secs = timeout_secs;
-
-        let is_network = is_network_location(&current_loc);
+        let text = banner_text(status, is_about_network, timeout_secs).unwrap_or_default();
 
         if status != self.last_status {
             self.last_status = status;
@@ -229,11 +259,15 @@ impl Render for NetworkView {
                                     .items_center()
                                     .gap(space::S8)
                                     .child(animated_icon(
-                                        IconName::Network,
+                                        if is_about_network {
+                                            IconName::Network
+                                        } else {
+                                            IconName::Folder
+                                        },
                                         icon_motion,
                                         theme.text,
                                     ))
-                                    .child("Conectando ao compartilhamento de rede…"),
+                                    .child(text),
                             )
                             .child(
                                 div()
@@ -311,10 +345,7 @@ impl Render for NetworkView {
                         .items_center()
                         .gap(space::S8)
                         .child(icon(IconName::Alert).text_color(theme.danger))
-                        .child(format!(
-                            "Tempo limite de conexão de rede esgotado ({} s). Montagem lenta ou sem resposta.",
-                            self.timeout_secs
-                        )),
+                        .child(text),
                 )
                 .child(
                     div()
@@ -367,7 +398,7 @@ impl Render for NetworkView {
                         .items_center()
                         .gap(space::S8)
                         .child(icon(IconName::Alert).text_color(theme.warning))
-                        .child("Montagem de rede ocupada. Aguardando resposta do servidor…"),
+                        .child(text),
                 )
                 .child(
                     div()

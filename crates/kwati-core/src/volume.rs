@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+use crate::volumes::GVFS_FS;
+
 /// Whether a path lives on a local disk or on a network mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeKind {
@@ -44,7 +47,8 @@ pub fn all_local_volumes(paths: &[&Path]) -> bool {
     }
 }
 
-/// The mount point that holds `path`, used to group paths that share one filesystem.
+/// The mount point that holds `path`, or the share in it for GNOME: used to group paths that wait
+/// on the same server or disk.
 ///
 /// Falls back to the filesystem root of `path` when the mount table cannot be read, so every
 /// path still gets a key.
@@ -52,11 +56,76 @@ pub(crate) fn mount_key(path: &Path) -> PathBuf {
     platform_mount(path).unwrap_or_else(|| path.ancestors().last().unwrap_or(path).to_path_buf())
 }
 
+/// The mount served by another machine or program that `path` names, taken from the mount table
+/// or the name alone: reading `path` itself would hang on a mount that stopped answering.
+///
+/// `None` does not mean that `path` is on a local disk. A link in it may lead to such a mount, and
+/// some mounts are not recognised: every one on macOS, and drives mapped to a letter on Windows.
+/// On Linux every `fuse.*` filesystem counts, also one that serves files of this machine.
+pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        linux_served_mount(&mountinfo, path)
+    }
+    #[cfg(windows)]
+    {
+        let share = path.ancestors().last().unwrap_or(path);
+        is_unc(&path.to_string_lossy()).then(|| share.to_path_buf())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the name of `path` alone puts it on the network, as in `served_mount`: never waits for
+/// the volume. `false` means that only [`volume_kind`] can tell.
+pub fn is_named_on_network(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .is_ok_and(|mountinfo| linux_kind(&mountinfo, path) == VolumeKind::Network)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        served_mount(path).is_some()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
+    let (root, fstype) = linux_volume_root(mountinfo, path)?;
+    let is_served = is_network_fs(fstype) || fstype.starts_with("fuse.") || fstype == "ceph";
+    is_served.then_some(root)
+}
+
+/// The folder that `path` shares a server or disk with, and its file system. That is the mount
+/// point, except in GNOME, which keeps every share below one mount.
+#[cfg(target_os = "linux")]
+fn linux_volume_root<'a>(mountinfo: &'a str, path: &Path) -> Option<(PathBuf, &'a str)> {
+    let (mount_point, fstype) = linux_mount(mountinfo, path)?;
+    let mut root = PathBuf::from(mount_point);
+    if fstype == GVFS_FS {
+        if let Some(share) = path.strip_prefix(&root).ok()?.components().next() {
+            root.push(share);
+        }
+    }
+    Some((root, fstype))
+}
+
+/// What a read of `path` counts against: its [`served_mount`], or `path` alone, so that a link to
+/// a dead mount does not hold back the other folders of its disk.
+pub(crate) fn call_key(path: &Path) -> PathBuf {
+    served_mount(path).unwrap_or_else(|| path.to_path_buf())
+}
+
 #[cfg(target_os = "linux")]
 fn platform_mount(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    linux_mount(&mountinfo, &path).map(|(mount_point, _)| PathBuf::from(mount_point))
+    linux_volume_root(&mountinfo, &path).map(|(root, _)| root)
 }
 
 #[cfg(target_os = "macos")]
@@ -257,6 +326,7 @@ mod tests {
 30 24 0:27 / /mnt/nas rw,relatime shared:2 - cifs //nas/share rw,vers=3.1.1
 31 30 0:28 / /mnt/nas/local\\040disk rw shared:3 - ext4 /dev/sdb1 rw
 32 24 0:29 / /mnt/sshfs rw - fuse.sshfs me@host:/ rw
+33 24 0:30 / /run/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
 ";
 
     #[test]
@@ -283,6 +353,29 @@ mod tests {
     fn volume_kind_linux_longest_mount_wins_and_unescapes() {
         let nested = Path::new("/mnt/nas/local disk/f");
         assert_eq!(linux_kind(MOUNTINFO, nested), VolumeKind::Local);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_of_a_network_mount_is_on_it() {
+        let mount = |path: &str| linux_served_mount(MOUNTINFO, Path::new(path));
+        assert_eq!(mount("/mnt/nas"), Some("/mnt/nas".into()));
+        assert_eq!(mount("/mnt/sshfs/x"), Some("/mnt/sshfs".into()));
+        assert_eq!(mount("/mnt/nas/local disk"), None);
+        assert_eq!(mount("/run/gvfs"), Some("/run/gvfs".into()));
+        assert_eq!(mount("/run/gvfs/a/dir"), Some("/run/gvfs/a".into()));
+        assert_eq!(mount("/home/user"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_shares_do_not_count_as_one_mount() {
+        let root = |path: &str| linux_volume_root(MOUNTINFO, Path::new(path)).map(|(root, _)| root);
+        assert_eq!(root("/run/gvfs/a/dir"), Some("/run/gvfs/a".into()));
+        assert_eq!(root("/run/gvfs/b"), Some("/run/gvfs/b".into()));
+        assert_eq!(root("/run/gvfs"), Some("/run/gvfs".into()));
+        assert_eq!(root("/mnt/nas/docs/a.txt"), Some("/mnt/nas".into()));
+        assert_eq!(root("/home/user"), Some("/".into()));
     }
 
     #[test]

@@ -362,7 +362,7 @@ pub fn network_mounts() -> Vec<NetworkMount> {
 }
 
 /// GNOME mounts every share it opens below one FUSE mount, one folder per share.
-const GVFS_FS: &str = "fuse.gvfsd-fuse";
+pub(crate) const GVFS_FS: &str = "fuse.gvfsd-fuse";
 
 /// The network mounts listed in `/proc/self/mountinfo` content, named by their source.
 pub fn parse_network_mounts(mountinfo: &str) -> Vec<NetworkMount> {

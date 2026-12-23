@@ -12,6 +12,7 @@ use gpui::{
 use kwati_core::{
     DriveError, Location, NetworkMount, PlaceEntry, Settings, UnmountedDrive, Volume,
 };
+use kwati_gui::components::IconName;
 use kwati_gui::layout::{SidebarWidth, SIDEBAR_DEFAULT, SIDEBAR_MIN};
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
@@ -865,4 +866,37 @@ fn a_file_dropped_on_the_usage_bar_lands_on_the_drive(cx: &mut TestAppContext) {
         *drops.lock().unwrap(),
         vec![(vec![Location::Local(file)], Location::Local(usb))]
     );
+}
+
+#[gpui::test]
+fn a_removed_place_is_shown_as_missing(cx: &mut TestAppContext) {
+    let temp = TempDir::new("missing_place");
+    let folder = temp.path().join("bookmark");
+    std::fs::create_dir_all(&folder).unwrap();
+    let place = folder.clone();
+    let (sidebar, cx) = cx.add_window_view(|_, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+            state.settings.places = Some(vec![PlaceEntry::folder("Trabalho", place)]);
+            state
+        });
+        SidebarView::with_drive_backend(state, MockDriveBackend::new(MockDriveState::default()), cx)
+    });
+    let missing = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar.is_place_missing(&sidebar.places[0])
+        })
+    };
+    assert!(!missing(cx));
+
+    std::fs::remove_dir(&folder).unwrap();
+    assert!(missing(cx));
+
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    assert!(!missing(cx));
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.places[0].icon, IconName::FolderProjects);
+    });
 }

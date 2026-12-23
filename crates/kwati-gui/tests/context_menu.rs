@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui::{
@@ -15,7 +15,8 @@ use gpui::{
 use kwati_core::{
     AuthMethod, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryMeta,
     FolderSettingsScope, Listing, Location, MotionPreference, Protocol, ReconnectingBackend,
-    RetryPolicy, Settings, SortColumn, SortDirection, SortOrder, ViewMode,
+    RetryPolicy, Settings, SortColumn, SortDirection, SortOrder, ViewMode, VolumeKind,
+    DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::actions::operations::{clear_clipboard, execute_rename};
 use kwati_gui::actions::register_keybindings;
@@ -2544,5 +2545,45 @@ fn background_menu_creates_new_file_refuses_overwrite_and_offers_undo(cx: &mut T
     });
     assert_eq!(undo_item, Some(("Desfazer novo arquivo".to_string(), true)));
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_menu_opened_again_and_again_gets_its_answer_when_the_volume_wakes(cx: &mut TestAppContext) {
+    let root = fixture("impatient_menu");
+    let (main, cx) = open_window(cx, &root);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| {
+        state.select_all_entries();
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            let _ = gate.lock().unwrap().recv();
+            VolumeKind::Network
+        }));
+    });
+    let offers_trash = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            main.context_menu.read(cx).entries().iter().any(|entry| {
+                matches!(entry, ContextMenuEntry::Item { label, .. } if label == "Mover para a Lixeira")
+            })
+        })
+    };
+    for _ in 0..=DEFAULT_MAX_ABANDONED {
+        open_menu_at(&main, cx, 400., 300.);
+    }
+    let pass_time = |cx: &mut VisualTestContext| {
+        for _ in 0..50 {
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    pass_time(cx);
+    assert!(offers_trash(cx));
+
+    drop(release);
+    pass_time(cx);
+    assert!(!offers_trash(cx));
     let _ = fs::remove_dir_all(&root);
 }

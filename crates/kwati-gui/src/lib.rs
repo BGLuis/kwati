@@ -7,6 +7,7 @@ pub mod state;
 pub mod theme;
 pub mod tokens;
 pub mod views;
+pub mod volume;
 
 pub use actions::*;
 pub use components::*;
