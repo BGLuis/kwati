@@ -1969,7 +1969,9 @@ impl Render for MainView {
                     .w_full()
                     .flex_shrink_0()
                     .when(sheet_transparent, |el| el.bg(frame_bg_color))
-                    .child(self.header.clone())
+                    .child(drawn_when_changed(&self.header, |style| {
+                        style.w_full().h(size::TOOLBAR)
+                    }))
                     .child(self.search.clone()),
             )
             // Middle Body: Sidebar + Sheet (File List + Preview)
