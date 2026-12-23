@@ -277,6 +277,8 @@ pub struct AppState {
     pub entries: Arc<Vec<Entry>>,
     entry_index: HashMap<PathBuf, usize>,
     pub selection: Selection,
+    /// Where the last range ended, and the selection revision this holds for.
+    selection_cursor: Option<(Location, u64)>,
     pub trash_active: bool,
     pub trash_items: Arc<Vec<TrashItem>>,
     pub trash_selection: HashSet<OsString>,
@@ -391,6 +393,7 @@ impl AppState {
             entries: Arc::new(Vec::new()),
             entry_index: HashMap::new(),
             selection: Selection::new(),
+            selection_cursor: None,
             trash_active: false,
             trash_items: Arc::new(Vec::new()),
             trash_selection: HashSet::new(),
@@ -3245,7 +3248,7 @@ impl AppState {
                     (target_index, a_idx, anchor_loc)
                 }
             }
-            None => (target_index, target_index, target_loc),
+            None => (target_index, target_index, target_loc.clone()),
         };
 
         if !keep_existing {
@@ -3255,6 +3258,33 @@ impl AppState {
             self.selection.select(self.location_of(entry));
         }
         self.selection.set_anchor(Some(preserved_anchor));
+        self.selection_cursor = Some((target_loc, self.selection.revision()));
+    }
+
+    /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
+    pub fn selection_cursor_index(&self) -> Option<usize> {
+        let index_of = |location: &Location| {
+            self.matches_current_backend(location)
+                .then(|| self.entry_index_of(location.path()))
+                .flatten()
+        };
+        let cursor = self
+            .selection_cursor
+            .as_ref()
+            .filter(|(_, revision)| *revision == self.selection.revision())
+            .and_then(|(cursor, _)| index_of(cursor));
+        if cursor.is_some() {
+            return cursor;
+        }
+        let first = self.selected_index()?;
+        if self.selection.anchor().and_then(index_of) != Some(first) {
+            return Some(first);
+        }
+        self.selection
+            .iter()
+            .filter(|location| self.matches_current_backend(location))
+            .filter_map(|location| self.entry_index.get(location.path()).copied())
+            .max()
     }
 
     /// Replaces (or merges into `base_locations`) the selection with the listed entries at `indices`.
@@ -3368,24 +3398,27 @@ impl AppState {
         Some(last_ix)
     }
 
+    /// Returns the index `page_size` entries before or after `from`, within the list.
+    pub fn page_target(&self, from: Option<usize>, page_size: usize, down: bool) -> Option<usize> {
+        let last_ix = self.entries.len().checked_sub(1)?;
+        let ix = from.unwrap_or(0);
+        Some(if down {
+            (ix + page_size).min(last_ix)
+        } else {
+            ix.saturating_sub(page_size)
+        })
+    }
+
     /// Moves the selection up by `page_size` entries.
     pub fn select_page_up(&mut self, page_size: usize) -> Option<usize> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let ix = self.selected_index().unwrap_or(0);
-        let target = ix.saturating_sub(page_size);
+        let target = self.page_target(self.selected_index(), page_size, false)?;
         self.select_index(target);
         Some(target)
     }
 
     /// Moves the selection down by `page_size` entries.
     pub fn select_page_down(&mut self, page_size: usize) -> Option<usize> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let ix = self.selected_index().unwrap_or(0);
-        let target = (ix + page_size).min(self.entries.len() - 1);
+        let target = self.page_target(self.selected_index(), page_size, true)?;
         self.select_index(target);
         Some(target)
     }

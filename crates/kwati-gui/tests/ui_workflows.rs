@@ -397,6 +397,21 @@ fn warmed_up_window<'a>(
     (main, cx)
 }
 
+/// The shortest of 15 presses of `key` in each window.
+fn fastest_steps(
+    small_cx: &mut VisualTestContext,
+    huge_cx: &mut VisualTestContext,
+    key: &str,
+) -> (Duration, Duration) {
+    // Alternating keeps a busy moment of the machine from falling on one folder only.
+    let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
+    for _ in 0..15 {
+        small_step = small_step.min(timed(small_cx, key));
+        huge_step = huge_step.min(timed(huge_cx, key));
+    }
+    (small_step, huge_step)
+}
+
 #[gpui::test]
 fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
     // Render work must stay O(visible rows). Both times are about equal today; one `stat`
@@ -412,12 +427,7 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
     let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
 
-    // Alternating keeps a busy moment of the machine from falling on one folder only.
-    let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
-    for _ in 0..15 {
-        small_step = small_step.min(timed(small_cx, "down"));
-        huge_step = huge_step.min(timed(huge_cx, "down"));
-    }
+    let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "down");
     // One step that does not move the selection would hide the cost of the others.
     let last_row = Some(FIRST_FILE_ROW + 3 + 15);
     assert_eq!(selected_row(&small_main, small_cx), last_row);
@@ -426,6 +436,66 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     assert!(
         huge_step <= small_step * 3 / 2,
         "one step takes {huge_step:?} with 20,000 entries but {small_step:?} with 50"
+    );
+}
+
+/// Like [`warmed_up_window`], but the listing is `count` files of which `dir` may hold only the
+/// first ones. The folder is never read nor watched, so nothing replaces them.
+fn warmed_up_window_in_memory<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    count: usize,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let entries = (0..count)
+        .map(|i| {
+            let name = format!("file_{i:05}.txt");
+            Entry::new(name.clone().into(), dir.join(name), false).with_size(1)
+        })
+        .collect();
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir.to_path_buf()));
+            state.never_watch_for_test();
+            state.attach(cx);
+            state.set_entries(entries);
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+    select(&main, cx, FIRST_FILE);
+    cx.simulate_keystrokes("down down down");
+    (main, cx)
+}
+
+#[gpui::test]
+fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
+    // Searching the listing for the end of the selection takes about 1.7 times as long with
+    // 20,000 entries, too close to the limit below to fail every time.
+    const HUGE: usize = 60_000;
+    let fixture = Fixture::with_files("extending", 50);
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+
+    let mut small_cx = cx.clone();
+    let (small_main, small_cx) = warmed_up_window_in_memory(&mut small_cx, &fixture.root, 50);
+    let (huge_main, huge_cx) = warmed_up_window_in_memory(cx, &fixture.root, HUGE);
+
+    let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "shift-down");
+    let listed_and_selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let state = main.app_state.read(cx);
+            (state.entries.len(), state.selected_count())
+        })
+    };
+    assert_eq!(listed_and_selected(&small_main, small_cx), (50, 1 + 15));
+    assert_eq!(listed_and_selected(&huge_main, huge_cx), (HUGE, 1 + 15));
+
+    assert!(
+        huge_step <= small_step * 3 / 2,
+        "one step takes {huge_step:?} with 60,000 entries but {small_step:?} with 50"
     );
 }
 
