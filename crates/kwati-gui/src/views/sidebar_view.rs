@@ -99,13 +99,6 @@ impl SidebarPlace {
     pub fn is_removable(&self) -> bool {
         !self.is_trash()
     }
-
-    pub fn is_missing(&self) -> bool {
-        match &self.kind {
-            SidebarPlaceKind::Folder(path) => !path.exists(),
-            SidebarPlaceKind::Trash => false,
-        }
-    }
 }
 
 fn place_icon(path: &Path, specials: &SpecialFolders) -> IconName {

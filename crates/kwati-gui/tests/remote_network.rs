@@ -5,11 +5,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kwati_core::{
-    Backend, BackendError, ConnectionState, Listing, Location, ReconnectingBackend, RetryPolicy,
-    VolumeKind,
+    Backend, BackendError, ConnectionState, Listing, Location, PlaceEntry, ReconnectingBackend,
+    RetryPolicy, VolumeKind,
 };
 use kwati_gui::state::{AppState, NetworkMountStatus};
-use kwati_gui::views::network_view::{is_network_location, DEFAULT_NETWORK_TIMEOUT_SECS};
+use kwati_gui::views::network_view::{
+    banner_text, is_network_location, NetworkView, DEFAULT_NETWORK_TIMEOUT_SECS,
+};
 
 #[test]
 fn test_is_network_location() {
@@ -58,7 +60,6 @@ fn test_network_mount_status_transitions_and_timeout() {
 #[gpui::test]
 fn test_network_view_timeout_configuration(cx: &mut gpui::TestAppContext) {
     use gpui::AppContext as _;
-    use kwati_gui::views::network_view::NetworkView;
 
     let state = cx.new(|_| AppState::new(Location::Local(PathBuf::from("/tmp"))));
     let view = cx.new(|cx| NetworkView::new(state.clone(), cx));
@@ -111,7 +112,6 @@ impl Backend for DroppedSession {
 #[gpui::test]
 fn dropping_a_load_does_not_wait_for_a_session_that_is_reconnecting(cx: &mut gpui::TestAppContext) {
     use gpui::AppContext as _;
-    use kwati_gui::views::network_view::NetworkView;
 
     let remote = |path: &str| Location::Remote {
         profile_id: "srv".into(),
@@ -608,10 +608,11 @@ fn test_sidebar_standard_places_discovery() {
     }
 }
 
-#[test]
-fn test_sidebar_bookmarks_add_remove_reorder_and_missing_target() {
+#[gpui::test]
+fn test_sidebar_bookmarks_add_remove_reorder_and_missing_target(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext as _;
     use kwati_gui::components::IconName;
-    use kwati_gui::views::sidebar_view::SidebarPlace;
+    use kwati_gui::views::sidebar_view::{SidebarPlace, SidebarView};
     use std::path::PathBuf;
 
     let existing_dir = std::env::temp_dir();
@@ -622,9 +623,22 @@ fn test_sidebar_bookmarks_add_remove_reorder_and_missing_target() {
     let trash = SidebarPlace::trash();
 
     // Missing target detection & removability
-    assert!(!place_valid.is_missing());
-    assert!(place_missing.is_missing());
-    assert!(!trash.is_missing());
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+        state.settings.places = Some(
+            [&place_valid, &place_missing]
+                .map(|place| PlaceEntry::folder(&place.name, place.path().unwrap()))
+                .into(),
+        );
+        state
+    });
+    let sidebar = cx.new(|cx| SidebarView::new(state, cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.is_place_missing(&place_valid));
+        assert!(sidebar.is_place_missing(&place_missing));
+        assert!(!sidebar.is_place_missing(&trash));
+    });
     assert!(place_valid.is_removable());
     assert!(!trash.is_removable());
 
@@ -969,6 +983,28 @@ fn a_network_folder_connects_or_times_out(cx: &mut gpui::TestAppContext) {
         assert_eq!(state.current_location, share.clone().into());
         let status = state.status_message.as_deref().unwrap_or_default();
         assert!(status.starts_with("Cannot open"), "status was {status:?}");
+        // Its volume never answered, so nobody knows that it is on the network.
+        assert!(!state.is_banner_about_network());
+    });
+    let banner = cx.new(|cx| NetworkView::new(state.clone(), cx));
+    banner.update(cx, |banner, cx| banner.cancel(cx));
+    state.read_with(cx, |state, _| {
+        let status = state.status_message.as_deref();
+        assert_eq!(status, Some("Leitura da pasta cancelada"));
     });
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
+    use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
+
+    for status in [Connecting, TimedOut, MountBusy] {
+        let on_network = banner_text(status, true, 10).unwrap();
+        assert!(on_network.contains("rede"), "{on_network}");
+        // The limit of a network listing is not how long an unknown volume was waited for.
+        let elsewhere = banner_text(status, false, 10).unwrap();
+        assert!(!elsewhere.contains("rede"), "{elsewhere}");
+        assert!(!elsewhere.contains("10"), "{elsewhere}");
+    }
 }

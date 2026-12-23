@@ -314,8 +314,9 @@ pub struct AppState {
     // The volume of the folder it names, as of the last time that folder was read. Answers for
     // no other folder, and may be stale: nothing that deletes may rely on it.
     volume: Option<(PathBuf, VolumeKind)>,
-    // The folder being read is on a volume that has not answered yet.
-    awaiting_volume: bool,
+    // The banner is about a folder not known to be on the network, so it must not mention one.
+    // Every new status clears this.
+    banner_off_network: bool,
     // Read from disk in the background after the first time: see [`Self::places`].
     standard_places: RefCell<Option<Vec<Place>>>,
     pub remote_cache: Arc<RemoteFileCache>,
@@ -420,7 +421,7 @@ impl AppState {
             volume_mounts_locked: false,
             volume_queries: VolumeQueries::default(),
             volume: None,
-            awaiting_volume: false,
+            banner_off_network: false,
             standard_places: RefCell::new(None),
             remote_cache: Arc::new(RemoteFileCache::new()),
             remote_stream_server: Arc::new(OnceLock::new()),
@@ -1374,10 +1375,10 @@ impl AppState {
         (path == current).then_some(*kind)
     }
 
-    /// Whether the folder being read is on a volume that is taking long to answer, so it is not
-    /// known yet whether it is on the network.
-    pub fn is_awaiting_volume(&self) -> bool {
-        self.awaiting_volume && self.connecting.is_none()
+    /// Whether what the banner reports is known to be on the network. A folder that is only slow,
+    /// or whose volume has not answered, is not.
+    pub fn is_banner_about_network(&self) -> bool {
+        !self.banner_off_network || self.connecting.is_some()
     }
 
     /// Returns a reference to the first currently selected entry, if any.
@@ -1683,7 +1684,6 @@ impl AppState {
     /// the cancelled navigation had put off starts now.
     pub fn cancel_load(&mut self) {
         self.load_task = None;
-        self.awaiting_volume = false;
         let was_navigating = self.pending_navigation.take().is_some();
         if std::mem::take(&mut self.reload_owed) && was_navigating {
             self.run_owed_reload();
@@ -1767,11 +1767,11 @@ impl AppState {
             .then(|| self.current_volume_kind())
             .flatten();
         let is_network = is_network_location(&target) || known_volume == Some(VolumeKind::Network);
-        type Read = Box<dyn FnOnce(VolumeKind, Duration) -> io::Result<Vec<Entry>> + Send>;
+        type Read = Box<dyn FnOnce(VolumeKind) -> io::Result<Vec<Entry>> + Send>;
         let read: Read = match &target {
             Location::Local(path) => {
                 let path = path.clone();
-                Box::new(move |volume, timeout| {
+                Box::new(move |volume| {
                     let mut entries =
                         list_dir_on_volume(&path, volume, timeout, options)?.into_entries();
                     if use_grouped_sort {
@@ -1789,7 +1789,7 @@ impl AppState {
             Location::Remote { profile_id, .. } => {
                 let Some(backend) = self.remote.backend(profile_id) else {
                     let name = self.remote.profile(profile_id).map(|p| p.name.clone());
-                    self.network_status = NetworkMountStatus::Disconnected;
+                    self.set_network_status(NetworkMountStatus::Disconnected);
                     self.set_status(format!(
                         "Not connected to {}",
                         name.as_deref().unwrap_or("this server")
@@ -1801,7 +1801,7 @@ impl AppState {
                     return;
                 };
                 let location = target.clone();
-                Box::new(move |_, _| {
+                Box::new(move |_| {
                     let mut entries = backend
                         .list_with_options(&location, &options)
                         .map(|listing| listing.into_entries())
@@ -1822,8 +1822,7 @@ impl AppState {
 
         self.quiet_load = false;
         if self.foreground.is_some() && is_network {
-            self.awaiting_volume = false;
-            self.show_connecting(arrival);
+            self.show_connecting(arrival, true);
         }
 
         let queries = self.volume_queries();
@@ -1832,7 +1831,7 @@ impl AppState {
                 Location::Local(path) => queries.kind(path),
                 Location::Remote { .. } => VolumeKind::Network,
             };
-            let result = read(volume, timeout);
+            let result = read(volume);
             self.finish_load(target, arrival, Some(volume), result);
             return;
         };
@@ -1842,13 +1841,12 @@ impl AppState {
             self.pending_navigation = Some((target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
-            let started = background.now();
             let volume = match &target {
                 Location::Remote { .. } => Ok(VolumeKind::Network),
                 Location::Local(path) => {
                     let volume = find_volume(&queries, &background, path, timeout, || {
                         this.update(cx, |state, cx| {
-                            if known_volume.is_none() && state.volume_is_slow(arrival) {
+                            if known_volume.is_none() && state.show_connecting(arrival, false) {
                                 cx.notify();
                             }
                         })
@@ -1868,8 +1866,7 @@ impl AppState {
             };
             let (volume, result) = match volume {
                 Ok(kind) => {
-                    let left = timeout.saturating_sub(background.now() - started);
-                    let result = background.spawn(async move { read(kind, left) }).await;
+                    let result = background.spawn(async move { read(kind) }).await;
                     (Some(kind), result)
                 }
                 Err(err) => (None, Err(err)),
@@ -1884,36 +1881,32 @@ impl AppState {
     }
 
     /// Shows that the folder being read is not reached yet, returning whether that is news.
-    fn show_connecting(&mut self, arrival: Arrival) -> bool {
+    /// `on_network` is whether it is known to be on the network.
+    fn show_connecting(&mut self, arrival: Arrival, on_network: bool) -> bool {
         let keeps_banner = arrival == Arrival::Reload && self.banner_reports_failed_navigation();
-        if self.quiet_load || keeps_banner || self.network_status == NetworkMountStatus::Connecting
-        {
+        if self.quiet_load || keeps_banner {
             return false;
         }
-        self.set_network_status(NetworkMountStatus::Connecting);
-        true
-    }
-
-    /// Shows that the folder being read is on a volume, not known yet, that takes long to
-    /// answer. Returns whether that is news.
-    fn volume_is_slow(&mut self, arrival: Arrival) -> bool {
-        let shows_connecting = self.show_connecting(arrival);
+        let shown = (self.network_status, self.banner_off_network);
         if self.network_status != NetworkMountStatus::Connecting {
-            return false;
+            self.set_network_status(NetworkMountStatus::Connecting);
         }
-        let was_awaiting = std::mem::replace(&mut self.awaiting_volume, true);
-        shows_connecting || !was_awaiting
+        self.banner_off_network = !on_network;
+        shown != (self.network_status, self.banner_off_network)
     }
 
-    /// Takes the volume of the folder being read, returning whether anything shown changed.
+    /// Takes the volume of the folder being read, returning whether anything shown changed. The
+    /// banner of a slow local folder stays until its listing ends.
     fn volume_answered(&mut self, target: &Location, arrival: Arrival, kind: VolumeKind) -> bool {
-        let was_awaiting = std::mem::take(&mut self.awaiting_volume);
         let was_network = self.is_current_network_location();
         if *target == self.current_location {
             self.record_current_volume(kind);
         }
-        let shows_connecting = kind == VolumeKind::Network && self.show_connecting(arrival);
-        was_awaiting || shows_connecting || was_network != self.is_current_network_location()
+        let on_network = kind == VolumeKind::Network;
+        let shows_connecting = (on_network
+            || self.network_status == NetworkMountStatus::Connecting)
+            && self.show_connecting(arrival, on_network);
+        shows_connecting || was_network != self.is_current_network_location()
     }
 
     fn record_current_volume(&mut self, kind: VolumeKind) {
@@ -1930,7 +1923,6 @@ impl AppState {
         result: io::Result<Vec<Entry>>,
     ) -> bool {
         self.pending_navigation = None;
-        self.awaiting_volume = false;
         let reload_owed = std::mem::take(&mut self.reload_owed) && arrival != Arrival::Reload;
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
@@ -1993,6 +1985,7 @@ impl AppState {
                 };
                 if let Some(status) = next_net {
                     self.set_network_status(status);
+                    self.banner_off_network = !on_network;
                 } else {
                     self.end_connecting();
                 }
@@ -2944,7 +2937,7 @@ impl AppState {
             self.load_task = None;
             self.pending_navigation = None;
             self.reload_owed = false;
-            self.network_status = NetworkMountStatus::Disconnected;
+            self.set_network_status(NetworkMountStatus::Disconnected);
             let name = self
                 .remote
                 .profile(profile_id)
@@ -3412,6 +3405,7 @@ impl AppState {
             self.connecting_since = None;
         }
         self.network_status = status;
+        self.banner_off_network = false;
     }
 }
 
