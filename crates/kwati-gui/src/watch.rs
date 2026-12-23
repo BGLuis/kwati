@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use gpui::BackgroundExecutor;
-use kwati_core::{call_key, DirWatcher, VolumeKind, DEFAULT_MAX_ABANDONED, MAX_ABANDONED_TOTAL};
+use kwati_core::{
+    call_key, volume_kind, DirWatcher, VolumeKind, DEFAULT_MAX_ABANDONED, MAX_ABANDONED_TOTAL,
+};
 
 const CHANGE_WINDOW: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -71,13 +73,23 @@ impl Default for FolderWatchers {
         Self::with_factory(Arc::new(|folder, kind, on_change| {
             let watcher = DirWatcher::new_with_volume_kind(
                 folder,
-                kind,
+                kind_once_listed(folder, kind),
                 CHANGE_WINDOW,
                 POLL_INTERVAL,
                 on_change,
             );
             Some(Box::new(watcher.ok()?))
         }))
+    }
+}
+
+/// The volume of `folder`, which was of `kind` before it was listed. A share that is mounted on
+/// demand counts as local until the listing mounts it, and native events never tell what other
+/// machines change there.
+fn kind_once_listed(folder: &Path, kind: VolumeKind) -> VolumeKind {
+    match kind {
+        VolumeKind::Local => volume_kind(folder),
+        VolumeKind::Network | VolumeKind::Unknown => kind,
     }
 }
 
@@ -198,5 +210,25 @@ impl Watch {
             .and_then(Result::ok);
         let _ = self.events.unbounded_send(WatchEvent::Ready(modified));
         let _ = self.stopped.recv();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_found_local_is_checked_again_before_it_is_watched() {
+        let local = std::env::temp_dir();
+        // Nothing tells the volume of a folder that is not there.
+        let changed = local.join("kwati_no_such_folder");
+        for (folder, before, expected) in [
+            (&local, VolumeKind::Local, VolumeKind::Local),
+            (&changed, VolumeKind::Local, VolumeKind::Unknown),
+            (&changed, VolumeKind::Network, VolumeKind::Network),
+        ] {
+            assert_eq!(kind_once_listed(folder, before), expected);
+        }
     }
 }

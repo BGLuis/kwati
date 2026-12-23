@@ -1287,6 +1287,30 @@ fn the_watcher_lives_off_the_ui_thread(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_folder_of_unknown_volume_is_never_watched_as_local(cx: &mut TestAppContext) {
+    for (is_named, expected) in [(true, VolumeKind::Network), (false, VolumeKind::Unknown)] {
+        let root = fixture("unknown_volume");
+        let second = root.join("second");
+        let (state, log) =
+            state_with_logged_watchers(cx, root.clone(), VolumeKind::Unknown, |_: &Path| {});
+        let mount = if is_named {
+            root.clone()
+        } else {
+            "/none".into()
+        };
+        state.update(cx, |state, _| {
+            state.name_network_mount_for_test(mount);
+            state.navigate_to(second.clone().into());
+        });
+        wait_until(&state, cx, "the start of the watcher", |_| {
+            log.starts(&second) == 1
+        });
+        assert_eq!(log.started.lock().unwrap()[0].1, expected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
 fn a_late_watcher_is_discarded(cx: &mut TestAppContext) {
     let root = fixture("late_watcher");
     let (first, second) = (root.join("first"), root.join("second"));
