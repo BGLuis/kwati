@@ -397,6 +397,21 @@ fn warmed_up_window<'a>(
     (main, cx)
 }
 
+/// The shortest of 15 presses of `key` in each window.
+fn fastest_steps(
+    small_cx: &mut VisualTestContext,
+    huge_cx: &mut VisualTestContext,
+    key: &str,
+) -> (Duration, Duration) {
+    // Alternating keeps a busy moment of the machine from falling on one folder only.
+    let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
+    for _ in 0..15 {
+        small_step = small_step.min(timed(small_cx, key));
+        huge_step = huge_step.min(timed(huge_cx, key));
+    }
+    (small_step, huge_step)
+}
+
 #[gpui::test]
 fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
     // Render work must stay O(visible rows). Both times are about equal today; one `stat`
@@ -412,16 +427,37 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
     let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
 
-    // Alternating keeps a busy moment of the machine from falling on one folder only.
-    let (mut small_step, mut huge_step) = (Duration::MAX, Duration::MAX);
-    for _ in 0..15 {
-        small_step = small_step.min(timed(small_cx, "down"));
-        huge_step = huge_step.min(timed(huge_cx, "down"));
-    }
+    let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "down");
     // One step that does not move the selection would hide the cost of the others.
     let last_row = Some(FIRST_FILE_ROW + 3 + 15);
     assert_eq!(selected_row(&small_main, small_cx), last_row);
     assert_eq!(selected_row(&huge_main, huge_cx), last_row);
+
+    assert!(
+        huge_step <= small_step * 3 / 2,
+        "one step takes {huge_step:?} with 20,000 entries but {small_step:?} with 50"
+    );
+}
+
+#[gpui::test]
+fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
+    let small = Fixture::with_files("extending_small", 50);
+    let huge = Fixture::with_files("extending_huge", 20_000);
+    cx.update(|cx| {
+        register_keybindings(cx);
+        register_text_input_keybindings(cx);
+    });
+
+    let mut small_cx = cx.clone();
+    let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
+    let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
+
+    let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "shift-down");
+    let selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.app_state.read(cx).selected_count())
+    };
+    assert_eq!(selected(&small_main, small_cx), 1 + 15);
+    assert_eq!(selected(&huge_main, huge_cx), 1 + 15);
 
     assert!(
         huge_step <= small_step * 3 / 2,

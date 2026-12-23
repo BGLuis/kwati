@@ -1743,56 +1743,73 @@ impl ListView {
         }
     }
 
-    fn shift_extend_selection(&mut self, key: &str, cx: &mut Context<Self>) {
+    /// Where `key` takes the moving end of the selection while `Shift` is held.
+    fn shift_target(&mut self, key: &str, cx: &gpui::App) -> Option<usize> {
         let view_mode = self.current_view_mode(cx);
         let grouped = self.is_grouped_grid(cx);
         let cols = self.active_grid_columns(grouped);
+        let state = self.app_state.read(cx);
         if grouped {
-            let state = self.app_state.read(cx);
             self.sync_grouped_layout(state, cols, false);
         }
-        let grouped_layout = grouped.then(|| self.grouped_layout.clone());
-        let target_opt = self.app_state.update(cx, |state, cx| {
-            let len = state.entries.len();
-            if len == 0 {
-                return None;
+        let len = state.entries.len();
+        if len == 0 {
+            return None;
+        }
+        let cursor = state.selection_cursor_index();
+        let target = match (view_mode, key) {
+            (_, "home") => 0,
+            (_, "end") => len - 1,
+            (_, "pageup" | "pagedown") => {
+                let down = key == "pagedown";
+                if grouped {
+                    self.grouped_page_target(cursor, down, cx)?
+                } else {
+                    state.page_target(cursor, self.page_size(cx), down)?
+                }
             }
-            let cursor = active_selection_cursor(state);
-            let target = match (view_mode, key) {
-                (ViewMode::Grid, "right") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
-                (ViewMode::Grid, "left") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
-                (ViewMode::Grid, "down") => {
-                    if let Some(ref layout) = grouped_layout {
-                        layout.vertical_step(cursor, true)?
-                    } else {
-                        let last_ix = len - 1;
-                        let last_row = last_ix / cols;
-                        cursor.map_or(0, |ix| {
-                            if ix / cols < last_row {
-                                (ix + cols).min(last_ix)
-                            } else {
-                                ix
-                            }
-                        })
-                    }
+            (ViewMode::Grid, "right") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
+            (ViewMode::Grid, "left") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
+            (ViewMode::Grid, "down") => {
+                if grouped {
+                    self.grouped_layout.vertical_step(cursor, true)?
+                } else {
+                    let last_ix = len - 1;
+                    let last_row = last_ix / cols;
+                    cursor.map_or(0, |ix| {
+                        if ix / cols < last_row {
+                            (ix + cols).min(last_ix)
+                        } else {
+                            ix
+                        }
+                    })
                 }
-                (ViewMode::Grid, "up") => {
-                    if let Some(ref layout) = grouped_layout {
-                        layout.vertical_step(cursor, false)?
-                    } else {
-                        cursor.map_or(len - 1, |ix| if ix >= cols { ix - cols } else { ix })
-                    }
+            }
+            (ViewMode::Grid, "up") => {
+                if grouped {
+                    self.grouped_layout.vertical_step(cursor, false)?
+                } else {
+                    cursor.map_or(len - 1, |ix| if ix >= cols { ix - cols } else { ix })
                 }
-                (_, "down") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
-                (_, "up") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
-                _ => return None,
-            };
-            state.select_range_to(target, false);
-            cx.notify();
-            Some(target)
-        });
-        if let Some(target) = target_opt {
-            self.scroll_to_item(target);
+            }
+            (_, "down") => cursor.map_or(0, |ix| (ix + 1).min(len - 1)),
+            (_, "up") => cursor.map_or(len - 1, |ix| ix.saturating_sub(1)),
+            _ => return None,
+        };
+        Some(target)
+    }
+
+    fn shift_extend_selection(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(target) = self.shift_target(key, cx) {
+            self.app_state.update(cx, |state, cx| {
+                state.select_range_to(target, false);
+                cx.notify();
+            });
+            match key {
+                "home" => self.scroll_to_top(),
+                "end" => self.scroll_to_bottom(),
+                _ => self.scroll_to_item(target),
+            }
         }
         cx.notify();
     }
@@ -1805,20 +1822,37 @@ impl ListView {
         self.update_selection(cx, AppState::select_last, |this, _| this.scroll_to_bottom());
     }
 
+    /// Entries that `pageup` and `pagedown` pass outside the grouped grid.
+    fn page_size(&self, cx: &gpui::App) -> usize {
+        let view_mode = self.current_view_mode(cx);
+        if view_mode != ViewMode::Grid {
+            return 20;
+        }
+        let cols = self.active_grid_columns(false);
+        let row_count = self.app_state.read(cx).entries.len().div_ceil(cols);
+        self.visible_row_count(view_mode, row_count) * cols
+    }
+
+    /// Where `pageup` and `pagedown` land from `cursor` in the grouped grid.
+    fn grouped_page_target(
+        &mut self,
+        cursor: Option<usize>,
+        down: bool,
+        cx: &gpui::App,
+    ) -> Option<usize> {
+        let cols = self.active_grid_columns(true);
+        let state = self.app_state.read(cx);
+        self.sync_grouped_layout(state, cols, false);
+        let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
+        let fallback_h = (self.grid_metrics.row_height / px(1.)) * 6.0;
+        self.grouped_layout
+            .page_step(cursor, if vp_h > 0.0 { vp_h } else { fallback_h }, down)
+    }
+
     pub fn select_page_up(&mut self, cx: &mut Context<Self>) {
         if self.is_grouped_grid(cx) {
-            let cols = self.active_grid_columns(true);
-            let target = {
-                let state = self.app_state.read(cx);
-                self.sync_grouped_layout(state, cols, false);
-                let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
-                let fallback_h = (self.grid_metrics.row_height / px(1.)) * 6.0;
-                self.grouped_layout.page_step(
-                    state.selected_index(),
-                    if vp_h > 0.0 { vp_h } else { fallback_h },
-                    false,
-                )
-            };
+            let selected_ix = self.app_state.read(cx).selected_index();
+            let target = self.grouped_page_target(selected_ix, false, cx);
             self.update_selection(
                 cx,
                 |s| {
@@ -1830,36 +1864,14 @@ impl ListView {
             );
             return;
         }
-        let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns(false);
-        let entry_count = self.app_state.read(cx).entries.len();
-        let item_count = if view_mode == ViewMode::Grid {
-            entry_count.div_ceil(cols)
-        } else {
-            entry_count
-        };
-        let step = if view_mode == ViewMode::Grid {
-            self.visible_row_count(view_mode, item_count) * cols
-        } else {
-            20
-        };
+        let step = self.page_size(cx);
         self.update_selection(cx, |s| s.select_page_up(step), Self::scroll_to_item);
     }
 
     pub fn select_page_down(&mut self, cx: &mut Context<Self>) {
         if self.is_grouped_grid(cx) {
-            let cols = self.active_grid_columns(true);
-            let target = {
-                let state = self.app_state.read(cx);
-                self.sync_grouped_layout(state, cols, false);
-                let vp_h = self.grouped_list_state.viewport_bounds().size.height / px(1.);
-                let fallback_h = (self.grid_metrics.row_height / px(1.)) * 6.0;
-                self.grouped_layout.page_step(
-                    state.selected_index(),
-                    if vp_h > 0.0 { vp_h } else { fallback_h },
-                    true,
-                )
-            };
+            let selected_ix = self.app_state.read(cx).selected_index();
+            let target = self.grouped_page_target(selected_ix, true, cx);
             self.update_selection(
                 cx,
                 |s| {
@@ -1871,19 +1883,7 @@ impl ListView {
             );
             return;
         }
-        let view_mode = self.current_view_mode(cx);
-        let cols = self.active_grid_columns(false);
-        let entry_count = self.app_state.read(cx).entries.len();
-        let item_count = if view_mode == ViewMode::Grid {
-            entry_count.div_ceil(cols)
-        } else {
-            entry_count
-        };
-        let step = if view_mode == ViewMode::Grid {
-            self.visible_row_count(view_mode, item_count) * cols
-        } else {
-            20
-        };
+        let step = self.page_size(cx);
         self.update_selection(cx, |s| s.select_page_down(step), Self::scroll_to_item);
     }
 
@@ -2673,25 +2673,6 @@ fn base_row_height(
         ViewMode::Details => size::list_row(density).max(px(list_icon_px as f32 + 8.)),
         ViewMode::CompactList => COMPACT_ROW_HEIGHT.max(px(list_icon_px as f32 + 6.)),
         ViewMode::Grid => GridMetrics::for_icon_px(grid_icon_px).row_height,
-    }
-}
-
-fn active_selection_cursor(state: &AppState) -> Option<usize> {
-    let anchor_ix = state.selection.anchor().and_then(|anchor| {
-        state
-            .entries
-            .iter()
-            .position(|e| &state.location_of(e) == anchor)
-    });
-    let first_selected = state.selected_index();
-    let last_selected = state
-        .entries
-        .iter()
-        .rposition(|e| state.selection.contains(&state.location_of(e)));
-    match (anchor_ix, first_selected, last_selected) {
-        (Some(a), Some(first), Some(last)) => Some(if a == first { last } else { first }),
-        (_, Some(first), _) => Some(first),
-        _ => None,
     }
 }
 
@@ -5739,12 +5720,18 @@ impl Render for ListView {
                 if this.is_renaming() {
                     return;
                 }
-                let shift = event.keystroke.modifiers.shift;
+                let modifiers = event.keystroke.modifiers;
+                let shift = modifiers.shift;
                 match event.keystroke.key.as_str() {
                     "down" if shift => this.shift_extend_selection("down", cx),
                     "up" if shift => this.shift_extend_selection("up", cx),
                     "left" if shift => this.shift_extend_selection("left", cx),
                     "right" if shift => this.shift_extend_selection("right", cx),
+                    key @ ("home" | "end" | "pageup" | "pagedown")
+                        if shift && !modifiers.secondary() =>
+                    {
+                        this.shift_extend_selection(key, cx)
+                    }
                     "down" => this.select_next(cx),
                     "up" => this.select_previous(cx),
                     "left" => this.select_left(cx),

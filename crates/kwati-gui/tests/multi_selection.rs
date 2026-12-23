@@ -189,6 +189,171 @@ fn ctrl_click_toggles_and_shift_click_selects_range_from_anchor(cx: &mut TestApp
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Replaces the listing with `count` files, `file_000.txt` first.
+fn list_files(main: &Entity<MainView>, cx: &mut VisualTestContext, count: usize) {
+    let entries = (0..count)
+        .map(|i| {
+            let name = format!("file_{i:03}.txt");
+            Entry::new(name.clone().into(), PathBuf::from("/tmp").join(name), false)
+        })
+        .collect();
+    update_state(main, cx, |state| state.set_entries(entries));
+}
+
+fn update_state(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    change: impl FnOnce(&mut AppState),
+) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            change(state);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// Positions of the selected entries in the listing.
+fn selected_rows(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<usize> {
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        (0..state.entries.len())
+            .filter(|&ix| state.is_entry_selected(&state.entries[ix]))
+            .collect()
+    })
+}
+
+fn rows_after(main: &Entity<MainView>, cx: &mut VisualTestContext, keys: &str) -> Vec<usize> {
+    cx.simulate_keystrokes(keys);
+    selected_rows(main, cx)
+}
+
+fn rows(range: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+    range.collect()
+}
+
+#[gpui::test]
+fn shift_home_and_end_extend_from_the_anchor(cx: &mut TestAppContext) {
+    let root = fixture("shift_home_end");
+    let (main, cx) = open_window(cx, &root);
+    list_files(&main, cx, 100);
+    let scrolled = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let scroll = main.list.read(cx).scroll_handle.0.borrow();
+            scroll.base_handle.offset().y
+        })
+    };
+
+    assert_eq!(rows_after(&main, cx, "home"), [0]);
+    let top = scrolled(cx);
+    assert_eq!(rows_after(&main, cx, "shift-end"), rows(0..=99));
+    assert!(scrolled(cx) < top, "the last row must come into view");
+    assert_eq!(rows_after(&main, cx, "shift-home"), [0]);
+    assert_eq!(scrolled(cx), top);
+
+    // From the middle, both sides of the anchor, mixed with the arrows.
+    update_state(&main, cx, |state| state.select_index(50));
+    assert_eq!(rows_after(&main, cx, "shift-end"), rows(50..=99));
+    assert_eq!(rows_after(&main, cx, "shift-up"), rows(50..=98));
+    assert_eq!(rows_after(&main, cx, "shift-home"), rows(0..=50));
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(1..=50));
+    assert_eq!(rows_after(&main, cx, "shift-pagedown"), rows(21..=50));
+    assert_eq!(
+        rows_after(&main, cx, "shift-pagedown shift-pagedown"),
+        rows(50..=61)
+    );
+    assert_eq!(rows_after(&main, cx, "shift-pageup"), rows(41..=50));
+
+    // Only `Shift` alone extends.
+    assert_eq!(rows_after(&main, cx, "ctrl-shift-end"), [99]);
+    assert_eq!(rows_after(&main, cx, "end home"), [0]);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn shift_keys_with_nothing_to_extend_from(cx: &mut TestAppContext) {
+    let root = fixture("shift_nothing");
+    let (main, cx) = open_window(cx, &root);
+    let keys = ["shift-home", "shift-end", "shift-pageup", "shift-pagedown"];
+
+    list_files(&main, cx, 0);
+    for key in keys {
+        assert!(rows_after(&main, cx, key).is_empty(), "{key}");
+    }
+
+    list_files(&main, cx, 1);
+    for key in keys {
+        assert_eq!(rows_after(&main, cx, key), [0], "{key}");
+    }
+
+    // With no selection, `Shift` changes nothing about where the key lands.
+    list_files(&main, cx, 100);
+    for key in keys {
+        cx.simulate_keystrokes("escape");
+        let alone = rows_after(&main, cx, key.trim_start_matches("shift-"));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(rows_after(&main, cx, key), alone, "{key}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn the_moving_end_is_forgotten_when_the_selection_changes_another_way(cx: &mut TestAppContext) {
+    let root = fixture("moving_end");
+    let (main, cx) = open_window(cx, &root);
+    let extend_10_to_15 = |cx: &mut VisualTestContext| {
+        list_files(&main, cx, 100);
+        update_state(&main, cx, |state| {
+            state.select_index(10);
+            state.select_range_to(15, false);
+        });
+    };
+
+    // `Shift` with the mouse moves the same end as `Shift` with the keys.
+    extend_10_to_15(cx);
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(10..=16));
+
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| state.select_index(30));
+    assert_eq!(rows_after(&main, cx, "shift-down"), [30, 31]);
+
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| {
+        let row_5 = state.location_of(&state.entries[5]);
+        state.toggle_select_location(row_5);
+    });
+    assert_eq!(rows_after(&main, cx, "shift-end"), rows(5..=99));
+
+    // The rubber band leaves its anchor on the first row it touched.
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| state.select_indices(40..=45, None));
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(40..=46));
+
+    // The last three rows of the selection leave the folder.
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| {
+        let mut entries = state.entries.to_vec();
+        entries.drain(13..=15);
+        state.set_entries(entries);
+    });
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(10..=13));
+
+    // Reversed, the anchor is the last selected row and the moving end the first.
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| {
+        let mut entries = state.entries.to_vec();
+        entries.reverse();
+        state.set_entries(entries);
+    });
+    assert_eq!(selected_rows(&main, cx), rows(84..=89));
+    assert_eq!(rows_after(&main, cx, "shift-up"), rows(83..=89));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[gpui::test]
 fn rubber_band_drag_selects_exact_touched_rows(cx: &mut TestAppContext) {
     let root = fixture("rubber_band");

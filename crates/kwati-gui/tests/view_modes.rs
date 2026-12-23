@@ -405,6 +405,81 @@ fn grid_mode_keyboard_navigation_2d_arrows_and_shift_selection(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn shift_page_keys_extend_the_selection(cx: &mut TestAppContext) {
+    const START: usize = 200;
+    let dir = fixture("shift_page", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let entries: Vec<Entry> = (0..400)
+        .map(|i| {
+            let name = format!("{}_{i:03}.txt", (b'a' + (i / 40) as u8) as char);
+            Entry::new(OsString::from(&name), dir.join(&name), false)
+        })
+        .collect();
+    let start_over = |cx: &mut VisualTestContext| {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.select_index(START);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    };
+    let ends = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let state = main.app_state.read(cx);
+            let first = state.selected_index().unwrap();
+            let last = first + state.selected_count() - 1;
+            assert!(state.is_entry_selected(&state.entries[last]));
+            (first, last)
+        })
+    };
+
+    for (mode, grouped) in [
+        (ViewMode::Details, false),
+        (ViewMode::CompactList, false),
+        (ViewMode::Grid, false),
+        (ViewMode::Grid, true),
+    ] {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.set_current_view_mode(mode);
+                state.set_current_group_items(grouped);
+                state.set_entries(entries.clone());
+                state.set_current_sort(SortColumn::Name, SortDirection::Ascending);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+
+        for (key, other_key) in [("pagedown", "pageup"), ("pageup", "pagedown")] {
+            let context = format!("{key} in {mode:?}, grouped: {grouped}");
+            // Where the key alone lands after one press, two presses, and one press back.
+            start_over(cx);
+            let landings = [key, key, other_key].map(|key| {
+                cx.simulate_keystrokes(key);
+                let (first, last) = ends(cx);
+                assert_eq!(first, last, "{context}");
+                first
+            });
+            assert_ne!(landings[0], START, "{context}");
+            assert_ne!(landings[0], landings[1], "{context}");
+
+            start_over(cx);
+            for (key, landing) in [key, key, other_key].into_iter().zip(landings) {
+                cx.simulate_keystrokes(&format!("shift-{key}"));
+                assert_eq!(
+                    ends(cx),
+                    (START.min(landing), START.max(landing)),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn grid_mode_mouse_multi_select_rubber_band_context_menu_and_double_click(cx: &mut TestAppContext) {
     let dir = fixture("grid_mouse", 7); // 0=a_sub, 1..=7=file_00..file_06
     let (main, cx) = open_window(cx, &dir);
