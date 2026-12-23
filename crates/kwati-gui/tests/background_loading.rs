@@ -3,14 +3,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use kwati_core::{
     AuthMethod, Backend, BackendError, ConnectionProfile, Entry, Listing, Location, Protocol,
-    ReconnectingBackend, RetryPolicy, VolumeKind,
+    ReconnectingBackend, RetryPolicy, VolumeKind, DEFAULT_MAX_ABANDONED,
 };
-use kwati_gui::state::{AppState, NetworkMountStatus};
+use kwati_gui::state::{AppState, EntryChangeOrigin, NavigationDirection, NetworkMountStatus};
 
 fn fixture(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("kwati_test_{name}_{}", std::process::id()));
@@ -720,5 +721,256 @@ fn a_cancelled_banner_stays_away_when_the_volume_answers(cx: &mut TestAppContext
         .lock()
         .unwrap()
         .contains(&NetworkMountStatus::Connecting));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What the watchers of a test did, each on the thread that did it.
+#[derive(Default)]
+struct WatcherLog {
+    started: Mutex<Vec<(PathBuf, VolumeKind, ThreadId)>>,
+    stopped: Mutex<Vec<(PathBuf, ThreadId)>>,
+    on_change: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    reads: AtomicUsize,
+}
+
+struct LoggedWatcher {
+    folder: PathBuf,
+    log: Arc<WatcherLog>,
+}
+
+impl Drop for LoggedWatcher {
+    fn drop(&mut self) {
+        let stopped = (self.folder.clone(), std::thread::current().id());
+        self.log.stopped.lock().unwrap().push(stopped);
+    }
+}
+
+impl WatcherLog {
+    fn starts(&self, folder: &Path) -> usize {
+        let started = self.started.lock().unwrap();
+        started.iter().filter(|(path, ..)| path == folder).count()
+    }
+
+    fn stops(&self, folder: &Path) -> usize {
+        let stopped = self.stopped.lock().unwrap();
+        stopped.iter().filter(|(path, _)| path == folder).count()
+    }
+}
+
+/// State in `current`, on a volume of `kind`, whose watchers report nothing by themselves and
+/// call `starting` before they start.
+fn state_with_logged_watchers(
+    cx: &mut TestAppContext,
+    current: PathBuf,
+    kind: VolumeKind,
+    starting: impl Fn(&Path) + Send + Sync + 'static,
+) -> (Entity<AppState>, Arc<WatcherLog>) {
+    let log = Arc::new(WatcherLog::default());
+    let (reads, watchers) = (Arc::clone(&log), Arc::clone(&log));
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(current));
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            reads.reads.fetch_add(1, Ordering::SeqCst);
+            kind
+        }));
+        state.set_watcher_factory_for_test(Arc::new(move |folder, kind, on_change| {
+            let log = Arc::clone(&watchers);
+            let start = (folder.to_path_buf(), kind, std::thread::current().id());
+            log.started.lock().unwrap().push(start);
+            starting(folder);
+            *log.on_change.lock().unwrap() = Some(on_change);
+            Some(Box::new(LoggedWatcher {
+                folder: folder.to_path_buf(),
+                log,
+            }))
+        }));
+        state.attach(cx);
+        state
+    });
+    (state, log)
+}
+
+/// Holds watchers of `folder` back until the sender it returns is dropped, for 10 s at most.
+fn held_back(folder: PathBuf) -> (mpsc::Sender<()>, impl Fn(&Path) + Send + Sync + 'static) {
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let hold = move |path: &Path| {
+        if path == folder {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    };
+    (release, hold)
+}
+
+/// Gives what other threads sent, and nobody is known to wait for, time to be handled.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[gpui::test]
+fn the_watcher_lives_off_the_ui_thread(cx: &mut TestAppContext) {
+    let root = fixture("watcher_thread");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let (state, log) =
+        state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, |_: &Path| {});
+
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the start of the watcher", |_| {
+        log.starts(&second) == 1
+    });
+    state.update(cx, |state, _| state.navigate_to(first.clone().into()));
+    wait_until(&state, cx, "the end of the watcher", |_| {
+        log.stops(&second) == 1
+    });
+
+    // The test executor runs everything on this thread, the shared background executor too.
+    let ui = std::thread::current().id();
+    let started = log.started.lock().unwrap();
+    assert!(started.iter().all(|(_, _, thread)| *thread != ui));
+    assert!(log.stopped.lock().unwrap().iter().all(|(_, t)| *t != ui));
+    assert!(
+        started
+            .iter()
+            .all(|(_, kind, _)| *kind == VolumeKind::Network),
+        "the volume comes from the state"
+    );
+    drop(started);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_late_watcher_is_discarded(cx: &mut TestAppContext) {
+    let root = fixture("late_watcher");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let (release, hold) = held_back(second.clone());
+    let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, hold);
+
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the folder to open", |state| {
+        state.current_location == second.clone().into() && log.starts(&second) == 1
+    });
+    assert!(
+        log.on_change.lock().unwrap().is_none(),
+        "the folder opened only after its watcher had started"
+    );
+    state.update(cx, |state, _| state.reload_entries());
+    settle(cx);
+    assert_eq!(log.starts(&second), 1, "a reload asked for another watcher");
+
+    state.update(cx, |state, _| state.navigate_to(first.clone().into()));
+    wait_until(&state, cx, "the watcher of the next folder", |_| {
+        log.on_change.lock().unwrap().is_some()
+    });
+    settle(cx);
+    let reads = log.reads.load(Ordering::SeqCst);
+    // The folder left behind changed while its watcher was starting.
+    std::fs::write(second.join("late.txt"), "x").unwrap();
+    drop(release);
+    wait_until(&state, cx, "the end of the late watcher", |_| {
+        log.stops(&second) == 1
+    });
+    (log.on_change.lock().unwrap().as_mut().unwrap())();
+    settle(cx);
+
+    assert_eq!(log.stops(&first), 0);
+    assert_eq!(log.reads.load(Ordering::SeqCst), reads);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, first.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn changes_before_the_watcher_are_not_lost(cx: &mut TestAppContext) {
+    let root = fixture("change_before_watcher");
+    let second = root.join("second");
+    let (state, log) =
+        state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, |folder: &Path| {
+            // Clear of the clock tick in which the fixture was made.
+            std::thread::sleep(Duration::from_millis(30));
+            std::fs::write(folder.join("created.txt"), "x").unwrap();
+        });
+
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the listing of the new file", |state| {
+        state.entries.len() == 2
+    });
+    settle(cx);
+    assert_eq!(log.reads.load(Ordering::SeqCst), 2, "one reload is enough");
+    assert_eq!(log.starts(&second), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_folder_that_did_not_change_is_not_read_again(cx: &mut TestAppContext) {
+    let root = fixture("unchanged_before_watcher");
+    let second = root.join("second");
+    let (state, log) =
+        state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, |_: &Path| {});
+    let seen = record_statuses(&state, cx);
+
+    state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+    wait_until(&state, cx, "the start of the watcher", |_| {
+        log.on_change.lock().unwrap().is_some()
+    });
+    settle(cx);
+    assert_eq!(log.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        seen.lock().unwrap().last(),
+        Some(&NetworkMountStatus::Connected)
+    );
+
+    // A change that alters nothing shown reads the folder, and leaves the last arrival alone.
+    (log.on_change.lock().unwrap().as_mut().unwrap())();
+    wait_until(&state, cx, "the reload", |_| {
+        log.reads.load(Ordering::SeqCst) == 2
+    });
+    settle(cx);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.last_arrival, NavigationDirection::Visit);
+        assert_eq!(state.last_change_origin, EntryChangeOrigin::WatcherOrPoll);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn watchers_that_never_start_do_not_pile_up(cx: &mut TestAppContext) {
+    let root = fixture("stuck_watchers");
+    let (first, second) = (root.join("first"), root.join("second"));
+    let (release, hold) = held_back(first.clone());
+    let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Network, hold);
+
+    for visit in 1..=DEFAULT_MAX_ABANDONED + 2 {
+        state.update(cx, |state, _| state.navigate_to(first.clone().into()));
+        wait_until(&state, cx, "the stuck folder to open", |state| {
+            state.current_location == first.clone().into()
+                && log.starts(&first) >= visit.min(DEFAULT_MAX_ABANDONED)
+        });
+        settle(cx);
+        assert_eq!(log.starts(&first), visit.min(DEFAULT_MAX_ABANDONED));
+        if visit <= DEFAULT_MAX_ABANDONED + 1 {
+            state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+            wait_until(&state, cx, "the watcher of the other folder", |_| {
+                log.starts(&second) == visit
+            });
+        }
+    }
+
+    let reads = log.reads.load(Ordering::SeqCst);
+    drop(release);
+    wait_until(&state, cx, "the stuck watchers to end", |_| {
+        log.stops(&first) == DEFAULT_MAX_ABANDONED
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    wait_until(&state, cx, "the watcher that had to wait", |_| {
+        log.starts(&first) == DEFAULT_MAX_ABANDONED + 1
+    });
+    // An edit inside a file, missed meanwhile, would not show in the time of the folder.
+    wait_until(&state, cx, "the reload after the wait", |_| {
+        log.reads.load(Ordering::SeqCst) == reads + 1
+    });
     let _ = std::fs::remove_dir_all(&root);
 }

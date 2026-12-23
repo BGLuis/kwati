@@ -378,6 +378,9 @@ const DEVICE_POLL: Duration = Duration::from_secs(3);
 /// becomes free, so the mark cannot last until then.
 const BUSY_MARK: Duration = Duration::from_secs(30);
 
+/// How long an eject waits for the watchers of the drive to let go before it tries anyway.
+const WATCHER_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Backend operations used by [`SidebarView`] to list, mount, and safely eject drives.
 pub trait DriveBackend: Send + Sync + 'static {
     fn list_mounted(&self) -> Vec<Volume>;
@@ -1279,19 +1282,21 @@ impl SidebarView {
         if should_leave {
             let home = home_fallback_dir();
             self.app_state.update(cx, |state, cx| {
-                // Drop any directory watcher on the drive immediately so OS handles close before eject.
-                state.dir_watcher = None;
+                state.stop_watching();
                 state.navigate_to(Location::Local(home));
                 cx.notify();
             });
         }
 
         let backend = Arc::clone(&self.drive_backend);
+        let watchers = self.app_state.read(cx).folder_watchers();
         cx.spawn(async move |this, cx| {
             let eject_target = mount_point.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // An open handle, even of a folder left just before, keeps the drive busy.
+                    watchers.wait_released(&eject_target, WATCHER_RELEASE_TIMEOUT);
                     backend.eject(&eject_target)?;
                     Ok::<_, DriveError>(poll_device_snapshot(backend.as_ref()))
                 })

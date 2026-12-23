@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::mpsc;
 use futures::{select_biased, FutureExt, StreamExt};
@@ -18,10 +18,10 @@ use kwati_core::thumbnail::{
 use kwati_core::{
     default_icons_path, default_place_entries_with, list_dir_on_volume, list_trash, settings_path,
     sort_entries_grouped, sort_entries_with, standard_places, volume_timeout, Backend,
-    BackendError, ConflictPolicy, ConnectionProfile, ConnectionState, DirWatcher, Entry,
-    ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig,
-    IconGroup, IconResolver, IconSource, ListOptions, LocalBackend, Location, NaiveDate, Place,
-    PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
+    BackendError, ConflictPolicy, ConnectionProfile, ConnectionState, Entry, ExecutableOpenPolicy,
+    FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver,
+    IconSource, ListOptions, Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry,
+    ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
     ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn, SortDirection,
     SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
@@ -38,6 +38,7 @@ use crate::motion::{
 use crate::remote::{start_location, RemoteSessions};
 use crate::theme::Theme;
 use crate::volume::{VolumeKindQuery, VolumeQueries};
+use crate::watch::{FolderWatchers, WatchEvent, WatcherFactory};
 
 /// A question the user must answer before a connection can go on.
 #[derive(Debug, Clone)]
@@ -227,6 +228,12 @@ struct Foreground {
     this: WeakEntity<AppState>,
 }
 
+struct FolderWatch {
+    // Dropping it tells the thread of the watcher to stop, or not to start.
+    _stop: std::sync::mpsc::Sender<()>,
+    _task: Task<()>,
+}
+
 /// Decoded and blurred frame background image with its precomputed theme contrast floors.
 #[derive(Clone)]
 pub struct LoadedFrameBackground {
@@ -307,7 +314,6 @@ pub struct AppState {
     pub group_items: bool,
     pub view_mode: ViewMode,
     pub panels: PanelLayout,
-    pub dir_watcher: Option<DirWatcher>,
     pub volume_mounts: Arc<Vec<PathBuf>>,
     volume_mounts_locked: bool,
     volume_queries: VolumeQueries,
@@ -348,7 +354,12 @@ pub struct AppState {
     // Set when the load now running follows a cancelled one, and must not bring its banner back.
     quiet_load: bool,
     trash_task: Option<Task<()>>,
-    watch_task: Option<Task<()>>,
+    folder_watchers: FolderWatchers,
+    // Set from the moment the watcher of the current folder is asked for, so that a reload while
+    // it starts does not ask for another. Dropping it is what stops the watcher.
+    folder_watch: Option<FolderWatch>,
+    // The folder's own modification time, as of just before it was last listed.
+    folder_modified: Option<SystemTime>,
     remote_edit_task: Option<Task<()>>,
     pending_settings_save: Arc<Mutex<Option<(PathBuf, Settings)>>>,
     pending_icons_save: Arc<Mutex<Option<(PathBuf, IconConfig)>>>,
@@ -415,7 +426,6 @@ impl AppState {
             group_items: resolved.group_items,
             view_mode: resolved.view_mode,
             panels: PanelLayout::default(),
-            dir_watcher: None,
             volume_mounts: Arc::new(Vec::new()),
             volume_mounts_locked: false,
             volume_queries: VolumeQueries::default(),
@@ -445,7 +455,9 @@ impl AppState {
             load_task: None,
             quiet_load: false,
             trash_task: None,
-            watch_task: None,
+            folder_watchers: FolderWatchers::default(),
+            folder_watch: None,
+            folder_modified: None,
             remote_edit_task: None,
             pending_settings_save: Arc::new(Mutex::new(None)),
             pending_icons_save: Arc::new(Mutex::new(None)),
@@ -1365,6 +1377,15 @@ impl AppState {
         self.volume_queries = VolumeQueries::with_kind(query);
     }
 
+    #[doc(hidden)]
+    pub fn set_watcher_factory_for_test(&mut self, create: WatcherFactory) {
+        self.folder_watchers = FolderWatchers::with_factory(create);
+    }
+
+    pub(crate) fn folder_watchers(&self) -> FolderWatchers {
+        self.folder_watchers.clone()
+    }
+
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
     pub fn current_volume_kind(&self) -> Option<VolumeKind> {
         let Location::Local(current) = &self.current_location else {
@@ -1384,17 +1405,6 @@ impl AppState {
     pub fn selected_entry(&self) -> Option<&Entry> {
         let ix = self.selected_index()?;
         self.entries.get(ix)
-    }
-
-    /// Starts watching the current directory for filesystem changes.
-    pub fn watch_current_directory(&mut self, on_change: impl FnMut() + Send + 'static) {
-        if let Location::Local(path) = &self.current_location {
-            if let Ok(watcher) =
-                DirWatcher::new(path, std::time::Duration::from_millis(50), on_change)
-            {
-                self.dir_watcher = Some(watcher);
-            }
-        }
     }
 
     /// Reloads the entries of the current location using current sort and hidden options,
@@ -1767,23 +1777,22 @@ impl AppState {
             .then(|| self.current_volume_kind())
             .flatten();
         let is_network = is_network_location(&target) || known_volume == Some(VolumeKind::Network);
-        type Read = Box<dyn FnOnce(VolumeKind, Duration) -> io::Result<Vec<Entry>> + Send>;
+        type Read = Box<dyn FnOnce(VolumeKind, Duration) -> io::Result<Listing> + Send>;
         let read: Read = match &target {
             Location::Local(path) => {
                 let path = path.clone();
                 Box::new(move |volume, timeout| {
-                    let mut entries =
-                        list_dir_on_volume(&path, volume, timeout, options)?.into_entries();
+                    let mut listing = list_dir_on_volume(&path, volume, timeout, options)?;
                     if use_grouped_sort {
                         sort_entries_grouped(
-                            &mut entries,
+                            &mut listing.entries,
                             options.sort_column,
                             options.sort_direction,
                             options.folders_first,
                             options.hidden_last,
                         );
                     }
-                    Ok(entries)
+                    Ok(listing)
                 })
             }
             Location::Remote { profile_id, .. } => {
@@ -1802,20 +1811,19 @@ impl AppState {
                 };
                 let location = target.clone();
                 Box::new(move |_, _| {
-                    let mut entries = backend
+                    let mut listing = backend
                         .list_with_options(&location, &options)
-                        .map(|listing| listing.into_entries())
                         .map_err(into_io)?;
                     if use_grouped_sort {
                         sort_entries_grouped(
-                            &mut entries,
+                            &mut listing.entries,
                             options.sort_column,
                             options.sort_direction,
                             options.folders_first,
                             options.hidden_last,
                         );
                     }
-                    Ok(entries)
+                    Ok(listing)
                 })
             }
         };
@@ -1927,29 +1935,38 @@ impl AppState {
         target: Location,
         arrival: Arrival,
         volume: Option<VolumeKind>,
-        result: io::Result<Vec<Entry>>,
+        result: io::Result<Listing>,
     ) -> bool {
         self.pending_navigation = None;
         self.awaiting_volume = false;
         let reload_owed = std::mem::take(&mut self.reload_owed) && arrival != Arrival::Reload;
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
-            Ok(entries) => {
+            Ok(Listing {
+                entries,
+                folder_modified,
+            }) => {
                 let reads_same_folder = self.current_location == target;
                 let is_noop_background_reload = arrival == Arrival::Reload
                     && origin == EntryChangeOrigin::WatcherOrPoll
                     && reads_same_folder
                     && entries == *self.entries;
-                self.last_arrival = match arrival {
-                    Arrival::Visit => NavigationDirection::Visit,
-                    Arrival::Back => NavigationDirection::Back,
-                    Arrival::Forward => NavigationDirection::Forward,
-                    Arrival::Reload => NavigationDirection::Reload,
-                };
+                if !is_noop_background_reload {
+                    self.last_arrival = match arrival {
+                        Arrival::Visit => NavigationDirection::Visit,
+                        Arrival::Back => NavigationDirection::Back,
+                        Arrival::Forward => NavigationDirection::Forward,
+                        Arrival::Reload => NavigationDirection::Reload,
+                    };
+                }
                 self.last_change_origin = origin;
                 self.arrive(target, arrival);
                 if let Some(kind) = volume {
                     self.record_current_volume(kind);
+                }
+                self.folder_modified = folder_modified;
+                if arrival != Arrival::Reload || self.folder_watch.is_none() {
+                    self.watch_for_changes();
                 }
                 if is_noop_background_reload {
                     let prev_net = self.network_status;
@@ -2044,12 +2061,7 @@ impl AppState {
 
     fn arrive(&mut self, target: Location, arrival: Arrival) {
         match arrival {
-            Arrival::Reload => {
-                if self.dir_watcher.is_none() {
-                    self.watch_for_changes();
-                }
-                return;
-            }
+            Arrival::Reload => return,
             Arrival::Visit => self.history.visit(target.clone()),
             Arrival::Back => {
                 self.history.back();
@@ -2072,7 +2084,6 @@ impl AppState {
         self.current_location = target;
         self.selection.clear();
         self.preview_state = None;
-        self.watch_for_changes();
     }
 
     pub(crate) fn has_foreground(&self) -> bool {
@@ -2163,31 +2174,54 @@ impl AppState {
             .detach();
     }
 
+    /// Starts watching the current folder, letting go of the one watched before.
     fn watch_for_changes(&mut self) {
-        self.dir_watcher = None;
-        self.watch_task = None;
-        let Some(foreground) = &self.foreground else {
+        self.folder_watch = None;
+        let (Some(foreground), Location::Local(folder)) =
+            (&self.foreground, &self.current_location)
+        else {
             return;
         };
+        let folder = folder.clone();
+        // Polling, which an unknown volume gets, sees the changes of any of them.
+        let kind = self.current_volume_kind().unwrap_or(VolumeKind::Unknown);
         let this = foreground.this.clone();
-        let cx = foreground.cx.clone();
-        let (changed, mut changes) = mpsc::unbounded();
-        self.watch_current_directory(move || {
-            let _ = changed.unbounded_send(());
-        });
-        if self.dir_watcher.is_none() {
-            return;
-        }
-        self.watch_task = Some(cx.spawn(async move |cx| {
-            while changes.next().await.is_some() {
-                if this
-                    .update(cx, |state, _| state.reload_entries_from_background())
-                    .is_err()
-                {
-                    break;
+        let background = foreground.cx.background_executor().clone();
+        let watchers = self.folder_watchers();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let task = foreground.cx.spawn(async move |cx| {
+            let mut events = watchers.watch(&background, folder, kind, stopped).await;
+            while let Some(event) = events.next().await {
+                let told = this.update(cx, |state, _| match event {
+                    WatchEvent::Ready(modified) => state.catch_up_with_watcher(modified),
+                    WatchEvent::Changed => state.reload_entries_from_background(),
+                });
+                if told.is_err() {
+                    return;
                 }
             }
-        }));
+            // The watcher could not start. The next reload asks for another.
+            this.update(cx, |state, _| state.folder_watch = None).ok();
+        });
+        self.folder_watch = Some(FolderWatch {
+            _stop: stop,
+            _task: task,
+        });
+    }
+
+    /// Lets go of the current folder without waiting; see [`FolderWatchers::wait_released`].
+    pub(crate) fn stop_watching(&mut self) {
+        self.folder_watch = None;
+    }
+
+    /// Reads the current folder again if it changed after it was listed and before its watcher
+    /// started, when its modification time was `modified`, or if that cannot be told. The time
+    /// tells of entries created, removed, or renamed, but not of an edit inside one: finding
+    /// those takes another look at every file.
+    fn catch_up_with_watcher(&mut self, modified: Option<SystemTime>) {
+        if self.folder_modified.is_none() || modified != self.folder_modified {
+            self.reload_entries_from_background();
+        }
     }
 
     /// Returns `true` when the active view displays entries in grouped grid sections.

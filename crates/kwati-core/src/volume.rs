@@ -83,7 +83,7 @@ fn linux_served_mount(mountinfo: &str, path: &Path) -> Option<PathBuf> {
 
 /// What a read of `path` counts against: its [`served_mount`], or `path` alone, so that a link to
 /// a dead mount does not hold back the other folders of its disk.
-pub(crate) fn call_key(path: &Path) -> PathBuf {
+pub fn call_key(path: &Path) -> PathBuf {
     served_mount(path).unwrap_or_else(|| path.to_path_buf())
 }
 

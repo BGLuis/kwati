@@ -1,0 +1,200 @@
+//! The watcher of the open folder, on a thread of its own: on a network mount, starting one looks
+//! at every file in the folder, and stopping one waits for the look in progress to end.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
+use gpui::BackgroundExecutor;
+use kwati_core::{call_key, DirWatcher, VolumeKind, DEFAULT_MAX_ABANDONED, MAX_ABANDONED_TOTAL};
+
+const CHANGE_WINDOW: Duration = Duration::from_millis(50);
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const REFUSAL_RETRY: Duration = Duration::from_millis(500);
+
+/// Starts watching a folder, until the value it returns is dropped. Both may block.
+pub type WatcherFactory =
+    Arc<dyn Fn(&Path, VolumeKind, Box<dyn FnMut() + Send>) -> Option<Box<dyn Send>> + Send + Sync>;
+
+pub(crate) enum WatchEvent {
+    /// Every change from here on is reported. Carries the folder's own modification time, read
+    /// after the watcher started, which tells whether something changed before. `None` if the
+    /// watcher had to wait for a thread: the folder went unwatched for too long to rely on it.
+    Ready(Option<SystemTime>),
+    Changed,
+}
+
+/// The threads that watch folders, each until it is told to stop and then for as long as its
+/// folder takes to let go.
+///
+/// They have the limits of [`kwati_core::call_bounded`] but do not count with its calls: leaving
+/// a few folders of a slow share must not keep the next one from being listed.
+#[derive(Clone)]
+pub(crate) struct FolderWatchers {
+    create: WatcherFactory,
+    held: Arc<HeldFolders>,
+}
+
+#[derive(Default)]
+struct HeldFolders {
+    folders: Mutex<Vec<HeldFolder>>,
+    released: Condvar,
+}
+
+#[derive(Clone, PartialEq)]
+struct HeldFolder {
+    mount: PathBuf,
+    path: PathBuf,
+}
+
+/// Keeps a folder among the held ones until dropped.
+struct Hold {
+    held: Arc<HeldFolders>,
+    folder: HeldFolder,
+}
+
+struct Watch {
+    folder: PathBuf,
+    kind: VolumeKind,
+    stopped: mpsc::Receiver<()>,
+    events: UnboundedSender<WatchEvent>,
+    waited: bool,
+}
+
+impl Default for FolderWatchers {
+    fn default() -> Self {
+        Self::with_factory(Arc::new(|folder, kind, on_change| {
+            let watcher = DirWatcher::new_with_volume_kind(
+                folder,
+                kind,
+                CHANGE_WINDOW,
+                POLL_INTERVAL,
+                on_change,
+            );
+            Some(Box::new(watcher.ok()?))
+        }))
+    }
+}
+
+impl FolderWatchers {
+    pub(crate) fn with_factory(create: WatcherFactory) -> Self {
+        Self {
+            create,
+            held: Arc::default(),
+        }
+    }
+
+    /// Watches `folder` until the sender of `stopped` is dropped. Waits first while too many
+    /// watchers of its mount have not let go yet. The events end if the watcher cannot start.
+    pub(crate) async fn watch(
+        &self,
+        background: &BackgroundExecutor,
+        folder: PathBuf,
+        kind: VolumeKind,
+        stopped: mpsc::Receiver<()>,
+    ) -> UnboundedReceiver<WatchEvent> {
+        let (events, received) = unbounded();
+        let mut watch = Watch {
+            folder,
+            kind,
+            stopped,
+            events,
+            waited: false,
+        };
+        loop {
+            let watchers = self.clone();
+            match background.spawn(async move { watchers.start(watch) }).await {
+                Ok(()) => return received,
+                Err(refused) => {
+                    watch = Watch {
+                        waited: true,
+                        ..refused
+                    }
+                }
+            }
+            background.timer(REFUSAL_RETRY).await;
+        }
+    }
+
+    fn start(&self, watch: Watch) -> Result<(), Watch> {
+        let folder = HeldFolder {
+            mount: call_key(&watch.folder),
+            path: watch.folder.clone(),
+        };
+        let Some(hold) = HeldFolders::hold(&self.held, folder) else {
+            return Err(watch);
+        };
+        let create = Arc::clone(&self.create);
+        // A thread that cannot be spawned drops `watch`, which ends its events.
+        let _ = thread::Builder::new()
+            .name("kwati-watch".into())
+            .spawn(move || {
+                watch.run(&create);
+                drop(hold);
+            });
+        Ok(())
+    }
+
+    /// Blocks until every watcher told to stop has let go of the folders under `root`, for at
+    /// most `timeout`.
+    pub(crate) fn wait_released(&self, root: &Path, timeout: Duration) {
+        let _ = self
+            .held
+            .released
+            .wait_timeout_while(self.held.lock(), timeout, |folders| {
+                folders.iter().any(|folder| folder.path.starts_with(root))
+            });
+    }
+}
+
+impl HeldFolders {
+    fn lock(&self) -> MutexGuard<'_, Vec<HeldFolder>> {
+        self.folders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(held: &Arc<Self>, folder: HeldFolder) -> Option<Hold> {
+        let mut folders = held.lock();
+        let on_mount = folders.iter().filter(|f| f.mount == folder.mount).count();
+        if on_mount >= DEFAULT_MAX_ABANDONED || folders.len() >= MAX_ABANDONED_TOTAL {
+            return None;
+        }
+        folders.push(folder.clone());
+        Some(Hold {
+            held: Arc::clone(held),
+            folder,
+        })
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut folders = self.held.lock();
+        if let Some(ix) = folders.iter().position(|folder| *folder == self.folder) {
+            folders.swap_remove(ix);
+        }
+        self.held.released.notify_all();
+    }
+}
+
+impl Watch {
+    fn run(self, create: &WatcherFactory) {
+        if self.stopped.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+            return;
+        }
+        let changes = self.events.clone();
+        let on_change = Box::new(move || {
+            let _ = changes.unbounded_send(WatchEvent::Changed);
+        });
+        let Some(_watcher) = create(&self.folder, self.kind, on_change) else {
+            return;
+        };
+        let modified = (!self.waited)
+            .then(|| fs::metadata(&self.folder).and_then(|folder| folder.modified()))
+            .and_then(Result::ok);
+        let _ = self.events.unbounded_send(WatchEvent::Ready(modified));
+        let _ = self.stopped.recv();
+    }
+}
