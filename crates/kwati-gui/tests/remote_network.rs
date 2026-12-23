@@ -1371,16 +1371,25 @@ fn a_report_that_does_not_fit_ends_in_an_ellipsis_and_is_whole_in_its_tooltip(
     let (main, vcx) = open_main_view("/".into(), 200, cx);
     let state = main.read_with(vcx, |main, _| main.app_state.clone());
     let report = banner_text(NetworkMountStatus::TimedOut, true, 10).unwrap();
-    let lines = |vcx: &mut gpui::VisualTestContext| {
-        show_status(&state, NetworkMountStatus::TimedOut, vcx);
+    let lines = |status: NetworkMountStatus, vcx: &mut gpui::VisualTestContext| {
+        show_status(&state, status, vcx);
         main.read_with(vcx, |main, cx| main.network.read(cx).report_lines())
             .expect("the report was drawn")
     };
 
-    assert_eq!(lines(vcx), (report.clone().into(), None));
+    assert_eq!(
+        lines(NetworkMountStatus::TimedOut, vcx),
+        (report.clone().into(), None)
+    );
+    // It has the same buttons, so the text is as wide as before.
+    let busy = banner_text(NetworkMountStatus::MountBusy, true, 10).unwrap();
+    assert_eq!(
+        lines(NetworkMountStatus::MountBusy, vcx),
+        (busy.into(), None)
+    );
 
     vcx.simulate_resize(size(px(540.), px(500.)));
-    let (first, second) = lines(vcx);
+    let (first, second) = lines(NetworkMountStatus::TimedOut, vcx);
     let second = second.expect("a second line");
     assert!(report.starts_with(first.as_ref()), "{first}");
     assert!(second.ends_with('…'), "{second}");
