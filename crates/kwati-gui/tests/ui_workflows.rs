@@ -439,27 +439,59 @@ fn moving_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContex
     );
 }
 
+/// Like [`warmed_up_window`], but the listing is `count` files of which `dir` may hold only the
+/// first ones. The folder is never read nor watched, so nothing replaces them.
+fn warmed_up_window_in_memory<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    count: usize,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let entries = (0..count)
+        .map(|i| {
+            let name = format!("file_{i:05}.txt");
+            Entry::new(name.clone().into(), dir.join(name), false).with_size(1)
+        })
+        .collect();
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(Location::Local(dir.to_path_buf()));
+            state.never_watch_for_test();
+            state.attach(cx);
+            state.set_entries(entries);
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.run_until_parked();
+    select(&main, cx, FIRST_FILE);
+    cx.simulate_keystrokes("down down down");
+    (main, cx)
+}
+
 #[gpui::test]
 fn extending_the_selection_costs_no_more_in_a_huge_directory(cx: &mut TestAppContext) {
     // Searching the listing for the end of the selection takes about 1.7 times as long with
     // 20,000 entries, too close to the limit below to fail every time.
-    let small = Fixture::with_files("extending_small", 50);
-    let huge = Fixture::with_files("extending_huge", 60_000);
+    const HUGE: usize = 60_000;
+    let fixture = Fixture::with_files("extending", 50);
     cx.update(|cx| {
         register_keybindings(cx);
         register_text_input_keybindings(cx);
     });
 
     let mut small_cx = cx.clone();
-    let (small_main, small_cx) = warmed_up_window(&mut small_cx, &small.root);
-    let (huge_main, huge_cx) = warmed_up_window(cx, &huge.root);
+    let (small_main, small_cx) = warmed_up_window_in_memory(&mut small_cx, &fixture.root, 50);
+    let (huge_main, huge_cx) = warmed_up_window_in_memory(cx, &fixture.root, HUGE);
 
     let (small_step, huge_step) = fastest_steps(small_cx, huge_cx, "shift-down");
-    let selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
-        main.read_with(cx, |main, cx| main.app_state.read(cx).selected_count())
+    let listed_and_selected = |main: &Entity<MainView>, cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let state = main.app_state.read(cx);
+            (state.entries.len(), state.selected_count())
+        })
     };
-    assert_eq!(selected(&small_main, small_cx), 1 + 15);
-    assert_eq!(selected(&huge_main, huge_cx), 1 + 15);
+    assert_eq!(listed_and_selected(&small_main, small_cx), (50, 1 + 15));
+    assert_eq!(listed_and_selected(&huge_main, huge_cx), (HUGE, 1 + 15));
 
     assert!(
         huge_step <= small_step * 3 / 2,
