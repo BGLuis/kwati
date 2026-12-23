@@ -3575,7 +3575,10 @@ impl AppState {
         self.selection.clear();
         if let Some(base) = base_locations {
             for loc in base {
-                self.selection.select(loc.clone());
+                // It may have been deleted since.
+                if self.entry_index_of(loc.path()).is_some() {
+                    self.selection.select(loc.clone());
+                }
             }
         }
         let mut first_touched = None;

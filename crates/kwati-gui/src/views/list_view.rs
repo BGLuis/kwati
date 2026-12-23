@@ -5151,7 +5151,9 @@ impl ListView {
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
-        if let Some(rubber_band) = &mut self.rubber_band {
+        if dir_changed {
+            self.rubber_band = None;
+        } else if let Some(rubber_band) = &mut self.rubber_band {
             // The same rows may now be of other files.
             rubber_band.last_touched = None;
         }

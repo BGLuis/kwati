@@ -443,6 +443,64 @@ fn a_rubber_band_selects_what_a_sort_puts_under_it(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[gpui::test]
+fn a_rubber_band_ends_when_another_folder_opens(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_navigation");
+    for name in ["one.txt", "two.txt", "three.txt", "four.txt"] {
+        fs::write(root.join("sub").join(name), "").unwrap();
+    }
+    let (main, cx) = open_window(cx, &root);
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 1);
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    assert_eq!(selected_names(&main, cx).len(), 4);
+
+    update_state(&main, cx, |state| {
+        state.navigate_to(Location::Local(root.join("sub")));
+    });
+    assert_eq!(
+        main.read_with(cx, |main, cx| main.app_state.read(cx).entries.len()),
+        4
+    );
+    assert!(selected_names(&main, cx).is_empty());
+    let end = end + point(px(6.), px(6.));
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    assert!(selected_names(&main, cx).is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_rubber_band_does_not_select_a_deleted_file_again(cx: &mut TestAppContext) {
+    let root = fixture("rubber_band_deletion");
+    let (main, cx) = open_window(cx, &root);
+    let secondary = Modifiers::secondary_key();
+    let alpha = row_center(&main, cx, 1);
+    click_at(cx, alpha, Modifiers::none());
+    cx.run_until_parked();
+
+    let start = row_center(&main, cx, 4) + point(px(0.), px(40.));
+    let end = row_center(&main, cx, 4);
+    cx.simulate_mouse_move(start, None, secondary);
+    cx.simulate_mouse_down(start, MouseButton::Left, secondary);
+    cx.simulate_mouse_move(end, MouseButton::Left, secondary);
+    assert_eq!(selected_names(&main, cx), ["alpha.txt", "delta.txt"]);
+
+    fs::remove_file(root.join("alpha.txt")).unwrap();
+    update_state(&main, cx, AppState::reload_entries);
+    cx.simulate_mouse_up(end, MouseButton::Left, secondary);
+    // The other files moved up, out of the rectangle.
+    assert_eq!(
+        main.read_with(cx, |main, cx| main.app_state.read(cx).selection.len()),
+        0
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 // Rows end 6 px before the sheet's edge, and the pointer in that gap is on empty space.
 #[gpui::test]
 fn the_gap_beside_the_rows_acts_as_empty_space(cx: &mut TestAppContext) {
