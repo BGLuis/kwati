@@ -1943,10 +1943,6 @@ impl AppState {
     }
 
     fn record_current_volume(&mut self, kind: VolumeKind) {
-        // A share whose server fails for a moment is still a share.
-        if kind == VolumeKind::Unknown && self.current_volume_kind() == Some(VolumeKind::Network) {
-            return;
-        }
         if let Location::Local(path) = &self.current_location {
             self.volume = Some((path.clone(), kind));
         }
@@ -1978,7 +1974,9 @@ impl AppState {
                 };
                 self.last_change_origin = origin;
                 self.arrive(target, arrival);
-                if let Some(kind) = volume {
+                if is_on_network(volume, expects_network) {
+                    self.record_current_volume(VolumeKind::Network);
+                } else if let Some(kind) = volume {
                     self.record_current_volume(kind);
                 }
                 if is_noop_background_reload {

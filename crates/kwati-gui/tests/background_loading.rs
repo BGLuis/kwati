@@ -1075,7 +1075,7 @@ fn a_silent_folder_is_not_a_share_while_a_server_connects(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn a_share_that_cannot_be_identified_for_a_moment_stays_known(cx: &mut TestAppContext) {
+fn a_share_that_cannot_be_identified_is_connected_only_while_it_lists(cx: &mut TestAppContext) {
     let root = fixture("failing_share");
     let fails = Arc::new(AtomicBool::new(false));
     let is_failing = Arc::clone(&fails);
@@ -1104,9 +1104,18 @@ fn a_share_that_cannot_be_identified_for_a_moment_stays_known(cx: &mut TestAppCo
     });
 
     state.read_with(cx, |state, _| {
-        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network))
+        assert_eq!(state.current_volume_kind(), Some(VolumeKind::Network));
+        assert_eq!(state.network_status, NetworkMountStatus::Connected);
     });
-    let _ = std::fs::remove_dir_all(&root);
+
+    std::fs::remove_dir_all(&root).unwrap();
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the failure", |state| {
+        state.status_message.is_some()
+    });
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected)
+    });
 }
 
 #[gpui::test]
