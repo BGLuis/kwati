@@ -1733,6 +1733,9 @@ impl Render for MainView {
         self.list.update(cx, |list, _| {
             list.set_expected_list_width(expected_list_width)
         });
+        let network = self.network.read(cx);
+        let is_network_above_listing = network.is_above_listing(cx);
+        let is_network_over_listing = network.is_over_listing(cx);
         let sheet_el = div()
             .debug_selector(|| "sheet".into())
             .flex()
@@ -1752,11 +1755,43 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(if trash_active {
-                        self.trash.clone().into_any_element()
-                    } else {
-                        self.list.clone().into_any_element()
+                    .when(is_network_above_listing, |column| {
+                        column.child(
+                            div()
+                                .flex_shrink_0()
+                                .mx(size::ROW_INSET)
+                                .child(self.network.clone()),
+                        )
                     })
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(if trash_active {
+                                self.trash.clone().into_any_element()
+                            } else {
+                                self.list.clone().into_any_element()
+                            })
+                            // At the bottom, clear of the column headers and the trash's buttons
+                            .when(is_network_over_listing, |listing| {
+                                listing.child(
+                                    div()
+                                        .absolute()
+                                        .left(size::ROW_INSET)
+                                        .right(size::ROW_INSET)
+                                        .bottom(size::ROW_INSET)
+                                        .rounded(radius::CONTROL)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.surface)
+                                        .occlude()
+                                        .child(self.network.clone()),
+                                )
+                            }),
+                    )
                     .child(self.jobs.clone()),
             )
             .when(display_preview > 1.0, |row| {
@@ -1862,7 +1897,7 @@ impl Render for MainView {
                         .update(cx, |header, cx| header.focus_address(window, cx));
                 }
             }))
-            // Top frame: Header, network banner, and search field
+            // Top frame: Header and search field
             .child(
                 div()
                     .flex()
@@ -1871,7 +1906,6 @@ impl Render for MainView {
                     .flex_shrink_0()
                     .when(sheet_transparent, |el| el.bg(frame_bg_color))
                     .child(self.header.clone())
-                    .child(self.network.clone())
                     .child(self.search.clone()),
             )
             // Middle Body: Sidebar + Sheet (File List + Preview)

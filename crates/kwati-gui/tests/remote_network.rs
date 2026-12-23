@@ -1008,3 +1008,248 @@ fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
         assert!(!elsewhere.contains("10"), "{elsewhere}");
     }
 }
+
+/// What the connection row may go through over a folder, starting and ending with `at_rest`.
+fn statuses_around(at_rest: NetworkMountStatus) -> [NetworkMountStatus; 5] {
+    use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
+    [at_rest, Connecting, TimedOut, MountBusy, at_rest]
+}
+
+/// A window on `folder`, listing `files` made-up files.
+fn open_window(
+    folder: Location,
+    files: usize,
+    cx: &mut gpui::TestAppContext,
+) -> (gpui::Entity<AppState>, &mut gpui::VisualTestContext) {
+    use gpui::AppContext as _;
+    use kwati_gui::views::MainView;
+
+    let (main, vcx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(folder.clone());
+            state.attach(cx);
+            let entry = |ix| {
+                let name = format!("file{ix:03}.txt");
+                kwati_core::Entry::new(name.clone().into(), folder.path().join(name), false)
+            };
+            state.set_entries((0..files).map(entry).collect());
+            state.sync_network_status();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    vcx.run_until_parked();
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    (state, vcx)
+}
+
+fn show_status(
+    state: &gpui::Entity<AppState>,
+    status: NetworkMountStatus,
+    vcx: &mut gpui::VisualTestContext,
+) {
+    state.update(vcx, |state, cx| {
+        state.set_network_status(status);
+        // Long enough for the progress bar to show.
+        state.connecting_since = state
+            .connecting_since
+            .and_then(|start| start.checked_sub(Duration::from_secs(1)));
+        cx.notify();
+    });
+    vcx.run_until_parked();
+}
+
+/// The bounds of `selector` in every status, over a local folder and over a share.
+fn bounds_in_every_status(
+    selector: &'static str,
+    view_mode: kwati_core::ViewMode,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<[gpui::Bounds<gpui::Pixels>; 5]> {
+    use NetworkMountStatus::{Connected, Disconnected};
+
+    let share = "//nas.local/shared";
+    [
+        ("/", Disconnected),
+        (share, Connected),
+        (share, Disconnected),
+    ]
+    .into_iter()
+    .map(|(folder, at_rest)| {
+        let (state, vcx) = open_window(folder.into(), 200, cx);
+        state.update(vcx, |state, _| state.view_mode = view_mode);
+        statuses_around(at_rest).map(|status| {
+            show_status(&state, status, vcx);
+            vcx.debug_bounds(selector).expect("it is on screen")
+        })
+    })
+    .collect()
+}
+
+#[gpui::test]
+fn the_connection_row_never_moves_the_sidebar(cx: &mut gpui::TestAppContext) {
+    for bounds in bounds_in_every_status("place-row-0", kwati_core::ViewMode::Details, cx) {
+        assert_eq!(bounds, [bounds[0]; 5]);
+    }
+}
+
+#[gpui::test]
+fn the_previous_listing_stays_in_place_while_connecting(cx: &mut gpui::TestAppContext) {
+    use kwati_core::ViewMode;
+
+    for view_mode in [ViewMode::Details, ViewMode::Grid, ViewMode::CompactList] {
+        for bounds in bounds_in_every_status("list-drop-zone", view_mode, cx) {
+            assert_eq!(bounds, [bounds[0]; 5], "{view_mode:?}");
+        }
+    }
+}
+
+/// Starts opening a share that answers only when the returned function is called, which waits
+/// until that answer was taken.
+fn open_slow_share(
+    state: &gpui::Entity<AppState>,
+    share: &Path,
+    vcx: &mut gpui::VisualTestContext,
+) -> impl FnOnce(&mut gpui::VisualTestContext) {
+    let (release, gate) = mpsc::channel::<()>();
+    let (answering, answered) = mpsc::channel::<()>();
+    let (gate, slow) = (Mutex::new(gate), share.to_path_buf());
+    state.update(vcx, |state, cx| {
+        state.set_volume_query_for_test(Arc::new(move |path: &Path| {
+            if path != slow {
+                return VolumeKind::Local;
+            }
+            let _ = gate.lock().unwrap().recv();
+            let _ = answering.send(());
+            VolumeKind::Network
+        }));
+        state.navigate_to(share.into());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting)
+    });
+    move |vcx| {
+        release.send(()).unwrap();
+        answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        vcx.run_until_parked();
+    }
+}
+
+fn click(selector: &'static str, vcx: &mut gpui::VisualTestContext) {
+    let bounds = vcx.debug_bounds(selector).expect("it is on screen");
+    vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_connection_row_can_be_cancelled(cx: &mut gpui::TestAppContext) {
+    let share = std::env::temp_dir().join(format!("kwati_test_net_cancel_{}", std::process::id()));
+    std::fs::create_dir_all(&share).unwrap();
+    let (state, vcx) = open_window("/".into(), 200, cx);
+    let selection = state.update(vcx, |state, _| {
+        state.view_mode = kwati_core::ViewMode::Details;
+        state.select_index(20);
+        state.selection.clone()
+    });
+    let answer = open_slow_share(&state, &share, vcx);
+
+    let row = vcx.debug_bounds("network-row").expect("the row");
+    let list = vcx.debug_bounds("list-drop-zone").expect("the listing");
+    assert!(list.contains(&row.center()), "{row:?} is not over {list:?}");
+    click("network-row", vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+        assert_eq!(state.selection, selection, "the click reached the listing");
+    });
+
+    click("network-connecting-cancel", vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert_eq!(state.selection, selection, "the click reached the listing");
+    });
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    answer(vcx);
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.current_location, "/".into());
+    });
+    let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn a_navigation_begun_in_the_trash_can_be_cancelled(cx: &mut gpui::TestAppContext) {
+    let share = std::env::temp_dir().join(format!("kwati_test_net_trash_{}", std::process::id()));
+    std::fs::create_dir_all(&share).unwrap();
+    let (state, vcx) = open_window("//nas.local/shared".into(), 200, cx);
+    // Not `open_trash`, which would list the real one.
+    state.update(vcx, |state, cx| {
+        state.trash_active = true;
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    // The folder behind the trash is not what is on screen.
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    let answer = open_slow_share(&state, &share, vcx);
+    click("network-connecting-cancel", vcx);
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    answer(vcx);
+    state.read_with(vcx, |state, _| {
+        assert!(state.trash_active);
+        assert_eq!(state.current_location, "//nas.local/shared".into());
+    });
+    let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn a_folder_found_to_be_on_the_network_keeps_its_rows_in_place(cx: &mut gpui::TestAppContext) {
+    let folder = std::env::temp_dir().join(format!("kwati_test_net_found_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "a").unwrap();
+    let on_network = Arc::new(AtomicBool::new(false));
+    let answer = Arc::clone(&on_network);
+    let (state, vcx) = open_window(Location::Local(folder.clone()), 0, cx);
+    state.update(vcx, |state, _| {
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            if answer.load(Ordering::SeqCst) {
+                VolumeKind::Network
+            } else {
+                VolumeKind::Local
+            }
+        }));
+    });
+    let reload = |on_share: bool, vcx: &mut gpui::VisualTestContext| {
+        on_network.store(on_share, Ordering::SeqCst);
+        state.update(vcx, |state, _| state.reload_entries_from_background());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.read_with(vcx, |state, _| {
+            state.entries.is_empty() || state.is_current_network_location() != on_share
+        }) {
+            assert!(Instant::now() < deadline, "never read");
+            std::thread::sleep(Duration::from_millis(2));
+            vcx.run_until_parked();
+        }
+        vcx.debug_bounds("list-drop-zone").expect("the listing")
+    };
+
+    let on_disk = reload(false, vcx);
+    assert_eq!(reload(true, vcx), on_disk);
+    assert!(vcx.debug_bounds("network-row").is_none());
+
+    // With no rows left on screen, nothing is under the pointer to keep in place.
+    state.update(vcx, |state, cx| {
+        state.set_entries(Vec::new());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let on_share = reload(true, vcx);
+    assert!(on_share.top() > on_disk.top());
+    assert!(vcx.debug_bounds("network-row").is_some());
+    assert_eq!(reload(false, vcx), on_share);
+    let _ = std::fs::remove_dir_all(&folder);
+}

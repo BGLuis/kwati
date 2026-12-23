@@ -5,12 +5,12 @@
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, relative, Context, Entity, MouseButton, MouseDownEvent, Subscription,
-    Window,
+    div, prelude::*, px, relative, App, Context, Div, Entity, MouseButton, MouseDownEvent, Pixels,
+    Subscription, Window,
 };
-use kwati_core::ConnectionState;
+use kwati_core::{ConnectionState, Location};
 
-use crate::components::{animated_icon, icon, IconMotion, IconName};
+use crate::components::{animated_icon, icon, Ellipsize, IconMotion, IconName};
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
     MOUNT_INDETERMINATE_DELAY, QUICK,
@@ -21,6 +21,10 @@ use crate::theme::Theme;
 use crate::tokens::{radius, space, Fonts, TextRole};
 
 pub const DEFAULT_NETWORK_TIMEOUT_SECS: u32 = 10;
+/// The same in every status, so a change of status moves nothing. Fits two lines of text and
+/// the progress bar.
+pub const ROW_HEIGHT: Pixels = px(36.);
+const TEXT_LINE_HEIGHT: Pixels = px(16.);
 
 /// What the banner says about a folder that is being opened or could not be. A folder not known
 /// to be on the network may be on any slow disk, so its text does not mention one.
@@ -51,11 +55,52 @@ pub fn banner_text(
     Some(text.to_owned())
 }
 
+/// Whether the row has a place of its own above the listing. Settled when a folder comes on
+/// screen: the volume of that folder may be found, or change, later, and the rows under the
+/// pointer must not move then.
+struct Slot {
+    folder: Location,
+    listed_rows: bool,
+    is_reserved: bool,
+}
+
+impl Slot {
+    fn new(state: &AppState) -> Self {
+        Self {
+            folder: state.current_location.clone(),
+            listed_rows: !state.entries.is_empty(),
+            is_reserved: state.is_current_network_location(),
+        }
+    }
+
+    fn follow(&mut self, state: &AppState) {
+        let has_something_in_place = self.listed_rows || is_report(state.network_status);
+        let is_settled = self.folder == state.current_location && has_something_in_place;
+        let is_reserved = self.is_reserved;
+        *self = Self::new(state);
+        if is_settled {
+            self.is_reserved = is_reserved;
+        }
+    }
+}
+
+/// Whether `status` is about a read that is pending or failed, and not about the folder on
+/// screen.
+fn is_report(status: NetworkMountStatus) -> bool {
+    match status {
+        NetworkMountStatus::Connecting
+        | NetworkMountStatus::TimedOut
+        | NetworkMountStatus::MountBusy => true,
+        NetworkMountStatus::Connected | NetworkMountStatus::Disconnected => false,
+    }
+}
+
 pub struct NetworkView {
     pub app_state: Entity<AppState>,
     pub timeout_secs: u32,
     last_status: NetworkMountStatus,
     motion: MotionTracker<u8>,
+    slot: Slot,
     _state_sub: Subscription,
 }
 
@@ -63,16 +108,30 @@ impl NetworkView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let timeout_secs = app_state.read(cx).list_timeout().as_secs().max(1) as u32;
         let state_sub = cx.observe(&app_state, |this, app_state, cx| {
-            this.timeout_secs = app_state.read(cx).list_timeout().as_secs().max(1) as u32;
+            let state = app_state.read(cx);
+            this.timeout_secs = state.list_timeout().as_secs().max(1) as u32;
+            this.slot.follow(state);
             cx.notify();
         });
+        let slot = Slot::new(app_state.read(cx));
         Self {
             app_state,
             timeout_secs,
             last_status: NetworkMountStatus::Disconnected,
             motion: MotionTracker::new(),
+            slot,
             _state_sub: state_sub,
         }
+    }
+
+    /// Whether the row takes [`ROW_HEIGHT`] above the listing, whatever it shows.
+    pub fn is_above_listing(&self, cx: &App) -> bool {
+        self.slot.is_reserved && !self.app_state.read(cx).trash_active
+    }
+
+    /// Whether the row is to be drawn over the listing, or over the trash.
+    pub fn is_over_listing(&self, cx: &App) -> bool {
+        !self.is_above_listing(cx) && is_report(self.app_state.read(cx).network_status)
     }
 
     /// Returns the effective listing timeout in seconds from `AppState`.
@@ -152,6 +211,17 @@ impl NetworkView {
     }
 }
 
+/// Long reports go to a second line in a narrow window, as the row cannot grow.
+fn report_text(text: String) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .line_height(TEXT_LINE_HEIGHT)
+        .line_clamp(2)
+        .text_ellipsis()
+        .child(text)
+}
+
 impl Render for NetworkView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -202,28 +272,33 @@ impl Render for NetworkView {
             status == NetworkMountStatus::Connecting || self.motion.has_active(now, reduced);
         request_frame_if_active(animating, window);
 
+        let row = div()
+            .debug_selector(|| "network-row".into())
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(ROW_HEIGHT)
+            .px(space::S8);
+
         match status {
             NetworkMountStatus::Disconnected => {
                 if is_network {
-                    div()
-                        .w_full()
-                        .px(space::S12)
-                        .py(space::S4)
-                        .text_color(theme.text)
+                    row.text_color(theme.text)
                         .text_body()
-                        .flex()
-                        .items_center()
                         .gap(space::S8)
                         .child(animated_icon(IconName::Network, icon_motion, theme.text))
                         .child("Compartilhamento de rede")
                         .child(
                             div()
+                                .flex_1()
+                                .ellipsize()
                                 .text_data(&fonts)
                                 .text_color(theme.text_muted)
                                 .child(current_loc.path().to_string_lossy().to_string()),
                         )
                 } else {
-                    div()
+                    row
                 }
             }
             NetworkMountStatus::Connecting => {
@@ -238,61 +313,46 @@ impl Render for NetworkView {
                 let left_frac = sweep_pos.clamp(0.0, 0.7);
                 let width_frac = (sweep_pos + 0.35).min(1.0) - left_frac;
 
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
+                row.gap(space::S8)
+                    .text_color(theme.text)
+                    .text_body()
+                    .child(animated_icon(
+                        if is_about_network {
+                            IconName::Network
+                        } else {
+                            IconName::Folder
+                        },
+                        icon_motion,
+                        theme.text,
+                    ))
+                    .child(report_text(text))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .w_full()
-                            .px(space::S12)
-                            .py(space::S4)
+                            .id("network-connecting-cancel")
+                            .debug_selector(|| "network-connecting-cancel".into())
+                            .flex_shrink_0()
+                            .px(space::S8)
+                            .py(space::S2)
+                            .rounded(radius::CONTROL)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.surface)
+                            .hover(|s| s.bg(theme.border))
+                            .text_label()
                             .text_color(theme.text)
-                            .text_body()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(space::S8)
-                                    .child(animated_icon(
-                                        if is_about_network {
-                                            IconName::Network
-                                        } else {
-                                            IconName::Folder
-                                        },
-                                        icon_motion,
-                                        theme.text,
-                                    ))
-                                    .child(text),
-                            )
-                            .child(
-                                div()
-                                    .id("network-connecting-cancel")
-                                    .px(space::S8)
-                                    .py(space::S2)
-                                    .rounded(radius::CONTROL)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.surface)
-                                    .hover(|s| s.bg(theme.border))
-                                    .text_label()
-                                    .text_color(theme.text)
-                                    .cursor_pointer()
-                                    .child("Cancelar")
-                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
-                            ),
+                            .cursor_pointer()
+                            .child("Cancelar")
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
                     )
-                    .when(show_indeterminate, |bar_parent| {
-                        bar_parent.child(
+                    .when(show_indeterminate, |row| {
+                        row.child(
                             div()
-                                .w_full()
+                                .absolute()
+                                .bottom_0()
+                                .left(space::S8)
+                                .right(space::S8)
                                 .h(px(4.))
                                 .bg(theme.border)
-                                .relative()
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -308,48 +368,33 @@ impl Render for NetworkView {
             }
             NetworkMountStatus::Connected => {
                 if is_network {
-                    div()
-                        .w_full()
-                        .px(space::S12)
-                        .py(space::S4)
-                        .text_color(theme.secondary)
+                    row.text_color(theme.secondary)
                         .text_body()
-                        .flex()
-                        .items_center()
                         .gap(space::S8)
                         .child(animated_icon(IconName::Check, icon_motion, theme.secondary))
                         .child("Conectado:")
                         .child(
                             div()
+                                .flex_1()
+                                .ellipsize()
                                 .text_data(&fonts)
                                 .text_color(theme.text)
                                 .child(current_loc.path().to_string_lossy().to_string()),
                         )
                 } else {
-                    div()
+                    row
                 }
             }
-            NetworkMountStatus::TimedOut => div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .w_full()
-                .px(space::S12)
-                .py(space::S4)
+            NetworkMountStatus::TimedOut => row
+                .gap(space::S8)
                 .text_color(theme.danger)
                 .text_body()
+                .child(icon(IconName::Alert).text_color(theme.danger))
+                .child(report_text(text))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(space::S8)
-                        .child(icon(IconName::Alert).text_color(theme.danger))
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(space::S8)
                         .child(
@@ -382,27 +427,16 @@ impl Render for NetworkView {
                                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
                         ),
                 ),
-            NetworkMountStatus::MountBusy => div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .items_center()
-                .w_full()
-                .px(space::S12)
-                .py(space::S4)
+            NetworkMountStatus::MountBusy => row
+                .gap(space::S8)
                 .text_color(theme.warning)
                 .text_body()
+                .child(icon(IconName::Alert).text_color(theme.warning))
+                .child(report_text(text))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(space::S8)
-                        .child(icon(IconName::Alert).text_color(theme.warning))
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(space::S8)
                         .child(
