@@ -66,8 +66,8 @@ impl VolumeQueries {
         question: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<T> {
         let (sender, answer) = oneshot::channel();
-        let reply = move || {
-            let _ = sender.send(question());
+        let reply = move |found| {
+            let _ = sender.send(found);
         };
         let own_threads = self.own_threads;
         let started = background.now();
@@ -85,9 +85,9 @@ impl VolumeQueries {
         let _call = background
             .spawn(async move {
                 if own_threads {
-                    return call_bounded(&path, reply).map(Some);
+                    return call_bounded(&path, question, reply).map(Some);
                 }
-                reply();
+                reply(question());
                 Ok(None)
             })
             .await?;

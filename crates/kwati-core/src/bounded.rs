@@ -37,22 +37,6 @@ const ABANDONED: u8 = 2;
 
 static ABANDONED_BY_MOUNT: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 
-fn adjust_abandoned(mount: &Path, up: bool) -> usize {
-    let mut guard = ABANDONED_BY_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    let count = map.entry(mount.to_path_buf()).or_insert(0);
-    if up {
-        *count += 1;
-    } else {
-        *count = count.saturating_sub(1);
-    }
-    let value = *count;
-    if value == 0 {
-        map.remove(mount);
-    }
-    value
-}
-
 /// Abandoned calls still running on `mount`, and on every mount together.
 fn abandoned(mount: &Path) -> (usize, usize) {
     let guard = ABANDONED_BY_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
@@ -62,6 +46,28 @@ fn abandoned(mount: &Path) -> (usize, usize) {
             map.values().copied().sum(),
         )
     })
+}
+
+/// Moves a call from `RUNNING` to `outcome`, or ends an abandoned one, and counts it. Both happen
+/// under the lock of the counts, so no reader ever sees a call that answered as abandoned.
+fn end_call(state: &AtomicU8, mount: &Path, outcome: u8) {
+    let mut guard = ABANDONED_BY_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let before = state.load(Ordering::Relaxed);
+    if before == RUNNING {
+        state.store(outcome, Ordering::Relaxed);
+        if outcome == ABANDONED {
+            *map.entry(mount.to_path_buf()).or_insert(0) += 1;
+        }
+    } else if before == ABANDONED && outcome == DONE {
+        state.store(DONE, Ordering::Relaxed);
+        if let Some(count) = map.get_mut(mount) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(mount);
+            }
+        }
+    }
 }
 
 /// Work running on a thread of its own because it may never return. Dropping this before the
@@ -76,24 +82,33 @@ pub struct BoundedCall {
 
 impl Drop for BoundedCall {
     fn drop(&mut self) {
-        // Count before publishing ABANDONED so the worker never decrements first.
-        adjust_abandoned(&self.mount, true);
-        let outcome =
-            self.state
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire);
-        if outcome.is_err() {
-            adjust_abandoned(&self.mount, false);
-        }
+        end_call(&self.state, &self.mount, ABANDONED);
     }
 }
 
-/// Runs `work`, which reads something at `path`, on a thread of its own. `work` hands over its
-/// own result, so the caller chooses how to wait for it.
+/// The end of the work on its own thread, reached also when the work panics.
+struct WorkerEnd {
+    state: Arc<AtomicU8>,
+    mount: PathBuf,
+}
+
+impl Drop for WorkerEnd {
+    fn drop(&mut self) {
+        end_call(&self.state, &self.mount, DONE);
+    }
+}
+
+/// Runs `work`, which reads something at `path`, on a thread of its own, and hands its result to
+/// `reply` there. The call has ended by then, so dropping it once `reply` ran abandons nothing.
 ///
 /// Fails at once with [`io::ErrorKind::ResourceBusy`] while too many abandoned calls are still
 /// running, see [`DEFAULT_MAX_ABANDONED`] and [`MAX_ABANDONED_TOTAL`].
-pub fn call_bounded(path: &Path, work: impl FnOnce() + Send + 'static) -> io::Result<BoundedCall> {
-    start_call(call_key(path), DEFAULT_MAX_ABANDONED, work)
+pub fn call_bounded<T>(
+    path: &Path,
+    work: impl FnOnce() -> T + Send + 'static,
+    reply: impl FnOnce(T) + Send + 'static,
+) -> io::Result<BoundedCall> {
+    start_call(call_key(path), DEFAULT_MAX_ABANDONED, work, reply)
 }
 
 /// Whether [`call_bounded`] would refuse a call for `path` now.
@@ -112,24 +127,25 @@ fn check_abandoned(mount: &Path, max_abandoned: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn start_call(
+fn start_call<T>(
     mount: PathBuf,
     max_abandoned: usize,
-    work: impl FnOnce() + Send + 'static,
+    work: impl FnOnce() -> T + Send + 'static,
+    reply: impl FnOnce(T) + Send + 'static,
 ) -> io::Result<BoundedCall> {
     check_abandoned(&mount, max_abandoned)?;
     let state = Arc::new(AtomicU8::new(RUNNING));
-    let worker_state = Arc::clone(&state);
-    let worker_mount = mount.clone();
+    let end = WorkerEnd {
+        state: Arc::clone(&state),
+        mount: mount.clone(),
+    };
     thread::Builder::new()
         .name("kwati-list".into())
         .spawn(move || {
-            work();
-            let outcome =
-                worker_state.compare_exchange(RUNNING, DONE, Ordering::AcqRel, Ordering::Acquire);
-            if outcome.is_err() {
-                adjust_abandoned(&worker_mount, false);
-            }
+            let end = end;
+            let answer = work();
+            drop(end);
+            reply(answer);
         })?;
     Ok(BoundedCall { state, mount })
 }
@@ -143,12 +159,17 @@ fn wait_bounded<T: Send + 'static>(
 ) -> io::Result<T> {
     let (sender, receiver) = mpsc::channel();
     let worker_path = path.to_path_buf();
-    let call = start_call(mount, max_abandoned, move || {
-        let _ = sender.send(work(&worker_path));
-    })?;
+    let call = start_call(
+        mount,
+        max_abandoned,
+        move || work(&worker_path),
+        move |answer| {
+            let _ = sender.send(answer);
+        },
+    )?;
     let answer = receiver.recv_timeout(timeout);
     drop(call);
-    // The work may have finished between the timeout and the drop; its result is waiting.
+    // The work may have finished between the timeout and the drop, with its result waiting.
     answer.or_else(|_| receiver.try_recv()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::TimedOut,
@@ -174,7 +195,8 @@ pub fn list_dir_on_volume(
 }
 
 /// [`list_dir_on_volume`] that first finds the volume with `kind`, within `volume_timeout`: on a
-/// mount that stopped answering, not even that question returns. It counts towards `timeout`.
+/// mount that stopped answering, not even that question returns. The listing then has all of
+/// `timeout`: a disk that took long to wake is awake by now.
 #[doc(hidden)]
 pub fn list_dir_finding_volume(
     path: &Path,
@@ -183,7 +205,6 @@ pub fn list_dir_finding_volume(
     options: ListOptions,
     kind: impl FnOnce(&Path) -> VolumeKind + Send + 'static,
 ) -> io::Result<Listing> {
-    let started = Instant::now();
     let kind = wait_bounded(
         path,
         call_key(path),
@@ -191,12 +212,7 @@ pub fn list_dir_finding_volume(
         DEFAULT_MAX_ABANDONED,
         kind,
     )?;
-    list_dir_on_volume(
-        path,
-        kind,
-        timeout.saturating_sub(started.elapsed()),
-        options,
-    )
+    list_dir_on_volume(path, kind, timeout, options)
 }
 
 /// [`list_dir`] that gives up after `timeout`, so a share that stops answering cannot hang

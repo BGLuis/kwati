@@ -55,7 +55,9 @@ pub(crate) fn mount_key(path: &Path) -> PathBuf {
 /// The mount served by another machine or program that `path` names, taken from the mount table
 /// or the name alone: reading `path` itself would hang on a mount that stopped answering.
 ///
-/// Reading a path that names none only hangs when a link in it points to such a mount.
+/// `None` does not mean that `path` is on a local disk. A link in it may lead to such a mount, and
+/// some mounts are not recognised: every one on macOS, and drives mapped to a letter on Windows.
+/// On Linux every `fuse.*` filesystem counts, also one that serves files of this machine.
 pub(crate) fn served_mount(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
