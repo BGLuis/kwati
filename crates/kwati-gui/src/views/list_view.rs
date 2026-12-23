@@ -567,6 +567,9 @@ pub struct ListView {
     requested_frame_in_render: bool,
     animation_frame_requests: usize,
     last_frame_requested_view: Option<gpui::EntityId>,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl EventEmitter<ListViewEvent> for ListView {}
@@ -671,6 +674,7 @@ impl ListView {
             requested_frame_in_render: false,
             animation_frame_requests: 0,
             last_frame_requested_view: None,
+            render_count: 0,
         }
     }
 
@@ -5408,6 +5412,7 @@ impl ListView {
 
 impl Render for ListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         if self.restore_focus_after_rename {
             self.restore_focus_after_rename = false;
             self.focus_handle.focus(window);

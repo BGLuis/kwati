@@ -154,6 +154,9 @@ pub struct HeaderView {
     last_remote_state: Option<RemoteBadgeState>,
     last_network_badge: bool,
     motion: MotionTracker<HeaderMotionKey>,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl HeaderView {
@@ -209,6 +212,7 @@ impl HeaderView {
             last_remote_state: None,
             last_network_badge: false,
             motion: MotionTracker::new(),
+            render_count: 0,
         }
     }
 
@@ -605,6 +609,7 @@ impl HeaderView {
 
 impl Render for HeaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();

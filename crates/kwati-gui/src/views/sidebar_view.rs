@@ -667,6 +667,9 @@ pub struct SidebarView {
     _place_poll: Task<()>,
     _standard_place_poll: Task<()>,
     device_refresh: Option<Task<()>>,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl SidebarView {
@@ -770,6 +773,7 @@ impl SidebarView {
             _place_poll: place_poll,
             _standard_place_poll: standard_place_poll,
             device_refresh: None,
+            render_count: 0,
         }
     }
 
@@ -2660,6 +2664,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let compact = self
             .app_state
             .read(cx)

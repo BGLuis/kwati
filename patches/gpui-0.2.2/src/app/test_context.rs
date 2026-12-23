@@ -807,7 +807,19 @@ impl VisualTestContext {
 
     /// debug_bounds returns the bounds of the element with the given selector.
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
-        self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+        self.update(|window, _| {
+            let drawn = window.rendered_frame.debug_bounds.iter().rev();
+            drawn
+                .filter(|(name, _)| name == selector)
+                .map(|(_, bounds)| *bounds)
+                .next()
+        })
+    }
+
+    /// Everything the window painted last. A view drawn with [`crate::AnyView::cached`] is out of
+    /// date when drawing the window anew paints something else.
+    pub fn painted(&mut self) -> String {
+        self.update(|window, _| format!("{:?}", window.rendered_frame.scene.paint_operations))
     }
 
     /// Draw an element to the window. Useful for simulating events or actions
