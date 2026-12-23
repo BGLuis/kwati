@@ -1444,6 +1444,7 @@ fn silence_volume(
     state: &Entity<AppState>,
     cx: &mut TestAppContext,
     folder: PathBuf,
+    kind: VolumeKind,
     answered: usize,
 ) -> (mpsc::Sender<()>, Arc<AtomicUsize>) {
     let (release, gate) = mpsc::channel::<()>();
@@ -1454,7 +1455,7 @@ fn silence_volume(
         if path == folder && count.fetch_add(1, Ordering::SeqCst) >= answered {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
         }
-        VolumeKind::Network
+        kind
     };
     state.update(cx, |state, _| {
         state.set_volume_query_for_test(Arc::new(query))
@@ -1472,7 +1473,7 @@ fn catching_up_with_the_watcher_shows_only_how_it_ended(cx: &mut TestAppContext)
                 std::thread::sleep(Duration::from_millis(30));
                 std::fs::write(folder.join("created.txt"), "x").unwrap();
             });
-        let (release, asked) = silence_volume(&state, cx, second.clone(), 1);
+        let (release, asked) = silence_volume(&state, cx, second.clone(), VolumeKind::Network, 1);
         state.update(cx, |state, _| state.navigate_to(second.clone().into()));
         wait_until(&state, cx, "the read that catches up", |_| {
             asked.load(Ordering::SeqCst) == 2
@@ -1507,6 +1508,42 @@ fn catching_up_with_the_watcher_shows_only_how_it_ended(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn catching_up_does_not_silence_a_reload_it_replaces(cx: &mut TestAppContext) {
+    // The banner of a folder of unknown volume comes only after 300 ms.
+    for user_reloads in [true, false] {
+        let root = fixture("catch_up_in_reload");
+        let second = root.join("second");
+        let (start, hold) = held_back(second.clone());
+        let (state, log) = state_with_logged_watchers(cx, root.clone(), VolumeKind::Unknown, hold);
+        state.update(cx, |state, _| state.navigate_to(second.clone().into()));
+        wait_until(&state, cx, "the start of the watcher", |_| {
+            log.starts(&second) == 1
+        });
+
+        let (_release, asked) = silence_volume(&state, cx, second.clone(), VolumeKind::Unknown, 0);
+        if user_reloads {
+            state.update(cx, |state, _| state.reload_entries());
+            wait_until(&state, cx, "the reload", |_| {
+                asked.load(Ordering::SeqCst) == 1
+            });
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(second.join("created.txt"), "x").unwrap();
+        drop(start);
+        wait_until(&state, cx, "the read that catches up", |_| {
+            asked.load(Ordering::SeqCst) == 1 + usize::from(user_reloads)
+        });
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        state.read_with(cx, |state, _| {
+            let is_shown = state.network_status == NetworkMountStatus::Connecting;
+            assert_eq!(is_shown, user_reloads);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[gpui::test]
 fn a_catch_up_put_off_by_a_navigation_leaves_its_banner(cx: &mut TestAppContext) {
     let root = fixture("catch_up_in_navigation");
     let (first, second) = (root.join("first"), root.join("second"));
@@ -1517,7 +1554,7 @@ fn a_catch_up_put_off_by_a_navigation_leaves_its_banner(cx: &mut TestAppContext)
         log.starts(&second) == 1
     });
 
-    let (release, asked) = silence_volume(&state, cx, first.clone(), 0);
+    let (release, asked) = silence_volume(&state, cx, first.clone(), VolumeKind::Network, 0);
     std::fs::write(second.join("created.txt"), "x").unwrap();
     state.update(cx, |state, _| state.navigate_to(first.clone().into()));
     wait_until(&state, cx, "the navigation", |_| {

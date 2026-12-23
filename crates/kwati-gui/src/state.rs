@@ -2277,11 +2277,13 @@ impl AppState {
     /// Reads the current folder again if it changed after it was listed and before its watcher
     /// started, when its modification time was `modified`, or if that cannot be told. The time
     /// tells of entries created, removed, or renamed, but not of an edit inside one: finding
-    /// those takes another look at every file. The folder is already on screen, so no banner says
-    /// that it is being reached.
+    /// those takes another look at every file. The folder is already on screen, so this
+    /// brings no banner that says that it is being reached.
     fn catch_up_with_watcher(&mut self, modified: Option<SystemTime>) {
         if self.folder_modified.is_none() || modified != self.folder_modified {
-            self.reload_from_background(false);
+            // It takes the place of a reload that has not finished, which keeps its banner.
+            let replaces_shown = self.reload_owed && !self.quiet_load;
+            self.reload_from_background(replaces_shown);
         }
     }
 
