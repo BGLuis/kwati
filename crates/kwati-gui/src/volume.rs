@@ -69,7 +69,8 @@ impl VolumeQueries {
             .await
     }
 
-    /// [`Self::ask`] that waits up to `patience` for the questions given up on to be answered.
+    /// [`Self::ask`] that waits up to `patience` for the questions given up on to be answered. With
+    /// no end to it, dropping the future is what ends the wait.
     pub(crate) async fn ask_within<T: Send + 'static>(
         &self,
         patience: Duration,
