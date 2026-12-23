@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -14,9 +15,9 @@ use crate::{list_dir_with_options, ListOptions, Listing};
 /// many calls of [`call_bounded`] may be left behind there.
 pub const DEFAULT_MAX_ABANDONED: usize = 4;
 
-/// The same limit over every mount together. A path that reaches a dead mount through a link
+/// The same limits over every mount together. A path that reaches a dead mount through a link
 /// counts on its own, because its name does not tell which mount that is. It is high because
-/// reaching it refuses every read, those of local folders too.
+/// reaching it refuses every listing, or every question, those of local folders too.
 pub const MAX_ABANDONED_TOTAL: usize = 128;
 
 /// Least time for a path that its name does not put on the network to say which volume it is
@@ -55,13 +56,16 @@ impl CallKey {
 
 static ABANDONED_CALLS: Mutex<Option<HashMap<CallKey, usize>>> = Mutex::new(None);
 
-/// Abandoned calls still running for `key`, and for every key together.
+/// Abandoned calls still running for `key`, and for every key of its kind together.
 fn abandoned(key: &CallKey) -> (usize, usize) {
     let guard = ABANDONED_CALLS.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref().map_or((0, 0), |map| {
         (
             map.get(key).copied().unwrap_or(0),
-            map.values().copied().sum(),
+            map.iter()
+                .filter(|(other, _)| discriminant(*other) == discriminant(key))
+                .map(|(_, count)| count)
+                .sum(),
         )
     })
 }

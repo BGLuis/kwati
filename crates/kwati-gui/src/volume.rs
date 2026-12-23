@@ -65,13 +65,25 @@ impl VolumeQueries {
         path: PathBuf,
         question: impl FnOnce() -> T + Send + 'static,
     ) -> io::Result<T> {
+        self.ask_within(REFUSAL_PATIENCE, background, path, question)
+            .await
+    }
+
+    /// [`Self::ask`] that waits up to `patience` for the questions given up on to be answered.
+    pub(crate) async fn ask_within<T: Send + 'static>(
+        &self,
+        patience: Duration,
+        background: &BackgroundExecutor,
+        path: PathBuf,
+        question: impl FnOnce() -> T + Send + 'static,
+    ) -> io::Result<T> {
         let (sender, answer) = oneshot::channel();
         let reply = move |found| {
             let _ = sender.send(found);
         };
         let own_threads = self.own_threads;
         let started = background.now();
-        while own_threads && background.now() - started < REFUSAL_PATIENCE {
+        while own_threads && background.now() - started < patience {
             let path = path.clone();
             if !background
                 .spawn(async move { is_call_refused(&path) })

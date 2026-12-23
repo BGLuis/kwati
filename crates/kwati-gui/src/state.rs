@@ -3430,7 +3430,11 @@ async fn find_volume(
         let (queries, path) = (queries.clone(), path.to_path_buf());
         move || queries.kind(&path)
     };
-    let mut answer = pin!(queries.ask(background, path.to_path_buf(), question).fuse());
+    // Clicking a folder again while its disk wakes must not make it fail, so only the deadline
+    // below ends the wait.
+    let mut answer = pin!(queries
+        .ask_within(Duration::MAX, background, path.to_path_buf(), question)
+        .fuse());
     let mut patience = background.timer(VOLUME_PATIENCE).fuse();
     let timeout = {
         let path = path.to_path_buf();

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use kwati_core::{
     AuthMethod, Backend, BackendError, ConnectionProfile, Entry, Listing, Location, Protocol,
-    ReconnectingBackend, RetryPolicy, VolumeKind,
+    ReconnectingBackend, RetryPolicy, VolumeKind, DEFAULT_MAX_ABANDONED,
 };
 use kwati_gui::state::{AppState, NetworkMountStatus};
 
@@ -825,4 +825,42 @@ fn a_dropped_slow_folder_leaves_nothing_to_the_next_banner(cx: &mut TestAppConte
             assert!(state.is_banner_about_network());
         });
     }
+}
+
+#[gpui::test]
+fn a_folder_clicked_again_and_again_opens_when_its_disk_wakes(cx: &mut TestAppContext) {
+    let root = fixture("impatient_clicks");
+    let target = root.join("second");
+    let (state, sleeping) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        target.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    let clicks = DEFAULT_MAX_ABANDONED + 1;
+    for _ in 0..clicks {
+        state.update(cx, |state, _| state.navigate_to(target.clone().into()));
+        cx.run_until_parked();
+    }
+    let pass_time = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    };
+    for _ in 0..80 {
+        pass_time(cx);
+    }
+    state.read_with(cx, |state, _| assert_eq!(state.status_message, None));
+
+    for _ in 0..clicks {
+        sleeping.release.send(()).unwrap();
+    }
+    for _ in 0..100 {
+        pass_time(cx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, target.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
 }
