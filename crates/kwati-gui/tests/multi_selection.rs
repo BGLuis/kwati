@@ -426,10 +426,19 @@ fn a_rubber_band_selects_what_a_sort_puts_under_it(cx: &mut TestAppContext) {
     update_state(&main, cx, |state| {
         state.toggle_sort(SortColumn::Name);
     });
-    let end = end + point(px(6.), px(0.));
-    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    // The pointer has not moved since.
+    assert_eq!(selected_names(&main, cx), ["bravo.txt", "alpha.txt"]);
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
     assert_eq!(selected_names(&main, cx), ["bravo.txt", "alpha.txt"]);
+
+    update_state(&main, cx, |state| {
+        state.toggle_sort(SortColumn::Name);
+    });
+    assert_eq!(
+        selected_names(&main, cx),
+        ["alpha.txt", "bravo.txt"],
+        "a rectangle that is gone selects nothing more"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

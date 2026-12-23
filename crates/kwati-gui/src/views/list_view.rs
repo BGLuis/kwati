@@ -1609,9 +1609,13 @@ impl ListView {
             return;
         }
         rb.current = event.position;
-        if !rb.is_drag() {
+        self.select_under_rubber_band(cx);
+    }
+
+    fn select_under_rubber_band(&mut self, cx: &mut Context<Self>) {
+        let Some(rb) = self.rubber_band.as_ref().filter(|rb| rb.is_drag()) else {
             return;
-        }
+        };
 
         let (left, top, right, bottom) = rb.rect();
         let base_selection = rb.base_selection.clone();
@@ -5496,6 +5500,10 @@ impl Render for ListView {
             )
         };
         if let Some(listing) = replaced_listing {
+            if self.rubber_band.is_some() {
+                // This frame tells where the new rows are.
+                cx.defer_in(window, |list, _, cx| list.select_under_rubber_band(cx));
+            }
             cx.background_executor()
                 .spawn(async move { drop(listing) })
                 .detach();
