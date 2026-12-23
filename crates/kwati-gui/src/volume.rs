@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::BackgroundExecutor;
-use kwati_core::{all_local_volumes, call_bounded, is_call_refused, volume_kind, VolumeKind};
+use kwati_core::{
+    all_local_volumes, call_bounded, is_call_refused, is_named_on_network, volume_kind, VolumeKind,
+};
 
 /// How long a question waits while too many others, given up on, are still unanswered. A volume
 /// that is only slow answers them in the meantime.
@@ -23,13 +25,14 @@ pub type VolumeKindQuery = Arc<dyn Fn(&Path) -> VolumeKind + Send + Sync>;
 pub struct VolumeQueries {
     own_threads: bool,
     kind_override: Option<VolumeKindQuery>,
+    network_mount_override: Option<PathBuf>,
 }
 
 impl VolumeQueries {
     pub(crate) fn on_own_threads() -> Self {
         Self {
             own_threads: true,
-            kind_override: None,
+            ..Self::default()
         }
     }
 
@@ -37,6 +40,19 @@ impl VolumeQueries {
         Self {
             own_threads: true,
             kind_override: Some(query),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn name_network_mount(&mut self, mount: PathBuf) {
+        self.network_mount_override = Some(mount);
+    }
+
+    /// Whether the name of `path` alone puts it on the network. Never waits for the volume.
+    pub(crate) fn is_named_on_network(&self, path: &Path) -> bool {
+        match &self.network_mount_override {
+            Some(mount) => path.starts_with(mount),
+            None => is_named_on_network(path),
         }
     }
 

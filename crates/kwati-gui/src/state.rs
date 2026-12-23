@@ -16,12 +16,12 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, default_place_entries_with, is_call_refused, is_named_on_network,
-    list_dir_on_volume, list_trash, settings_path, sort_entries_grouped, sort_entries_with,
-    standard_places, volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile,
-    ConnectionState, DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History,
-    HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions,
-    LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
+    default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
+    list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
+    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
+    DirWatcher, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
+    IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions, LocalBackend,
+    Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher,
     RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection, Settings,
     SettingsWarning, SortColumn, SortDirection, SortOrder, TrashItem, UndoStack, ViewMode,
     VolumeKind,
@@ -1367,6 +1367,13 @@ impl AppState {
         self.volume_queries = VolumeQueries::with_kind(query);
     }
 
+    /// Makes the mount table name `mount` as a network mount. Call it after
+    /// [`Self::set_volume_query_for_test`].
+    #[doc(hidden)]
+    pub fn name_network_mount_for_test(&mut self, mount: PathBuf) {
+        self.volume_queries.name_network_mount(mount);
+    }
+
     /// The volume of the current folder, or `None` until it was found. Never asks the disk.
     pub fn current_volume_kind(&self) -> Option<VolumeKind> {
         let Location::Local(current) = &self.current_location else {
@@ -1376,10 +1383,12 @@ impl AppState {
         (path == current).then_some(*kind)
     }
 
-    /// Whether what the banner reports is known to be on the network. A folder that is only slow,
-    /// or whose volume has not answered, is not.
+    /// Whether what the banner reports is known to be on the network: by its name or by the last
+    /// answer of its volume. A folder that is only slow is not.
     pub fn is_banner_about_network(&self) -> bool {
-        !self.banner_off_network || self.connecting.is_some()
+        let is_connecting =
+            self.network_status == NetworkMountStatus::Connecting && self.connecting.is_some();
+        !self.banner_off_network || is_connecting
     }
 
     /// Returns a reference to the first currently selected entry, if any.
@@ -1845,23 +1854,28 @@ impl AppState {
             let volume = match &target {
                 Location::Remote { .. } => Ok(VolumeKind::Network),
                 Location::Local(path) => {
-                    let named_on_network = {
-                        let path = path.clone();
+                    // By its name or by the last answer. It holds until the volume says otherwise.
+                    let expects_network = is_network || {
+                        let (queries, path) = (queries.clone(), path.clone());
                         background
-                            .spawn(async move { is_named_on_network(&path) })
+                            .spawn(async move { queries.is_named_on_network(&path) })
                             .await
                     };
                     let volume = find_volume(&queries, &background, path, timeout, || {
                         this.update(cx, |state, cx| {
                             if known_volume.is_none()
-                                && state.show_connecting(arrival, named_on_network)
+                                && state.show_connecting(arrival, expects_network)
                             {
                                 cx.notify();
                             }
                         })
                         .ok();
                     })
-                    .await;
+                    .await
+                    .map(|kind| match kind {
+                        VolumeKind::Unknown if expects_network => VolumeKind::Network,
+                        kind => kind,
+                    });
                     if let Ok(kind) = volume {
                         this.update(cx, |state, cx| {
                             if state.volume_answered(&target, arrival, kind) {
@@ -1870,7 +1884,7 @@ impl AppState {
                         })
                         .ok();
                     }
-                    volume.map_err(|err| (named_on_network.then_some(VolumeKind::Network), err))
+                    volume.map_err(|err| (expects_network.then_some(VolumeKind::Network), err))
                 }
             };
             let (volume, result) = match volume {
