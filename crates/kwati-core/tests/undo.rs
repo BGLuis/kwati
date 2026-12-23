@@ -349,6 +349,26 @@ fn undo_tells_apart_items_trashed_in_the_same_second() {
     }
 }
 
+/// Time this thread has spent running, without what a busy machine gives to other programs.
+#[cfg(unix)]
+fn thread_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for the write.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// The time threads run is only known in steps of about 16 ms there, so this is the clock.
+#[cfg(windows)]
+fn thread_time() -> Duration {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed()
+}
+
 #[test]
 fn trash_ids_scale_with_the_number_of_items() {
     let trashed = |count: usize| -> (Vec<PathBuf>, Vec<TrashItem>) {
@@ -361,18 +381,18 @@ fn trash_ids_scale_with_the_number_of_items() {
             .unzip()
     };
     let time = |trashes: &[(Vec<PathBuf>, Vec<TrashItem>)]| {
-        let start = Instant::now();
+        let start = thread_time();
         let targets: Vec<_> = trashes
             .iter()
             .flat_map(|(paths, items)| match_trashed(paths, items))
             .collect();
-        let elapsed = start.elapsed();
+        let elapsed = thread_time() - start;
         assert!(targets.iter().all(|target| target.trash_id.is_some()));
         elapsed
     };
 
-    // Both look up as many items, so that a busy machine slows them alike and `together` takes
-    // about as long as `apart`. They are many so that even a cheap search for each item shows.
+    // Both look up as many items, so `together` takes about as long as `apart`. They are many so
+    // that even a cheap search for each item shows.
     let apart: Vec<_> = (0..20).map(|_| trashed(1_000)).collect();
     let together = [trashed(20_000)];
     let (mut apart_time, mut together_time) = (Duration::MAX, Duration::MAX);
