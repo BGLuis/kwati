@@ -1169,6 +1169,71 @@ fn a_deleted_folder_does_not_disconnect_its_share(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[gpui::test]
+fn a_share_that_was_not_identified_shows_the_banner_when_it_goes_silent(cx: &mut TestAppContext) {
+    let root = fixture("unidentified_share");
+    let (state, _silent) = state_on_a_folder_gone_silent(cx, &root, VolumeKind::Unknown);
+    let seen = record_banner(&state, cx);
+
+    state.update(cx, |state, _| {
+        state.name_network_mount_for_test(root.clone());
+        state.reload_entries();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(NetworkMountStatus::Connecting, true)]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn going_back_to_a_slow_local_folder_ends_the_banner_of_a_share(cx: &mut TestAppContext) {
+    let root = fixture("back_from_share");
+    let share = root.join("second");
+    let is_silent = Arc::new(AtomicBool::new(false));
+    let silent = Arc::clone(&is_silent);
+    let (_release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+            if silent.load(Ordering::SeqCst) {
+                let _ = gate.lock().unwrap().recv();
+            }
+            VolumeKind::Local
+        }));
+        state.name_network_mount_for_test(share.clone());
+        state.attach(cx);
+        state
+    });
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the first read", |state| {
+        !state.entries.is_empty()
+    });
+    is_silent.store(true, Ordering::SeqCst);
+    let seen = record_banner(&state, cx);
+
+    for folder in [share, root.clone()] {
+        state.update(cx, |state, _| state.navigate_to(folder.into()));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+    }
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (NetworkMountStatus::Connecting, true),
+            (NetworkMountStatus::Connecting, false),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What the watchers of a test did, each on the thread that did it.
 #[derive(Default)]
 struct WatcherLog {

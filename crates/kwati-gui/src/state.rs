@@ -1902,9 +1902,10 @@ impl AppState {
                     };
                     let volume = find_volume(&queries, &background, path, limit, || {
                         this.update(cx, |state, cx| {
-                            if known_volume.is_none()
-                                && state.show_connecting(arrival, expects_network)
-                            {
+                            // A banner that is already up may be about another folder.
+                            let needs_banner = known_volume != Some(VolumeKind::Local)
+                                || state.network_status == NetworkMountStatus::Connecting;
+                            if needs_banner && state.show_connecting(arrival, expects_network) {
                                 cx.notify();
                             }
                         })
