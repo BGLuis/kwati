@@ -310,3 +310,19 @@ fn selection_revision_increments_on_mutations_and_equality_ignores_revision() {
     assert_ne!(sel1.revision(), sel2.revision());
     assert_eq!(sel1, sel2);
 }
+
+#[test]
+fn a_file_that_left_the_folder_is_neither_selected_nor_the_start_of_a_range() {
+    let [kept, gone] = ["/kept", "/gone"].map(|path| Location::Local(path.into()));
+    for anchor in [&kept, &gone] {
+        let mut selection = Selection::new();
+        selection.toggle(kept.clone());
+        selection.toggle(gone.clone());
+        selection.set_anchor(Some(anchor.clone()));
+
+        selection.retain(|location| *location == kept);
+
+        assert!(selection.is_selected(&kept) && !selection.is_selected(&gone));
+        assert_eq!(selection.anchor(), Some(anchor).filter(|a| **a == kept));
+    }
+}

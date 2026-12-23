@@ -251,14 +251,12 @@ impl RowCache {
         row
     }
 
-    /// Keeps the rows that are still listed. Their icons stay, but are looked up on disk again:
-    /// neither a new `.git` folder in a repository nor a file made executable shows in what the
-    /// listing tells.
-    fn listing_changed(&mut self, is_listed: impl Fn(&Location) -> bool) {
-        self.rows.retain(|loc, row| {
-            row.is_icon_checked = false;
-            is_listed(loc)
-        });
+    /// Has the icons looked up on disk again, and shows the old ones until then: neither a new
+    /// `.git` folder in a repository nor a file made executable shows in what the listing tells.
+    fn listing_changed(&mut self) {
+        self.rows
+            .values_mut()
+            .for_each(|row| row.is_icon_checked = false);
     }
 
     fn clear_text(&mut self) {
@@ -876,6 +874,12 @@ impl ListView {
     #[doc(hidden)]
     pub fn cached_icon(&self, ix: usize) -> Option<IconName> {
         self.cached_row(ix)?.icon
+    }
+
+    /// The lines of the label held for the tile at `ix`, or `None` until that tile is rendered.
+    #[doc(hidden)]
+    pub fn cached_label(&self, ix: usize) -> Option<(SharedString, Option<SharedString>)> {
+        self.cached_row(ix)?.grid_label.clone()
     }
 
     fn cached_row(&self, ix: usize) -> Option<&CachedRow> {
@@ -5177,7 +5181,6 @@ impl ListView {
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
         if dir_changed {
-            self.row_cache.rows.clear();
             self.pending_icon_probes.clear();
             self.cancel_pending_thumbnails();
             self.rename_state = None;
@@ -5190,8 +5193,7 @@ impl ListView {
                 self.restore_focus_after_rename = true;
             }
         }
-        self.row_cache
-            .listing_changed(|loc| state.entry_index_of(loc.path()).is_some());
+        self.row_cache.listing_changed();
 
         let previous = std::mem::replace(&mut self.drawn_listing, state.listing());
 
@@ -6814,6 +6816,25 @@ mod tests {
         assert!(cache.set_icon(&probe(2), IconName::Folder));
         assert!(!cache.set_icon(&probe(1), IconName::FolderProjects));
         assert_eq!(cache.rows[&location].icon, Some(IconName::Folder));
+    }
+
+    #[test]
+    fn a_probe_of_a_folder_is_not_shown_for_the_file_that_replaced_it() {
+        let folder = Entry::new("repo".into(), "/repo".into(), true);
+        let file = Entry::new("repo".into(), "/repo".into(), false);
+        let location = Location::from(&folder);
+        let mut cache = RowCache::default();
+        cache.row(&location, &folder);
+        let probe = IconProbe {
+            location: location.clone(),
+            stamp: RowStamp::of(&folder),
+            frame: 1,
+            base: IconName::Folder,
+        };
+
+        cache.row(&location, &file);
+        assert!(!cache.set_icon(&probe, IconName::FolderProjects));
+        assert_eq!(cache.rows[&location].icon, None);
     }
 
     #[test]

@@ -14,14 +14,14 @@ use kwati_core::grouping::{
     local_today, sort_entries_grouped_with_date, system_time_to_local_date,
 };
 use kwati_core::{
-    Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate, Settings,
-    SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    format_date, Entry, FixedOffset, ListDensity, Local, Location, MotionPreference, NaiveDate,
+    Settings, SortColumn, SortDirection, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
     GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE,
     MIN_GRID_ICON_SIZE, MIN_LIST_ICON_SIZE,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::{register_text_input_keybindings, IconName};
-use kwati_gui::state::AppState;
+use kwati_gui::state::{AppState, PreparedListing};
 use kwati_gui::tokens::{size as token_size, Fonts, BODY_SIZE};
 use kwati_gui::views::list_view::{
     fit_two_line_label, grid_columns_for_width, COMPACT_ROW_HEIGHT, GRID_GAP, GRID_PAD_X,
@@ -687,6 +687,9 @@ fn a_change_keeps_the_cache_of_other_rows(cx: &mut TestAppContext) {
     let mut entries = listed.clone();
     entries.insert(0, entry_in(&dir, "0_new", true));
     entries[3].size = Some(4_096);
+    let days_400 = Duration::from_secs(400 * 24 * 60 * 60);
+    entries[4].modified = Some(SystemTime::now() - days_400);
+    let expected_date = format_date(entries[4].modified, local_today(), &Local);
     show_entries(&main, entries, cx);
 
     assert_eq!(icon(0, cx), Some(IconName::Folder));
@@ -695,6 +698,8 @@ fn a_change_keeps_the_cache_of_other_rows(cx: &mut TestAppContext) {
     assert_eq!(size_after.as_ptr(), size.as_ptr(), "not worked out again");
     assert_eq!(date_after.as_ptr(), date.as_ptr(), "not worked out again");
     assert_eq!(details(3, cx).0, "4,0 KB");
+    assert_eq!(details(4, cx).1, expected_date);
+    assert_ne!(expected_date, date);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1869,6 +1874,71 @@ fn a_grouped_grid_drawn_in_another_way_shows_its_start(cx: &mut TestAppContext) 
     show_entries(&main, entries, cx);
     change(|state| state.set_current_view_mode(ViewMode::Grid), cx);
     assert_eq!(grouped_scroll_top(&main, cx), (0, px(0.)), "view mode");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn grid_labels_are_cut_again_for_another_width_or_font(cx: &mut TestAppContext) {
+    let dir = fixture("grid_labels_again", 1);
+    let (main, cx) = open_window(cx, &dir);
+    let label = |cx: &mut VisualTestContext| {
+        main.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let label = main.read_with(cx, |main, cx| main.list.read(cx).cached_label(1));
+        // Held by the caller, so that no later label can take its address.
+        label.unwrap().0
+    };
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_view_mode(ViewMode::Grid);
+            cx.notify();
+        })
+    });
+    let first = label(cx);
+    assert_eq!(label(cx).as_ptr(), first.as_ptr(), "nothing changed");
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.settings.grid_icon_size = MAX_GRID_ICON_SIZE;
+            cx.notify();
+        })
+    });
+    let wider = label(cx);
+    assert_ne!(wider.as_ptr(), first.as_ptr());
+
+    cx.update(|_, cx| {
+        let mut fonts = Fonts::get(cx);
+        fonts.sans = "Another Font".into();
+        cx.set_global(fonts);
+    });
+    assert_ne!(label(cx).as_ptr(), wider.as_ptr());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn groups_prepared_for_another_column_are_not_shown(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_other_column", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let entries = vec![
+        entry_in(&dir, "b.txt", false),
+        entry_in(&dir, "a.txt", false),
+    ];
+    show_grouped(&main, SortColumn::Name, entries.clone(), local_today(), cx);
+    let labels = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.list.read(cx).grouped_section_labels())
+    };
+    let by_name = labels(cx);
+
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.apply_listing(PreparedListing::new(entries, Some(SortColumn::Size)));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(labels(cx), by_name);
 
     let _ = fs::remove_dir_all(&dir);
 }

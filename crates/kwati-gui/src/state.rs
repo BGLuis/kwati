@@ -3886,4 +3886,14 @@ mod tests {
         assert_eq!(removed.path(), Some(Path::new("/kwati-gone")));
         assert_eq!(state.places()[0].path(), Some(Path::new("/kwati-kept")));
     }
+
+    #[test]
+    fn a_listing_equal_to_the_one_shown_brings_its_own_groups() {
+        let entries = vec![Entry::new("a.txt".into(), "/a.txt".into(), false)];
+        let shown = PreparedListing::new(entries.clone(), None);
+        let listing = PreparedListing::new(entries, Some(SortColumn::Name)).or_shown(&shown);
+
+        assert!(listing.has_entries_of(&shown));
+        assert!(listing.groups.is_some());
+    }
 }

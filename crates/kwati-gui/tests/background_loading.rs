@@ -457,6 +457,30 @@ fn a_change_that_waits_does_not_bring_back_a_cancelled_banner(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_reload_keeps_only_the_selected_files_that_it_lists(cx: &mut TestAppContext) {
+    let (state, backend) = state_on_old_folder(cx);
+    backend.set_folder("/old", &["a.txt", "b.txt"]);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    let on_server = remote("/old/a.txt");
+    state.update(cx, |state, _| {
+        state.select_location(on_server.clone());
+        state.toggle_select_location(remote("/old/b.txt"));
+        // A file of this computer with the path of one on the server.
+        state.toggle_select_location(Location::Local("/old/a.txt".into()));
+        assert_eq!(state.selected_count(), 3);
+    });
+
+    backend.set_folder("/old", &["a.txt"]);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.selected_locations(), [on_server]);
+        assert_eq!(state.selected_count(), 1);
+    });
+}
+
+#[gpui::test]
 fn a_folder_just_opened_does_not_wait_for_the_one_before(cx: &mut TestAppContext) {
     let (state, backend) = state_on_old_folder(cx);
     reload_in_100_ms(&state, cx, &backend);
