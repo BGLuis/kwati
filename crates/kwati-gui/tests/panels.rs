@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, TestAppContext,
-    VisualTestContext,
+    point, px, size, AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton,
+    Pixels, TestAppContext, VisualTestContext,
 };
 use kwati_core::{Location, MotionPreference};
 use kwati_gui::layout::{
@@ -262,6 +262,25 @@ fn a_hover_draws_only_its_own_pane(cx: &mut TestAppContext) {
     let after = draws(&main, cx);
     assert!(after[3] > before[3], "the list shows what is hovered");
     assert_eq!(after[..3], before[..3]);
+}
+
+#[gpui::test]
+fn a_drag_of_files_that_leaves_the_window_takes_its_mark_with_it(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt"], "drag_out", cx);
+    let position = cx.debug_bounds("place-row-0").unwrap().center();
+    cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths::default(),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position });
+    let before = draws(&main, cx);
+    cx.simulate_event(FileDropEvent::Exited);
+    let after = draws(&main, cx);
+    assert!(
+        after[0] > before[0],
+        "the sidebar still marks where to drop"
+    );
+    assert!(after[3] > before[3], "the list still marks where to drop");
 }
 
 #[gpui::test]
