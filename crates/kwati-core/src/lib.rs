@@ -1216,7 +1216,8 @@ mod tests {
         use std::time::{Duration, UNIX_EPOCH};
 
         let written = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        let fine = written + Duration::from_nanos(1);
+        // The coarsest step below a second, that of exFAT. Windows drops one of a nanosecond.
+        let fine = written + Duration::from_millis(10);
         for (modified, now, expected) in [
             (written, written + Duration::from_millis(1_999), true),
             (written, written + Duration::from_secs(2), false),
