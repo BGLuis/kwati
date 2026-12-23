@@ -1917,6 +1917,41 @@ fn files_deleted_above_the_screen_move_a_grouped_grid_as_much_as_its_files(
 }
 
 #[gpui::test]
+fn files_created_at_the_end_do_not_pull_a_grouped_grid_along(cx: &mut TestAppContext) {
+    let dir = fixture("grouped_grid_new_end", 0);
+    let (main, cx) = open_window(cx, &dir);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+    let files = files_of(today, "file", 300);
+    let new = files_of(today, "new", 100);
+    show_grouped(&main, SortColumn::Date, files.clone(), today, cx);
+    let cols = main.read_with(cx, |main, cx| main.list.read(cx).grid_columns());
+
+    // No file on screen is left.
+    scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+    land(&main, &files[..200], cx);
+    let shorter = grouped_scroll_px(&main, cx);
+    for count in (10..=100).step_by(10) {
+        land(&main, &[&files[..200], &new[..count]].concat(), cx);
+        assert_scrolled_to(&main, shorter, &format!("{count} created"), cx);
+    }
+
+    // The first files on screen are left, but too close to the end to keep their height.
+    land(&main, &files, cx);
+    scroll_grouped_to(&main, usize::MAX, px(0.), cx);
+    let before = grouped_scroll_px(&main, cx);
+    let left = &files[..300 - 2 * cols];
+    land(&main, left, cx);
+    assert_scrolled_to(&main, before - GRID_ROW_HEIGHT * 2., "two rows deleted", cx);
+    for rows in 1..=10 {
+        land(&main, &[left, &new[..rows * cols]].concat(), cx);
+        let missing = GRID_ROW_HEIGHT * 2_usize.saturating_sub(rows) as f32;
+        assert_scrolled_to(&main, before - missing, &format!("{rows} rows created"), cx);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn a_grouped_grid_forgets_the_file_it_followed_once_it_was_at_its_start(cx: &mut TestAppContext) {
     let dir = fixture("grouped_grid_forgets", 0);
     let (main, cx) = open_window(cx, &dir);

@@ -174,7 +174,8 @@ struct ExitingRow {
 const MAX_CACHED_ROWS: usize = 2_048;
 
 /// How many files above the screen a grouped grid looks at, once the listing changed, for one to
-/// follow when none on screen is left.
+/// follow when none on screen is left. Only a folder of up to as many files is searched whole, to
+/// show its start when none of them is left.
 const MAX_FILES_TO_FOLLOW: usize = 1_000;
 
 /// What the listing tells of an entry that the size, date, or icon of its row depends on.
@@ -327,9 +328,10 @@ struct GroupedGridLayout {
     row_to_tile_row: Vec<Option<usize>>,
 }
 
-/// The file that a grouped grid keeps at the same height when its listing changes. It stays the
-/// same one until the user scrolls: the first file of a row moves by a whole row when one above it
-/// is deleted, so following whichever comes first would add up to more than the files moved.
+/// The file on screen that a grouped grid keeps at the same height when its listing changes. It
+/// stays the same one until the user scrolls: the first file of a row moves by a whole row when
+/// one above it is deleted, so following whichever comes first would add up to more than the files
+/// moved.
 struct FollowedFile {
     path: PathBuf,
     /// Where its row starts, measured down from the top of the visible area.
@@ -953,8 +955,8 @@ impl ListView {
     /// Where to scroll so that what was on screen stays there, now that `self.grouped_layout`
     /// replaced `old`, which was scrolled by `scroll` with `top_row` first, and the file that this
     /// follows. That is `followed`, or else the first file on screen that is still in its place
-    /// among the others, or the nearest one above the screen. `None` when the folder holds other
-    /// files altogether.
+    /// among the others, or the nearest one above the screen, which is not remembered. `None` when
+    /// none of the files is left and they were at most [`MAX_FILES_TO_FOLLOW`].
     fn kept_grouped_scroll(
         &self,
         old: &GroupedGridLayout,
@@ -996,7 +998,9 @@ impl ListView {
         if let Some((ix, top)) = found {
             let y = old_top(ix) - scroll;
             let path = drawn.entries[ix].path.clone();
-            return Some((top - y, Some(FollowedFile { path, y, scroll })));
+            // The end of a shorter list may never let a file from above reach its height again.
+            let followed = (ix >= first).then_some(FollowedFile { path, y, scroll });
+            return Some((top - y, followed));
         }
         let is_other_folder = drawn.entries.len() <= MAX_FILES_TO_FOLLOW
             && !drawn
