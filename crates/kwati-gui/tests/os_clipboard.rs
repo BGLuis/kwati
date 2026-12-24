@@ -169,6 +169,35 @@ fn files_cut_in_another_application_are_moved_once(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[gpui::test]
+fn a_paste_that_finds_the_cut_replaced_stops_dimming_it(cx: &mut TestAppContext) {
+    let root = fixture("replaced");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    let list = main.read_with(cx, |main, _| main.list.clone());
+    // The row fades to its new look, and each of its frames asks for the next until it is there.
+    let frames =
+        |cx: &mut VisualTestContext| list.read_with(cx, |list, _| list.animation_frame_requests());
+    let settle = |cx: &mut VisualTestContext| {
+        std::thread::sleep(kwati_gui::motion::SETTLE);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+
+    press(cx, "ctrl-a ctrl-x");
+    settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("text".into()));
+    let dimmed = frames(cx);
+    press(cx, "f12");
+    assert_eq!(frames(cx), dimmed, "the listing was not settled");
+
+    press(cx, "ctrl-v");
+    assert_eq!(status(&main, cx), "Nada para colar");
+    assert_eq!(cut_location_set(), None);
+    assert!(frames(cx) > dimmed, "the row stays dimmed");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// On Wayland a clear made without focus does nothing, which writing the cut again stands for.
 #[gpui::test]
 fn a_cut_moved_without_focus_is_cleared_when_focus_returns(cx: &mut TestAppContext) {

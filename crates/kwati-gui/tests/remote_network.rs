@@ -1055,6 +1055,39 @@ fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui
     read.join().unwrap();
 }
 
+#[gpui::test]
+fn the_header_shows_that_a_connection_was_cancelled(cx: &mut gpui::TestAppContext) {
+    use kwati_gui::views::header_view::{remote_header_info, RemoteBadgeState};
+
+    let folder = Location::Remote {
+        profile_id: "srv".into(),
+        path: "/a".into(),
+    };
+    let (main, vcx) = open_main_view(folder, 3, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    state.update(vcx, |state, _| state.connecting = Some("srv".into()));
+    show_status(&state, NetworkMountStatus::Connecting, vcx);
+    let badge = |vcx: &mut gpui::VisualTestContext| {
+        state.read_with(vcx, |state, _| remote_header_info(state).unwrap().state)
+    };
+    let header_draws = |vcx: &mut gpui::VisualTestContext| {
+        main.read_with(vcx, |main, cx| main.header.read(cx).render_count)
+    };
+    assert_eq!(badge(vcx), RemoteBadgeState::Reconnecting);
+    let before = header_draws(vcx);
+
+    // Pressing the button would draw the whole window, whoever is notified.
+    main.update(vcx, |main, cx| {
+        main.network.update(cx, |network, cx| network.cancel(cx))
+    });
+    vcx.run_until_parked();
+    assert_eq!(badge(vcx), RemoteBadgeState::Disconnected);
+    assert!(
+        header_draws(vcx) > before,
+        "the header still shows the connection in progress"
+    );
+}
+
 /// What the connection row may go through over a folder, starting and ending with `at_rest`.
 fn statuses_around(at_rest: NetworkMountStatus) -> [NetworkMountStatus; 5] {
     use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
