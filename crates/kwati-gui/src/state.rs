@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::{select_biased, FutureExt, StreamExt};
 use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
 use kwati_core::grouping::{
@@ -419,6 +419,8 @@ pub struct AppState {
     pub network_status: NetworkMountStatus, // Owned by guinet-worker
     pub connecting_since: Option<Instant>,
     pub remote: RemoteSessions,
+    /// Why the system keychain cannot be used, once that is known.
+    keychain_problem: Option<oneshot::Receiver<String>>,
     /// Set when a connection needs an answer; the remote dialogs take it.
     pub remote_prompt: Option<RemotePrompt>,
     pub archive_password_prompt: Option<ArchivePasswordPrompt>,
@@ -546,6 +548,7 @@ impl AppState {
             network_status: NetworkMountStatus::Disconnected,
             connecting_since: None,
             remote: RemoteSessions::in_memory(),
+            keychain_problem: None,
             remote_prompt: None,
             archive_password_prompt: None,
             connecting: None,
@@ -641,8 +644,9 @@ impl AppState {
                 Err(_) => {}
             }
         }
-        let (remote, problem) = RemoteSessions::load_native();
+        let (remote, problem, keychain_problem) = RemoteSessions::load_native();
         state.remote = remote;
+        state.keychain_problem = Some(keychain_problem);
         if state.status_message.is_none() {
             state.status_message = problem;
         }
@@ -1402,6 +1406,20 @@ impl AppState {
                     }
                 }
             }));
+        }
+        if let Some(problem) = self.keychain_problem.take() {
+            cx.spawn(async move |this, cx| {
+                let Ok(problem) = problem.await else {
+                    return;
+                };
+                let _ = this.update(cx, |state, cx| {
+                    if state.status_message.is_none() {
+                        state.status_message = Some(problem);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         self.sync_frame_background(None, cx);
     }

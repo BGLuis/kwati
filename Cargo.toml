@@ -20,6 +20,11 @@ proc-macro-error2 = { path = "patches/proc-macro-error2-2.0.1" }
 # cut marker, so upgrading does not remove the need for this patch. examples/, docs/ and tests/
 # are left out of the copy.
 gpui = { path = "patches/gpui-0.2.2" }
+# gpui reads the name of every installed font before it opens a window. When the fonts are not in
+# the page cache, fontdb 0.16.2 reads most of their contents for it, one file at a time, which held
+# the window back for seconds. The patch reads only the parts it needs, on a few threads. fontdb
+# 0.23.0 still loads them the same way. examples/ and the CI files are left out of the copy.
+fontdb = { path = "patches/fontdb-0.16.2" }
 
 # Pure-Rust media/raster decoders are 10x-50x slower at opt-level = 0 and freeze dev runs.
 [profile.dev.package.hayro]
