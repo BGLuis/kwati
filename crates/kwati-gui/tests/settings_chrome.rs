@@ -749,6 +749,18 @@ fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("ctrl-2");
     assert!(cx.debug_bounds("header-group-items").is_some());
+    // The folder preview comes from a real thread, and draws the list again when it arrives.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while main.read_with(cx, |main, cx| {
+        main.list.read(cx).ready_folder_preview_count() == 0
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the folder preview"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cx.run_until_parked();
+    }
     assert_follows("the view mode", cx);
     cx.simulate_keystrokes("ctrl-g");
     assert_follows("the grouping button", cx);
