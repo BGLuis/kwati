@@ -654,6 +654,7 @@ use kwati_gui::actions::open_with::{
     applications_for, launch_application, launch_custom_command, menu_applications_for,
     which_in_path, AppInfo, ExecutableKind,
 };
+use kwati_gui::views::context_menu::{ContextMenuAction, ContextMenuEvent};
 use kwati_gui::views::dialogs::DialogKind;
 
 static XDG_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -2180,6 +2181,74 @@ fn confirm_executable_dialog_grants_exec_bit_and_saves_policy(cx: &mut TestAppCo
         app_state.read_with(cx, |s, _| s.executable_open_policy()),
         kwati_core::ExecutableOpenPolicy::Run
     );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+/// Even with "always run" remembered, granting the execute permission is the user's decision.
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn running_a_file_without_exec_permission_asks_first(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("run_without_exec_bit");
+    let files = temp_dir.join("files");
+    let script = files.join("install");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (main, cx) = open_with_main_view(cx, files);
+    let (app_state, dialogs, list, menu) = main.read_with(cx, |main, _| {
+        (
+            main.app_state.clone(),
+            main.dialogs.clone(),
+            main.list.clone(),
+            main.context_menu.clone(),
+        )
+    });
+    app_state.update(cx, |state, _| {
+        state
+            .set_executable_open_policy(kwati_core::ExecutableOpenPolicy::Run)
+            .unwrap();
+        state.select_index(0);
+    });
+
+    let assert_asks = |cx: &mut VisualTestContext, from: &str| {
+        cx.run_until_parked();
+        let (dialog, _) = open_with_dialog_state(&main, cx);
+        assert!(
+            matches!(
+                &dialog,
+                DialogKind::ConfirmExecutable {
+                    target_path,
+                    kind: ExecutableKind::Script,
+                    needs_exec_bit: true,
+                    ..
+                } if *target_path == script
+            ),
+            "{from}: {dialog:?}"
+        );
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o111,
+            0,
+            "{from}"
+        );
+        dialogs.update(cx, |d, cx| d.close(cx));
+        cx.run_until_parked();
+    };
+
+    list.update(cx, |list, cx| list.open_selected(cx));
+    assert_asks(cx, "open");
+
+    for action in [
+        ContextMenuAction::RunExecutable,
+        ContextMenuAction::RunExecutableInTerminal,
+    ] {
+        let from = format!("{action:?}");
+        menu.update(cx, |_, cx| cx.emit(ContextMenuEvent::Execute(action)));
+        assert_asks(cx, &from);
+    }
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

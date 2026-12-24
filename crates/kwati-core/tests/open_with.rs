@@ -812,12 +812,6 @@ fn magic_bytes_and_executable_kind_detection() {
     );
     assert_eq!(executable_kind(&elf), ExecutableKind::NativeBinary);
 
-    let non_exec_elf = root.path.join("mybin_noexec");
-    fs::write(&non_exec_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
-    assert_eq!(executable_kind(&non_exec_elf), ExecutableKind::None);
-    set_executable_bit(&non_exec_elf).unwrap();
-    assert_eq!(executable_kind(&non_exec_elf), ExecutableKind::NativeBinary);
-
     let pe = root.path.join("installer_noext");
     fs::write(&pe, b"MZ\x90\x00\x03\x00").unwrap();
     assert_eq!(
@@ -857,6 +851,103 @@ fn magic_bytes_and_executable_kind_detection() {
     assert_eq!(executable_kind(&exe), ExecutableKind::WindowsExecutable);
 
     assert_eq!(executable_kind(&root.path), ExecutableKind::None);
+}
+
+/// Little-endian ELF header followed by one program header per entry of `segments`.
+#[cfg(target_os = "linux")]
+fn elf_header(is_64_bit: bool, elf_type: u16, segments: &[u32]) -> Vec<u8> {
+    let (header_len, entry_len, table_at, entry_len_at, count_at) = if is_64_bit {
+        (64, 56, 32, 54, 56)
+    } else {
+        (52, 32, 28, 42, 44)
+    };
+    let mut bytes = vec![0; header_len + entry_len * segments.len()];
+    bytes[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 1 + is_64_bit as u8, 1, 1]);
+    bytes[16..18].copy_from_slice(&elf_type.to_le_bytes());
+    bytes[table_at] = header_len as u8;
+    bytes[entry_len_at] = entry_len as u8;
+    bytes[count_at] = segments.len() as u8;
+    for (ix, segment) in segments.iter().enumerate() {
+        let at = header_len + ix * entry_len;
+        bytes[at..at + 4].copy_from_slice(&segment.to_le_bytes());
+    }
+    bytes
+}
+
+/// Archives made on Windows extract programs without the execute permission, and they must still be
+/// offered to run, unlike the libraries and sources that normally lack it.
+#[test]
+#[cfg(target_os = "linux")]
+fn executable_kind_recognizes_programs_without_exec_permission() {
+    const REL: u16 = 1;
+    const EXEC: u16 = 2;
+    const DYN: u16 = 3;
+    const LOAD: u32 = 1;
+    const INTERP: u32 = 3;
+    const PHDR: u32 = 6;
+
+    let root = TestDir::new("kind_without_exec_bit");
+    let mut huge_table = elf_header(true, DYN, &[LOAD]);
+    huge_table[32..40].fill(0xff);
+    huge_table[54..58].fill(0xff);
+
+    let cases: &[(&str, Vec<u8>, ExecutableKind)] = &[
+        (
+            "game.x86_64",
+            elf_header(true, EXEC, &[PHDR, INTERP, LOAD]),
+            ExecutableKind::NativeBinary,
+        ),
+        (
+            "pie",
+            elf_header(true, DYN, &[PHDR, INTERP, LOAD]),
+            ExecutableKind::NativeBinary,
+        ),
+        (
+            "pie32",
+            elf_header(false, DYN, &[PHDR, INTERP, LOAD]),
+            ExecutableKind::NativeBinary,
+        ),
+        (
+            "libfoo.so",
+            elf_header(true, DYN, &[LOAD, LOAD]),
+            ExecutableKind::None,
+        ),
+        ("foo.o", elf_header(true, REL, &[]), ExecutableKind::None),
+        ("huge_table", huge_table, ExecutableKind::None),
+        (
+            "truncated",
+            b"\x7fELF\x02\x01".to_vec(),
+            ExecutableKind::None,
+        ),
+        (
+            "install",
+            b"#!/bin/sh\nexit 0\n".to_vec(),
+            ExecutableKind::Script,
+        ),
+        (
+            "spaced",
+            b"#! /usr/bin/env python3\n".to_vec(),
+            ExecutableKind::Script,
+        ),
+        (
+            "lib.rs",
+            b"#![allow(dead_code)]\n".to_vec(),
+            ExecutableKind::None,
+        ),
+        ("module.py", b"import os\n".to_vec(), ExecutableKind::None),
+    ];
+    for (name, bytes, expected) in cases {
+        let path = root.path.join(name);
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(executable_kind(&path), *expected, "{name}");
+    }
+
+    let script = root.path.join("install");
+    let err = launch_executable(&script, false).expect_err("must not run without the permission");
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    set_executable_bit(&script).unwrap();
+    assert_eq!(executable_kind(&script), ExecutableKind::Script);
+    launch_executable(&script, false).expect("runs once the permission is granted");
 }
 
 #[test]

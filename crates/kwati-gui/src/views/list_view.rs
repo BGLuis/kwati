@@ -84,7 +84,7 @@ fn size_text(entry: &Entry) -> String {
     format_size(entry.size.filter(|_| !entry.is_dir()))
 }
 
-fn path_needs_exec_bit(path: &Path, kind: ExecutableKind) -> bool {
+pub(super) fn path_needs_exec_bit(path: &Path, kind: ExecutableKind) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2178,6 +2178,11 @@ impl ListView {
                                     format!("Não foi possível abrir {}: {err}", path.display())
                                 }));
                             }
+                            let policy = if needs_exec_bit {
+                                ExecutableOpenPolicy::Ask
+                            } else {
+                                policy
+                            };
                             match policy {
                                 ExecutableOpenPolicy::Ask => OpenOutcome::Prompt {
                                     path,

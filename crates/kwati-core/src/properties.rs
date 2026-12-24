@@ -572,7 +572,14 @@ pub fn inspect_path_properties(path: &Path) -> io::Result<FileProperties> {
     } else {
         ExecutableKind::None
     };
-    let is_executable = exec_kind != ExecutableKind::None || is_unix_executable(effective_meta);
+    let runs_without_exec_bit = match exec_kind {
+        ExecutableKind::None => false,
+        ExecutableKind::NativeBinary | ExecutableKind::Script => cfg!(not(unix)),
+        ExecutableKind::AppImage
+        | ExecutableKind::DesktopEntry
+        | ExecutableKind::WindowsExecutable => true,
+    };
+    let is_executable = runs_without_exec_bit || is_unix_executable(effective_meta);
 
     let mime_type = if is_dir {
         Some("inode/directory".to_string())
