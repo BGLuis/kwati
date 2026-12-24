@@ -2519,12 +2519,13 @@ impl Window {
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.
     pub fn use_asset<A: Asset>(&mut self, source: &A::Source, cx: &mut App) -> Option<A::Output> {
-        let (task, _) = cx.fetch_asset::<A>(source);
+        let (task, is_new) = cx.fetch_asset::<A>(source);
         task.clone().now_or_never().or_else(|| {
             let asset_id = (TypeId::of::<A>(), hash(source));
             let view = self.current_view();
             let views = self.views_awaiting_asset.entry(asset_id).or_default();
-            let is_first = views.is_empty();
+            // An asset removed while it loaded is loaded again, and the first load may end last.
+            let is_first = is_new || views.is_empty();
             views.insert(view);
             if is_first {
                 self.spawn(cx, async move |cx| {
