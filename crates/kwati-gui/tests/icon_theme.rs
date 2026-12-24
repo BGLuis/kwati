@@ -2,10 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{px, rgb, size, AppContext as _, AssetSource, Hsla, TestAppContext};
+use gpui::{px, rgb, size, AppContext as _, AssetSource, Hsla, TestAppContext, VisualTestContext};
 use kwati_core::{
     IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, Location,
-    ResolvedIcon,
+    MotionPreference, PlaceEntry, ResolvedIcon,
 };
 use kwati_gui::components::{resolve_icon_color, Assets, IconName};
 use kwati_gui::state::AppState;
@@ -205,6 +205,42 @@ fn icon_theme_renders_custom_and_deleted_images_without_panic(cx: &mut TestAppCo
 
     cx.simulate_resize(size(px(1024.), px(720.)));
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_icon_that_finishes_loading_shows_in_every_pane_that_uses_it(cx: &mut TestAppContext) {
+    let dir = TempDir::new("two_panes");
+    let folder = dir.path.join("workspace");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    let custom_png = dir.path.join("custom.png");
+    fs::write(&custom_png, MINIMAL_PNG).unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(folder.clone()));
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state.settings.places = Some(vec![PlaceEntry::folder("Place", folder.clone())]);
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    let pictures = |cx: &mut VisualTestContext| cx.painted().matches("PolychromeSprite").count();
+    assert_eq!(pictures(cx), 0);
+
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, cx| {
+        state.set_icon_base(IconSource::Image(custom_png)).unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let shown = pictures(cx);
+    cx.update(|window, _| window.refresh());
+    let drawn_anew = pictures(cx);
+    assert!(drawn_anew >= 2, "the sidebar and the list use the icon");
+    assert_eq!(shown, drawn_anew, "a pane is still without the icon");
 }
 
 #[test]
