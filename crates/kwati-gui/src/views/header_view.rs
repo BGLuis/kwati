@@ -154,6 +154,9 @@ pub struct HeaderView {
     last_remote_state: Option<RemoteBadgeState>,
     last_network_badge: bool,
     motion: MotionTracker<HeaderMotionKey>,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl HeaderView {
@@ -187,8 +190,8 @@ impl HeaderView {
                     trash_active,
                     this.home.as_deref(),
                 ));
-                cx.notify();
             }
+            cx.notify();
         })
         .detach();
         let home = system_home_dir();
@@ -209,6 +212,7 @@ impl HeaderView {
             last_remote_state: None,
             last_network_badge: false,
             motion: MotionTracker::new(),
+            render_count: 0,
         }
     }
 
@@ -273,12 +277,13 @@ impl HeaderView {
             } else {
                 format!("/{typed}")
             };
-            self.app_state.update(cx, |state, _cx| {
+            self.app_state.update(cx, |state, cx| {
                 state.navigate_to(Location::Remote {
                     profile_id,
                     path: PathBuf::from(normalized),
                 });
                 state.clear_status();
+                cx.notify();
             });
             self.sync_address_input(cx);
             cx.emit(HeaderViewEvent::AddressClosed);
@@ -303,9 +308,10 @@ impl HeaderView {
             };
             let target_path = resolve_typed_path(&expanded);
             if target_path.exists() && target_path.is_dir() {
-                self.app_state.update(cx, |state, _cx| {
+                self.app_state.update(cx, |state, cx| {
                     state.navigate_to(target_path.clone().into());
                     state.clear_status();
+                    cx.notify();
                 });
                 self.sync_address_input(cx);
                 cx.emit(HeaderViewEvent::AddressClosed);
@@ -341,14 +347,20 @@ impl HeaderView {
     }
 
     fn on_up_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let moved = self.app_state.update(cx, |state, _cx| state.go_up());
+        let moved = self.app_state.update(cx, |state, cx| {
+            cx.notify();
+            state.go_up()
+        });
         if moved {
             self.leave_address(window, cx);
         }
     }
 
     fn on_back_click(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let moved = self.app_state.update(cx, |state, _cx| state.go_back());
+        let moved = self.app_state.update(cx, |state, cx| {
+            cx.notify();
+            state.go_back()
+        });
         if moved {
             self.leave_address(window, cx);
         }
@@ -360,7 +372,10 @@ impl HeaderView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let moved = self.app_state.update(cx, |state, _cx| state.go_forward());
+        let moved = self.app_state.update(cx, |state, cx| {
+            cx.notify();
+            state.go_forward()
+        });
         if moved {
             self.leave_address(window, cx);
         }
@@ -605,6 +620,7 @@ impl HeaderView {
 
 impl Render for HeaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
         let now = Instant::now();

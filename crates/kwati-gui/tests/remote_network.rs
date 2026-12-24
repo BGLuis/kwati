@@ -1010,6 +1010,84 @@ fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
     }
 }
 
+#[gpui::test]
+fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui::TestAppContext) {
+    let remote = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+    let (retrying, is_retrying) = mpsc::channel();
+    let (server_is_back, wait_for_server) = mpsc::channel::<()>();
+    let wait_for_server = Mutex::new(wait_for_server);
+    let connected_before = AtomicBool::new(false);
+    let connection = ReconnectingBackend::new(
+        move || {
+            if connected_before.swap(true, Ordering::SeqCst) {
+                retrying.send(()).unwrap();
+                let _ = wait_for_server.lock().unwrap().recv();
+            }
+            Ok(Box::new(DroppedSession))
+        },
+        RetryPolicy::new(Duration::ZERO, 2),
+    )
+    .unwrap();
+    let (main, vcx) = open_main_view(remote("/a"), 3, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    let backend = state.update(vcx, |state, cx| {
+        state.remote.add_connection("srv", connection);
+        cx.notify();
+        state.current_backend().unwrap()
+    });
+    vcx.run_until_parked();
+    let header_draws = |vcx: &mut gpui::VisualTestContext| {
+        main.read_with(vcx, |main, cx| main.header.read(cx).render_count)
+    };
+    let before = header_draws(vcx);
+
+    let read = std::thread::spawn(move || backend.list(&remote("/b")).is_err());
+    is_retrying.recv().unwrap();
+    // The connection row does this on every frame while the folder is read.
+    main.update(vcx, |main, cx| main.network.update(cx, |_, cx| cx.notify()));
+    vcx.run_until_parked();
+    assert!(header_draws(vcx) > before);
+
+    drop(server_is_back);
+    read.join().unwrap();
+}
+
+#[gpui::test]
+fn the_header_shows_that_a_connection_was_cancelled(cx: &mut gpui::TestAppContext) {
+    use kwati_gui::views::header_view::{remote_header_info, RemoteBadgeState};
+
+    let folder = Location::Remote {
+        profile_id: "srv".into(),
+        path: "/a".into(),
+    };
+    let (main, vcx) = open_main_view(folder, 3, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+    state.update(vcx, |state, _| state.connecting = Some("srv".into()));
+    show_status(&state, NetworkMountStatus::Connecting, vcx);
+    let badge = |vcx: &mut gpui::VisualTestContext| {
+        state.read_with(vcx, |state, _| remote_header_info(state).unwrap().state)
+    };
+    let header_draws = |vcx: &mut gpui::VisualTestContext| {
+        main.read_with(vcx, |main, cx| main.header.read(cx).render_count)
+    };
+    assert_eq!(badge(vcx), RemoteBadgeState::Reconnecting);
+    let before = header_draws(vcx);
+
+    // Pressing the button would draw the whole window, whoever is notified.
+    main.update(vcx, |main, cx| {
+        main.network.update(cx, |network, cx| network.cancel(cx))
+    });
+    vcx.run_until_parked();
+    assert_eq!(badge(vcx), RemoteBadgeState::Disconnected);
+    assert!(
+        header_draws(vcx) > before,
+        "the header still shows the connection in progress"
+    );
+}
+
 /// What the connection row may go through over a folder, starting and ending with `at_rest`.
 fn statuses_around(at_rest: NetworkMountStatus) -> [NetworkMountStatus; 5] {
     use NetworkMountStatus::{Connecting, MountBusy, TimedOut};

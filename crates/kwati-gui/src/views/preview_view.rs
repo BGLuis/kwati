@@ -733,6 +733,9 @@ pub struct PreviewView {
     special_folders: SpecialFolders,
     _subscription: Subscription,
     _theme_subscription: Subscription,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl PreviewView {
@@ -744,6 +747,7 @@ impl PreviewView {
         let last_is_dark = Theme::get(cx).is_dark();
         let subscription = cx.observe(&app_state, |this, app_state, cx| {
             this.sync_with_selection(app_state, cx);
+            cx.notify();
         });
         let theme_subscription = cx.observe_global::<Theme>(|this, cx| {
             let is_dark = Theme::get(cx).is_dark();
@@ -782,6 +786,7 @@ impl PreviewView {
             special_folders: SpecialFolders::from_system(),
             _subscription: subscription,
             _theme_subscription: theme_subscription,
+            render_count: 0,
         }
     }
 
@@ -1347,6 +1352,7 @@ enum RenderPreviewBody {
 
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let theme = Theme::get(cx);
         let fonts = Fonts::get(cx);
 

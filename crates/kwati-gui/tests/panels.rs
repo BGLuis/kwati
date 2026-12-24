@@ -5,10 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, Modifiers, MouseButton, Pixels, TestAppContext,
-    VisualTestContext,
+    point, px, size, AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton,
+    Pixels, TestAppContext, VisualTestContext,
 };
-use kwati_core::Location;
+use kwati_core::{Location, MotionPreference, ViewMode};
 use kwati_gui::layout::{
     sheet_left_margin, PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT,
     PREVIEW_MIN, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN,
@@ -192,6 +192,179 @@ fn dragging_the_preview_edge_resizes_it(cx: &mut TestAppContext) {
         panels(&main, cx).preview,
         px(1024.) - LIST_MIN - SIDEBAR_DEFAULT - sheet_edges()
     );
+}
+
+/// A window on a folder with these files, which are gone once it is read.
+fn open_window_on<'a>(
+    files: &[&str],
+    name: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<MainView>, &'a mut VisualTestContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_test_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for file in files {
+        fs::write(dir.join(file), file).unwrap();
+    }
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    let _ = fs::remove_dir_all(&dir);
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    (main, cx)
+}
+
+/// How many times the sidebar, the header, the preview and the list were drawn.
+fn draws(main: &Entity<MainView>, cx: &mut VisualTestContext) -> [usize; 4] {
+    main.read_with(cx, |main, cx| {
+        [
+            main.sidebar.read(cx).render_count,
+            main.header.read(cx).render_count,
+            main.preview.read(cx).render_count,
+            main.list.read(cx).render_count,
+        ]
+    })
+}
+
+#[gpui::test]
+fn a_hover_draws_only_its_own_pane(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt", "b.txt", "c.txt"], "hover", cx);
+
+    let place = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().center();
+    let first_place = place(cx, "place-row-0");
+    let second_place = place(cx, "place-row-1");
+    let row = |cx: &mut VisualTestContext, ix: f32| {
+        main.read_with(cx, |main, cx| {
+            let list = main.list.read(cx);
+            let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+            bounds.origin + point(px(40.), list.row_height * (ix + 0.5))
+        })
+    };
+    let (first_row, second_row) = (row(cx, 0.), row(cx, 1.));
+
+    cx.simulate_mouse_move(first_place, None, Modifiers::none());
+    let before = draws(&main, cx);
+    cx.simulate_mouse_move(second_place, None, Modifiers::none());
+    let [sidebar, header, preview, list] = draws(&main, cx);
+    assert!(sidebar > before[0], "the sidebar shows what is hovered");
+    assert_eq!([header, preview, list], before[1..]);
+
+    cx.simulate_mouse_move(first_row, None, Modifiers::none());
+    let before = draws(&main, cx);
+    cx.simulate_mouse_move(second_row, None, Modifiers::none());
+    let after = draws(&main, cx);
+    assert!(after[3] > before[3], "the list shows what is hovered");
+    assert_eq!(after[..3], before[..3]);
+}
+
+#[gpui::test]
+fn a_drag_of_files_that_leaves_the_window_takes_its_mark_with_it(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt"], "drag_out", cx);
+    let position = cx.debug_bounds("place-row-0").unwrap().center();
+    cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths::default(),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position });
+    let before = draws(&main, cx);
+    cx.simulate_event(FileDropEvent::Exited);
+    let after = draws(&main, cx);
+    assert!(
+        after[0] > before[0],
+        "the sidebar still marks where to drop"
+    );
+    assert!(after[3] > before[3], "the list still marks where to drop");
+}
+
+#[gpui::test]
+fn a_modifier_pressed_during_a_drag_shows_where_it_now_drops(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt"], "drag_modifier", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| state.view_mode = ViewMode::Details);
+    cx.update(|window, _| window.refresh());
+    let zone = cx.debug_bounds("list-drop-zone").unwrap();
+    let row = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+        bounds.origin + point(px(40.), list.row_height * 0.5)
+    });
+    let left = Some(MouseButton::Left);
+    cx.simulate_mouse_move(row, None, Modifiers::none());
+    cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(row + point(px(8.), px(0.)), left, Modifiers::none());
+    cx.simulate_mouse_move(zone.center(), left, Modifiers::none());
+    assert!(cx.update(|_, cx| cx.has_active_drag()));
+
+    // The pressed row fades to its selected look.
+    std::thread::sleep(kwati_gui::motion::SETTLE);
+    cx.update(|window, _| window.refresh());
+
+    let copy_modifier = if cfg!(target_os = "macos") {
+        Modifiers::alt()
+    } else {
+        Modifiers::control()
+    };
+    // The file is already in this folder: it cannot be moved here, but it can be copied.
+    let moving = cx.painted();
+    for modifiers in [copy_modifier, Modifiers::none()] {
+        cx.simulate_modifiers_change(modifiers);
+        let shown = cx.painted();
+        assert_eq!(shown != moving, modifiers == copy_modifier);
+        cx.update(|window, _| window.refresh());
+        assert!(
+            shown == cx.painted(),
+            "drawn anew, the drop looks different"
+        );
+    }
+}
+
+#[gpui::test]
+fn what_is_cut_is_dimmed_at_once(cx: &mut TestAppContext) {
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (main, cx) = open_window_on(&["a.txt", "b.txt"], "cut", cx);
+    main.update_in(cx, |main, window, cx| {
+        main.list.read(cx).focus_handle.focus(window)
+    });
+    // The row fades to its new look, and each of its frames asks for the next until it is there.
+    let fades_after = |keys: &str, cx: &mut VisualTestContext| {
+        std::thread::sleep(kwati_gui::motion::SETTLE);
+        cx.update(|window, _| window.refresh());
+        let frames = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| main.list.read(cx).animation_frame_requests())
+        };
+        let before = frames(cx);
+        cx.simulate_keystrokes(keys);
+        frames(cx) > before
+    };
+    cx.simulate_keystrokes("down");
+    assert!(!fades_after("f12", cx), "the listing was not settled");
+    assert!(fades_after("ctrl-x", cx), "the cut row is not dimmed");
+    assert!(fades_after("ctrl-c", cx), "the copied row stays dimmed");
+}
+
+#[gpui::test]
+fn a_preview_that_closes_shows_no_dropped_picture(cx: &mut TestAppContext) {
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (main, cx) = open_window_on(&["a.txt"], "closing", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| {
+        state.settings.motion_preference = MotionPreference::Full
+    });
+    main.update_in(cx, |main, window, cx| {
+        main.list.read(cx).focus_handle.focus(window)
+    });
+    let [_, _, before, _] = draws(&main, cx);
+    // Its width takes a while to reach zero, and it is on screen until then.
+    cx.simulate_keystrokes("alt-p");
+    let [_, _, after, _] = draws(&main, cx);
+    assert!(after > before);
 }
 
 #[test]

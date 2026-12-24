@@ -523,3 +523,53 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
         Some(IconMotion::Draw(full_early_val))
     );
 }
+
+#[gpui::test]
+fn a_running_job_does_not_draw_the_list_every_frame(cx: &mut TestAppContext) {
+    let dir = temp_dir("job_frames");
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    let state = cx.new(|cx| {
+        let mut state = AppState::new(Location::Local(dir.clone()));
+        state.attach(cx);
+        state.reload_entries();
+        state
+    });
+    let (main, cx) = cx.add_window_view({
+        let state = state.clone();
+        |window, cx| MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    cx.run_until_parked();
+    state.update(cx, |state, cx| {
+        state.add_job(JobStatus::new(1, "Copiando", JobKind::Copy, 100));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let jobs = main.read_with(cx, |main, _| main.jobs.clone());
+    let list_draws =
+        |cx: &mut VisualTestContext| main.read_with(cx, |main, cx| main.list.read(cx).render_count);
+    let before = list_draws(cx);
+    let mut bar_moved_between_ticks = false;
+    for tick in 1..=10 {
+        state.update(cx, |state, cx| {
+            state.active_jobs[0].update_progress(tick * 10);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // The test window runs no animation frames; each of these stands for one.
+        let mut widths = Vec::new();
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(5));
+            jobs.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            widths.push(cx.debug_bounds("job-progress").unwrap().size.width);
+        }
+        bar_moved_between_ticks |= widths.first() != widths.last();
+    }
+    let drawn = list_draws(cx) - before;
+    assert!(drawn <= 12, "the list was drawn {drawn} times in ten ticks");
+    assert!(bar_moved_between_ticks);
+
+    let _ = fs::remove_dir_all(&dir);
+}

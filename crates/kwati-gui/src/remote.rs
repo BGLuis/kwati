@@ -203,6 +203,14 @@ impl RemoteSessions {
         self.connections.get(id).map(|backend| backend.state())
     }
 
+    /// The state of every open connection, by profile.
+    pub fn connection_states(&self) -> HashMap<String, ConnectionState> {
+        let connections = self.connections.iter();
+        connections
+            .map(|(id, backend)| (id.clone(), backend.state()))
+            .collect()
+    }
+
     pub fn is_connected(&self, id: &str) -> bool {
         self.connections.contains_key(id)
     }

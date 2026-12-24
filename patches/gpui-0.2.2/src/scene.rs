@@ -189,13 +189,14 @@ pub(crate) enum PrimitiveKind {
     Surface,
 }
 
+#[derive(Debug)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Primitive {
     Shadow(Shadow),
     Quad(Quad),

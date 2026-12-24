@@ -33,16 +33,18 @@ pub use settings_view::SettingsView;
 pub use sidebar_view::{SidebarView, SidebarViewEvent};
 pub use trash_view::{TrashView, TrashViewEvent};
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, App, Bounds, Context, CursorStyle, DragMoveEvent,
-    EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels, Rgba, SharedString, Task,
-    Window, WindowBackgroundAppearance,
+    canvas, div, img, point, prelude::*, px, AnyElement, AnyView, App, Bounds, Context,
+    CursorStyle, DragMoveEvent, EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels,
+    Rgba, SharedString, StyleRefinement, Task, Window, WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
-    ConflictPolicy, Local, Location, SortColumn, SortDirection, TimeZone, ViewMode,
+    ConflictPolicy, ConnectionState, Local, Location, SortColumn, SortDirection, TimeZone,
+    ViewMode,
 };
 
 use crate::actions::archive::start_extract;
@@ -121,6 +123,7 @@ pub struct MainView {
     cached_status_summary: Option<(StatusSummaryKey, u64, String)>,
     applied_window_transparency: bool,
     applied_blur_supported: bool,
+    connection_states: HashMap<String, ConnectionState>,
     moved_while_inactive: Vec<Location>,
     /// The last press on the listing was on the connection row over it.
     pressed_network_row: bool,
@@ -478,7 +481,10 @@ impl MainView {
             cx.background_executor()
                 .timer(time_until_next_day(Local::now()).max(MIN_MIDNIGHT_WAIT))
                 .await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
+            let refreshed = this.update(cx, |this, cx| {
+                this.app_state.update(cx, |_, cx| cx.notify());
+            });
+            if refreshed.is_err() {
                 break;
             }
         });
@@ -526,6 +532,7 @@ impl MainView {
             cached_status_summary: None,
             applied_window_transparency: initial_transparency,
             applied_blur_supported: initial_blur_supported,
+            connection_states: HashMap::new(),
             moved_while_inactive: Vec::new(),
             pressed_network_row: false,
             _midnight_refresh: midnight_refresh,
@@ -677,6 +684,7 @@ impl MainView {
         }
         let count = locations.len();
         write_clipboard(locations, is_cut, cx);
+        self.notify_cut_changed(cx);
         if is_cut {
             let msg = if count == 1 {
                 "1 item recortado".to_string()
@@ -692,6 +700,11 @@ impl MainView {
             };
             self.set_status(msg, cx);
         }
+    }
+
+    /// The list dims what is cut, and the clipboard notifies no one.
+    fn notify_cut_changed(&self, cx: &mut Context<Self>) {
+        self.list.update(cx, |_, cx| cx.notify());
     }
 
     fn forget_moved_cut(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -716,7 +729,9 @@ impl MainView {
     }
 
     fn paste_into_current(&mut self, cx: &mut Context<Self>) {
-        let Some(clipboard) = read_clipboard(cx) else {
+        let clipboard = read_clipboard(cx);
+        self.notify_cut_changed(cx);
+        let Some(clipboard) = clipboard else {
             self.set_status("Nada para colar", cx);
             return;
         };
@@ -987,7 +1002,7 @@ impl MainView {
                                 return;
                             }
                         };
-                        self.app_state.update(cx, |state, _| {
+                        self.app_state.update(cx, |state, cx| {
                             start_extract(
                                 state,
                                 archive,
@@ -996,6 +1011,7 @@ impl MainView {
                                 None,
                                 None,
                             );
+                            cx.notify();
                         });
                     } else {
                         self.set_status("O item selecionado não é um arquivo compactado.", cx);
@@ -1012,7 +1028,7 @@ impl MainView {
                         let archive = archive.clone();
                         let dest_dir = suggested_extract_dir(&archive);
                         let select_target = Some(dest_dir.clone());
-                        self.app_state.update(cx, |state, _| {
+                        self.app_state.update(cx, |state, cx| {
                             start_extract(
                                 state,
                                 archive,
@@ -1021,6 +1037,7 @@ impl MainView {
                                 None,
                                 select_target,
                             );
+                            cx.notify();
                         });
                     } else {
                         self.set_status("O item selecionado não é um arquivo compactado.", cx);
@@ -1520,6 +1537,17 @@ impl MainView {
     }
 }
 
+/// Draws `pane` again only when it is notified, its place changes or the whole window is
+/// refreshed. Whatever changes what it shows must notify it. Its place comes from `place` alone.
+fn drawn_when_changed<V: Render>(
+    pane: &Entity<V>,
+    place: impl FnOnce(StyleRefinement) -> StyleRefinement,
+) -> AnyElement {
+    AnyView::from(pane.clone())
+        .cached(place(StyleRefinement::default()))
+        .into_any_element()
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx);
@@ -1616,6 +1644,14 @@ impl Render for MainView {
                 window_sheet_transparency_opacity,
             )
         };
+
+        // A connection drops and comes back on the thread that uses it, which notifies no one.
+        let connection_states = self.app_state.read(cx).remote.connection_states();
+        if connection_states != self.connection_states {
+            self.connection_states = connection_states;
+            let app_state = self.app_state.clone();
+            cx.defer(move |cx| app_state.update(cx, |_, cx| cx.notify()));
+        }
 
         let blur_supported = window.supports_background_blur();
         if window_transparency != self.applied_window_transparency
@@ -1798,7 +1834,9 @@ impl Render for MainView {
                             .child(if trash_active {
                                 self.trash.clone().into_any_element()
                             } else {
-                                self.list.clone().into_any_element()
+                                drawn_when_changed(&self.list, |style| {
+                                    style.w_full().flex_1().min_h_0()
+                                })
                             })
                             // At the bottom, clear of the column headers and the trash's buttons
                             .when(is_network_over_listing, |listing| {
@@ -1834,7 +1872,7 @@ impl Render for MainView {
                             div()
                                 .w(inner_preview_width)
                                 .h_full()
-                                .child(self.preview.clone()),
+                                .child(drawn_when_changed(&self.preview, Styled::size_full)),
                         )
                         .child(resize_handle(
                             "preview-edge",
@@ -1933,7 +1971,9 @@ impl Render for MainView {
                     .w_full()
                     .flex_shrink_0()
                     .when(sheet_transparent, |el| el.bg(frame_bg_color))
-                    .child(self.header.clone())
+                    .child(drawn_when_changed(&self.header, |style| {
+                        style.w_full().h(size::TOOLBAR)
+                    }))
                     .child(self.search.clone()),
             )
             // Middle Body: Sidebar + Sheet (File List + Preview)
@@ -1959,7 +1999,7 @@ impl Render for MainView {
                                 div()
                                     .w(shown_sidebar_width)
                                     .h_full()
-                                    .child(self.sidebar.clone()),
+                                    .child(drawn_when_changed(&self.sidebar, Styled::size_full)),
                             )
                             .when(panels.sidebar > px(0.), |pane| {
                                 pane.child(resize_handle(

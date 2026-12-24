@@ -667,6 +667,9 @@ pub struct SidebarView {
     _place_poll: Task<()>,
     _standard_place_poll: Task<()>,
     device_refresh: Option<Task<()>>,
+    /// How many times this view was drawn, for tests of what a change draws again.
+    #[doc(hidden)]
+    pub render_count: usize,
 }
 
 impl SidebarView {
@@ -770,6 +773,7 @@ impl SidebarView {
             _place_poll: place_poll,
             _standard_place_poll: standard_place_poll,
             device_refresh: None,
+            render_count: 0,
         }
     }
 
@@ -1189,8 +1193,9 @@ impl SidebarView {
 
     /// Initiates a connection to the saved server profile `profile_id`.
     pub fn connect_server(&mut self, profile_id: &str, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _| {
+        self.app_state.update(cx, |state, cx| {
             state.connect(profile_id, None, false);
+            cx.notify();
         });
         cx.notify();
     }
@@ -1318,10 +1323,11 @@ impl SidebarView {
                     }
                     Err(DriveError::NotFound(reason)) => {
                         this.busy_volumes.remove(&mount_point);
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             state.set_status(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
+                            cx.notify();
                         });
                         this.refresh_devices(cx);
                         cx.notify();
@@ -1364,10 +1370,11 @@ impl SidebarView {
                 this.mounting_drives.remove(&drive.id);
                 match result {
                     Ok((mount_point, (volumes, unmounted, network, mounts))) => {
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             state.set_volume_mounts(mounts);
                             state.set_completion_status(format!("{} montado", drive.name));
                             state.navigate_to(Location::Local(mount_point));
+                            cx.notify();
                         });
                         this.set_devices_snapshot(volumes, unmounted, network, cx);
                         cx.notify();
@@ -1389,8 +1396,9 @@ impl SidebarView {
 
     fn navigate_to_path(&self, path: &Path, cx: &mut Context<Self>) {
         let location = Location::Local(path.to_path_buf());
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.navigate_to(location);
+            cx.notify();
         });
     }
 
@@ -1406,8 +1414,9 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) {
         if browsing_supported {
-            self.app_state.update(cx, |state, _| {
+            self.app_state.update(cx, |state, cx| {
                 state.open_trash();
+                cx.notify();
             });
         } else if let Err(err) = open_system() {
             self.app_state.update(cx, |state, _| {
@@ -2660,6 +2669,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_count += 1;
         let compact = self
             .app_state
             .read(cx)

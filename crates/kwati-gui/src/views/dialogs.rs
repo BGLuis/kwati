@@ -1091,8 +1091,10 @@ impl DialogsView {
                     } else {
                         Transfer::copy(sources, dest_dir, ConflictPolicy::Skip)
                     };
-                    this.app_state
-                        .update(cx, |state, _| start_transfer(state, transfer));
+                    this.app_state.update(cx, |state, cx| {
+                        start_transfer(state, transfer);
+                        cx.notify();
+                    });
                 }
                 Err(err) => {
                     this.app_state.update(cx, |state, _| {
@@ -1118,8 +1120,10 @@ impl DialogsView {
             } else {
                 Transfer::copy(sources.clone(), dest_dir.clone(), policy)
             };
-            self.app_state
-                .update(cx, |state, _cx| start_transfer(state, transfer));
+            self.app_state.update(cx, |state, cx| {
+                start_transfer(state, transfer);
+                cx.notify();
+            });
         }
         self.close(cx);
     }
@@ -1516,8 +1520,9 @@ impl DialogsView {
                     return;
                 }
                 this.pending_op = false;
-                this.app_state.update(cx, |state, _| {
+                this.app_state.update(cx, |state, cx| {
                     let _ = apply_delete_report(state, report);
+                    cx.notify();
                 });
                 this.close(cx);
             });
@@ -1558,8 +1563,9 @@ impl DialogsView {
                     return;
                 }
                 this.pending_op = false;
-                this.app_state.update(cx, |state, _| {
+                this.app_state.update(cx, |state, cx| {
                     let _ = apply_empty_trash_result(state, report);
+                    cx.notify();
                 });
                 this.close(cx);
             });
@@ -1625,8 +1631,9 @@ impl DialogsView {
                         this.pending_op = false;
                         match result {
                             Ok(target) => {
-                                this.app_state.update(cx, |state, _| {
+                                this.app_state.update(cx, |state, cx| {
                                     apply_create_folder_result(state, &parent, &target);
+                                    cx.notify();
                                 });
                                 this.close(cx);
                             }
@@ -1693,8 +1700,9 @@ impl DialogsView {
                         this.pending_op = false;
                         match result {
                             Ok(target) => {
-                                this.app_state.update(cx, |state, _| {
+                                this.app_state.update(cx, |state, cx| {
                                     apply_create_file_result(state, &parent, &target);
+                                    cx.notify();
                                 });
                                 this.close(cx);
                             }
@@ -1768,8 +1776,9 @@ impl DialogsView {
                         this.pending_op = false;
                         match result {
                             Ok(target) => {
-                                this.app_state.update(cx, |state, _| {
+                                this.app_state.update(cx, |state, cx| {
                                     apply_rename_result(state, &source, &target);
+                                    cx.notify();
                                 });
                                 this.close(cx);
                             }
@@ -2008,8 +2017,9 @@ impl DialogsView {
                             None
                         };
                         this.password_input.update(cx, |input, cx| input.clear(cx));
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             start_compress(state, sources, output_path, format, password);
+                            cx.notify();
                         });
                         this.close(cx);
                     });
@@ -2042,7 +2052,7 @@ impl DialogsView {
                     cx.notify();
                     return;
                 }
-                self.app_state.update(cx, |state, _| {
+                self.app_state.update(cx, |state, cx| {
                     start_extract(
                         state,
                         archive,
@@ -2051,6 +2061,7 @@ impl DialogsView {
                         Some(password),
                         select_target,
                     );
+                    cx.notify();
                 });
                 self.close(cx);
             }

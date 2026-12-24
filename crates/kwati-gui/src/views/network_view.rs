@@ -234,7 +234,7 @@ impl NetworkView {
 
     /// Triggers a retry of the network mount connection or read.
     pub fn retry(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             if state.is_remote()
                 && !matches!(state.remote_state(), Some(ConnectionState::Connected))
             {
@@ -242,13 +242,14 @@ impl NetworkView {
             } else {
                 state.refresh_current();
             }
+            cx.notify();
         });
         cx.notify();
     }
 
     /// Cancels an in-progress or timed-out read or connection.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             let message = if state.is_banner_about_network() {
                 "Operação de rede cancelada"
             } else {
@@ -257,30 +258,34 @@ impl NetworkView {
             state.cancel_connect();
             state.cancel_load();
             state.set_status(message);
+            cx.notify();
         });
         cx.notify();
     }
 
     /// Marks the network status as TimedOut.
     pub fn handle_read_timeout(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.network_status = NetworkMountStatus::TimedOut;
+            cx.notify();
         });
         cx.notify();
     }
 
     /// Marks the network status as MountBusy.
     pub fn handle_mount_busy(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.network_status = NetworkMountStatus::MountBusy;
+            cx.notify();
         });
         cx.notify();
     }
 
     /// Marks the network status as Connected.
     pub fn handle_connected(&mut self, cx: &mut Context<Self>) {
-        self.app_state.update(cx, |state, _cx| {
+        self.app_state.update(cx, |state, cx| {
             state.network_status = NetworkMountStatus::Connected;
+            cx.notify();
         });
         cx.notify();
     }

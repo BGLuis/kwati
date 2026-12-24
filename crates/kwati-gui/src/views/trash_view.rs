@@ -753,14 +753,16 @@ impl Render for TrashView {
             .on_action(cx.listener(|this, _: &PageUp, _window, cx| this.select_page_up(cx)))
             .on_action(cx.listener(|this, _: &PageDown, _window, cx| this.select_page_down(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _window, cx| {
-                this.app_state.update(cx, |state, _| {
+                this.app_state.update(cx, |state, cx| {
                     state.exit_trash();
+                    cx.notify();
                 });
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Refresh, _window, cx| {
-                this.app_state.update(cx, |state, _| {
+                this.app_state.update(cx, |state, cx| {
                     state.reload_trash();
+                    cx.notify();
                 });
                 cx.notify();
             }))
@@ -804,7 +806,10 @@ impl Render for TrashView {
                     }
                     "enter" => this.restore_selected(cx),
                     "backspace" => {
-                        this.app_state.update(cx, |state, _| state.exit_trash());
+                        this.app_state.update(cx, |state, cx| {
+                            state.exit_trash();
+                            cx.notify();
+                        });
                         cx.notify();
                     }
                     _ => {}
