@@ -8,7 +8,7 @@ use gpui::{
     point, px, size, AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton,
     Pixels, TestAppContext, VisualTestContext,
 };
-use kwati_core::{Location, MotionPreference};
+use kwati_core::{Location, MotionPreference, ViewMode};
 use kwati_gui::layout::{
     sheet_left_margin, PanelLayout, ResolvedLayout, SidebarWidth, LIST_MIN, PREVIEW_DEFAULT,
     PREVIEW_MIN, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_COMPACT, SIDEBAR_DEFAULT, SIDEBAR_MIN,
@@ -281,6 +281,43 @@ fn a_drag_of_files_that_leaves_the_window_takes_its_mark_with_it(cx: &mut TestAp
         "the sidebar still marks where to drop"
     );
     assert!(after[3] > before[3], "the list still marks where to drop");
+}
+
+#[gpui::test]
+fn a_modifier_pressed_during_a_drag_shows_where_it_now_drops(cx: &mut TestAppContext) {
+    let (main, cx) = open_window_on(&["a.txt"], "drag_ctrl", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    state.update(cx, |state, _| state.view_mode = ViewMode::Details);
+    cx.update(|window, _| window.refresh());
+    let zone = cx.debug_bounds("list-drop-zone").unwrap();
+    let row = main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+        bounds.origin + point(px(40.), list.row_height * 0.5)
+    });
+    let left = Some(MouseButton::Left);
+    cx.simulate_mouse_move(row, None, Modifiers::none());
+    cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(row + point(px(8.), px(0.)), left, Modifiers::none());
+    cx.simulate_mouse_move(zone.center(), left, Modifiers::none());
+    assert!(cx.update(|_, cx| cx.has_active_drag()));
+
+    // The pressed row fades to its selected look.
+    std::thread::sleep(kwati_gui::motion::SETTLE);
+    cx.update(|window, _| window.refresh());
+
+    // The file is already in this folder: it cannot be moved here, but it can be copied.
+    let moving = cx.painted();
+    for modifiers in [Modifiers::control(), Modifiers::none()] {
+        cx.simulate_modifiers_change(modifiers);
+        let shown = cx.painted();
+        assert_eq!(shown != moving, modifiers.control);
+        cx.update(|window, _| window.refresh());
+        assert!(
+            shown == cx.painted(),
+            "drawn anew, the drop looks different"
+        );
+    }
 }
 
 #[gpui::test]
