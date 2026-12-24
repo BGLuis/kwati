@@ -285,7 +285,7 @@ fn a_drag_of_files_that_leaves_the_window_takes_its_mark_with_it(cx: &mut TestAp
 
 #[gpui::test]
 fn a_modifier_pressed_during_a_drag_shows_where_it_now_drops(cx: &mut TestAppContext) {
-    let (main, cx) = open_window_on(&["a.txt"], "drag_ctrl", cx);
+    let (main, cx) = open_window_on(&["a.txt"], "drag_modifier", cx);
     let state = main.read_with(cx, |main, _| main.app_state.clone());
     state.update(cx, |state, _| state.view_mode = ViewMode::Details);
     cx.update(|window, _| window.refresh());
@@ -306,12 +306,17 @@ fn a_modifier_pressed_during_a_drag_shows_where_it_now_drops(cx: &mut TestAppCon
     std::thread::sleep(kwati_gui::motion::SETTLE);
     cx.update(|window, _| window.refresh());
 
+    let copy_modifier = if cfg!(target_os = "macos") {
+        Modifiers::alt()
+    } else {
+        Modifiers::control()
+    };
     // The file is already in this folder: it cannot be moved here, but it can be copied.
     let moving = cx.painted();
-    for modifiers in [Modifiers::control(), Modifiers::none()] {
+    for modifiers in [copy_modifier, Modifiers::none()] {
         cx.simulate_modifiers_change(modifiers);
         let shown = cx.painted();
-        assert_eq!(shown != moving, modifiers.control);
+        assert_eq!(shown != moving, modifiers == copy_modifier);
         cx.update(|window, _| window.refresh());
         assert!(
             shown == cx.painted(),
