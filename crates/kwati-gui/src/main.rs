@@ -1,4 +1,4 @@
-use std::env;
+use std::{env, thread};
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 use kwati_core::Location;
@@ -16,12 +16,15 @@ fn main() {
     let path_arg = env::args_os().nth(1);
     let initial_location = Location::Local(resolve_initial_path(path_arg.as_deref()));
 
+    // Asks fontconfig while gpui starts, which takes longer.
+    let fonts = thread::spawn(Fonts::system);
+
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             register_keybindings(cx);
             register_text_input_keybindings(cx);
-            cx.set_global(Fonts::system());
+            cx.set_global(fonts.join().unwrap_or_default());
 
             let bounds = Bounds::centered(None, size(px(1024.0), px(720.0)), cx);
 

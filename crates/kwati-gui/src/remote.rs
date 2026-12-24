@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::channel::oneshot;
 use kwati_core::{
     connect_profile, known_hosts_path, profiles_path, AuthMethod, Backend, BackendError,
     ConnectionProfile, ConnectionProfiles, ConnectionState, HostKeyUnknown, KeyringSecrets,
@@ -52,16 +54,12 @@ impl RemoteSessions {
     }
 
     /// The user's profiles file, the system keychain and the app's known-hosts file. Returns a
-    /// message for the status bar when one of them cannot be used.
-    pub fn load_native() -> (Self, Option<String>) {
+    /// message for the status bar when the profiles cannot be read, and a receiver of one for
+    /// when the keychain, which is still being opened, cannot be used.
+    pub fn load_native() -> (Self, Option<String>, oneshot::Receiver<String>) {
         let mut problem = None;
-        let secrets: SharedSecrets = match KeyringSecrets::native() {
-            Ok(store) => Arc::new(store),
-            Err(err) => {
-                problem = Some(format!("Passwords cannot be saved: {err}"));
-                Arc::new(SessionSecrets::default())
-            }
-        };
+        let (secrets, keychain_problem) =
+            KeychainSecrets::open(|| Ok(Arc::new(KeyringSecrets::native()?)));
         let path = profiles_path();
         let profiles = match path.as_deref().map(ConnectionProfiles::load_from) {
             Some(Ok(profiles)) => profiles,
@@ -74,7 +72,11 @@ impl RemoteSessions {
         let known_hosts = KnownHosts::new(
             known_hosts_path().unwrap_or_else(|| std::env::temp_dir().join("kwati_known_hosts")),
         );
-        (Self::new(path, profiles, secrets, known_hosts), problem)
+        (
+            Self::new(path, profiles, Arc::new(secrets), known_hosts),
+            problem,
+            keychain_problem,
+        )
     }
 
     pub fn profiles(&self) -> &[ConnectionProfile] {
@@ -275,6 +277,49 @@ impl Secrets for SessionSecrets {
     }
 }
 
+type OpenKeychain = Box<dyn FnOnce() -> SharedSecrets + Send>;
+
+/// The system keychain, opened on a thread of its own because its service may take long to answer,
+/// or never do so. Only what needs a secret waits for it.
+struct KeychainSecrets(Arc<LazyLock<SharedSecrets, OpenKeychain>>);
+
+impl KeychainSecrets {
+    /// The receiver gets a message for the status bar if `open` fails; the secrets are then kept
+    /// for this run only.
+    fn open(
+        open: impl FnOnce() -> Result<SharedSecrets, SecretsError> + Send + 'static,
+    ) -> (Self, oneshot::Receiver<String>) {
+        let (problem, problem_rx) = oneshot::channel();
+        let open: OpenKeychain = Box::new(move || {
+            open().unwrap_or_else(|err| {
+                let _ = problem.send(format!("Passwords cannot be saved: {err}"));
+                Arc::new(SessionSecrets::default())
+            })
+        });
+        let secrets = Arc::new(LazyLock::new(open));
+        let opening = secrets.clone();
+        // Without the thread, the first use opens the keychain.
+        let _ = thread::Builder::new()
+            .name("kwati-keychain".into())
+            .spawn(move || {
+                LazyLock::force(&opening);
+            });
+        (Self(secrets), problem_rx)
+    }
+}
+
+impl Secrets for KeychainSecrets {
+    fn get(&self, id: &str) -> Result<Option<String>, SecretsError> {
+        self.0.get(id)
+    }
+    fn set(&self, id: &str, secret: &str) -> Result<(), SecretsError> {
+        self.0.set(id, secret)
+    }
+    fn delete(&self, id: &str) -> Result<(), SecretsError> {
+        self.0.delete(id)
+    }
+}
+
 /// A password typed for one connection, in front of the saved secrets.
 struct TypedSecret {
     profile_id: String,
@@ -295,5 +340,41 @@ impl Secrets for TypedSecret {
     }
     fn delete(&self, id: &str) -> Result<(), SecretsError> {
         self.saved.delete(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_keychain_slow_to_answer_delays_only_what_needs_a_secret() {
+        let (answer, answered) = mpsc::channel::<()>();
+        let (secrets, _) = KeychainSecrets::open(move || {
+            answered.recv().unwrap();
+            let saved = SessionSecrets::default();
+            saved.set("server", "hunter2")?;
+            Ok(Arc::new(saved))
+        });
+
+        answer.send(()).unwrap();
+
+        assert_eq!(secrets.get("server"), Ok(Some("hunter2".into())));
+    }
+
+    #[test]
+    fn an_unavailable_keychain_is_reported_and_passwords_last_for_the_run() {
+        let (secrets, problem) =
+            KeychainSecrets::open(|| Err(SecretsError::Unavailable("no service".into())));
+
+        secrets.set("server", "hunter2").unwrap();
+
+        assert_eq!(secrets.get("server"), Ok(Some("hunter2".into())));
+        let problem = futures::executor::block_on(problem).unwrap();
+        assert!(
+            problem.starts_with("Passwords cannot be saved"),
+            "{problem}"
+        );
     }
 }
