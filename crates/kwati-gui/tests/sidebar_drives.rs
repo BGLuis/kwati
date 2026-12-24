@@ -570,6 +570,43 @@ fn mounting_drive_error_keeps_unmounted_drive_and_reports_status(cx: &mut TestAp
     });
 }
 
+/// Without `attach` the folder is read at once, and no finished read tells the header about it.
+#[gpui::test]
+fn the_header_shows_the_folder_of_a_drive_just_mounted(cx: &mut TestAppContext) {
+    let temp = TempDir::new("mount_header");
+    let usb = temp.path().join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
+    let drive = unmounted_usb("sdb1", "USB", "/dev/sdb1", 32);
+    let backend = MockDriveBackend::new(MockDriveState {
+        unmounted: Ok(vec![drive.clone()]),
+        mount_result: Some(Ok(usb.clone())),
+        ..Default::default()
+    });
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| AppState::new(Location::Local(temp.path().to_path_buf())));
+        let mut main = MainView::new(state.clone(), window, cx);
+        main.sidebar = cx.new(|cx| SidebarView::with_drive_backend(state, backend, cx));
+        main
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    cx.run_until_parked();
+    let header_draws = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| main.header.read(cx).render_count)
+    };
+    let before = header_draws(cx);
+
+    let sidebar = main.read_with(cx, |main, _| main.sidebar.clone());
+    sidebar.update(cx, |sidebar, cx| sidebar.mount_drive(drive, cx));
+    cx.run_until_parked();
+    main.read_with(cx, |main, cx| {
+        assert_eq!(
+            main.app_state.read(cx).current_location,
+            Location::Local(usb)
+        );
+    });
+    assert!(header_draws(cx) > before, "the header shows the old folder");
+}
+
 /// The window with only drives in the sidebar, which has the given width.
 fn window_with_drives(
     cx: &mut TestAppContext,

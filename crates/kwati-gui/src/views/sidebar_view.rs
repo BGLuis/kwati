@@ -1370,10 +1370,11 @@ impl SidebarView {
                 this.mounting_drives.remove(&drive.id);
                 match result {
                     Ok((mount_point, (volumes, unmounted, network, mounts))) => {
-                        this.app_state.update(cx, |state, _| {
+                        this.app_state.update(cx, |state, cx| {
                             state.set_volume_mounts(mounts);
                             state.set_completion_status(format!("{} montado", drive.name));
                             state.navigate_to(Location::Local(mount_point));
+                            cx.notify();
                         });
                         this.set_devices_snapshot(volumes, unmounted, network, cx);
                         cx.notify();
