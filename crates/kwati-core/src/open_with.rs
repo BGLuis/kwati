@@ -317,6 +317,9 @@ pub fn create_custom_desktop_entry(
 }
 
 /// Classifies whether `path` is an executable binary, script, AppImage, desktop entry, or Windows executable.
+///
+/// A program or script without the execute permission is classified too, so that callers can offer
+/// to grant it: [`launch_executable`] refuses to run it until then.
 pub fn executable_kind(path: &Path) -> ExecutableKind {
     if path.as_os_str().is_empty() || !path.is_file() {
         return ExecutableKind::None;
@@ -334,11 +337,11 @@ pub fn executable_kind(path: &Path) -> ExecutableKind {
         _ => {}
     }
 
+    let header = read_header_bytes(path, 512);
     if !is_executable_file(path) {
-        return ExecutableKind::None;
+        return kind_without_exec_bit(&header);
     }
 
-    let header = read_header_bytes(path, 512);
     if header.starts_with(b"#!") {
         return ExecutableKind::Script;
     }
@@ -493,6 +496,55 @@ fn read_header_bytes(path: &Path, limit: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(limit.min(4096));
     let _ = file.take(limit as u64).read_to_end(&mut buf);
     buf
+}
+
+/// Stricter than the check for files that have the execute permission, because libraries, object
+/// files, and Rust sources that open with `#![...]` normally lack it and are not meant to run.
+fn kind_without_exec_bit(header: &[u8]) -> ExecutableKind {
+    if is_elf_program(header) {
+        return ExecutableKind::NativeBinary;
+    }
+    let is_script = header
+        .strip_prefix(b"#!")
+        .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"/"));
+    if is_script {
+        ExecutableKind::Script
+    } else {
+        ExecutableKind::None
+    }
+}
+
+/// Whether `header` starts a little-endian ELF program. Position-independent programs share their
+/// ELF type with shared libraries, and only the interpreter segment tells them apart.
+fn is_elf_program(header: &[u8]) -> bool {
+    const ET_EXEC: usize = 2;
+    const ET_DYN: usize = 3;
+    const PT_INTERP: usize = 3;
+
+    let read = |offset: usize, len: usize| -> Option<usize> {
+        let bytes = header.get(offset..offset.checked_add(len)?)?;
+        Some(bytes.iter().rev().fold(0, |n, b| (n << 8) | *b as usize))
+    };
+    if !header.starts_with(b"\x7fELF") || read(5, 1) != Some(1) {
+        return false;
+    }
+    let (table, entry_size, count) = match read(4, 1) {
+        Some(1) => (read(28, 4), read(42, 2), read(44, 2)),
+        Some(2) => (read(32, 8), read(54, 2), read(56, 2)),
+        _ => return false,
+    };
+    match read(16, 2) {
+        Some(ET_EXEC) => true,
+        Some(ET_DYN) => {
+            let (Some(table), Some(entry_size), Some(count)) = (table, entry_size, count) else {
+                return false;
+            };
+            (0..count)
+                .map_while(|ix| read(table.checked_add(ix * entry_size)?, 4))
+                .any(|segment| segment == PT_INTERP)
+        }
+        _ => false,
+    }
 }
 
 fn is_mach_o_magic(bytes: &[u8]) -> bool {

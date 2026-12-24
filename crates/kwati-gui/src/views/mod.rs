@@ -52,7 +52,9 @@ use crate::actions::archive::start_extract;
 use crate::actions::navigation::{
     FocusAddress, SetViewCompact, SetViewDetails, SetViewGrid, ToggleGroupItems,
 };
-use crate::actions::open_with::{launch_application, launch_executable, OpenWithPicker};
+use crate::actions::open_with::{
+    executable_kind, launch_application, launch_executable, OpenWithPicker,
+};
 use crate::actions::operations::{
     self, apply_undo_result, clear_moved_cut_from_os_clipboard, read_clipboard, run_undo_step,
     write_clipboard,
@@ -875,16 +877,26 @@ impl MainView {
             return;
         };
         let display_name = target.display().to_string();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { launch_executable(&target, in_terminal) })
+                .spawn(async move {
+                    let kind = executable_kind(&target);
+                    if list_view::path_needs_exec_bit(&target, kind) {
+                        return Ok(Some((target, kind)));
+                    }
+                    launch_executable(&target, in_terminal).map(|()| None)
+                })
                 .await;
-            if let Err(err) = result {
-                let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(None) => {}
+                Ok(Some((path, kind))) => this.open_dialog(window, cx, |dialogs, cx| {
+                    dialogs.open_confirm_executable(path, kind, true, cx)
+                }),
+                Err(err) => {
                     this.set_status(format!("Falha ao executar {display_name}: {err}"), cx);
-                });
-            }
+                }
+            });
         })
         .detach();
     }

@@ -43,6 +43,21 @@ impl Drop for TempDir {
 }
 
 #[test]
+#[cfg(unix)]
+fn script_is_reported_as_executable_only_with_the_permission() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("exec_badge");
+    let script = dir.path().join("run.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!inspect_path_properties(&script).unwrap().is_executable);
+
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(inspect_path_properties(&script).unwrap().is_executable);
+}
+
+#[test]
 fn inspects_file_folder_and_symlink_properties() {
     let dir = TempDir::new("basic");
     let file = dir.path().join("notes.txt");
