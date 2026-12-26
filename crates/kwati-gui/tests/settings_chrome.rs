@@ -2289,6 +2289,13 @@ fn click_card(cx: &mut gpui::VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// Ends the first run of a test that starts the app again. A window left open would go on
+/// applying its own theme to the `Theme` global, whenever anything notifies its state.
+fn close_window(cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
 fn chosen_theme(main: &gpui::Entity<MainView>, cx: &mut gpui::VisualTestContext) -> String {
     main.read_with(cx, |main, cx| {
         main.app_state.read(cx).settings.theme.name.clone()
@@ -2314,6 +2321,7 @@ fn choosing_a_theme_card_changes_the_window_and_survives_a_restart(cx: &mut Test
     click_card(window, "color-theme-escuro");
     assert_eq!(frame_colour(window), gpui::rgb(0x0C0C0D));
 
+    close_window(window);
     let (_, window) = open_main_with_settings(cx, &dir, &settings_file);
     assert_eq!(frame_colour(window), gpui::rgb(0x0C0C0D));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2381,6 +2389,7 @@ fn theme_files_changed_while_running_show_when_settings_reopen(cx: &mut TestAppC
     click_card(window, "color-theme-duas");
     assert_eq!(chosen_theme(&main, window), "kwati");
     std::fs::write(&settings_file, "theme = \"duas\"\n").unwrap();
+    close_window(window);
     let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
     let settings = main.read_with(window, |main, _| main.settings.clone());
     settings.update(window, |view, cx| {
