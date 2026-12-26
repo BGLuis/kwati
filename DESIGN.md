@@ -54,6 +54,12 @@ the mode choice is then dimmed. A theme with low contrast loads as written and
 warns in settings. Folder previews and file-type families keep their fixed light
 and dark sets.
 
+A theme may also name an icon theme (`icons`, for both modes or per mode). It
+stands in for the base of the user's icon choices only when there is none; types,
+groups, and icon colours stay the user's. On a change, the new icons are looked
+up off the UI thread and the current ones stay until then, while colours change
+at once.
+
 Rules:
 
 - `text`, `text-muted`, `accent`, `secondary`, `danger`, and `warning` all
