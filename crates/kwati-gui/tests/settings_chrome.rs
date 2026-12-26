@@ -371,7 +371,7 @@ fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppC
     assert_eq!(choose(cx, ThemePreference::Dark), Theme::dark());
     let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
     assert!(warnings.is_empty());
-    assert_eq!(disk.theme, ThemePreference::Dark);
+    assert_eq!(disk.theme.mode, ThemePreference::Dark);
 
     settings.update(cx, |view, cx| view.reset_to_defaults(None, cx).unwrap());
     cx.run_until_parked();
@@ -2239,5 +2239,321 @@ fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppConte
         );
     });
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const TWO_MODES: &str =
+    "name = \"Duas\"\n[light]\nbg = \"#EEF4FF\"\n[dark]\nbg = \"#101828\"\ntext-muted = \"#C0C8D8\"\n";
+const ONE_MODE: &str = "name = \"Só escuro\"\n[dark]\nbg = \"#0C0C0D\"\n";
+
+/// A temporary folder with `settings` and the given theme files.
+fn themed_dir(name: &str, settings: &str, themes: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let dir = temp_dir(name);
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, settings).unwrap();
+    std::fs::create_dir_all(dir.join("themes")).unwrap();
+    for (id, content) in themes {
+        std::fs::write(dir.join(format!("themes/{id}.toml")), content).unwrap();
+    }
+    (dir, settings_file)
+}
+
+fn open_settings(main: &gpui::Entity<MainView>, cx: &mut gpui::VisualTestContext) {
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    settings.update(cx, |view, cx| view.open(cx));
+    cx.run_until_parked();
+}
+
+fn close_settings(main: &gpui::Entity<MainView>, cx: &mut gpui::VisualTestContext) {
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    settings.update(cx, |view, cx| view.close(cx));
+    cx.run_until_parked();
+}
+
+fn frame_colour(cx: &mut gpui::VisualTestContext) -> gpui::Rgba {
+    cx.update(|_, cx| Theme::get(cx)).bg
+}
+
+/// Scrolls the settings screen until the card is in view, and clicks it.
+fn click_card(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let card = cx.debug_bounds(selector).expect(selector);
+    let middle = point(px(600.), px(360.));
+    cx.simulate_event(ScrollWheelEvent {
+        position: middle,
+        delta: ScrollDelta::Pixels(point(px(0.), middle.y - card.center().y)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let card = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(card.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Ends the first run of a test that starts the app again. A window left open would go on
+/// applying its own theme to the `Theme` global, whenever anything notifies its state.
+fn close_window(cx: &mut gpui::VisualTestContext) {
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+fn chosen_theme(main: &gpui::Entity<MainView>, cx: &mut gpui::VisualTestContext) -> String {
+    main.read_with(cx, |main, cx| {
+        main.app_state.read(cx).settings.theme.name.clone()
+    })
+}
+
+#[gpui::test]
+fn choosing_a_theme_card_changes_the_window_and_survives_a_restart(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir(
+        "theme_card",
+        "version = 1\n",
+        &[("duas", TWO_MODES), ("escuro", ONE_MODE)],
+    );
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(frame_colour(window), Theme::light().bg);
+    open_settings(&main, window);
+
+    click_card(window, "color-theme-duas");
+    assert_eq!(chosen_theme(&main, window), "duas");
+    assert_eq!(frame_colour(window), gpui::rgb(0xEEF4FF));
+    assert!(window.debug_bounds("color-theme-check-duas").is_some());
+
+    click_card(window, "color-theme-escuro");
+    assert_eq!(frame_colour(window), gpui::rgb(0x0C0C0D));
+
+    close_window(window);
+    let (_, window) = open_main_with_settings(cx, &dir, &settings_file);
+    assert_eq!(frame_colour(window), gpui::rgb(0x0C0C0D));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_theme_named_by_hand_is_used_from_the_start(cx: &mut TestAppContext) {
+    for (settings, expected) in [
+        ("theme = \"duas\"\n", 0xEEF4FF),
+        ("theme = { name = \"duas\", mode = \"dark\" }\n", 0x101828),
+    ] {
+        let (dir, settings_file) = themed_dir("theme_by_hand", settings, &[("duas", TWO_MODES)]);
+        // Before any read of the folder, which only the settings screen asks for.
+        let state = cx.new(|_| {
+            let mut state = AppState::new(Location::Local(dir.clone()));
+            state.load_settings_from(&settings_file).unwrap();
+            state
+        });
+        state.read_with(cx, |state, _| {
+            let shown = Theme::resolve(
+                state.settings.theme.mode,
+                &state.theme_palettes(),
+                gpui::WindowAppearance::Light,
+            );
+            assert_eq!(shown.bg, gpui::rgb(expected), "{settings}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[gpui::test]
+fn theme_files_changed_while_running_show_when_settings_reopen(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir("theme_reload", "theme = \"duas\"\n", &[]);
+    let file = dir.join("themes/duas.toml");
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+
+    // Missing: the built-in theme, a card that says why, and the status bar.
+    assert_eq!(frame_colour(window), Theme::light().bg);
+    main.read_with(window, |main, cx| {
+        let active = main.app_state.read(cx).active_color_theme().unwrap();
+        assert!(active.file.is_err());
+    });
+    open_settings(&main, window);
+    assert!(window.debug_bounds("color-theme-duas").is_some());
+    assert!(window.debug_bounds("color-theme-check-duas").is_some());
+    assert!(window.debug_bounds("color-theme-warning-0").is_some());
+
+    close_settings(&main, window);
+    std::fs::write(&file, TWO_MODES).unwrap();
+    open_settings(&main, window);
+    assert_eq!(frame_colour(window), gpui::rgb(0xEEF4FF));
+    assert!(window.debug_bounds("color-theme-warning-0").is_none());
+
+    close_settings(&main, window);
+    std::fs::write(&file, "[light]\nbg = \"#FFEEEE\"\n").unwrap();
+    open_settings(&main, window);
+    assert_eq!(frame_colour(window), gpui::rgb(0xFFEEEE));
+
+    // Broken: it cannot be chosen, and the name stays through another save.
+    close_settings(&main, window);
+    std::fs::write(&file, "[light").unwrap();
+    open_settings(&main, window);
+    assert_eq!(frame_colour(window), Theme::light().bg);
+    click_card(window, "color-theme-kwati");
+    click_card(window, "color-theme-duas");
+    assert_eq!(chosen_theme(&main, window), "kwati");
+    std::fs::write(&settings_file, "theme = \"duas\"\n").unwrap();
+    close_window(window);
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    let settings = main.read_with(window, |main, _| main.settings.clone());
+    settings.update(window, |view, cx| {
+        view.set_theme(ThemePreference::Dark, cx).unwrap();
+    });
+    window.run_until_parked();
+    assert_eq!(frame_colour(window), Theme::dark().bg);
+    let (disk, _) = Settings::load_from(&settings_file).unwrap();
+    assert_eq!(disk.theme.name, "duas");
+    assert_eq!(disk.theme.mode, ThemePreference::Dark);
+
+    std::fs::remove_file(&file).unwrap();
+    open_settings(&main, window);
+    main.read_with(window, |main, cx| {
+        assert!(main.app_state.read(cx).color_themes.themes.is_empty());
+    });
+    assert!(window.debug_bounds("color-theme-duas").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn a_one_mode_theme_disables_the_mode_pills_and_keeps_the_mode(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir(
+        "theme_one_mode",
+        "theme = { name = \"escuro\", mode = \"light\" }\n",
+        &[("escuro", ONE_MODE)],
+    );
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    open_settings(&main, window);
+    assert_eq!(frame_colour(window), gpui::rgb(0x0C0C0D));
+    assert!(window.debug_bounds("color-theme-one-mode").is_some());
+
+    // The dark pill, which would change the mode were it enabled.
+    click_card(window, "theme-mode-disabled-2");
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    main.read_with(window, |main, cx| {
+        let theme = &main.app_state.read(cx).settings.theme;
+        assert_eq!(theme.mode, ThemePreference::Light);
+    });
+
+    let settings = main.read_with(window, |main, _| main.settings.clone());
+    let stops = settings.read_with(window, |view, _| view.focus_handles_count());
+    click_card(window, "color-theme-kwati");
+    assert_eq!(
+        settings.read_with(window, |view, _| view.focus_handles_count()),
+        stops + 3
+    );
+    assert!(window.debug_bounds("theme-mode-disabled-2").is_none());
+    assert_eq!(frame_colour(window), Theme::light().bg);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn theme_cards_are_reached_and_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir(
+        "theme_keyboard",
+        "version = 1\n",
+        &[("duas", TWO_MODES), ("escuro", ONE_MODE), ("zz", "[dark")],
+    );
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    open_settings(&main, window);
+    let settings = main.read_with(window, |main, _| main.settings.clone());
+    let focused = |window: &mut gpui::VisualTestContext| {
+        window.update(|window, cx| {
+            let view = settings.read(cx);
+            view.focused_color_theme(window).map(str::to_owned)
+        })
+    };
+    window.update(|window, cx| {
+        settings.update(cx, |view, cx| view.focus(window, cx));
+    });
+    for _ in 0..100 {
+        if focused(window).is_some() {
+            break;
+        }
+        window.simulate_keystrokes("tab");
+        window.run_until_parked();
+    }
+    // Cards are in order of name: Kwatí, Duas, Só escuro, zz (broken).
+    assert_eq!(focused(window).as_deref(), Some("kwati"));
+
+    window.simulate_keystrokes("tab enter");
+    assert_eq!(chosen_theme(&main, window), "duas");
+    window.simulate_keystrokes("tab space");
+    assert_eq!(chosen_theme(&main, window), "escuro");
+    // The broken card takes the focus but cannot be chosen.
+    window.simulate_keystrokes("tab enter");
+    assert_eq!(focused(window).as_deref(), Some("zz"));
+    assert_eq!(chosen_theme(&main, window), "escuro");
+    window.simulate_keystrokes("shift-tab shift-tab shift-tab enter");
+    assert_eq!(chosen_theme(&main, window), "kwati");
+
+    // A click leaves no ring on the broken card, which would read as the selection outline.
+    click_card(window, "color-theme-zz");
+    assert_ne!(focused(window).as_deref(), Some("zz"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn restoring_defaults_leaves_the_theme_files(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir(
+        "theme_reset",
+        "theme = { name = \"duas\", mode = \"dark\" }\n",
+        &[("duas", TWO_MODES)],
+    );
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    let settings = main.read_with(window, |main, _| main.settings.clone());
+    settings.update(window, |view, cx| view.reset_to_defaults(None, cx).unwrap());
+    window.run_until_parked();
+    assert_eq!(frame_colour(window), Theme::light().bg);
+    let (disk, _) = Settings::load_from(&settings_file).unwrap();
+    assert_eq!(disk.theme, Default::default());
+    assert!(dir.join("themes/duas.toml").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_overlay_floor_follows_the_active_theme(cx: &mut TestAppContext) {
+    let (dir, settings_file) = themed_dir("theme_floor", "version = 1\n", &[("duas", TWO_MODES)]);
+    let picture = dir.join("white.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]))
+        .save(&picture)
+        .unwrap();
+    let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
+    let state = main.read_with(window, |main, _| main.app_state.clone());
+    state.update(window, |state, cx| {
+        state.set_background_image(Some(picture), None, cx).unwrap();
+    });
+    wait_frame_background_idle(&state, window);
+    open_settings(&main, window);
+    let settings = main.read_with(window, |main, _| main.settings.clone());
+    settings.update(window, |view, cx| {
+        view.set_theme(ThemePreference::Dark, cx).unwrap();
+        view.set_color_theme("duas", cx).unwrap();
+    });
+
+    let theme = Theme::dark().with_colors(&{
+        let file = kwati_core::load_theme(&dir.join("themes"), "duas").file;
+        file.unwrap().dark.unwrap()
+    });
+    let expected = theme.min_frame_overlay_opacity_for_image(&image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([255, 255, 255, 255]),
+    ));
+    assert!(expected < 1.0);
+    let floor = |window: &mut gpui::VisualTestContext| {
+        state.read_with(window, |state, _| {
+            state
+                .frame_background
+                .as_ref()
+                .unwrap()
+                .min_opacity_for(&theme)
+        })
+    };
+    // The floor is computed on a thread of the thumbnail pool.
+    for _ in 0..500 {
+        window.run_until_parked();
+        if floor(window) < 1.0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!((floor(window) - expected).abs() < 0.01);
     let _ = std::fs::remove_dir_all(&dir);
 }

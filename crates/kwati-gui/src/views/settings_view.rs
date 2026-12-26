@@ -14,9 +14,9 @@ use gpui::{
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
     list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconSource,
-    ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
-    DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY, DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
-    ICON_TYPE_SPECS,
+    ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemeEntry,
+    ThemePreference, ViewMode, BUILT_IN_THEME, DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
+    DEFAULT_WINDOW_TRANSPARENCY_OPACITY, ICON_TYPE_SPECS, MAX_LISTED_THEMES,
 };
 
 use crate::actions::open_with::{
@@ -26,18 +26,19 @@ use crate::actions::open_with::{
 };
 
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
+use crate::components::tooltip::Tooltip;
 use crate::components::{
     animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
     resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, Ellipsize, IconMotion, IconName,
-    ScrollbarDrag, TextInput, UiButtonTone,
+    ui_option_pill, ui_option_pill_disabled, ui_toggle_control, wrap_modal_card_entrance,
+    Ellipsize, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, INSTANT, QUICK,
     SETTLE,
 };
 use crate::state::AppState;
-use crate::theme::Theme;
+use crate::theme::{theme_contrast_warnings, Theme, ThemePalettes};
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 
 /// Logical groups in the Settings modal.
@@ -358,6 +359,7 @@ enum SettingsFocusKey {
     Section(SettingsSectionId),
     Toggle(SettingKey),
     Choice(SettingKey, usize),
+    ColorTheme(String),
     BaseBuiltIn,
     BaseTheme(usize),
     BaseThemeDir,
@@ -559,6 +561,7 @@ impl SettingsView {
                 this.mime_associations_error = None;
                 this.mime_associations_notice = None;
                 this.installed_themes = list_installed_themes();
+                app_state.update(cx, |state, cx| state.refresh_color_themes(cx));
                 this.sync_inputs_from_state(cx);
                 if this.active_section == SettingsSectionId::DefaultApps {
                     this.ensure_mime_associations_loaded(cx);
@@ -655,6 +658,7 @@ impl SettingsView {
         self.installed_themes = list_installed_themes();
         self.app_state.update(cx, |state, cx| {
             state.open_settings();
+            state.refresh_color_themes(cx);
             cx.notify();
         });
         self.sync_inputs_from_state(cx);
@@ -736,6 +740,16 @@ impl SettingsView {
 
     pub fn focus_handles_count(&self) -> usize {
         self.focus_order.len()
+    }
+
+    /// The id of the colour theme card that has the keyboard, if one has it.
+    pub fn focused_color_theme(&self, window: &Window) -> Option<&str> {
+        self.focus_handles
+            .iter()
+            .find_map(|(key, handle)| match key {
+                SettingsFocusKey::ColorTheme(id) if handle.is_focused(window) => Some(id.as_str()),
+                _ => None,
+            })
     }
 
     pub fn is_valid_icon_image_path(path: &Path) -> bool {
@@ -1052,12 +1066,20 @@ impl SettingsView {
     ) -> Result<(), String> {
         let res = self.app_state.update(cx, |state, cx| {
             state.update_settings(|s| {
-                s.theme = theme;
+                s.theme.mode = theme;
                 Ok(())
             })?;
             cx.notify();
             Ok(())
         });
+        cx.notify();
+        res
+    }
+
+    pub fn set_color_theme(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let res = self
+            .app_state
+            .update(cx, |state, cx| state.set_color_theme(name, cx));
         cx.notify();
         res
     }
@@ -1887,7 +1909,23 @@ impl SettingsView {
         let on_select = Rc::new(on_select);
         let mut pills = Vec::with_capacity(choices.len());
 
+        // A theme of one mode leaves nothing to choose.
+        let disabled =
+            key == SettingKey::Theme && self.app_state.read(cx).theme_palettes().one_mode;
+
         for (ix, (value, label)) in choices.into_iter().enumerate() {
+            if disabled {
+                pills.push(
+                    ui_option_pill_disabled(
+                        ("setting-choice", (key as usize) * 16 + ix),
+                        label,
+                        current == value,
+                        &theme,
+                    )
+                    .debug_selector(move || format!("theme-mode-disabled-{ix}")),
+                );
+                continue;
+            }
             let handle = self.ensure_focus_handle(SettingsFocusKey::Choice(key, ix), cx);
             self.register_focus(&handle);
             let focused = handle.is_focused(window);
@@ -2068,7 +2106,7 @@ impl SettingsView {
             ),
             SettingControlKind::Theme => self.render_choice_group(
                 spec.key,
-                settings.theme,
+                settings.theme.mode,
                 vec![
                     (ThemePreference::System, "Sistema"),
                     (ThemePreference::Light, "Claro"),
@@ -3801,10 +3839,17 @@ impl SettingsView {
                 .into_iter()
                 .map(|spec| self.render_row(spec, now, reduced, window, cx))
                 .collect();
-            let view_rows: Vec<_> = view_specs
-                .into_iter()
-                .map(|spec| self.render_row(spec, now, reduced, window, cx))
-                .collect();
+            let mut view_rows = Vec::new();
+            for spec in view_specs {
+                view_rows.push(
+                    self.render_row(spec, now, reduced, window, cx)
+                        .into_any_element(),
+                );
+                // Right under the mode, and in this place of the focus order.
+                if spec.key == SettingKey::Theme {
+                    view_rows.push(self.render_color_themes(window, cx));
+                }
+            }
 
             div()
                 .flex()
@@ -3861,6 +3906,252 @@ impl SettingsView {
             .gap(space::S12)
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_color_themes(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::get(cx);
+        let state = self.app_state.read(cx);
+        let chosen = state.settings.theme.name.clone();
+        let mode = state.settings.theme.mode;
+        let one_mode = state.theme_palettes().one_mode;
+        let has_more = state.color_themes.has_more;
+        let active = state.active_color_theme().cloned();
+        let mut entries: Vec<ThemeEntry> = state.color_themes.themes.clone();
+        // What is applied wins over the list, which may be older or not hold it at all.
+        if let Some(active) = &active {
+            match entries.iter_mut().find(|entry| entry.id == active.id) {
+                Some(listed) => listed.clone_from(active),
+                None => entries.push(active.clone()),
+            }
+        }
+        entries.sort_by_cached_key(|entry| (entry.name().to_lowercase(), entry.id.clone()));
+
+        const BUILT_IN_NAME: &str = "Kwatí";
+        let mut names = HashMap::from([(BUILT_IN_NAME.to_owned(), 1_usize)]);
+        for entry in &entries {
+            *names.entry(entry.name().to_owned()).or_default() += 1;
+        }
+
+        let mut cards = vec![self.render_theme_card(
+            BUILT_IN_THEME,
+            BUILT_IN_NAME.to_owned(),
+            Ok(Theme::resolve(
+                mode,
+                &ThemePalettes::default(),
+                window.appearance(),
+            )),
+            chosen == BUILT_IN_THEME,
+            window,
+            cx,
+        )];
+        for entry in &entries {
+            let preview = match &entry.file {
+                Ok(file) => Ok(Theme::resolve(
+                    mode,
+                    &ThemePalettes::from_file(file),
+                    window.appearance(),
+                )),
+                Err(reason) => Err(reason.clone()),
+            };
+            let label = if entry.file.is_ok() && names[entry.name()] > 1 {
+                format!("{} ({})", entry.name(), entry.id)
+            } else {
+                entry.name().to_owned()
+            };
+            cards.push(self.render_theme_card(
+                &entry.id,
+                label,
+                preview,
+                chosen == entry.id,
+                window,
+                cx,
+            ));
+        }
+
+        let warnings = match active.as_ref().map(|entry| &entry.file) {
+            Some(Ok(file)) => [file.warnings.clone(), theme_contrast_warnings(file)].concat(),
+            Some(Err(reason)) => vec![format!("{chosen}: {reason}")],
+            None => Vec::new(),
+        };
+        let note = |text: String, color| div().text_label().text_color(color).child(text);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S8)
+            .py(space::S8)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .child(
+                        div()
+                            .text_body()
+                            .text_color(theme.text)
+                            .child("Tema de cores"),
+                    )
+                    .child(note(
+                        "Kwatí e os temas da pasta themes, ao lado de settings.toml.".into(),
+                        theme.text_muted,
+                    )),
+            )
+            .when(one_mode, |el| {
+                el.child(
+                    note(
+                        "Este tema tem um só modo; Tema não muda nada.".into(),
+                        theme.text_muted,
+                    )
+                    .debug_selector(|| "color-theme-one-mode".into()),
+                )
+            })
+            .child(div().flex().flex_wrap().gap(space::S8).children(cards))
+            .when(has_more, |el| {
+                el.child(
+                    note(
+                        format!(
+                            "Há mais temas na pasta; só os {MAX_LISTED_THEMES} primeiros são listados."
+                        ),
+                        theme.text_muted,
+                    )
+                    .debug_selector(|| "color-theme-more".into()),
+                )
+            })
+            .children(warnings.into_iter().enumerate().map(|(ix, warning)| {
+                note(warning, theme.warning)
+                    .debug_selector(move || format!("color-theme-warning-{ix}"))
+            }))
+            .into_any_element()
+    }
+
+    /// A small window in the theme's own colours, or the reason the theme cannot be used.
+    fn render_theme_card(
+        &mut self,
+        id: &str,
+        label: String,
+        preview: Result<Theme, String>,
+        selected: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = Theme::get(cx);
+        let handle = self.ensure_focus_handle(SettingsFocusKey::ColorTheme(id.to_owned()), cx);
+        self.register_focus(&handle);
+        let border = match (handle.is_focused(window), selected) {
+            (true, true) => theme.text,
+            (true, false) | (false, true) => theme.accent,
+            (false, false) => theme.border,
+        };
+        let usable = preview.is_ok();
+        let thumbnail = div()
+            .w_full()
+            .h(px(56.))
+            .rounded(radius::PART)
+            .overflow_hidden();
+        let thumbnail = match &preview {
+            Ok(colors) => thumbnail
+                .bg(colors.bg)
+                .pt(space::S8)
+                .pl(space::S24)
+                .pr(space::S4)
+                .child(
+                    div()
+                        .size_full()
+                        .rounded(radius::PART)
+                        .bg(colors.surface)
+                        .p(space::S8)
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(div().w(px(48.)).h(px(4.)).bg(colors.text))
+                        .child(div().w(px(24.)).h(px(8.)).bg(colors.accent)),
+                ),
+            Err(_) => thumbnail
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.surface_raised)
+                .child(icon(IconName::Alert).text_color(theme.warning)),
+        };
+
+        let entity = cx.entity();
+        let entity_key = entity.clone();
+        let name = id.to_owned();
+        let name_key = name.clone();
+        let selector = id.to_owned();
+        div()
+            .id(gpui::SharedString::from(format!("color-theme-{id}")))
+            .debug_selector(move || format!("color-theme-{selector}"))
+            .track_focus(&handle)
+            .w(px(128.))
+            .p(space::S4)
+            .flex()
+            .flex_col()
+            .gap(space::S4)
+            .rounded(radius::CONTROL)
+            .border_1()
+            .border_color(border)
+            .child(thumbnail)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .when(selected, |row| {
+                        let check = id.to_owned();
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("color-theme-check-{check}"))
+                                .child(icon(IconName::Check).text_color(theme.accent)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_label()
+                            .text_color(theme.text)
+                            .child(label)
+                            .ellipsize(),
+                    ),
+            )
+            .map(|card| match preview {
+                Ok(_) => card,
+                Err(reason) => card
+                    .child(
+                        div()
+                            .text_label()
+                            .text_color(theme.text_muted)
+                            .child(reason.clone())
+                            .ellipsize()
+                            .line_clamp(2),
+                    )
+                    .tooltip(Tooltip::wrapping(reason)),
+            })
+            // Keeps a click from focusing a card that it cannot choose.
+            .when(!usable, |card| {
+                card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .when(usable, |card| {
+                card.cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_raised))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        entity.update(cx, |this, cx| {
+                            let _ = this.set_color_theme(&name, cx);
+                        });
+                    })
+                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            entity_key.update(cx, |this, cx| {
+                                let _ = this.set_color_theme(&name_key, cx);
+                            });
+                        }
+                    })
+            })
             .into_any_element()
     }
 
@@ -4539,6 +4830,17 @@ impl Render for SettingsView {
         let now = Instant::now();
         let theme = Theme::get(cx);
         let reduced = is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
+
+        // The `Tema` pills lose their focus when disabled, which would leave the keyboard on
+        // an element that is not drawn.
+        let pill_lost = self.app_state.read(cx).theme_palettes().one_mode
+            && self.focus_handles.iter().any(|(key, handle)| {
+                matches!(key, SettingsFocusKey::Choice(SettingKey::Theme, _))
+                    && handle.is_focused(window)
+            });
+        if pill_lost {
+            self.focus_handle.focus(window);
+        }
 
         let open_t = self.motion.step_scalar(
             SettingsMotionKey::ModalOpen,

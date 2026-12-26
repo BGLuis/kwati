@@ -29,6 +29,7 @@ mod settings;
 mod sftp;
 mod smb;
 mod stream;
+pub mod themes;
 pub mod thumbnail;
 mod transfer;
 mod trash;
@@ -119,7 +120,7 @@ pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
     default_path as settings_path, ExecutableOpenPolicy, FolderPreferences, FolderSettingsScope,
     ListDensity, MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning,
-    ThemePreference, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    ThemePreference, ThemeSetting, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
     DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH,
     DEFAULT_REMOTE_SEARCH_PARALLEL, DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
     DEFAULT_WINDOW_TRANSPARENCY_OPACITY, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP,
@@ -130,6 +131,11 @@ pub use sftp::{known_hosts_path, HostKeyChanged, HostKeyUnknown, KnownHosts, Sft
 pub use smb::SmbBackend;
 pub use stream::{
     is_browser_native_media, is_streamable_media, media_mime_type, RemoteStreamServer,
+};
+pub use themes::{
+    is_plain_theme_id, is_reserved_theme_id, list_themes, load_theme, themes_dir, ThemeColors,
+    ThemeEntry, ThemeFile, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES, MAX_THEME_FILE_BYTES,
+    THEME_FILE_VERSION, THEME_TOKENS,
 };
 pub use transfer::{copy_between, move_between};
 pub use trash::{

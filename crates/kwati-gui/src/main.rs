@@ -42,8 +42,10 @@ fn main() {
                             state.reload_entries();
                             state
                         });
-                        let preference = app_state.read(cx).settings.theme;
-                        Theme::apply(preference, window.appearance(), cx);
+                        let state = app_state.read(cx);
+                        let (preference, palettes) =
+                            (state.settings.theme.mode, state.theme_palettes());
+                        Theme::apply(preference, &palettes, window.appearance(), cx);
                         cx.new(|cx| MainView::new(app_state, window, cx))
                     },
                 )

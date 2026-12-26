@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 use crate::places::{default_place_entries, ensure_trash_present, Bookmark, PlaceEntry};
+use crate::themes::{is_plain_theme_id, BUILT_IN_THEME};
 use crate::thumbnail::{
     default_thumbnail_extensions, parse_thumbnail_extensions, split_thumbnail_extensions,
 };
@@ -70,6 +71,23 @@ pub enum ThemePreference {
     System,
     Light,
     Dark,
+}
+
+/// The `theme` setting: which colour theme, and in which mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeSetting {
+    /// [`BUILT_IN_THEME`], or the id of a file in the themes folder, which may not exist.
+    pub name: String,
+    pub mode: ThemePreference,
+}
+
+impl Default for ThemeSetting {
+    fn default() -> Self {
+        Self {
+            name: BUILT_IN_THEME.into(),
+            mode: ThemePreference::default(),
+        }
+    }
 }
 
 /// Listing layout mode for directory entries.
@@ -171,7 +189,7 @@ pub struct Settings {
     pub remote_search_depth: u32,
     /// Listing requests a remote search may have in flight at once; at least 1.
     pub remote_search_parallel: u32,
-    pub theme: ThemePreference,
+    pub theme: ThemeSetting,
     pub motion_preference: MotionPreference,
     pub executable_open_policy: ExecutableOpenPolicy,
     /// Grid tiles show a picture of the file instead of its icon (see `thumbnail::wants_thumbnail`).
@@ -225,7 +243,7 @@ impl Default for Settings {
             remote_poll_interval_secs: DEFAULT_REMOTE_POLL_INTERVAL_SECS,
             remote_search_depth: DEFAULT_REMOTE_SEARCH_DEPTH,
             remote_search_parallel: DEFAULT_REMOTE_SEARCH_PARALLEL,
-            theme: ThemePreference::default(),
+            theme: ThemeSetting::default(),
             motion_preference: MotionPreference::default(),
             executable_open_policy: ExecutableOpenPolicy::default(),
             thumbnails_enabled: DEFAULT_THUMBNAILS_ENABLED,
@@ -806,32 +824,67 @@ fn take_view_mode_or_default(
     }
 }
 
-fn take_theme_preference_or_default(
-    table: &mut Table,
-    default: ThemePreference,
-    warnings: &mut Vec<SettingsWarning>,
-) -> ThemePreference {
-    let Some(value) = table.remove("theme") else {
-        return default;
+fn take_theme_or_default(table: &mut Table, warnings: &mut Vec<SettingsWarning>) -> ThemeSetting {
+    let mut theme = ThemeSetting::default();
+    let mut warn = |message: String| {
+        warnings.push(SettingsWarning {
+            key: "theme",
+            message,
+        });
     };
-    match value {
-        Value::String(raw) => match parse_theme_preference(&raw) {
-            Some(pref) => pref,
-            None => {
-                warnings.push(SettingsWarning {
-                    key: "theme",
-                    message: format!("unknown theme '{raw}'"),
-                });
-                default
-            }
+    match table.remove("theme") {
+        None => {}
+        // A string is a shorthand: a mode of the built-in theme, or the name of a theme.
+        Some(Value::String(raw)) => match parse_theme_preference(&raw) {
+            Some(mode) => theme.mode = mode,
+            None => match parse_theme_name(&raw) {
+                Some(name) => theme.name = name,
+                None => warn(format!("invalid theme '{raw}'")),
+            },
         },
-        _ => {
-            warnings.push(SettingsWarning {
-                key: "theme",
-                message: "theme must be a string".into(),
-            });
-            default
+        Some(Value::Table(fields)) => {
+            for (key, value) in fields {
+                match (key.as_str(), value.as_str()) {
+                    ("name", Some(raw)) if parse_theme_preference(raw).is_none() => {
+                        match parse_theme_name(raw) {
+                            Some(name) => theme.name = name,
+                            None => warn(format!("invalid theme name '{raw}'")),
+                        }
+                    }
+                    ("name", _) => warn(format!("invalid theme name {value}")),
+                    ("mode", raw) => match raw.and_then(parse_theme_preference) {
+                        Some(mode) => theme.mode = mode,
+                        None => warn(format!("invalid theme mode {value}")),
+                    },
+                    _ => warn(format!("unknown theme key '{key}'")),
+                }
+            }
         }
+        Some(_) => warn("theme must be a string or a table".into()),
+    }
+    theme
+}
+
+fn parse_theme_name(raw: &str) -> Option<String> {
+    if raw.eq_ignore_ascii_case(BUILT_IN_THEME) {
+        Some(BUILT_IN_THEME.into())
+    } else {
+        is_plain_theme_id(raw).then(|| raw.to_owned())
+    }
+}
+
+/// The shorthand when one of the two values is the default, and the table otherwise.
+fn theme_value(theme: &ThemeSetting) -> Value {
+    let mode = Value::String(theme_preference_str(theme.mode).into());
+    if theme.name == BUILT_IN_THEME {
+        mode
+    } else if theme.mode == ThemePreference::default() {
+        Value::String(theme.name.clone())
+    } else {
+        let mut table = Table::new();
+        table.insert("name".into(), Value::String(theme.name.clone()));
+        table.insert("mode".into(), mode);
+        Value::Table(table)
     }
 }
 
@@ -1362,7 +1415,7 @@ impl Settings {
             defaults.remote_search_parallel,
             &mut warnings,
         );
-        let theme = take_theme_preference_or_default(&mut table, defaults.theme, &mut warnings);
+        let theme = take_theme_or_default(&mut table, &mut warnings);
         let motion_preference = take_motion_preference_or_default(
             &mut table,
             defaults.motion_preference,
@@ -1979,10 +2032,7 @@ impl Settings {
             "remote_search_parallel".into(),
             Value::Integer(self.remote_search_parallel.into()),
         );
-        table.insert(
-            "theme".into(),
-            Value::String(theme_preference_str(self.theme).into()),
-        );
+        table.insert("theme".into(), theme_value(&self.theme));
         table.insert(
             "motion_preference".into(),
             Value::String(motion_preference_str(self.motion_preference).into()),
@@ -2473,29 +2523,70 @@ mod tests {
     fn settings_theme_roundtrip_and_invalid_warning() {
         let dir = TestDir::new("settings_theme");
         let path = dir.path.join("settings.toml");
+        let load = |content: &str| {
+            fs::write(&path, content).unwrap();
+            Settings::load_from(&path).unwrap()
+        };
+        let theme = |name: &str, mode| ThemeSetting {
+            name: name.into(),
+            mode,
+        };
 
-        fs::write(&path, "version = 1\n").unwrap();
-        let (mut s, warnings) = Settings::load_from(&path).unwrap();
+        let (mut s, warnings) = load("version = 1\n");
         assert!(warnings.is_empty());
-        assert_eq!(s.theme, ThemePreference::System);
+        assert_eq!(s.theme, ThemeSetting::default());
 
-        for theme in [
-            ThemePreference::Light,
-            ThemePreference::Dark,
-            ThemePreference::System,
+        use ThemePreference::{Dark, Light, System};
+        for (shorthand, table, expected) in [
+            (
+                "\"Dark\"",
+                "{ name = \"kwati\", mode = \"dark\" }",
+                theme("kwati", Dark),
+            ),
+            ("\"light\"", "{ mode = \"light\" }", theme("kwati", Light)),
+            ("\"system\"", "{ }", theme("kwati", System)),
+            ("\"Kwati\"", "{ name = \"KWATI\" }", theme("kwati", System)),
+            (
+                "\"blunt-block\"",
+                "{ name = \"blunt-block\", mode = \"system\" }",
+                theme("blunt-block", System),
+            ),
         ] {
-            s.theme = theme;
-            s.save_to(&path).unwrap();
-            let (loaded, warnings) = Settings::load_from(&path).unwrap();
-            assert!(warnings.is_empty());
-            assert_eq!(loaded.theme, theme);
+            for form in [shorthand, table] {
+                let (loaded, warnings) = load(&format!("theme = {form}\n"));
+                assert!(warnings.is_empty(), "{form}: {warnings:?}");
+                assert_eq!(loaded.theme, expected, "{form}");
+            }
         }
 
-        for invalid in ["\"sepia\"", "true"] {
-            fs::write(&path, format!("theme = {invalid}\n")).unwrap();
-            let (fallback, warnings) = Settings::load_from(&path).unwrap();
-            assert_eq!(fallback.theme, ThemePreference::System);
-            assert_eq!(warnings.len(), 1);
+        for name in ["kwati", "blunt-block"] {
+            for mode in [System, Light, Dark] {
+                s.theme = theme(name, mode);
+                s.save_to(&path).unwrap();
+                let written: Table = fs::read_to_string(&path).unwrap().parse().unwrap();
+                let shorthand = name == "kwati" || mode == System;
+                assert_eq!(written["theme"].is_str(), shorthand, "{name} {mode:?}");
+                let (loaded, warnings) = Settings::load_from(&path).unwrap();
+                assert!(warnings.is_empty());
+                assert_eq!(loaded.theme, theme(name, mode));
+            }
+        }
+
+        for (invalid, expected) in [
+            ("true", ThemeSetting::default()),
+            ("\"\"", ThemeSetting::default()),
+            ("\"../x\"", ThemeSetting::default()),
+            ("{ name = \"x\", mode = \"dim\" }", theme("x", System)),
+            (
+                "{ name = \"dark\", mode = \"light\" }",
+                theme("kwati", Light),
+            ),
+            ("{ name = \"a/b\", mode = \"dark\" }", theme("kwati", Dark)),
+            ("{ name = 3 }", ThemeSetting::default()),
+        ] {
+            let (fallback, warnings) = load(&format!("theme = {invalid}\n"));
+            assert_eq!(fallback.theme, expected, "{invalid}");
+            assert_eq!(warnings.len(), 1, "{invalid}");
             assert_eq!(warnings[0].key, "theme");
         }
     }

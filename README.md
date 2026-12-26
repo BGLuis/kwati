@@ -80,6 +80,38 @@ nix develop                          # shell with the Rust toolchain and the GPU
 
 The flake exposes `packages.<system>.kwati` and `overlays.default`. Outside NixOS, if it does not find the Vulkan driver of the host, run it through [nixGL](https://github.com/nix-community/nixGL).
 
+# 🎨 Colour themes
+
+A theme is one file in the `themes` folder beside `settings.toml` (on Linux, `~/.config/kwati/themes/`). The file name is its id, so a theme is shared by copying the file. Kwatí only reads this folder.
+
+```toml
+# themes/blunt-block.toml
+version = 1
+name = "Blunt block"
+
+[dark]
+bg = "#0C0C0D"
+surface = "#111113"
+text = "#E6E3DC"
+accent = "#FF5A1F"
+on-accent = "#0C0C0D"
+```
+
+- A file has a `[light]` table, a `[dark]` table, or both. With only one, it is used in both modes.
+- The keys are the colour tokens of [DESIGN.md](DESIGN.md#colour), and each colour is `#RRGGBB`.
+- A token that is left out keeps the built-in value of that mode. A small file therefore mixes its colours with the built-in menus, borders, and selection, which may look unfinished or fall short of the 4.5:1 text contrast. Kwatí loads such a theme and warns.
+- `name` is optional. `system`, `light`, `dark`, and `kwati` cannot be file names, and a file is at most 64 KiB. Only the first 100 files are listed.
+
+Choose a theme in the settings screen (`Tema de cores`), or in `settings.toml`:
+
+```toml
+[theme]
+name = "blunt-block"   # default: "kwati", the built-in theme
+mode = "system"        # "system" (default), "light", or "dark"
+```
+
+A string is a shorthand: `theme = "dark"` is the built-in theme in dark mode, and `theme = "blunt-block"` is that theme following the system. Files added or edited while Kwatí runs are read again when the settings screen opens.
+
 # 🤝 Contributors
 
 <a href="https://github.com/BGLuis/kwati/graphs/contributors">
