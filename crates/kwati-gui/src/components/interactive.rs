@@ -416,6 +416,32 @@ pub fn ui_option_pill(
         })
 }
 
+/// [`ui_option_pill`] when the choice has no effect: dimmed, with no focus and no action.
+pub fn ui_option_pill_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (bg, fg, border) = if selected {
+        (theme.selection, theme.text, theme.accent)
+    } else {
+        (theme.surface_raised, theme.text_muted, theme.border)
+    };
+    div()
+        .id(id)
+        .px(space::S8)
+        .py(space::S4)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_label()
+        .text_color(fg)
+        .opacity(0.5)
+        .child(label.into())
+}
+
 /// Wraps an [`animated_toggle_switch`] with a focus ring and `Enter`/`Space` keyboard activation.
 #[allow(clippy::too_many_arguments)]
 pub fn ui_toggle_control(

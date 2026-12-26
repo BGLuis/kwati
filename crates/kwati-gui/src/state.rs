@@ -19,8 +19,9 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
+    ThemeEntry, ThemeList, BUILT_IN_THEME,
     default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
-    list_trash, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
+    list_themes, list_trash, load_theme, settings_path, themes_dir, sort_entries_grouped, sort_entries_with, standard_places,
     volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
     Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor,
     IconConfig, IconGroup, IconResolver, IconSource, ListOptions, Listing, LocalBackend, Location,
@@ -39,7 +40,7 @@ use crate::motion::{
     set_active_motion_preference, JOB_COMPLETE_HOLD, MOUNT_INDETERMINATE_DELAY, QUICK,
 };
 use crate::remote::{start_location, RemoteSessions};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemePalettes};
 use crate::volume::{VolumeKindQuery, VolumeQueries};
 use crate::watch::{FolderWatchers, WatchEvent, WatcherFactory};
 
@@ -358,22 +359,41 @@ struct FolderWatch {
     _task: Task<()>,
 }
 
-/// Decoded and blurred frame background image with its precomputed theme contrast floors.
+/// Decoded and blurred frame background image with the contrast floors of the active palettes.
 #[derive(Clone)]
 pub struct LoadedFrameBackground {
     pub path: PathBuf,
     pub image: Arc<RenderImage>,
-    pub min_opacity_light: f32,
-    pub min_opacity_dark: f32,
+    /// Kept to compute the floors again when the colour theme changes.
+    pixels: Arc<image::RgbaImage>,
+    floors: [(Theme, f32); 2],
 }
 
 impl LoadedFrameBackground {
+    /// Fully opaque for a palette whose floor is not computed yet.
     pub fn min_opacity_for(&self, theme: &Theme) -> f32 {
-        if theme.is_dark() {
-            self.min_opacity_dark
-        } else {
-            self.min_opacity_light
-        }
+        self.floors
+            .iter()
+            .find(|(palette, _)| palette == theme)
+            .map_or(1.0, |(_, floor)| *floor)
+    }
+
+    fn covers(&self, palettes: &ThemePalettes) -> bool {
+        [palettes.light, palettes.dark]
+            .iter()
+            .all(|theme| self.floors.iter().any(|(palette, _)| palette == theme))
+    }
+}
+
+fn frame_floors(pixels: &image::RgbaImage, palettes: &ThemePalettes) -> [(Theme, f32); 2] {
+    [palettes.light, palettes.dark]
+        .map(|theme| (theme, theme.min_frame_overlay_opacity_for_image(pixels)))
+}
+
+fn missing_theme(id: &str) -> ThemeEntry {
+    ThemeEntry {
+        id: id.to_owned(),
+        file: Err("Arquivo não encontrado.".into()),
     }
 }
 
@@ -409,6 +429,14 @@ pub struct AppState {
     pub settings_warnings: Vec<SettingsWarning>,
     pub frame_background: Option<LoadedFrameBackground>,
     pub frame_background_drops: usize,
+    /// The themes of the folder, as of the last time the settings screen was opened.
+    pub color_themes: ThemeList,
+    /// The chosen colour theme; `None` for the built-in one.
+    active_color_theme: Option<ThemeEntry>,
+    theme_palettes: ThemePalettes,
+    color_themes_task: Option<Task<()>>,
+    frame_floors_generation: Arc<AtomicU64>,
+    frame_floors_task: Option<Task<()>>,
     pub icon_config: IconConfig,
     pub icon_resolver: Arc<IconResolver>,
     pub active_jobs: Vec<JobStatus>, // Owned by guiops-worker
@@ -538,6 +566,12 @@ impl AppState {
             settings_warnings: Vec::new(),
             frame_background: None,
             frame_background_drops: 0,
+            color_themes: ThemeList::default(),
+            active_color_theme: None,
+            theme_palettes: ThemePalettes::default(),
+            color_themes_task: None,
+            frame_floors_generation: Arc::new(AtomicU64::new(0)),
+            frame_floors_task: None,
             icon_config: IconConfig::default(),
             icon_resolver: Arc::new(IconResolver::new()),
             active_jobs: Vec::new(),
@@ -666,6 +700,13 @@ impl AppState {
         set_active_motion_preference(settings.motion_preference);
         self.settings = settings;
         self.settings_warnings = warnings;
+        // Read here, before the first frame, so that the window never shows another theme first.
+        let name = &self.settings.theme.name;
+        let active = (name != BUILT_IN_THEME).then(|| match self.themes_dir() {
+            Some(dir) => load_theme(&dir, name),
+            None => missing_theme(name),
+        });
+        self.use_color_theme(active);
         self.frame_bg_requested_path = None;
         if let Some(fg) = &self.foreground {
             let this = fg.this.clone();
@@ -698,8 +739,8 @@ impl AppState {
     pub fn load_settings_from(&mut self, path: &Path) -> Result<Vec<SettingsWarning>, String> {
         let (settings, warnings) =
             Settings::load_from(path).map_err(|err| format!("Cannot load settings: {err}"))?;
-        self.apply_loaded_settings(settings, warnings.clone());
         self.settings_path = Some(path.to_path_buf());
+        self.apply_loaded_settings(settings, warnings.clone());
         Ok(warnings)
     }
 
@@ -797,6 +838,7 @@ impl AppState {
             self.re_sort_entries();
         }
         self.panels.sidebar_open = self.settings.show_sidebar;
+        self.use_color_theme(None);
         self.settings_warnings.clear();
         self.frame_bg_requested_path = None;
         if let Some(fg) = &self.foreground {
@@ -809,6 +851,115 @@ impl AppState {
                 .detach();
         }
         Ok(())
+    }
+
+    pub fn theme_palettes(&self) -> ThemePalettes {
+        self.theme_palettes
+    }
+
+    pub fn active_color_theme(&self) -> Option<&ThemeEntry> {
+        self.active_color_theme.as_ref()
+    }
+
+    /// The `themes` folder beside the settings file in use.
+    fn themes_dir(&self) -> Option<PathBuf> {
+        themes_dir(self.settings_path.as_deref()?)
+    }
+
+    fn use_color_theme(&mut self, theme: Option<ThemeEntry>) {
+        self.theme_palettes = theme
+            .as_ref()
+            .and_then(|entry| entry.file.as_ref().ok())
+            .map(ThemePalettes::from_file)
+            .unwrap_or_default();
+        self.active_color_theme = theme;
+    }
+
+    /// Chooses `name`, the built-in theme or one of [`Self::color_themes`], and persists it.
+    pub fn set_color_theme(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let entry = if name == BUILT_IN_THEME {
+            None
+        } else {
+            let listed = self.color_themes.themes.iter().find(|t| t.id == name);
+            match listed {
+                Some(entry) if entry.file.is_ok() => Some(entry.clone()),
+                _ => return Err(format!("O tema de cores \"{name}\" não pode ser escolhido.")),
+            }
+        };
+        self.update_settings(|s| {
+            s.theme.name = name.to_owned();
+            Ok(())
+        })?;
+        self.use_color_theme(entry);
+        self.sync_frame_background(None, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Reads the themes folder off the UI thread, and applies the chosen theme again. The list
+    /// on screen stays until then; a newer call drops an older read.
+    pub fn refresh_color_themes(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.themes_dir() else {
+            return;
+        };
+        let chosen = self.settings.theme.name.clone();
+        let read = cx.background_executor().spawn(async move {
+            let list = list_themes(&dir);
+            // The chosen theme may be missing, or past the listed ones.
+            let unlisted = (chosen != BUILT_IN_THEME
+                && !list.themes.iter().any(|t| t.id == chosen))
+            .then(|| load_theme(&dir, &chosen));
+            (list, unlisted)
+        });
+        self.color_themes_task = Some(cx.spawn(async move |this, cx| {
+            let (list, unlisted) = read.await;
+            let _ = this.update(cx, |state, cx| {
+                let name = &state.settings.theme.name;
+                let entry = list
+                    .themes
+                    .iter()
+                    .chain(&unlisted)
+                    .find(|t| &t.id == name)
+                    .cloned();
+                state.color_themes = list;
+                if let Some(entry) = entry {
+                    state.use_color_theme(Some(entry));
+                    state.sync_frame_background(None, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Computes the floors of the frame image again after the palettes changed.
+    fn sync_frame_floors(&mut self, cx: &mut Context<Self>) {
+        let palettes = self.theme_palettes;
+        let Some(background) = &self.frame_background else {
+            return;
+        };
+        if background.covers(&palettes) {
+            // A computation still running is for palettes no longer in use.
+            self.frame_floors_generation.fetch_add(1, Ordering::Relaxed);
+            self.frame_floors_task = None;
+            return;
+        }
+        let pixels = Arc::clone(&background.pixels);
+        let generation = self.frame_floors_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let counter = Arc::clone(&self.frame_floors_generation);
+        let floors = global_thumbnail_pool().submit_value(Some((counter, generation)), move || {
+            frame_floors(&pixels, &palettes)
+        });
+        self.frame_floors_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Some(floors)) = floors.await else {
+                return;
+            };
+            let _ = this.update(cx, |state, cx| {
+                if let Some(background) = &mut state.frame_background {
+                    background.floors = floors;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Associates an `icons.toml` file path without touching disk (for tests).
@@ -1209,6 +1360,7 @@ impl AppState {
         };
 
         if self.frame_bg_requested_path.as_ref() == Some(&target_path) {
+            self.sync_frame_floors(cx);
             return;
         }
 
@@ -1219,6 +1371,7 @@ impl AppState {
         let generation = self.frame_bg_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let gen_counter = Arc::clone(&self.frame_bg_generation);
         let decode_path = target_path.clone();
+        let palettes = self.theme_palettes;
 
         self.frame_bg_task = Some(cx.spawn(async move |this, cx| {
             let rx =
@@ -1229,16 +1382,13 @@ impl AppState {
                         FRAME_IMAGE_BLUR_SIGMA,
                     ) {
                         Ok(rgba) => {
-                            let min_opacity_light =
-                                Theme::light().min_frame_overlay_opacity_for_image(&rgba);
-                            let min_opacity_dark =
-                                Theme::dark().min_frame_overlay_opacity_for_image(&rgba);
-                            let image = render_image_from_rgba(rgba);
+                            let floors = frame_floors(&rgba, &palettes);
+                            let image = render_image_from_rgba(rgba.clone());
                             Ok(LoadedFrameBackground {
                                 path: decode_path,
                                 image,
-                                min_opacity_light,
-                                min_opacity_dark,
+                                pixels: Arc::new(rgba),
+                                floors,
                             })
                         }
                         Err(err) => Err(format_frame_image_error(&decode_path, &err)),
@@ -1261,6 +1411,8 @@ impl AppState {
                         state.clear_frame_background_image(None, cx);
                         state.frame_background = Some(loaded);
                         state.clear_frame_background_warnings(false);
+                        // The theme may have changed while the image was decoded.
+                        state.sync_frame_floors(cx);
                     }
                     Ok(Some(Err(warning))) => {
                         state.clear_frame_background_image(None, cx);

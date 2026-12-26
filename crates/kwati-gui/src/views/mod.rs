@@ -97,6 +97,12 @@ const NETWORK_ROW_BORDER: Pixels = px(1.);
 /// The narrowest the view details of the status bar are shown: a few letters and an ellipsis.
 const STATUS_DETAILS_MIN: Pixels = px(40.);
 
+fn apply_theme(app_state: &Entity<AppState>, window: &Window, cx: &mut App) {
+    let state = app_state.read(cx);
+    let (preference, palettes) = (state.settings.theme.mode, state.theme_palettes());
+    Theme::apply(preference, &palettes, window.appearance(), cx);
+}
+
 /// The root shell view of kwati-gui.
 pub struct MainView {
     pub app_state: Entity<AppState>,
@@ -151,8 +157,7 @@ impl MainView {
 
         let mut was_trash_active = app_state.read(cx).trash_active;
         cx.observe_in(&app_state, window, move |this, app_state, window, cx| {
-            let preference = app_state.read(cx).settings.theme;
-            Theme::apply(preference, window.appearance(), cx);
+            apply_theme(&app_state, window, cx);
             let now_trash_active = app_state.read(cx).trash_active;
             if now_trash_active != was_trash_active {
                 was_trash_active = now_trash_active;
@@ -255,8 +260,9 @@ impl MainView {
         // Read the appearance from the window: asking the platform (`cx.window_appearance()`)
         // from inside this callback re-borrows gpui's Wayland client and panics.
         cx.observe_window_appearance(window, |this, window, cx| {
-            let preference = this.app_state.read(cx).settings.theme;
-            Theme::apply(preference, window.appearance(), cx)
+            apply_theme(&this.app_state, window, cx);
+            // The settings screen draws other themes for the appearance too.
+            window.refresh();
         })
         .detach();
 
@@ -1624,7 +1630,14 @@ impl Render for MainView {
             let status_msg = state
                 .status_message
                 .clone()
-                .or_else(|| state.settings_warnings.first().map(|w| w.message.clone()));
+                .or_else(|| state.settings_warnings.first().map(|w| w.message.clone()))
+                .or_else(|| {
+                    let broken = state.active_color_theme().filter(|t| t.file.is_err())?;
+                    Some(format!(
+                        "Não foi possível carregar o tema de cores \"{}\".",
+                        broken.id
+                    ))
+                });
             let window_transparency = state.settings.window_transparency;
             let window_transparency_opacity =
                 state.settings.effective_window_transparency_opacity();

@@ -4,7 +4,7 @@
 use gpui::{point, px, rgb, transparent_black, Rgba, TestAppContext, WindowAppearance};
 use kwati_core::{default_icon_color, ThemePreference, ICON_TYPE_SPECS};
 use kwati_gui::components::interactive::hover_bg;
-use kwati_gui::theme::Theme;
+use kwati_gui::theme::{theme_contrast_warnings, Theme, ThemePalettes};
 use kwati_gui::tokens::size;
 use kwati_gui::views::sidebar_view::{usage_bar_color, usage_track_color};
 
@@ -247,15 +247,15 @@ fn a_chosen_theme_ignores_the_system_appearance() {
         WindowAppearance::VibrantDark,
     ] {
         assert_eq!(
-            Theme::resolve(ThemePreference::Light, appearance),
+            Theme::resolve(ThemePreference::Light, &Default::default(), appearance),
             Theme::light()
         );
         assert_eq!(
-            Theme::resolve(ThemePreference::Dark, appearance),
+            Theme::resolve(ThemePreference::Dark, &Default::default(), appearance),
             Theme::dark()
         );
         assert_eq!(
-            Theme::resolve(ThemePreference::System, appearance),
+            Theme::resolve(ThemePreference::System, &Default::default(), appearance),
             Theme::for_appearance(appearance)
         );
     }
@@ -267,7 +267,12 @@ fn a_chosen_theme_ignores_the_system_appearance() {
 fn views_read_the_theme_of_the_system(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(Theme::get(cx), Theme::default());
-        Theme::apply(ThemePreference::System, cx.window_appearance(), cx);
+        Theme::apply(
+            ThemePreference::System,
+            &Default::default(),
+            cx.window_appearance(),
+            cx,
+        );
         assert_eq!(Theme::get(cx), Theme::light());
     });
 }
@@ -394,5 +399,110 @@ fn frame_overlay_min_opacity_preserves_contrast_for_white_black_and_saturated_im
     assert_eq!(
         Theme::dark().min_frame_overlay_opacity_for_image(&black),
         0.0
+    );
+}
+
+fn theme_file(content: &str) -> (std::path::PathBuf, kwati_core::ThemeFile) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "kwati_gui_theme_file_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("t.toml"), content).unwrap();
+    let file = kwati_core::load_theme(&dir, "t").file.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (dir, file)
+}
+
+#[test]
+fn every_token_of_a_theme_file_replaces_its_own_colour_only() {
+    let base = Theme::dark();
+    for (ix, token) in kwati_core::THEME_TOKENS.iter().enumerate() {
+        let (_, file) = theme_file(&format!("[dark]\n{token} = \"#123456\"\n"));
+        let theme = ThemePalettes::from_file(&file).dark;
+        let fields = |t: Theme| {
+            [
+                t.bg,
+                t.surface,
+                t.surface_raised,
+                t.menu,
+                t.menu_hover,
+                t.segment,
+                t.border,
+                t.border_strong,
+                t.text,
+                t.text_muted,
+                t.accent,
+                t.on_accent,
+                t.selection,
+                t.secondary,
+                t.danger,
+                t.warning,
+            ]
+        };
+        let mut expected = fields(base);
+        expected[ix] = rgb(0x123456);
+        assert_eq!(fields(theme), expected, "{token}");
+        assert_eq!(theme.scrim, base.scrim);
+    }
+}
+
+#[test]
+fn a_two_mode_theme_follows_the_appearance_and_a_one_mode_theme_does_not() {
+    let built_in = ThemePalettes::default();
+    assert_eq!(built_in.light, Theme::light());
+    assert_eq!(built_in.dark, Theme::dark());
+    assert!(!built_in.one_mode);
+
+    let resolve = |palettes: &ThemePalettes, mode, appearance| {
+        Theme::resolve(mode, palettes, appearance).bg
+    };
+    let (_, both) = theme_file("[light]\nbg = \"#FFFFFF\"\n[dark]\nbg = \"#000000\"\n");
+    let both = ThemePalettes::from_file(&both);
+    assert!(!both.one_mode);
+    let system = ThemePreference::System;
+    assert_eq!(
+        resolve(&both, system, WindowAppearance::Light),
+        rgb(0xFFFFFF)
+    );
+    assert_eq!(
+        resolve(&both, system, WindowAppearance::Dark),
+        rgb(0x000000)
+    );
+
+    let (_, one) = theme_file("[dark]\nbg = \"#000000\"\n");
+    let one = ThemePalettes::from_file(&one);
+    assert!(one.one_mode);
+    for mode in [system, ThemePreference::Light, ThemePreference::Dark] {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            assert_eq!(resolve(&one, mode, appearance), rgb(0x000000));
+        }
+    }
+}
+
+#[test]
+fn the_contrast_check_names_the_failing_token_and_surface() {
+    assert!(Theme::light().low_contrast().is_empty());
+    assert!(Theme::dark().low_contrast().is_empty());
+
+    let (_, file) = theme_file("[dark]\ntext-muted = \"#231D19\"\n");
+    let warnings = theme_contrast_warnings(&file);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("`text-muted`"));
+    assert!(warnings[0].contains("surface-raised"));
+}
+
+#[test]
+fn the_overlay_floor_is_that_of_the_custom_palette() {
+    let white = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
+    let (_, file) = theme_file("[dark]\nbg = \"#000000\"\ntext-muted = \"#FFFFFF\"\n");
+    let custom = ThemePalettes::from_file(&file).dark;
+    let floor = custom.min_frame_overlay_opacity_for_image(&white);
+    assert!(floor > 0.0 && floor < 1.0, "{floor}");
+    assert_ne!(
+        floor,
+        Theme::dark().min_frame_overlay_opacity_for_image(&white)
     );
 }

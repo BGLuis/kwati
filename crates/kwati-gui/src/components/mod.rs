@@ -18,7 +18,7 @@ pub use icon::{
 pub use interactive::{
     animated_checkbox_row, animated_toggle_switch, cycle_focus_handles, focus_ring_color, hover_bg,
     modal_card_shell, modal_scrim_color, popup_entrance_metrics, press_scaled_slot, ui_button,
-    ui_icon_button, ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, UiButtonTone,
+    ui_icon_button, ui_option_pill, ui_option_pill_disabled, ui_toggle_control, wrap_modal_card_entrance, UiButtonTone,
 };
 pub use scrollbar::{
     rescale_scroll_y, reveal_list_row, scroll_handle_scrollbar, scroll_list_to_px,

@@ -120,7 +120,7 @@ pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
     default_path as settings_path, ExecutableOpenPolicy, FolderPreferences, FolderSettingsScope,
     ListDensity, MotionPreference, ResolvedFolderSettings, Settings, SettingsWarning,
-    ThemePreference, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
+    ThemePreference, ThemeSetting, ViewMode, DEFAULT_GRID_ICON_SIZE, DEFAULT_LIST_ICON_SIZE,
     DEFAULT_REFRESH_INTERVAL_SECS, DEFAULT_REMOTE_POLL_INTERVAL_SECS, DEFAULT_REMOTE_SEARCH_DEPTH,
     DEFAULT_REMOTE_SEARCH_PARALLEL, DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
     DEFAULT_WINDOW_TRANSPARENCY_OPACITY, GRID_ICON_SIZE_STEP, LIST_ICON_SIZE_STEP,

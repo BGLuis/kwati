@@ -1,5 +1,5 @@
 use gpui::{black, point, px, rgb, rgba, App, BoxShadow, Global, Rgba, WindowAppearance};
-use kwati_core::{IconColor, ThemePreference};
+use kwati_core::{IconColor, ThemeColors, ThemeFile, ThemePreference, THEME_TOKENS};
 
 /// Colour tokens from the Kwatí design standard (`DESIGN.md`, "Colour").
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +33,139 @@ impl Default for Theme {
 
 impl Global for Theme {}
 
+/// The two palettes of the active colour theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemePalettes {
+    pub light: Theme,
+    pub dark: Theme,
+    /// The theme has one mode only, so both palettes are that one.
+    pub one_mode: bool,
+}
+
+impl Default for ThemePalettes {
+    /// The built-in theme.
+    fn default() -> Self {
+        Self {
+            light: Theme::light(),
+            dark: Theme::dark(),
+            one_mode: false,
+        }
+    }
+}
+
+impl ThemePalettes {
+    /// Each table replaces tokens of the built-in palette of its own mode.
+    pub fn from_file(file: &ThemeFile) -> Self {
+        let light = file.light.map(|c| Theme::light().with_colors(&c));
+        let dark = file.dark.map(|c| Theme::dark().with_colors(&c));
+        match (light, dark) {
+            (Some(light), Some(dark)) => Self {
+                light,
+                dark,
+                one_mode: false,
+            },
+            (Some(only), None) | (None, Some(only)) => Self {
+                light: only,
+                dark: only,
+                one_mode: true,
+            },
+            (None, None) => Self::default(),
+        }
+    }
+}
+
+/// Where the tables of `file` fall below the 4.5:1 of `DESIGN.md`, one line per token.
+pub fn theme_contrast_warnings(file: &ThemeFile) -> Vec<String> {
+    let tables = [
+        ("claro", file.light.map(|c| Theme::light().with_colors(&c))),
+        ("escuro", file.dark.map(|c| Theme::dark().with_colors(&c))),
+    ];
+    let mut warnings = Vec::new();
+    for (mode, theme) in tables {
+        let Some(theme) = theme else {
+            continue;
+        };
+        for (token, surfaces) in theme.low_contrast() {
+            warnings.push(format!(
+                "Modo {mode}: `{token}` abaixo de 4,5:1 em {}.",
+                surfaces.join(", ")
+            ));
+        }
+    }
+    warnings
+}
+
 impl Theme {
+    /// `self` with the tokens that `colors` sets; `scrim` is not one of them.
+    pub fn with_colors(mut self, colors: &ThemeColors) -> Self {
+        // In the order of `THEME_TOKENS`.
+        let fields: [&mut Rgba; THEME_TOKENS.len()] = [
+            &mut self.bg,
+            &mut self.surface,
+            &mut self.surface_raised,
+            &mut self.menu,
+            &mut self.menu_hover,
+            &mut self.segment,
+            &mut self.border,
+            &mut self.border_strong,
+            &mut self.text,
+            &mut self.text_muted,
+            &mut self.accent,
+            &mut self.on_accent,
+            &mut self.selection,
+            &mut self.secondary,
+            &mut self.danger,
+            &mut self.warning,
+        ];
+        for (field, color) in fields.into_iter().zip(colors) {
+            if let Some(color) = color {
+                *field = rgb(*color);
+            }
+        }
+        self
+    }
+
+    /// The foreground tokens below 4.5:1, each with the surfaces it fails on.
+    pub fn low_contrast(&self) -> Vec<(&'static str, Vec<&'static str>)> {
+        let surfaces = [
+            ("bg", self.bg),
+            ("surface", self.surface),
+            ("surface-raised", self.surface_raised),
+        ];
+        let menu = ("menu", self.menu);
+        let menu_hover = ("menu-hover", self.menu_hover);
+        let on = |extra: &[(&'static str, Rgba)]| [&surfaces[..], extra].concat();
+        let pairs = [
+            (
+                "text",
+                self.text,
+                on(&[
+                    ("selection", self.selection),
+                    menu,
+                    menu_hover,
+                    ("segment", self.segment),
+                ]),
+            ),
+            ("text-muted", self.text_muted, on(&[menu])),
+            ("accent", self.accent, on(&[])),
+            ("secondary", self.secondary, on(&[])),
+            ("danger", self.danger, on(&[menu, menu_hover])),
+            ("warning", self.warning, on(&[])),
+            ("on-accent", self.on_accent, vec![("accent", self.accent)]),
+        ];
+        pairs
+            .into_iter()
+            .filter_map(|(token, color, surfaces)| {
+                let failing: Vec<_> = surfaces
+                    .into_iter()
+                    .filter(|(_, surface)| contrast_ratio(color, *surface) < 4.5)
+                    .map(|(name, _)| name)
+                    .collect();
+                (!failing.is_empty()).then_some((token, failing))
+            })
+            .collect()
+    }
+
     pub fn for_appearance(appearance: WindowAppearance) -> Self {
         match appearance {
             WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(),
@@ -41,12 +173,24 @@ impl Theme {
         }
     }
 
-    /// The theme for the user's choice, which only `System` leaves to the system's `appearance`.
-    pub fn resolve(preference: ThemePreference, appearance: WindowAppearance) -> Self {
-        match preference {
-            ThemePreference::System => Self::for_appearance(appearance),
-            ThemePreference::Light => Self::light(),
-            ThemePreference::Dark => Self::dark(),
+    /// The palette for the user's choice, which only `System` leaves to the system's `appearance`.
+    pub fn resolve(
+        preference: ThemePreference,
+        palettes: &ThemePalettes,
+        appearance: WindowAppearance,
+    ) -> Self {
+        let dark = match preference {
+            ThemePreference::System => matches!(
+                appearance,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+        };
+        if dark {
+            palettes.dark
+        } else {
+            palettes.light
         }
     }
 
@@ -56,13 +200,19 @@ impl Theme {
     }
 
     /// Switches every window to the theme [`Self::resolve`] picks.
-    pub fn apply(preference: ThemePreference, appearance: WindowAppearance, cx: &mut App) {
-        let theme = Self::resolve(preference, appearance);
+    pub fn apply(
+        preference: ThemePreference,
+        palettes: &ThemePalettes,
+        appearance: WindowAppearance,
+        cx: &mut App,
+    ) {
+        let theme = Self::resolve(preference, palettes, appearance);
         if cx.try_global::<Self>() != Some(&theme) {
             cx.set_global(theme);
             cx.refresh_windows();
         }
     }
+
     pub fn light() -> Self {
         Self {
             bg: rgb(0xF4EEE4),

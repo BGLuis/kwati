@@ -282,7 +282,12 @@ fn folder_preview_builds_pile_image_off_thread_and_clears_on_close(cx: &mut Test
         kwati_core::ThemePreference::Dark
     };
     cx.update(|_window, cx| {
-        kwati_gui::theme::Theme::apply(next_pref, gpui::WindowAppearance::Dark, cx);
+        kwati_gui::theme::Theme::apply(
+            next_pref,
+            &Default::default(),
+            gpui::WindowAppearance::Dark,
+            cx,
+        );
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
