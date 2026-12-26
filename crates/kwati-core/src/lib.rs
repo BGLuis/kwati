@@ -29,6 +29,7 @@ mod settings;
 mod sftp;
 mod smb;
 mod stream;
+pub mod themes;
 pub mod thumbnail;
 mod transfer;
 mod trash;
@@ -130,6 +131,11 @@ pub use sftp::{known_hosts_path, HostKeyChanged, HostKeyUnknown, KnownHosts, Sft
 pub use smb::SmbBackend;
 pub use stream::{
     is_browser_native_media, is_streamable_media, media_mime_type, RemoteStreamServer,
+};
+pub use themes::{
+    is_plain_theme_id, is_reserved_theme_id, list_themes, load_theme, themes_dir, ThemeColors,
+    ThemeEntry, ThemeFile, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES, MAX_THEME_FILE_BYTES,
+    THEME_FILE_VERSION, THEME_TOKENS,
 };
 pub use transfer::{copy_between, move_between};
 pub use trash::{
