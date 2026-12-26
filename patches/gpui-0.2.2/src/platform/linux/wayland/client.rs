@@ -228,10 +228,13 @@ struct PendingFileDrag {
     icon: Option<crate::DragIconBuffer>,
 }
 
+enum DataSourceKind {
+    Clipboard,
+    Drag { paths: Vec<PathBuf>, is_cut: bool },
+}
+
 struct ActiveDragSource {
     source: wl_data_source::WlDataSource,
-    paths: Vec<PathBuf>,
-    is_cut: bool,
     _icon: Option<DragIconSurface>,
 }
 
@@ -888,7 +891,8 @@ impl LinuxClient for WaylandClient {
         }
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
             let serial = state.serial_tracker.latest_press();
-            let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+            let data_source = data_device_manager
+                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             if item.external_paths().is_some() {
                 for mime_type in FILE_MIME_TYPES {
                     data_source.offer(mime_type.to_string());
@@ -1191,7 +1195,15 @@ fn start_file_drag_state(state: &mut WaylandClientState, pending: PendingFileDra
         log::debug!("wayland start_file_drag skipped: missing MousePress serial");
         return false;
     }
-    let data_source = data_device_manager.create_data_source(&state.globals.qh, ());
+    let count = pending.paths.len();
+    // Offer copy payload by default so external drop targets never unexpectedly delete files.
+    let data_source = data_device_manager.create_data_source(
+        &state.globals.qh,
+        DataSourceKind::Drag {
+            paths: pending.paths,
+            is_cut: false,
+        },
+    );
     for mime_type in FILE_MIME_TYPES {
         data_source.offer(mime_type.to_string());
     }
@@ -1203,18 +1215,14 @@ fn start_file_drag_state(state: &mut WaylandClientState, pending: PendingFileDra
         .as_ref()
         .and_then(|buf| create_drag_icon_surface(state, buf));
     let origin_surface = origin_window.surface();
-    let count = pending.paths.len();
     data_device.start_drag(
         Some(&data_source),
         &origin_surface,
         icon.as_ref().map(|i| &i.surface),
         serial,
     );
-    // Offer copy payload by default so external drop targets never unexpectedly delete files.
     state.active_drag_source = Some(ActiveDragSource {
         source: data_source,
-        paths: pending.paths,
-        is_cut: false,
         _icon: icon,
     });
     state.pending_file_drag = None;
@@ -2326,12 +2334,12 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
     }
 }
 
-impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
+impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
         data_source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
-        _: &(),
+        kind: &DataSourceKind,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -2339,28 +2347,28 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         match event {
-            wl_data_source::Event::Send { mime_type, fd } => {
-                if let Some(drag) = state
-                    .active_drag_source
-                    .as_ref()
-                    .filter(|d| d.source.id() == data_source.id())
-                {
-                    let paths = drag.paths.clone();
-                    let is_cut = drag.is_cut;
-                    state.clipboard.send_paths(mime_type, fd, &paths, is_cut);
-                } else {
-                    state.clipboard.send(mime_type, fd);
+            wl_data_source::Event::Send { mime_type, fd } => match kind {
+                DataSourceKind::Drag { paths, is_cut } => {
+                    state.clipboard.send_paths(mime_type, fd, paths, *is_cut);
                 }
-            }
+                DataSourceKind::Clipboard => {
+                    state.clipboard.send(data_source, mime_type, fd);
+                }
+            },
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
-                if state
-                    .active_drag_source
-                    .as_ref()
-                    .is_some_and(|d| d.source.id() == data_source.id())
-                {
-                    state.active_drag_source = None;
-                } else {
-                    state.clipboard.source_cancelled(data_source);
+                match kind {
+                    DataSourceKind::Drag { .. } => {
+                        if state
+                            .active_drag_source
+                            .as_ref()
+                            .is_some_and(|d| d.source.id() == data_source.id())
+                        {
+                            state.active_drag_source = None;
+                        }
+                    }
+                    DataSourceKind::Clipboard => {
+                        state.clipboard.source_cancelled(data_source);
+                    }
                 }
                 data_source.destroy();
             }

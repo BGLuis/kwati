@@ -230,6 +230,7 @@ impl Clipboard {
     pub fn source_cancelled(&mut self, source: &WlDataSource) {
         if self.source.as_ref() == Some(source) {
             self.source = None;
+            self.contents = None;
         }
     }
 
@@ -260,7 +261,10 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+    pub fn send(&self, source: &WlDataSource, mime_type: String, fd: OwnedFd) {
+        if self.source.as_ref() != Some(source) {
+            return;
+        }
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
