@@ -2473,6 +2473,10 @@ fn theme_cards_are_reached_and_chosen_with_the_keyboard(cx: &mut TestAppContext)
     assert_eq!(chosen_theme(&main, window), "escuro");
     window.simulate_keystrokes("shift-tab shift-tab shift-tab enter");
     assert_eq!(chosen_theme(&main, window), "kwati");
+
+    // A click leaves no ring on the broken card, which would read as the selection outline.
+    click_card(window, "color-theme-zz");
+    assert_ne!(focused(window).as_deref(), Some("zz"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

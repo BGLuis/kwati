@@ -4130,6 +4130,10 @@ impl SettingsView {
                     )
                     .tooltip(Tooltip::wrapping(reason)),
             })
+            // Keeps a click from focusing a card that it cannot choose.
+            .when(!usable, |card| {
+                card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .when(usable, |card| {
                 card.cursor_pointer()
                     .hover(move |s| s.bg(theme.surface_raised))
