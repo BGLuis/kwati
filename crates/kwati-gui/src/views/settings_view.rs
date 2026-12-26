@@ -15,9 +15,8 @@ use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
     list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconSource,
     ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemeEntry,
-    ThemePreference, ViewMode, BUILT_IN_THEME, MAX_LISTED_THEMES,
-    DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY, DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
-    ICON_TYPE_SPECS,
+    ThemePreference, ViewMode, BUILT_IN_THEME, DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
+    DEFAULT_WINDOW_TRANSPARENCY_OPACITY, ICON_TYPE_SPECS, MAX_LISTED_THEMES,
 };
 
 use crate::actions::open_with::{
@@ -26,13 +25,13 @@ use crate::actions::open_with::{
     MimeDefaultEntry,
 };
 
-use crate::components::tooltip::Tooltip;
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
+use crate::components::tooltip::Tooltip;
 use crate::components::{
     animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
     resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    ui_option_pill, ui_option_pill_disabled, ui_toggle_control, wrap_modal_card_entrance, Ellipsize, IconMotion, IconName,
-    ScrollbarDrag, TextInput, UiButtonTone,
+    ui_option_pill, ui_option_pill_disabled, ui_toggle_control, wrap_modal_card_entrance,
+    Ellipsize, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, INSTANT, QUICK,

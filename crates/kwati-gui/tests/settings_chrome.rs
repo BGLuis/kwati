@@ -2325,8 +2325,7 @@ fn a_theme_named_by_hand_is_used_from_the_start(cx: &mut TestAppContext) {
         ("theme = \"duas\"\n", 0xEEF4FF),
         ("theme = { name = \"duas\", mode = \"dark\" }\n", 0x101828),
     ] {
-        let (dir, settings_file) =
-            themed_dir("theme_by_hand", settings, &[("duas", TWO_MODES)]);
+        let (dir, settings_file) = themed_dir("theme_by_hand", settings, &[("duas", TWO_MODES)]);
         // Before any read of the folder, which only the settings screen asks for.
         let state = cx.new(|_| {
             let mut state = AppState::new(Location::Local(dir.clone()));

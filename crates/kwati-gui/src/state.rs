@@ -19,15 +19,15 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    ThemeEntry, ThemeList, BUILT_IN_THEME,
     default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
-    list_themes, list_trash, load_theme, settings_path, themes_dir, sort_entries_grouped, sort_entries_with, standard_places,
-    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
-    Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor,
-    IconConfig, IconGroup, IconResolver, IconSource, ListOptions, Listing, LocalBackend, Location,
-    NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
-    RemoteStreamServer, ResolvedFolderSettings, Selection, Settings, SettingsWarning, SortColumn,
-    SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
+    list_themes, list_trash, load_theme, settings_path, sort_entries_grouped, sort_entries_with,
+    standard_places, themes_dir, volume_timeout, Backend, BackendError, ConflictPolicy,
+    ConnectionProfile, ConnectionState, Entry, ExecutableOpenPolicy, FolderSettingsScope, History,
+    HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions,
+    Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend,
+    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection,
+    Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, ThemeEntry, ThemeList,
+    TrashItem, UndoStack, ViewMode, VolumeKind, BUILT_IN_THEME,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -883,7 +883,11 @@ impl AppState {
             let listed = self.color_themes.themes.iter().find(|t| t.id == name);
             match listed {
                 Some(entry) if entry.file.is_ok() => Some(entry.clone()),
-                _ => return Err(format!("O tema de cores \"{name}\" não pode ser escolhido.")),
+                _ => {
+                    return Err(format!(
+                        "O tema de cores \"{name}\" não pode ser escolhido."
+                    ))
+                }
             }
         };
         self.update_settings(|s| {

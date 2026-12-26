@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
-use crate::themes::{is_plain_theme_id, BUILT_IN_THEME};
 use crate::places::{default_place_entries, ensure_trash_present, Bookmark, PlaceEntry};
+use crate::themes::{is_plain_theme_id, BUILT_IN_THEME};
 use crate::thumbnail::{
     default_thumbnail_extensions, parse_thumbnail_extensions, split_thumbnail_extensions,
 };
@@ -2538,7 +2538,11 @@ mod tests {
 
         use ThemePreference::{Dark, Light, System};
         for (shorthand, table, expected) in [
-            ("\"Dark\"", "{ name = \"kwati\", mode = \"dark\" }", theme("kwati", Dark)),
+            (
+                "\"Dark\"",
+                "{ name = \"kwati\", mode = \"dark\" }",
+                theme("kwati", Dark),
+            ),
             ("\"light\"", "{ mode = \"light\" }", theme("kwati", Light)),
             ("\"system\"", "{ }", theme("kwati", System)),
             ("\"Kwati\"", "{ name = \"KWATI\" }", theme("kwati", System)),
@@ -2573,7 +2577,10 @@ mod tests {
             ("\"\"", ThemeSetting::default()),
             ("\"../x\"", ThemeSetting::default()),
             ("{ name = \"x\", mode = \"dim\" }", theme("x", System)),
-            ("{ name = \"dark\", mode = \"light\" }", theme("kwati", Light)),
+            (
+                "{ name = \"dark\", mode = \"light\" }",
+                theme("kwati", Light),
+            ),
             ("{ name = \"a/b\", mode = \"dark\" }", theme("kwati", Dark)),
             ("{ name = 3 }", ThemeSetting::default()),
         ] {

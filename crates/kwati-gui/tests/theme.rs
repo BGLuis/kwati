@@ -456,9 +456,8 @@ fn a_two_mode_theme_follows_the_appearance_and_a_one_mode_theme_does_not() {
     assert_eq!(built_in.dark, Theme::dark());
     assert!(!built_in.one_mode);
 
-    let resolve = |palettes: &ThemePalettes, mode, appearance| {
-        Theme::resolve(mode, palettes, appearance).bg
-    };
+    let resolve =
+        |palettes: &ThemePalettes, mode, appearance| Theme::resolve(mode, palettes, appearance).bg;
     let (_, both) = theme_file("[light]\nbg = \"#FFFFFF\"\n[dark]\nbg = \"#000000\"\n");
     let both = ThemePalettes::from_file(&both);
     assert!(!both.one_mode);
