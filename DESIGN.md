@@ -47,6 +47,13 @@ settings.
 | `danger` | `#B3261E` | `#F2857C` | Permanent deletion, errors, dropped connection |
 | `warning` | `#8A5A00` | `#E0B050` | Timeouts, retrying, conflicts awaiting a choice |
 
+The table is the built-in theme, `kwati`. A user's theme is a file that
+replaces some of these tokens in one mode or both (`scrim` excepted); a token it
+leaves out keeps the built-in value. A theme with one mode is used in both, and
+the mode choice is then dimmed. A theme with low contrast loads as written and
+warns in settings. Folder previews and file-type families keep their fixed light
+and dark sets.
+
 Rules:
 
 - `text`, `text-muted`, `accent`, `secondary`, `danger`, and `warning` all
@@ -63,7 +70,8 @@ Rules:
   remains opaque. The overlay opacity defaults to the minimum that keeps `text`,
   `text-muted`, `secondary`, `danger`, and `warning` at least 4.5:1 and
   `accent` at least 3:1 against every pixel of the blurred image in both
-  themes; the user may raise it above that floor, never lower it.
+  themes; the user may raise it above that floor, never lower it. The floor is
+  that of the active theme, and the overlay is opaque while it is computed.
 - **Window transparency:** optional, off by default. When enabled, the frame
   uses real compositor transparency beneath a configurable `bg` tint (default
   75 %, adjustable from 0 % to 100 %). The user may choose **frame only**
@@ -192,6 +200,11 @@ sentence and, where it helps, one action.
   permissions, with actions to open the file.
 - **Path bar:** segments are clickable, the current folder in semibold. The bar
   turns into a mono text input on a click outside the segments or by shortcut.
+- **Colour theme cards:** a wrapping grid under the mode choice, the built-in
+  theme first and then by name. A card is a small window in the theme's own
+  colours (`bg` frame, `surface` sheet, a line in `text`, a mark in `accent`)
+  with the name under it. The selected one has an `accent` outline and a check
+  mark. A broken theme has an alert icon and the reason, and cannot be chosen.
 - **Menus:** `menu` background, 4 px inset, an icon on every action, and the
   shortcut in mono on the right.
 - **Buttons:** one primary button per dialog (`accent` fill, `on-accent`

@@ -80,6 +80,38 @@ nix develop                          # shell com o toolchain Rust e as bibliotec
 
 O flake expõe `packages.<system>.kwati` e `overlays.default`. Fora do NixOS, se ele não encontrar o driver Vulkan do sistema, execute pelo [nixGL](https://github.com/nix-community/nixGL).
 
+# 🎨 Temas de cores
+
+Um tema é um arquivo na pasta `themes`, ao lado de `settings.toml` (no Linux, `~/.config/kwati/themes/`). O nome do arquivo é o id do tema, então compartilhar um tema é copiar o arquivo. O Kwatí apenas lê essa pasta.
+
+```toml
+# themes/blunt-block.toml
+version = 1
+name = "Blunt block"
+
+[dark]
+bg = "#0C0C0D"
+surface = "#111113"
+text = "#E6E3DC"
+accent = "#FF5A1F"
+on-accent = "#0C0C0D"
+```
+
+- O arquivo tem uma tabela `[light]`, uma `[dark]` ou as duas. Com apenas uma, ela vale nos dois modos.
+- As chaves são os tokens de cor do [DESIGN.md](DESIGN.md#colour), e cada cor é `#RRGGBB`.
+- Um token omitido mantém o valor embutido daquele modo. Por isso um arquivo pequeno mistura suas cores com os menus, bordas e seleção embutidos, o que pode parecer inacabado ou ficar abaixo do contraste de 4,5:1 do texto. O Kwatí carrega o tema e avisa.
+- `name` é opcional. `system`, `light`, `dark` e `kwati` não podem ser nomes de arquivo, e cada arquivo tem no máximo 64 KiB. Só os 100 primeiros arquivos são listados.
+
+Escolha o tema na tela de configurações (`Tema de cores`) ou em `settings.toml`:
+
+```toml
+[theme]
+name = "blunt-block"   # padrão: "kwati", o tema embutido
+mode = "system"        # "system" (padrão), "light" ou "dark"
+```
+
+Uma string é um atalho: `theme = "dark"` é o tema embutido no modo escuro, e `theme = "blunt-block"` é esse tema seguindo o sistema. Arquivos adicionados ou editados com o Kwatí aberto são relidos quando a tela de configurações é aberta.
+
 # 🤝 Contribuidores
 
 <a href="https://github.com/BGLuis/kwati/graphs/contributors">
