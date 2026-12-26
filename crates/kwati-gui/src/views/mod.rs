@@ -101,6 +101,15 @@ fn apply_theme(app_state: &Entity<AppState>, window: &Window, cx: &mut App) {
     let state = app_state.read(cx);
     let (preference, palettes) = (state.settings.theme.mode, state.theme_palettes());
     Theme::apply(preference, &palettes, window.appearance(), cx);
+    sync_theme_icons(app_state, window, cx);
+}
+
+fn sync_theme_icons(app_state: &Entity<AppState>, window: &Window, cx: &mut App) {
+    let appearance = window.appearance();
+    app_state.update(cx, |state, cx| {
+        let dark = Theme::wants_dark(state.settings.theme.mode, appearance);
+        state.sync_theme_icons(dark, cx);
+    });
 }
 
 /// The root shell view of kwati-gui.
@@ -140,6 +149,8 @@ pub struct MainView {
 
 impl MainView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Before any view reads the icons, so that the first frame has those of the theme.
+        sync_theme_icons(&app_state, window, cx);
         let header = cx.new(|cx| HeaderView::new(app_state.clone(), cx));
         let sidebar = cx.new(|cx| SidebarView::new(app_state.clone(), cx));
         let list = cx.new(|cx| ListView::new(app_state.clone(), cx));

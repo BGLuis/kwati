@@ -605,7 +605,7 @@ impl ListView {
                 state.listing(),
                 state.view_mode,
                 state.is_grouped_grid(),
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 GridMetrics::for_icon_px(grid_icon_px),
                 thumbnail_bucket_px(grid_icon_px),
                 folder_preview_bucket_px(grid_icon_px),
@@ -4641,7 +4641,7 @@ impl ListView {
                     let (icon_prefs, icon_resolver) = {
                         let state = app_state_for_drag.read(cx);
                         (
-                            state.icon_config.active.clone(),
+                            state.icon_preferences().into_owned(),
                             state.icon_resolver.clone(),
                         )
                     };
@@ -5546,8 +5546,9 @@ impl Render for ListView {
                 now,
                 r,
             );
-            if state.icon_config.active != self.cached_icon_prefs {
-                self.cached_icon_prefs = state.icon_config.active.clone();
+            let icon_prefs = state.icon_preferences();
+            if *icon_prefs != self.cached_icon_prefs {
+                self.cached_icon_prefs = icon_prefs.into_owned();
                 self.resolved_icon_cache.clear();
                 self.base_icon_color_cache.clear();
             }

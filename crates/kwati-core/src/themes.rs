@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use toml::{Table, Value};
 
+use crate::icons::{parse_icon_source_value, IconSource};
+
 /// The id of the built-in theme, which no file provides.
 pub const BUILT_IN_THEME: &str = "kwati";
 pub const THEME_FILE_VERSION: i64 = 1;
@@ -38,14 +40,31 @@ pub const THEME_TOKENS: [&str; 16] = [
 /// The `0xRRGGBB` colour of each of [`THEME_TOKENS`] that a mode table sets.
 pub type ThemeColors = [Option<u32>; THEME_TOKENS.len()];
 
-/// A theme file that could be read. At least one of `light` and `dark` is set.
+/// A theme file that could be read. It has `light`, `dark`, or a top-level `icons`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeFile {
     pub name: Option<String>,
     pub light: Option<ThemeColors>,
     pub dark: Option<ThemeColors>,
+    /// The `icons` of the top level and of each mode table.
+    pub icons: Option<IconSource>,
+    pub light_icons: Option<IconSource>,
+    pub dark_icons: Option<IconSource>,
     /// What was ignored, in the language of the interface.
     pub warnings: Vec<String>,
+}
+
+impl ThemeFile {
+    /// The icons of the mode in use. A theme with one mode table uses it in both modes.
+    pub fn icons_for(&self, dark: bool) -> Option<&IconSource> {
+        let of_mode = match (self.light.is_some(), self.dark.is_some()) {
+            (true, true) if dark => &self.dark_icons,
+            (true, _) => &self.light_icons,
+            (false, true) => &self.dark_icons,
+            (false, false) => &None,
+        };
+        of_mode.as_ref().or(self.icons.as_ref())
+    }
 }
 
 /// One theme of the folder, or why it cannot be used.
@@ -160,8 +179,12 @@ fn parse_theme(text: &str) -> Result<ThemeFile, String> {
         name: None,
         light: None,
         dark: None,
+        icons: None,
+        light_icons: None,
+        dark_icons: None,
         warnings: Vec::new(),
     };
+    let mut names_icons = false;
     for (key, value) in table {
         match (key.as_str(), value) {
             ("version", Value::Integer(version)) => {
@@ -177,36 +200,63 @@ fn parse_theme(text: &str) -> Result<ThemeFile, String> {
             }
             ("name", _) => theme.warnings.push("`name` deve ser um texto.".into()),
             ("light", Value::Table(colors)) => {
-                theme.light = Some(parse_colors("light", colors, &mut theme.warnings));
+                let (colors, icons) = parse_mode("light", colors, &mut theme.warnings);
+                theme.light = Some(colors);
+                theme.light_icons = icons;
             }
             ("dark", Value::Table(colors)) => {
-                theme.dark = Some(parse_colors("dark", colors, &mut theme.warnings));
+                let (colors, icons) = parse_mode("dark", colors, &mut theme.warnings);
+                theme.dark = Some(colors);
+                theme.dark_icons = icons;
             }
-            // Reserved for the icons of a theme.
-            ("icons", _) => {}
+            ("icons", value) => {
+                names_icons = true;
+                theme.icons = parse_icons("icons", &value, &mut theme.warnings);
+            }
             _ => theme.warnings.push(format!("Chave desconhecida: `{key}`.")),
         }
     }
-    if theme.light.is_none() && theme.dark.is_none() {
+    if theme.light.is_none() && theme.dark.is_none() && !names_icons {
         return Err("Falta a tabela [light] ou [dark].".into());
     }
     theme.warnings.truncate(MAX_THEME_WARNINGS);
     Ok(theme)
 }
 
-fn parse_colors(mode: &str, table: Table, warnings: &mut Vec<String>) -> ThemeColors {
+/// An icon theme or `"built-in"`; a single image cannot be the icons of a theme.
+fn parse_icons(key: &str, value: &Value, warnings: &mut Vec<String>) -> Option<IconSource> {
+    match parse_icon_source_value(value) {
+        Ok(icons @ (IconSource::BuiltIn | IconSource::Theme(_))) => Some(icons),
+        Ok(IconSource::Image(_)) | Err(_) => {
+            warnings.push(format!(
+                "Ícones inválidos em `{key}`: use \"built-in\" ou {{ theme = \"...\" }}."
+            ));
+            None
+        }
+    }
+}
+
+fn parse_mode(
+    mode: &str,
+    table: Table,
+    warnings: &mut Vec<String>,
+) -> (ThemeColors, Option<IconSource>) {
     let mut colors = ThemeColors::default();
+    let mut icons = None;
     for (key, value) in table {
+        if key == "icons" {
+            icons = parse_icons(&format!("{mode}.icons"), &value, warnings);
+            continue;
+        }
         match THEME_TOKENS.iter().position(|token| *token == key) {
             Some(ix) => match value.as_str().and_then(parse_color) {
                 Some(color) => colors[ix] = Some(color),
                 None => warnings.push(format!("Cor inválida em `{mode}.{key}`: use #RRGGBB.")),
             },
-            None if key == "icons" => {}
             None => warnings.push(format!("Chave desconhecida: `{mode}.{key}`.")),
         }
     }
-    colors
+    (colors, icons)
 }
 
 fn parse_color(raw: &str) -> Option<u32> {
@@ -277,15 +327,73 @@ mod tests {
         let file = dir
             .load(
                 "w",
-                "version = 2\nradius = 3\nicons = 1\n[dark]\nbg = \"#FFF\"\ntext = \"#11223344\"\n\
-                 accent = \"#+12345\"\nsurface = 3\nscrim = \"#000000\"\n[dark.icons]\n",
+                "version = 2\nradius = 3\n[dark]\nbg = \"#FFF\"\ntext = \"#11223344\"\n\
+                 accent = \"#+12345\"\nsurface = 3\nscrim = \"#000000\"\n",
             )
             .file
             .unwrap();
         assert_eq!(file.dark.unwrap().iter().flatten().count(), 0);
         assert_eq!(file.warnings.len(), 7, "{:?}", file.warnings);
         assert!(file.warnings.iter().any(|w| w.contains("dark.scrim")));
-        assert!(!file.warnings.iter().any(|w| w.contains("icons")));
+    }
+
+    fn icon_theme(name: &str) -> IconSource {
+        IconSource::Theme(name.into())
+    }
+
+    #[test]
+    fn the_icons_of_a_mode_win_over_the_top_level_ones() {
+        let dir = TestDir::new("icons");
+        let file = dir
+            .load(
+                "both",
+                "icons = { theme = \"Top\" }\n[light]\n[dark]\nicons = \"theme:Night\"\n",
+            )
+            .file
+            .unwrap();
+        assert!(file.warnings.is_empty(), "{:?}", file.warnings);
+        assert_eq!(file.icons_for(false), Some(&icon_theme("Top")));
+        assert_eq!(file.icons_for(true), Some(&icon_theme("Night")));
+
+        let one = dir
+            .load("one", "[dark]\nicons = \"built-in\"\n")
+            .file
+            .unwrap();
+        assert_eq!(one.icons_for(false), Some(&IconSource::BuiltIn));
+        assert_eq!(one.icons_for(true), Some(&IconSource::BuiltIn));
+
+        let none = dir.load("none", "[dark]\n").file.unwrap();
+        assert_eq!(none.icons_for(true), None);
+    }
+
+    #[test]
+    fn a_file_with_only_icons_is_valid() {
+        let dir = TestDir::new("icons_only");
+        let file = dir
+            .load("only", "icons = \"theme:Papirus\"\n")
+            .file
+            .unwrap();
+        assert!(file.light.is_none() && file.dark.is_none());
+        assert_eq!(file.icons_for(true), Some(&icon_theme("Papirus")));
+    }
+
+    #[test]
+    fn invalid_icons_warn_and_the_next_level_applies() {
+        let dir = TestDir::new("bad_icons");
+        let file = dir
+            .load(
+                "bad",
+                "icons = \"theme:Top\"\n[light]\nicons = { image = \"/a.png\" }\n[dark]\nicons = 1\n",
+            )
+            .file
+            .unwrap();
+        assert_eq!(file.warnings.len(), 2, "{:?}", file.warnings);
+        assert_eq!(file.icons_for(false), Some(&icon_theme("Top")));
+        assert_eq!(file.icons_for(true), Some(&icon_theme("Top")));
+
+        let file = dir.load("only", "icons = \"papirus\"\n").file.unwrap();
+        assert_eq!(file.warnings.len(), 1);
+        assert_eq!(file.icons_for(false), None);
     }
 
     #[test]

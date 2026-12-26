@@ -350,7 +350,7 @@ impl Render for TrashView {
                 state.trash_loading,
                 is_reduced_motion(state.settings.motion_preference),
                 focused_id,
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
                 size::list_row(state.settings.list_density),
             )

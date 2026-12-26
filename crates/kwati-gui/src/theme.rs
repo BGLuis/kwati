@@ -179,18 +179,22 @@ impl Theme {
         palettes: &ThemePalettes,
         appearance: WindowAppearance,
     ) -> Self {
-        let dark = match preference {
+        if Self::wants_dark(preference, appearance) {
+            palettes.dark
+        } else {
+            palettes.light
+        }
+    }
+
+    /// Whether the mode in use is the dark one.
+    pub fn wants_dark(preference: ThemePreference, appearance: WindowAppearance) -> bool {
+        match preference {
             ThemePreference::System => matches!(
                 appearance,
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
             ThemePreference::Light => false,
             ThemePreference::Dark => true,
-        };
-        if dark {
-            palettes.dark
-        } else {
-            palettes.light
         }
     }
 

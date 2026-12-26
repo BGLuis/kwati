@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{select_biased, FutureExt, StreamExt};
-use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
+use gpui::{
+    App, AsyncApp, BackgroundExecutor, Context, ImgResourceLoader, RenderImage, Resource, Task,
+    WeakEntity, Window,
+};
 use kwati_core::grouping::{
     build_entry_groups_with_date, local_today, sort_entries_grouped_with_date,
     system_time_to_local_date, EntryGroup,
@@ -19,21 +23,23 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, default_place_entries_with, is_call_refused, list_dir_on_volume,
-    list_themes, list_trash, load_theme, settings_path, sort_entries_grouped, sort_entries_with,
-    standard_places, themes_dir, volume_timeout, Backend, BackendError, ConflictPolicy,
-    ConnectionProfile, ConnectionState, Entry, ExecutableOpenPolicy, FolderSettingsScope, History,
-    HostKeyUnknown, IconColor, IconConfig, IconGroup, IconResolver, IconSource, ListOptions,
-    Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend,
-    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, Selection,
-    Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, ThemeEntry, ThemeList,
-    TrashItem, UndoStack, ViewMode, VolumeKind, BUILT_IN_THEME,
+    default_icons_path, default_place_entries_with, is_call_refused, is_icon_theme_value,
+    list_dir_on_volume, list_themes, list_trash, load_theme, settings_path, sort_entries_grouped,
+    sort_entries_with, standard_places, themes_dir, volume_timeout, Backend, BackendError,
+    ConflictPolicy, ConnectionProfile, ConnectionState, Entry, ExecutableOpenPolicy,
+    FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup,
+    IconPreferences, IconResolver, IconSource, ListOptions, Listing, LocalBackend, Location,
+    NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
+    RemoteStreamServer, ResolvedFolderSettings, ResolvedIcon, Selection, Settings, SettingsWarning,
+    SortColumn, SortDirection, SortOrder, ThemeEntry, ThemeList, TrashItem, UndoStack, ViewMode,
+    VolumeKind, BUILT_IN_THEME,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
 use crate::actions::remote_files::{
     default_remote_opener, sync_remote_edit, RemoteExternalOpener, StreamLauncherResolver,
 };
+use crate::components::icon::preload_symbolic_icon;
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::layout::PanelLayout;
 use crate::motion::{
@@ -435,6 +441,13 @@ pub struct AppState {
     active_color_theme: Option<ThemeEntry>,
     theme_palettes: ThemePalettes,
     color_themes_task: Option<Task<()>>,
+    /// The icons the colour theme gives, as drawn now. While new ones are looked up, the ones
+    /// before them.
+    theme_icons: Option<IconSource>,
+    /// What the theme and mode asked for when [`Self::sync_theme_icons`] last looked.
+    wanted_theme_icons: Option<IconSource>,
+    missing_icon_theme: Option<String>,
+    theme_icons_task: Option<Task<()>>,
     frame_floors_generation: Arc<AtomicU64>,
     frame_floors_task: Option<Task<()>>,
     pub icon_config: IconConfig,
@@ -570,6 +583,10 @@ impl AppState {
             active_color_theme: None,
             theme_palettes: ThemePalettes::default(),
             color_themes_task: None,
+            theme_icons: None,
+            wanted_theme_icons: None,
+            missing_icon_theme: None,
+            theme_icons_task: None,
             frame_floors_generation: Arc::new(AtomicU64::new(0)),
             frame_floors_task: None,
             icon_config: IconConfig::default(),
@@ -926,10 +943,117 @@ impl AppState {
                     .find(|t| &t.id == name)
                     .cloned();
                 state.color_themes = list;
+                // Look for a missing icon theme again: it may have been installed since.
+                if let Some(missing) = state.missing_icon_theme.take() {
+                    state.icon_resolver.forget_theme(&missing);
+                    state.wanted_theme_icons = None;
+                }
                 if let Some(entry) = entry {
                     state.use_color_theme(Some(entry));
                     state.sync_frame_background(None, cx);
                 }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The icon choices to draw with: those of `icons.toml`, over the icons of the colour theme.
+    pub fn icon_preferences(&self) -> Cow<'_, IconPreferences> {
+        let chosen = &self.icon_config.active;
+        match &self.theme_icons {
+            Some(icons) if chosen.base.is_none() => Cow::Owned(IconPreferences {
+                base: Some(icons.clone()),
+                ..chosen.clone()
+            }),
+            _ => Cow::Borrowed(chosen),
+        }
+    }
+
+    /// What the colour theme gives as the base of the icons, whether or not it is in use.
+    pub fn theme_icons(&self) -> Option<&IconSource> {
+        self.theme_icons.as_ref()
+    }
+
+    /// Why the icons of the colour theme are not the ones it names.
+    pub fn icon_theme_warning(&self) -> Option<String> {
+        self.missing_icon_theme.as_ref().map(|name| {
+            format!("Tema de ícones \"{name}\" não instalado: usando os ícones integrados.")
+        })
+    }
+
+    /// Follows a change of colour theme or of mode with the icons the theme gives. They are
+    /// looked up off the UI thread, and the current ones stay until then.
+    pub fn sync_theme_icons(&mut self, dark: bool, cx: &mut Context<Self>) {
+        let wanted = self
+            .active_color_theme
+            .as_ref()
+            .and_then(|entry| entry.file.as_ref().ok())
+            .and_then(|file| file.icons_for(dark))
+            .cloned();
+        if wanted == self.wanted_theme_icons {
+            return;
+        }
+        self.wanted_theme_icons = wanted.clone();
+        self.missing_icon_theme = None;
+
+        let usable = wanted.clone().filter(
+            |icons| !matches!(icons, IconSource::Theme(name) if !is_icon_theme_value(name)),
+        );
+        let resolver = Arc::clone(&self.icon_resolver);
+        let drawn = resolver.requested();
+        // Nothing was drawn yet, so there are no icons to keep on screen.
+        if drawn.is_empty() {
+            self.theme_icons = usable.clone();
+        }
+        let chosen = self.icon_config.active.clone();
+        let look_up = cx.background_executor().spawn(async move {
+            let missing = match wanted {
+                Some(IconSource::Theme(name)) if !resolver.has_theme(&name) => Some(name),
+                _ => None,
+            };
+            let icons = usable.filter(|_| missing.is_none());
+            let mut images = BTreeSet::new();
+            if chosen.base.is_none() {
+                let prefs = IconPreferences {
+                    base: icons.clone(),
+                    ..chosen
+                };
+                for (type_key, size) in drawn {
+                    match resolver.warm(&prefs, &type_key, size) {
+                        ResolvedIcon::Image {
+                            path,
+                            is_symbolic: true,
+                        } => preload_symbolic_icon(&path),
+                        ResolvedIcon::Image { path, .. } => {
+                            images.insert(path);
+                        }
+                        ResolvedIcon::BuiltIn => {}
+                    }
+                }
+            }
+            (icons, missing, images)
+        });
+        // Replacing the task drops, and so discards, the result of an older change.
+        self.theme_icons_task = Some(cx.spawn(async move |this, cx| {
+            let (icons, missing, images) = look_up.await;
+            // The pictures are decoded before the switch, so that no icon shows up blank.
+            let Ok(loading) = cx.update(|cx| {
+                images
+                    .into_iter()
+                    .map(|path| {
+                        cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.into()))
+                            .0
+                    })
+                    .collect::<Vec<_>>()
+            }) else {
+                return;
+            };
+            for image in loading {
+                let _ = image.await;
+            }
+            let _ = this.update(cx, |state, cx| {
+                state.theme_icons = icons;
+                state.missing_icon_theme = missing;
                 cx.notify();
             });
         }));
@@ -1069,6 +1193,15 @@ impl AppState {
     }
 
     pub fn set_icon_base(&mut self, source: IconSource) -> Result<(), String> {
+        self.update_icon_base(Some(source))
+    }
+
+    /// Leaves the base of the icons to the colour theme.
+    pub fn clear_icon_base(&mut self) -> Result<(), String> {
+        self.update_icon_base(None)
+    }
+
+    fn update_icon_base(&mut self, source: Option<IconSource>) -> Result<(), String> {
         self.update_icon_config(|cfg| {
             cfg.active.base = source;
             Ok(())

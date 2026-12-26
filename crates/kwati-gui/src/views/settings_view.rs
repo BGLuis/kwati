@@ -360,6 +360,7 @@ enum SettingsFocusKey {
     Toggle(SettingKey),
     Choice(SettingKey, usize),
     ColorTheme(String),
+    BaseFromTheme,
     BaseBuiltIn,
     BaseTheme(usize),
     BaseThemeDir,
@@ -740,6 +741,14 @@ impl SettingsView {
 
     pub fn focus_handles_count(&self) -> usize {
         self.focus_order.len()
+    }
+
+    /// Gives the keyboard to the "Do tema" pill of the icons, once it has been drawn.
+    #[doc(hidden)]
+    pub fn focus_icon_base_from_theme(&self, window: &mut Window) {
+        if let Some(handle) = self.focus_handles.get(&SettingsFocusKey::BaseFromTheme) {
+            handle.focus(window);
+        }
     }
 
     /// The id of the colour theme card that has the keyboard, if one has it.
@@ -1602,6 +1611,17 @@ impl SettingsView {
         res
     }
 
+    pub fn clear_icon_base(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let res = self.app_state.update(cx, |state, cx| {
+            state.clear_icon_base()?;
+            cx.notify();
+            Ok(())
+        });
+        self.record_icon_result(&res);
+        cx.notify();
+        res
+    }
+
     pub fn set_icon_base(
         &mut self,
         source: IconSource,
@@ -1748,7 +1768,11 @@ impl SettingsView {
         }
     }
 
-    fn next_theme_choice(&self, current: Option<&IconSource>, base: &IconSource) -> Option<String> {
+    fn next_theme_choice(
+        &self,
+        current: Option<&IconSource>,
+        base: Option<&IconSource>,
+    ) -> Option<String> {
         if self.installed_themes.is_empty() {
             return None;
         }
@@ -1758,7 +1782,7 @@ impl SettingsView {
                 return Some(self.installed_themes[next].clone());
             }
         }
-        if let IconSource::Theme(base_theme) = base {
+        if let Some(IconSource::Theme(base_theme)) = base {
             if self.installed_themes.iter().any(|t| t == base_theme) {
                 return Some(base_theme.clone());
             }
@@ -2257,10 +2281,12 @@ impl SettingsView {
 
     fn render_icons_section(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let (prefs, presets, resolver) = {
+        let (prefs, chosen_base, theme_icons, presets, resolver) = {
             let state = self.app_state.read(cx);
             (
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
+                state.icon_config.active.base.clone(),
+                state.theme_icons().cloned(),
                 state.icon_config.presets.clone(),
                 state.icon_resolver.clone(),
             )
@@ -2269,21 +2295,40 @@ impl SettingsView {
         let has_themes = !installed_themes.is_empty();
 
         // 1. Base source row
-        let mut base_buttons = vec![self.render_action_pill(
-            "icon-base-builtin",
-            SettingsFocusKey::BaseBuiltIn,
-            "Integrado",
-            prefs.base == IconSource::BuiltIn,
+        let from_theme = self.render_action_pill(
+            "icon-base-from-theme",
+            SettingsFocusKey::BaseFromTheme,
+            "Do tema",
+            chosen_base.is_none(),
             false,
             window,
             cx,
             |this, _, cx| {
-                let _ = this.set_icon_base(IconSource::BuiltIn, cx);
+                let _ = this.clear_icon_base(cx);
             },
-        )];
+        );
+        let mut base_buttons = vec![
+            div()
+                .debug_selector(|| "icon-base-from-theme".into())
+                .child(from_theme)
+                .into_any_element(),
+            self.render_action_pill(
+                "icon-base-builtin",
+                SettingsFocusKey::BaseBuiltIn,
+                "Integrado",
+                chosen_base == Some(IconSource::BuiltIn),
+                false,
+                window,
+                cx,
+                |this, _, cx| {
+                    let _ = this.set_icon_base(IconSource::BuiltIn, cx);
+                },
+            ),
+        ];
         for (ix, theme_name) in installed_themes.iter().enumerate() {
             let t_name = theme_name.clone();
-            let selected = matches!(&prefs.base, IconSource::Theme(cur) if cur == theme_name);
+            let selected =
+                matches!(&chosen_base, Some(IconSource::Theme(cur)) if cur == theme_name);
             base_buttons.push(self.render_action_pill(
                 ("icon-base-theme", ix),
                 SettingsFocusKey::BaseTheme(ix),
@@ -2298,8 +2343,8 @@ impl SettingsView {
             ));
         }
         let custom_theme_active = matches!(
-            &prefs.base,
-            IconSource::Theme(cur) if !installed_themes.iter().any(|t| t == cur)
+            &chosen_base,
+            Some(IconSource::Theme(cur)) if !installed_themes.iter().any(|t| t == cur)
         );
         base_buttons.push(self.render_action_pill(
             "icon-base-theme-dir",
@@ -2337,10 +2382,17 @@ impl SettingsView {
                                 div()
                                     .text_label()
                                     .text_color(theme.text_muted)
-                                    .child(if has_themes {
-                                        format!("Atual: {}", source_summary(Some(&prefs.base)))
-                                    } else {
-                                        "Nenhum tema do sistema encontrado; use Integrado, Pasta de tema… ou imagens.".to_string()
+                                    .child(match &chosen_base {
+                                        None => format!(
+                                            "Atual: Do tema de cores ({})",
+                                            source_summary(Some(
+                                                theme_icons.as_ref().unwrap_or(&IconSource::BuiltIn)
+                                            ))
+                                        ),
+                                        Some(_) if !has_themes => "Nenhum tema do sistema encontrado; use Integrado, Pasta de tema… ou imagens.".to_string(),
+                                        Some(base) => {
+                                            format!("Atual: {}", source_summary(Some(base)))
+                                        }
                                     }),
                             ),
                     ),
@@ -2434,7 +2486,7 @@ impl SettingsView {
                 ),
             ];
             if has_themes {
-                let next_theme = self.next_theme_choice(override_src, &prefs.base);
+                let next_theme = self.next_theme_choice(override_src, prefs.base.as_ref());
                 controls.push(self.render_action_pill(
                     ("icon-grp-theme", ix),
                     SettingsFocusKey::GroupTheme(ix),
@@ -2563,7 +2615,7 @@ impl SettingsView {
                 ),
             ];
             if has_themes {
-                let next_theme = self.next_theme_choice(override_src, &prefs.base);
+                let next_theme = self.next_theme_choice(override_src, prefs.base.as_ref());
                 controls.push(self.render_action_pill(
                     ("icon-type-theme", ix),
                     SettingsFocusKey::TypeTheme(ix),
@@ -3969,8 +4021,14 @@ impl SettingsView {
             ));
         }
 
+        let icon_warning = self.app_state.read(cx).icon_theme_warning();
         let warnings = match active.as_ref().map(|entry| &entry.file) {
-            Some(Ok(file)) => [file.warnings.clone(), theme_contrast_warnings(file)].concat(),
+            Some(Ok(file)) => [
+                file.warnings.clone(),
+                theme_contrast_warnings(file),
+                icon_warning.into_iter().collect(),
+            ]
+            .concat(),
             Some(Err(reason)) => vec![format!("{chosen}: {reason}")],
             None => Vec::new(),
         };

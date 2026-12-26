@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -497,7 +498,7 @@ impl<'de> Deserialize<'de> for IconSource {
     }
 }
 
-fn parse_icon_source_value(val: &Value) -> Result<IconSource, String> {
+pub(crate) fn parse_icon_source_value(val: &Value) -> Result<IconSource, String> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -698,7 +699,8 @@ pub fn default_icon_color(type_key: &str) -> IconColor {
 /// Active icon resolution preferences: base source/color + optional per-group and per-type overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IconPreferences {
-    pub base: IconSource,
+    /// `None` when the user chose none: the icons then come from the colour theme.
+    pub base: Option<IconSource>,
     pub groups: BTreeMap<IconGroup, IconSource>,
     pub types: BTreeMap<String, IconSource>,
     pub base_color: Option<IconColor>,
@@ -708,7 +710,7 @@ pub struct IconPreferences {
 
 impl IconPreferences {
     /// Returns the effective [`IconSource`] for `type_key` using precedence:
-    /// type override -> group override -> base source (which defaults to [`IconSource::BuiltIn`]).
+    /// type override -> group override -> base source, or [`IconSource::BuiltIn`] without one.
     pub fn effective_source(&self, type_key: &str) -> &IconSource {
         let canonical = normalize_type_key(type_key);
         if let Some(src) = self.types.get(&canonical) {
@@ -721,7 +723,7 @@ impl IconPreferences {
         if let Some(src) = self.groups.get(&group) {
             return src;
         }
-        &self.base
+        self.base.as_ref().unwrap_or(&IconSource::BuiltIn)
     }
 
     /// Returns the effective [`IconColor`] for `type_key` using precedence:
@@ -798,10 +800,9 @@ impl IconPreferences {
 
     fn to_toml_table(&self) -> Table {
         let mut table = Table::new();
-        table.insert(
-            "base".into(),
-            Value::try_from(&self.base).unwrap_or(Value::String("built-in".into())),
-        );
+        if let Some(Ok(base)) = self.base.as_ref().map(Value::try_from) {
+            table.insert("base".into(), base);
+        }
         if let Some(base_color) = &self.base_color {
             if let Ok(val) = Value::try_from(base_color) {
                 table.insert("base_color".into(), val);
@@ -816,9 +817,11 @@ impl IconPreferences {
 
     fn from_toml_table(table: &Table) -> io::Result<Self> {
         let base = match table.get("base") {
-            None => IconSource::BuiltIn,
-            Some(val) => parse_icon_source_value(val)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            None => None,
+            Some(val) => Some(
+                parse_icon_source_value(val)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            ),
         };
         let base_color = match table.get("base_color") {
             None => None,
@@ -1099,12 +1102,24 @@ pub fn list_installed_themes() -> Vec<String> {
     }
 }
 
+/// Whether `theme` is a theme name or an absolute folder. A relative path or `~` is neither.
+pub fn is_icon_theme_value(theme: &str) -> bool {
+    Path::new(theme).is_absolute()
+        || (!theme.contains(['/', '\\']) && !matches!(theme, "~" | "." | ".."))
+}
+
 /// Resolves icon sources to built-in or on-disk icon paths with per-(theme, key, size) caching.
 #[derive(Debug, Default)]
 pub struct IconResolver {
     base_paths: Option<Vec<PathBuf>>,
     cache: Mutex<HashMap<(String, String, u16), Option<PathBuf>>>,
+    /// The type keys and sizes asked for so far: what a new icon theme has to look up.
+    requested: Mutex<HashSet<(String, u16)>>,
+    uncached_resolves: AtomicUsize,
 }
+
+/// Far above what the views draw; only keeps the set bounded.
+const MAX_REQUESTED_ICONS: usize = 4096;
 
 impl IconResolver {
     /// Creates a resolver backed by system icon themes on Linux and custom directories everywhere.
@@ -1116,7 +1131,7 @@ impl IconResolver {
     pub fn with_base_paths(base_paths: Vec<PathBuf>) -> Self {
         Self {
             base_paths: Some(base_paths),
-            cache: Mutex::new(HashMap::new()),
+            ..Self::default()
         }
     }
 
@@ -1131,7 +1146,71 @@ impl IconResolver {
     /// if a custom image or theme icon cannot be found.
     pub fn resolve(&self, prefs: &IconPreferences, type_key: &str, size: u16) -> ResolvedIcon {
         let canonical = normalize_type_key(type_key);
-        match prefs.effective_source(&canonical) {
+        if let Ok(mut requested) = self.requested.lock() {
+            if requested.len() < MAX_REQUESTED_ICONS {
+                requested.insert((canonical.clone(), size));
+            }
+        }
+        self.resolve_canonical(prefs, &canonical, size, true)
+    }
+
+    /// The type keys and sizes passed to [`Self::resolve`] so far.
+    pub fn requested(&self) -> Vec<(String, u16)> {
+        self.requested
+            .lock()
+            .map(|requested| requested.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Looks an icon up ahead of being drawn, so that [`Self::resolve`] finds it cached.
+    pub fn warm(&self, prefs: &IconPreferences, type_key: &str, size: u16) -> ResolvedIcon {
+        self.resolve_canonical(prefs, &normalize_type_key(type_key), size, false)
+    }
+
+    /// Forgets what was looked up in `theme`, for when it may have been installed since.
+    pub fn forget_theme(&self, theme: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|(cached, _, _), _| cached != theme);
+        }
+    }
+
+    /// How many theme lookups [`Self::resolve`] had to make itself, for tests of what drawing
+    /// reads from disk.
+    #[doc(hidden)]
+    pub fn uncached_resolves(&self) -> usize {
+        self.uncached_resolves.load(Ordering::Relaxed)
+    }
+
+    /// Whether `theme`, a name or an absolute folder, is there to take icons from. Reads the disk.
+    pub fn has_theme(&self, theme: &str) -> bool {
+        if !is_icon_theme_value(theme) {
+            return false;
+        }
+        let path = Path::new(theme);
+        if path.is_absolute() {
+            return path.join("index.theme").is_file();
+        }
+        if let Some(base_paths) = &self.base_paths {
+            return !find_theme_dirs(base_paths, theme).is_empty();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            resolve_linux_theme_dir_name(theme).is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn resolve_canonical(
+        &self,
+        prefs: &IconPreferences,
+        canonical: &str,
+        size: u16,
+        drawing: bool,
+    ) -> ResolvedIcon {
+        match prefs.effective_source(canonical) {
             IconSource::BuiltIn => ResolvedIcon::BuiltIn,
             IconSource::Image(path) => {
                 if path.is_file() {
@@ -1143,7 +1222,7 @@ impl IconResolver {
                     ResolvedIcon::BuiltIn
                 }
             }
-            IconSource::Theme(theme) => match self.resolve_theme(theme, &canonical, size) {
+            IconSource::Theme(theme) => match self.resolve_theme(theme, canonical, size, drawing) {
                 Some(path) => ResolvedIcon::Image {
                     is_symbolic: is_symbolic_icon_path(&path),
                     path,
@@ -1153,7 +1232,13 @@ impl IconResolver {
         }
     }
 
-    fn resolve_theme(&self, theme: &str, type_key: &str, size: u16) -> Option<PathBuf> {
+    fn resolve_theme(
+        &self,
+        theme: &str,
+        type_key: &str,
+        size: u16,
+        drawing: bool,
+    ) -> Option<PathBuf> {
         let cache_key = (theme.to_string(), type_key.to_string(), size);
         if let Ok(guard) = self.cache.lock() {
             if let Some(cached) = guard.get(&cache_key) {
@@ -1161,6 +1246,9 @@ impl IconResolver {
             }
         }
 
+        if drawing {
+            self.uncached_resolves.fetch_add(1, Ordering::Relaxed);
+        }
         let resolved = self.lookup_theme_uncached(theme, type_key, size);
         if let Ok(mut guard) = self.cache.lock() {
             guard.insert(cache_key, resolved.clone());
@@ -1665,7 +1753,7 @@ mod tests {
         let mut prefs = IconPreferences::default();
         assert_eq!(prefs.effective_source("file-pdf"), &IconSource::BuiltIn);
 
-        prefs.base = IconSource::Theme("Breeze".into());
+        prefs.base = Some(IconSource::Theme("Breeze".into()));
         assert_eq!(
             prefs.effective_source("file-pdf"),
             &IconSource::Theme("Breeze".into())
@@ -1711,6 +1799,65 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_base_is_not_written_and_a_built_in_one_stays() {
+        let dir = TestDir::new("unset_base");
+        let path = dir.path.join("icons.toml");
+
+        let mut cfg = IconConfig::default();
+        cfg.save_preset("Do tema").unwrap();
+        cfg.active.base = Some(IconSource::BuiltIn);
+        cfg.save_preset("Integrado").unwrap();
+        cfg.reset_active();
+        cfg.save_to(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().starts_with("base"));
+
+        let mut loaded = IconConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.active.base, None);
+        loaded.apply_preset("Integrado").unwrap();
+        assert_eq!(loaded.active.base, Some(IconSource::BuiltIn));
+        loaded.apply_preset("Do tema").unwrap();
+        assert_eq!(loaded.active.base, None);
+
+        fs::write(&path, "base = \"built-in\"\n").unwrap();
+        let loaded = IconConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.active.base, Some(IconSource::BuiltIn));
+        loaded.save_to(&path).unwrap();
+        assert_eq!(IconConfig::load_from(&path).unwrap(), loaded);
+    }
+
+    #[test]
+    fn warming_an_icon_leaves_nothing_for_drawing_to_read() {
+        let resolver = IconResolver::with_base_paths(Vec::new());
+        let prefs = IconPreferences {
+            base: Some(IconSource::Theme("Absent".into())),
+            ..Default::default()
+        };
+        resolver.warm(&prefs, "folder", 16);
+        assert!(resolver.requested().is_empty());
+        resolver.resolve(&prefs, "folder", 16);
+        assert_eq!(resolver.uncached_resolves(), 0);
+        assert_eq!(resolver.requested(), [("folder".to_string(), 16)]);
+        resolver.resolve(&prefs, "folder", 32);
+        assert_eq!(resolver.uncached_resolves(), 1);
+    }
+
+    #[test]
+    fn only_names_and_absolute_folders_are_icon_themes() {
+        let dir = TestDir::new("has_theme");
+        let theme = dir.path.join("Mine");
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(theme.join("index.theme"), "[Icon Theme]\nName=Mine\n").unwrap();
+        let resolver = IconResolver::with_base_paths(vec![dir.path.clone()]);
+        assert!(resolver.has_theme("Mine"));
+        assert!(resolver.has_theme(theme.to_str().unwrap()));
+        assert!(!resolver.has_theme("Absent"));
+        for value in ["~/Mine", "./Mine", "sub/Mine", "~", ".."] {
+            assert!(!is_icon_theme_value(value), "{value}");
+            assert!(!resolver.has_theme(value), "{value}");
+        }
+    }
+
+    #[test]
     fn icon_presets_round_trip_rename_and_delete() {
         let dir = TestDir::new("presets");
         let path = dir.path.join("icons.toml");
@@ -1724,7 +1871,7 @@ mod tests {
         );
 
         let mut cfg = IconConfig::default();
-        cfg.active.base = IconSource::Theme("Breeze".into());
+        cfg.active.base = Some(IconSource::Theme("Breeze".into()));
         cfg.active.set_group_override(
             IconGroup::Images,
             Some(IconSource::Image(PathBuf::from("/tmp/img.png"))),
@@ -1779,7 +1926,7 @@ images = { image = "/tmp/images.png" }
         .unwrap();
 
         let cfg = IconConfig::load_from(&path).unwrap();
-        assert_eq!(cfg.active.base, IconSource::Theme("Breeze".into()));
+        assert_eq!(cfg.active.base, Some(IconSource::Theme("Breeze".into())));
         assert_eq!(
             cfg.active.effective_source("file-image"),
             &IconSource::Image(PathBuf::from("/tmp/images.png"))

@@ -7,16 +7,18 @@ use std::sync::Arc;
 
 use futures::channel::oneshot;
 use gpui::{
-    div, px, rgb, size, App, AppContext as _, Asset, AssetSource, Context, Hsla, IntoElement,
-    Render, TestAppContext, VisualTestContext, Window,
+    div, px, rgb, size, App, AppContext as _, Asset, AssetSource, Context, Entity, Hsla,
+    IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window,
 };
 use kwati_core::{
     IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, Location,
-    MotionPreference, PlaceEntry, ResolvedIcon,
+    MotionPreference, PlaceEntry, ResolvedIcon, ThemePreference,
 };
 use kwati_gui::components::{resolve_icon_color, Assets, IconName};
+use kwati_gui::motion::set_active_motion_preference;
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
+use kwati_gui::views::settings_view::SettingsSectionId;
 use kwati_gui::views::MainView;
 
 struct TempDir {
@@ -92,7 +94,7 @@ fn icon_theme_inherits_from_parent_and_falls_back_to_spec_and_builtin() {
     // Neither theme provides `file-ebook` (`application-epub+zip` / `x-office-document` / `text-x-generic`).
     let resolver = IconResolver::with_base_paths(vec![themes_root]);
     let prefs = IconPreferences {
-        base: IconSource::Theme("ChildTheme".into()),
+        base: Some(IconSource::Theme("ChildTheme".into())),
         ..IconPreferences::default()
     };
 
@@ -374,4 +376,248 @@ fn resolve_icon_color_gives_pdf_the_documents_colour_by_default_and_honors_user_
         resolve_icon_color(IconName::FilePdf.key_name(), &reloaded.active, &dark),
         rgb(0xDC2626).into()
     );
+}
+
+/// An app over a temporary folder with the icon themes `Day`, `Night`, and `Other`, started with
+/// the colour theme `content`.
+struct Themed {
+    dir: TempDir,
+    resolver: Arc<IconResolver>,
+}
+
+impl Themed {
+    fn new(name: &str, content: &str) -> Self {
+        let dir = TempDir::new(name);
+        fs::create_dir_all(dir.path.join("themes")).unwrap();
+        fs::create_dir_all(dir.path.join("workspace/sub")).unwrap();
+        fs::write(dir.path.join("settings.toml"), "theme = \"mine\"\n").unwrap();
+        fs::write(dir.path.join("themes/mine.toml"), content).unwrap();
+        for theme in ["Day", "Night", "Other"] {
+            Self::install(&dir.path, theme);
+        }
+        let resolver = Arc::new(IconResolver::with_base_paths(vec![dir.path.join("icons")]));
+        Self { dir, resolver }
+    }
+
+    fn install(root: &Path, theme: &str) {
+        let theme_dir = root.join("icons").join(theme);
+        write_index_theme(&theme_dir, theme, None);
+        fs::write(theme_dir.join("16x16/places/folder.png"), MINIMAL_PNG).unwrap();
+    }
+
+    fn open<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<MainView>,
+        Entity<AppState>,
+        &'a mut VisualTestContext,
+    ) {
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(Location::Local(self.dir.path.join("workspace")))
+                    .with_icon_resolver(self.resolver.clone())
+                    .with_icons_path(Some(self.dir.path.join("icons.toml")));
+                state
+                    .load_settings_from(&self.dir.path.join("settings.toml"))
+                    .unwrap();
+                // After the load, which brings its own: a moving icon has sizes of its own.
+                state.settings.motion_preference = MotionPreference::Reduced;
+                set_active_motion_preference(MotionPreference::Reduced);
+                state.attach(cx);
+                state.reload_entries();
+                state
+            });
+            MainView::new(state, window, cx)
+        });
+        cx.simulate_resize(size(px(1024.), px(720.)));
+        cx.run_until_parked();
+        let state = main.read_with(cx, |main, _| main.app_state.clone());
+        (main, state, cx)
+    }
+}
+
+/// The base of the icons on screen.
+fn drawn_base(state: &Entity<AppState>, cx: &mut VisualTestContext) -> Option<IconSource> {
+    state.read_with(cx, |state, _| state.icon_preferences().base.clone())
+}
+
+fn icons_of(theme: &str) -> Option<IconSource> {
+    Some(IconSource::Theme(theme.into()))
+}
+
+fn set_mode(state: &Entity<AppState>, mode: ThemePreference, cx: &mut VisualTestContext) {
+    state.update(cx, |state, cx| {
+        state
+            .update_settings(|settings| {
+                settings.theme.mode = mode;
+                Ok(())
+            })
+            .unwrap();
+        cx.notify();
+    });
+}
+
+const DAY_AND_NIGHT: &str = "[light]\nicons = \"theme:Day\"\n[dark]\nicons = \"theme:Night\"\n";
+
+#[gpui::test]
+fn the_icons_of_the_theme_follow_the_mode_without_drawing_from_disk(cx: &mut TestAppContext) {
+    let app = Themed::new("follow_mode", DAY_AND_NIGHT);
+    let (_, state, cx) = app.open(cx);
+    assert_eq!(drawn_base(&state, cx), icons_of("Day"));
+    assert!(cx.painted().contains("PolychromeSprite"));
+    let read_while_drawing = app.resolver.uncached_resolves();
+
+    set_mode(&state, ThemePreference::Dark, cx);
+    // The lookup has not run yet: the icons on screen are the previous ones.
+    assert_eq!(drawn_base(&state, cx), icons_of("Day"));
+    cx.run_until_parked();
+    assert_eq!(drawn_base(&state, cx), icons_of("Night"));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(app.resolver.uncached_resolves(), read_while_drawing);
+    assert!(cx.painted().contains("PolychromeSprite"));
+
+    // Two changes before either lookup ran: the last one counts.
+    set_mode(&state, ThemePreference::Light, cx);
+    set_mode(&state, ThemePreference::Dark, cx);
+    cx.run_until_parked();
+    assert_eq!(drawn_base(&state, cx), icons_of("Night"));
+    assert!(!app.dir.path.join("icons.toml").exists());
+}
+
+#[gpui::test]
+fn the_choices_of_icons_toml_win_over_the_theme(cx: &mut TestAppContext) {
+    let app = Themed::new("precedence", DAY_AND_NIGHT);
+    let (_, state, cx) = app.open(cx);
+    let source = |state: &Entity<AppState>, key: &'static str, cx: &mut VisualTestContext| {
+        state.read_with(cx, move |state, _| {
+            state.icon_preferences().effective_source(key).clone()
+        })
+    };
+    state.update(cx, |state, cx| {
+        state
+            .set_icon_group_override(IconGroup::Documents, icons_of("Other"))
+            .unwrap();
+        state
+            .set_icon_type_override("file-text", Some(IconSource::BuiltIn))
+            .unwrap();
+        cx.notify();
+    });
+    assert_eq!(
+        source(&state, "folder", cx),
+        IconSource::Theme("Day".into())
+    );
+    assert_eq!(
+        source(&state, "file-pdf", cx),
+        IconSource::Theme("Other".into())
+    );
+    assert_eq!(source(&state, "file-text", cx), IconSource::BuiltIn);
+
+    state.update(cx, |state, cx| {
+        state.set_icon_base(IconSource::BuiltIn).unwrap();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let written = fs::read(app.dir.path.join("icons.toml")).unwrap();
+    set_mode(&state, ThemePreference::Dark, cx);
+    cx.run_until_parked();
+    assert_eq!(source(&state, "folder", cx), IconSource::BuiltIn);
+    assert_eq!(fs::read(app.dir.path.join("icons.toml")).unwrap(), written);
+
+    state.update(cx, |state, cx| {
+        state.clear_icon_base().unwrap();
+        cx.notify();
+    });
+    assert_eq!(
+        source(&state, "folder", cx),
+        IconSource::Theme("Night".into())
+    );
+}
+
+#[gpui::test]
+fn a_missing_icon_theme_warns_and_keeps_the_colours(cx: &mut TestAppContext) {
+    let app = Themed::new(
+        "missing",
+        "icons = \"theme:Later\"\n[light]\nbg = \"#EEF4FF\"\n",
+    );
+    let (main, state, cx) = app.open(cx);
+    let warning =
+        |cx: &mut VisualTestContext| state.read_with(cx, |state, _| state.icon_theme_warning());
+    assert_eq!(drawn_base(&state, cx), None);
+    assert!(warning(cx).unwrap().contains("Later"));
+    assert_eq!(cx.update(|_, cx| Theme::get(cx)).bg, rgb(0xEEF4FF));
+    assert!(state.read_with(cx, |state, _| state.status_message.is_none()));
+
+    // Also while the user's own base hides the icons of the theme.
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    state.update(cx, |state, _| {
+        state.set_icon_base(IconSource::BuiltIn).unwrap()
+    });
+    settings.update(cx, |view, cx| view.open(cx));
+    cx.run_until_parked();
+    assert!(warning(cx).is_some());
+    assert!(cx.debug_bounds("color-theme-warning-0").is_some());
+
+    // Installed since: found when the settings screen opens again.
+    state.update(cx, |state, _| state.clear_icon_base().unwrap());
+    Themed::install(&app.dir.path, "Later");
+    settings.update(cx, |view, cx| view.close(cx));
+    cx.run_until_parked();
+    settings.update(cx, |view, cx| view.open(cx));
+    cx.run_until_parked();
+    assert_eq!(warning(cx), None);
+    assert_eq!(drawn_base(&state, cx), icons_of("Later"));
+}
+
+#[gpui::test]
+fn a_relative_icon_folder_counts_as_not_installed(cx: &mut TestAppContext) {
+    let app = Themed::new("relative", "icons = \"theme:./Day\"\n");
+    let (_, state, cx) = app.open(cx);
+    assert_eq!(drawn_base(&state, cx), None);
+    assert!(state.read_with(cx, |state, _| state.icon_theme_warning().is_some()));
+}
+
+#[gpui::test]
+fn a_theme_without_icons_leaves_them_as_they_were(cx: &mut TestAppContext) {
+    let app = Themed::new("no_icons", "[light]\n");
+    let (_, state, cx) = app.open(cx);
+    assert_eq!(drawn_base(&state, cx), None);
+    assert!(state.read_with(cx, |state, _| state.icon_theme_warning().is_none()));
+    assert!(!cx.painted().contains("PolychromeSprite"));
+}
+
+#[gpui::test]
+fn the_from_theme_pill_is_chosen_by_pointer_and_keyboard(cx: &mut TestAppContext) {
+    let app = Themed::new("pill", DAY_AND_NIGHT);
+    let (main, state, cx) = app.open(cx);
+    let chosen = |cx: &mut VisualTestContext| {
+        state.read_with(cx, |state, _| state.icon_config.active.base.clone())
+    };
+    let choose_built_in = |cx: &mut VisualTestContext| {
+        state.update(cx, |state, cx| {
+            state.set_icon_base(IconSource::BuiltIn).unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    choose_built_in(cx);
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    settings.update(cx, |view, cx| {
+        view.open(cx);
+        view.select_section(SettingsSectionId::Icons, cx);
+    });
+    cx.run_until_parked();
+
+    let pill = cx.debug_bounds("icon-base-from-theme").unwrap();
+    cx.simulate_click(pill.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(chosen(cx), None);
+
+    choose_built_in(cx);
+    cx.update(|window, cx| settings.read(cx).focus_icon_base_from_theme(window));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(chosen(cx), None);
 }

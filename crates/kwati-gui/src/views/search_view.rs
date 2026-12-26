@@ -605,7 +605,7 @@ impl SearchView {
             (
                 matches!(state.current_location(), Location::Remote { .. }),
                 is_reduced_motion(state.settings.motion_preference),
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
             )
         };

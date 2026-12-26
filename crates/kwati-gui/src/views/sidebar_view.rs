@@ -691,7 +691,7 @@ impl SidebarView {
             .map(|entry| SidebarPlace::from_entry(entry, &specials))
             .collect();
         let rename_input = cx.new(|cx| TextInput::with_placeholder("Nome do local", cx));
-        let initial_icon_prefs = app_state.read(cx).icon_config.active.clone();
+        let initial_icon_prefs = app_state.read(cx).icon_preferences().into_owned();
         let state_sub = cx.observe(&app_state, |this, app_state, cx| {
             this.sync_places_from_state(app_state.read(cx));
             cx.notify();
@@ -1972,7 +1972,7 @@ impl SidebarView {
                 state.trash_active,
                 server_items(state),
                 is_reduced_motion(state.settings.motion_preference),
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
             )
         };
@@ -2082,7 +2082,7 @@ impl SidebarView {
                         {
                             let theme = Theme::get(cx);
                             let state = app_state_drag_preview.read(cx);
-                            let prefs = &state.icon_config.active;
+                            let prefs = &state.icon_preferences();
                             let resolved = state.icon_resolver.resolve(
                                 prefs,
                                 dragged.icon.key_name(),
@@ -2695,7 +2695,7 @@ impl Render for SidebarView {
                 state.trash_active,
                 server_items(state),
                 is_reduced_motion(state.settings.motion_preference),
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
             )
         };
@@ -2837,7 +2837,7 @@ impl Render for SidebarView {
                         {
                             let theme = Theme::get(cx);
                             let state = app_state_drag_preview.read(cx);
-                            let prefs = &state.icon_config.active;
+                            let prefs = &state.icon_preferences();
                             let resolved = state.icon_resolver.resolve(
                                 prefs,
                                 dragged.icon.key_name(),
