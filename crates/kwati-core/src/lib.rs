@@ -85,9 +85,8 @@ pub use icon_sets::{
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
     is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_extension,
-    normalize_type_key,
-    type_key_for_extension, IconColor, IconConfig, IconGroup, IconPreferences, IconResolver,
-    IconSource, IconTypeSpec, ResolvedIcon, ICON_TYPE_SPECS,
+    normalize_type_key, type_key_for_extension, IconColor, IconConfig, IconGroup, IconPreferences,
+    IconResolver, IconSource, IconTypeSpec, ResolvedIcon, ICON_TYPE_SPECS,
 };
 pub use move_entry::{move_entry, move_entry_with};
 pub use open_with::{
@@ -145,8 +144,8 @@ pub use stream::{
 };
 pub use themes::{
     is_plain_theme_id, is_reserved_theme_id, list_themes, load_theme, themes_dir, ThemeColors,
-    ThemeEntry, ThemeFile, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES, MAX_THEME_FILE_BYTES,
-    THEME_FILE_VERSION, THEME_TOKENS,
+    ThemeEntry, ThemeFile, ThemeIcons, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES,
+    MAX_THEME_FILE_BYTES, THEME_FILE_VERSION, THEME_TOKENS,
 };
 pub use transfer::{copy_between, move_between};
 pub use trash::{

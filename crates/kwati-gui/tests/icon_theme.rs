@@ -439,7 +439,11 @@ impl Themed {
 
 /// The base of the icons on screen.
 fn drawn_base(state: &Entity<AppState>, cx: &mut VisualTestContext) -> Option<IconSource> {
-    state.read_with(cx, |state, _| state.icon_preferences().base.clone())
+    state.read_with(cx, |state, _| {
+        let prefs = state.icon_preferences();
+        std::iter::successors(Some(&*prefs), |layer| layer.fallback.as_deref())
+            .find_map(|layer| layer.base.clone())
+    })
 }
 
 fn icons_of(theme: &str) -> Option<IconSource> {
@@ -542,8 +546,9 @@ fn a_missing_icon_theme_warns_and_keeps_the_colours(cx: &mut TestAppContext) {
         "icons = \"theme:Later\"\n[light]\nbg = \"#EEF4FF\"\n",
     );
     let (main, state, cx) = app.open(cx);
-    let warning =
-        |cx: &mut VisualTestContext| state.read_with(cx, |state, _| state.icon_theme_warning());
+    let warning = |cx: &mut VisualTestContext| {
+        state.read_with(cx, |state, _| state.icon_theme_warning().map(str::to_owned))
+    };
     assert_eq!(drawn_base(&state, cx), None);
     assert!(warning(cx).unwrap().contains("Later"));
     assert_eq!(cx.update(|_, cx| Theme::get(cx)).bg, rgb(0xEEF4FF));

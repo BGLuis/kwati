@@ -23,16 +23,19 @@ use kwati_core::thumbnail::{
     generate_frame_background, FRAME_IMAGE_BLUR_SIGMA, FRAME_IMAGE_MAX_PX,
 };
 use kwati_core::{
-    default_icons_path, default_place_entries_with, is_call_refused, is_icon_theme_value,
-    list_dir_on_volume, list_themes, list_trash, load_theme, settings_path, sort_entries_grouped,
-    sort_entries_with, standard_places, themes_dir, volume_timeout, Backend, BackendError,
-    ConflictPolicy, ConnectionProfile, ConnectionState, Entry, ExecutableOpenPolicy,
-    FolderSettingsScope, History, HostKeyUnknown, IconColor, IconConfig, IconGroup,
-    IconPreferences, IconResolver, IconSource, ListOptions, Listing, LocalBackend, Location,
-    NaiveDate, Place, PlaceEntry, ReconnectingBackend, RemoteEditWatcher, RemoteFileCache,
-    RemoteStreamServer, ResolvedFolderSettings, ResolvedIcon, Selection, Settings, SettingsWarning,
-    SortColumn, SortDirection, SortOrder, ThemeEntry, ThemeList, TrashItem, UndoStack, ViewMode,
-    VolumeKind, BUILT_IN_THEME,
+    add_to_library, convert_presets, default_icons_path, default_place_entries_with,
+    delete_icon_set, icon_set_choices, icons_dir, is_call_refused, is_icon_theme_value,
+    list_dir_on_volume, list_icon_sets, list_library, list_themes, list_trash, load_icon_set,
+    load_theme, normalize_extension, remove_from_library, rename_icon_set, save_icon_set,
+    settings_path, sort_entries_grouped, sort_entries_with, standard_places, themes_dir,
+    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
+    Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor,
+    IconConfig, IconGroup, IconPreferences, IconResolver, IconSetList, IconSource, ListOptions,
+    Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend,
+    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, ResolvedIcon,
+    Selection, Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, ThemeEntry,
+    ThemeIcons, ThemeList, TrashItem, UndoStack, ViewMode, VolumeKind, BUILT_IN_THEME,
+    ICON_LIBRARY_DIR,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -354,6 +357,96 @@ impl PreparedListing {
     }
 }
 
+/// Which of the user's own icon choices a new source is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IconTarget {
+    Group(IconGroup),
+    Type(String),
+    Extension(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WantedIcons {
+    theme: Option<ThemeIcons>,
+    set: Option<String>,
+}
+
+/// The layers below the user's own choices, and what kept one of them out.
+#[derive(Default)]
+struct IconLayers {
+    below: Option<Arc<IconPreferences>>,
+    theme_warning: Option<String>,
+    missing_theme: Option<String>,
+    set_warning: Option<String>,
+}
+
+fn usable_icons(source: &IconSource) -> bool {
+    !matches!(source, IconSource::Theme(name) if !is_icon_theme_value(name))
+}
+
+fn base_layer(base: IconSource) -> IconPreferences {
+    IconPreferences {
+        base: Some(base),
+        ..Default::default()
+    }
+}
+
+/// The set `id`, or a warning; also a warning about what of it was left out. Reads the disk.
+fn read_set_layer(dir: Option<&Path>, id: &str) -> (Option<IconPreferences>, Option<String>) {
+    let file = dir
+        .ok_or_else(|| "Sem pasta de configuração.".to_owned())
+        .and_then(|dir| load_icon_set(dir, id).file);
+    match file {
+        Ok(set) => {
+            let warning = (!set.warnings.is_empty())
+                .then(|| format!("Conjunto de ícones \"{id}\": {}", set.warnings.join(" ")));
+            (Some(set.prefs), warning)
+        }
+        Err(why) => (
+            None,
+            Some(format!("Conjunto de ícones \"{id}\" não usado: {why}")),
+        ),
+    }
+}
+
+fn read_icon_layers(
+    wanted: &WantedIcons,
+    dir: Option<&Path>,
+    resolver: &IconResolver,
+) -> IconLayers {
+    let mut layers = IconLayers::default();
+    let theme = match &wanted.theme {
+        None => None,
+        Some(ThemeIcons::Source(IconSource::Theme(name))) if !resolver.has_theme(name) => {
+            layers.missing_theme = Some(name.clone());
+            layers.theme_warning = Some(format!(
+                "Tema de ícones \"{name}\" não instalado: usando os ícones integrados."
+            ));
+            None
+        }
+        Some(ThemeIcons::Source(source)) => Some(base_layer(source.clone())),
+        Some(ThemeIcons::Set(id)) => {
+            let (prefs, warning) = read_set_layer(dir, id);
+            layers.theme_warning = warning;
+            prefs
+        }
+    }
+    .map(Arc::new);
+    let set = wanted.set.as_ref().and_then(|id| {
+        let (prefs, warning) = read_set_layer(dir, id);
+        layers.set_warning = warning;
+        prefs
+    });
+    layers.below = match set {
+        Some(set) => Some(Arc::new(IconPreferences {
+            fallback: theme,
+            ..set
+        })),
+        None => theme,
+    };
+    layers
+}
+
 struct Foreground {
     cx: AsyncApp,
     this: WeakEntity<AppState>,
@@ -441,13 +534,24 @@ pub struct AppState {
     active_color_theme: Option<ThemeEntry>,
     theme_palettes: ThemePalettes,
     color_themes_task: Option<Task<()>>,
-    /// The icons the colour theme gives, as drawn now. While new ones are looked up, the ones
-    /// before them.
-    theme_icons: Option<IconSource>,
-    /// What the theme and mode asked for when [`Self::sync_theme_icons`] last looked.
-    wanted_theme_icons: Option<IconSource>,
+    /// The layers below the user's icon choices: the selected set, then the colour theme. As
+    /// drawn now; while new ones are read, the ones before them.
+    icon_layers: Option<Arc<IconPreferences>>,
+    /// What the colour theme names as icons, for the settings screen.
+    theme_icons: Option<ThemeIcons>,
+    /// What [`Self::sync_theme_icons`] last read the layers for.
+    wanted_icons: Option<WantedIcons>,
+    icon_theme_warning: Option<String>,
     missing_icon_theme: Option<String>,
+    icon_set_warning: Option<String>,
     theme_icons_task: Option<Task<()>>,
+    /// The sets and the library, as of the last [`Self::refresh_icons`].
+    pub icon_sets: IconSetList,
+    pub icon_library: Vec<PathBuf>,
+    /// Why the last change to the sets or the library failed, if it did.
+    pub icon_notice: Option<String>,
+    icon_listing_task: Option<Task<()>>,
+    icon_conversion_task: Option<Task<()>>,
     frame_floors_generation: Arc<AtomicU64>,
     frame_floors_task: Option<Task<()>>,
     pub icon_config: IconConfig,
@@ -583,10 +687,18 @@ impl AppState {
             active_color_theme: None,
             theme_palettes: ThemePalettes::default(),
             color_themes_task: None,
+            icon_layers: None,
             theme_icons: None,
-            wanted_theme_icons: None,
+            wanted_icons: None,
+            icon_theme_warning: None,
             missing_icon_theme: None,
+            icon_set_warning: None,
             theme_icons_task: None,
+            icon_sets: IconSetList::default(),
+            icon_library: Vec::new(),
+            icon_notice: None,
+            icon_listing_task: None,
+            icon_conversion_task: None,
             frame_floors_generation: Arc::new(AtomicU64::new(0)),
             frame_floors_task: None,
             icon_config: IconConfig::default(),
@@ -920,6 +1032,7 @@ impl AppState {
     /// Reads the themes folder off the UI thread, and applies the chosen theme again. The list
     /// on screen stays until then; a newer call drops an older read.
     pub fn refresh_color_themes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_icons(cx);
         let Some(dir) = self.themes_dir() else {
             return;
         };
@@ -943,11 +1056,6 @@ impl AppState {
                     .find(|t| &t.id == name)
                     .cloned();
                 state.color_themes = list;
-                // Look for a missing icon theme again: it may have been installed since.
-                if let Some(missing) = state.missing_icon_theme.take() {
-                    state.icon_resolver.forget_theme(&missing);
-                    state.wanted_theme_icons = None;
-                }
                 if let Some(entry) = entry {
                     state.use_color_theme(Some(entry));
                     state.sync_frame_background(None, cx);
@@ -957,85 +1065,94 @@ impl AppState {
         }));
     }
 
-    /// The icon choices to draw with: those of `icons.toml`, over the icons of the colour theme.
+    /// The icon choices to draw with: those of `icons.toml`, over the selected set, over the
+    /// icons of the colour theme.
     pub fn icon_preferences(&self) -> Cow<'_, IconPreferences> {
         let chosen = &self.icon_config.active;
-        match &self.theme_icons {
-            Some(icons) if chosen.base.is_none() => Cow::Owned(IconPreferences {
-                base: Some(icons.clone()),
+        match &self.icon_layers {
+            Some(below) => Cow::Owned(IconPreferences {
+                fallback: Some(Arc::clone(below)),
                 ..chosen.clone()
             }),
-            _ => Cow::Borrowed(chosen),
+            None => Cow::Borrowed(chosen),
         }
     }
 
-    /// What the colour theme gives as the base of the icons, whether or not it is in use.
-    pub fn theme_icons(&self) -> Option<&IconSource> {
+    /// What the colour theme names as icons, whether or not they are in use.
+    pub fn theme_icons(&self) -> Option<&ThemeIcons> {
         self.theme_icons.as_ref()
     }
 
     /// Why the icons of the colour theme are not the ones it names.
-    pub fn icon_theme_warning(&self) -> Option<String> {
-        self.missing_icon_theme.as_ref().map(|name| {
-            format!("Tema de ícones \"{name}\" não instalado: usando os ícones integrados.")
-        })
+    pub fn icon_theme_warning(&self) -> Option<&str> {
+        self.icon_theme_warning.as_deref()
     }
 
-    /// Follows a change of colour theme or of mode with the icons the theme gives. They are
+    /// Why the selected icon set is not drawn, or what of it is not.
+    pub fn icon_set_warning(&self) -> Option<&str> {
+        self.icon_set_warning.as_deref()
+    }
+
+    /// `<config dir>/kwati/icons`, when `icons.toml` is persisted.
+    pub fn icons_dir(&self) -> Option<PathBuf> {
+        self.icons_path.as_deref().and_then(icons_dir)
+    }
+
+    /// Follows a change of colour theme, mode or selected set with their icons. They are read and
     /// looked up off the UI thread, and the current ones stay until then.
     pub fn sync_theme_icons(&mut self, dark: bool, cx: &mut Context<Self>) {
-        let wanted = self
-            .active_color_theme
-            .as_ref()
-            .and_then(|entry| entry.file.as_ref().ok())
-            .and_then(|file| file.icons_for(dark))
-            .cloned();
-        if wanted == self.wanted_theme_icons {
+        let wanted = WantedIcons {
+            theme: self
+                .active_color_theme
+                .as_ref()
+                .and_then(|entry| entry.file.as_ref().ok())
+                .and_then(|file| file.icons_for(dark))
+                .cloned(),
+            set: self.icon_config.selected_set.clone(),
+        };
+        if Some(&wanted) == self.wanted_icons.as_ref() {
             return;
         }
-        self.wanted_theme_icons = wanted.clone();
-        self.missing_icon_theme = None;
+        let first = self.wanted_icons.is_none() && self.icon_layers.is_none();
+        self.wanted_icons = Some(wanted.clone());
 
-        let usable = wanted.clone().filter(
-            |icons| !matches!(icons, IconSource::Theme(name) if !is_icon_theme_value(name)),
-        );
         let resolver = Arc::clone(&self.icon_resolver);
         let drawn = resolver.requested();
-        // Nothing was drawn yet, so there are no icons to keep on screen.
-        if drawn.is_empty() {
-            self.theme_icons = usable.clone();
-        }
-        let chosen = self.icon_config.active.clone();
-        let look_up = cx.background_executor().spawn(async move {
-            let missing = match wanted {
-                Some(IconSource::Theme(name)) if !resolver.has_theme(&name) => Some(name),
-                _ => None,
-            };
-            let icons = usable.filter(|_| missing.is_none());
-            let mut images = BTreeSet::new();
-            if chosen.base.is_none() {
-                let prefs = IconPreferences {
-                    base: icons.clone(),
-                    ..chosen
-                };
-                for request in drawn {
-                    match resolver.warm(&prefs, &request) {
-                        ResolvedIcon::Image {
-                            path,
-                            is_symbolic: true,
-                        } => preload_symbolic_icon(&path),
-                        ResolvedIcon::Image { path, .. } => {
-                            images.insert(path);
-                        }
-                        ResolvedIcon::BuiltIn => {}
-                    }
+        // Nothing was drawn yet, so there are no icons to keep on screen. An icon theme needs no
+        // read of the disk; a set does.
+        if first && drawn.is_empty() && wanted.set.is_none() {
+            if let Some(ThemeIcons::Source(source)) = &wanted.theme {
+                if usable_icons(source) {
+                    self.icon_layers = Some(Arc::new(base_layer(source.clone())));
                 }
             }
-            (icons, missing, images)
+        }
+        let dir = self.icons_dir();
+        let chosen = self.icon_config.active.clone();
+        let look_up = cx.background_executor().spawn(async move {
+            let layers = read_icon_layers(&wanted, dir.as_deref(), &resolver);
+            let prefs = IconPreferences {
+                fallback: layers.below.clone(),
+                ..chosen
+            };
+            let mut images = BTreeSet::new();
+            for request in drawn {
+                match resolver.warm(&prefs, &request) {
+                    ResolvedIcon::Image {
+                        path,
+                        is_symbolic: true,
+                    } => preload_symbolic_icon(&path),
+                    ResolvedIcon::Image { path, .. } => {
+                        images.insert(path);
+                    }
+                    ResolvedIcon::BuiltIn => {}
+                }
+            }
+            (wanted.theme, layers, images)
         });
         // Replacing the task drops, and so discards, the result of an older change.
         self.theme_icons_task = Some(cx.spawn(async move |this, cx| {
-            let (icons, missing, images) = look_up.await;
+            let (theme, layers, images) = look_up.await;
             // The pictures are decoded before the switch, so that no icon shows up blank.
             let Ok(loading) = cx.update(|cx| {
                 images
@@ -1052,11 +1169,247 @@ impl AppState {
                 let _ = image.await;
             }
             let _ = this.update(cx, |state, cx| {
-                state.theme_icons = icons;
-                state.missing_icon_theme = missing;
+                state.icon_layers = layers.below;
+                state.theme_icons = theme;
+                state.icon_theme_warning = layers.theme_warning;
+                state.missing_icon_theme = layers.missing_theme;
+                state.icon_set_warning = layers.set_warning;
                 cx.notify();
             });
         }));
+    }
+
+    /// Reads the sets and the library off the UI thread, and draws the icons of the sets as they
+    /// are now.
+    pub fn refresh_icons(&mut self, cx: &mut Context<Self>) {
+        // An icon theme that was missing may have been installed since.
+        if let Some(missing) = &self.missing_icon_theme {
+            self.icon_resolver.forget_theme(missing);
+        }
+        self.wanted_icons = None;
+        let Some(dir) = self.icons_dir() else {
+            cx.notify();
+            return;
+        };
+        let read = cx.background_executor().spawn(async move {
+            (
+                list_icon_sets(&dir),
+                list_library(&dir.join(ICON_LIBRARY_DIR)),
+            )
+        });
+        self.icon_listing_task = Some(cx.spawn(async move |this, cx| {
+            let (sets, library) = read.await;
+            let _ = this.update(cx, |state, cx| {
+                state.icon_sets = sets;
+                state.icon_library = library;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Turns the presets of an earlier `icons.toml` into sets. The files are written off the UI
+    /// thread, and the presets leave `icons.toml` only once all of them are.
+    fn convert_icon_presets(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.icons_path.clone() else {
+            return;
+        };
+        let presets = self.icon_config.presets.clone();
+        if presets.is_empty() {
+            return;
+        }
+        let write = cx
+            .background_executor()
+            .spawn(async move { convert_presets(&path, &presets) });
+        self.icon_conversion_task = Some(cx.spawn(async move |this, cx| {
+            let converted = write.await;
+            let _ = this.update(cx, |state, cx| {
+                let saved = converted.and_then(|()| {
+                    state.update_icon_config(|config| {
+                        config.presets.clear();
+                        Ok(())
+                    })
+                });
+                if let Err(err) = saved {
+                    state.set_status(err.clone());
+                    state.icon_notice = Some(err);
+                }
+                state.refresh_icons(cx);
+            });
+        }));
+    }
+
+    /// Runs `job` on the `icons` folder off the UI thread, hands its result to `done`, and reads
+    /// the folder again.
+    fn icon_job<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(&Path) -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T) -> Result<(), String> + 'static,
+    ) {
+        self.icon_notice = None;
+        let Some(dir) = self.icons_dir() else {
+            self.icon_notice = Some("Sem pasta de configuração para os ícones.".into());
+            cx.notify();
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { job(&dir) });
+        // Each change must reach the disk, so no newer one drops an older one.
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |state, cx| {
+                if let Err(err) = done(state, result) {
+                    state.icon_notice = Some(err);
+                }
+                state.refresh_icons(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Copies `files` into the library. The first copy becomes the icon of `target`, if given. A
+    /// file that cannot be added is named, and the others still are.
+    pub fn add_icons(
+        &mut self,
+        files: Vec<PathBuf>,
+        target: Option<IconTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.icon_job(
+            cx,
+            move |dir| {
+                let library = dir.join(ICON_LIBRARY_DIR);
+                let mut added = Vec::new();
+                let mut failed = Vec::new();
+                for file in files {
+                    match add_to_library(&library, &file) {
+                        Ok(copy) => added.push(copy),
+                        Err(why) => {
+                            let name = file.file_name().unwrap_or(file.as_os_str());
+                            failed.push(format!("{}: {why}", name.to_string_lossy()));
+                        }
+                    }
+                }
+                (added, failed)
+            },
+            move |state, (added, failed)| {
+                if let (Some(target), Some(first)) = (target, added.into_iter().next()) {
+                    state.set_icon_override(&target, Some(IconSource::Image(first)))?;
+                }
+                if failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("Não adicionado: {}.", failed.join("; ")))
+                }
+            },
+        );
+    }
+
+    pub fn set_icon_override(
+        &mut self,
+        target: &IconTarget,
+        source: Option<IconSource>,
+    ) -> Result<(), String> {
+        match target {
+            IconTarget::Group(group) => self.set_icon_group_override(*group, source),
+            IconTarget::Type(key) => self.set_icon_type_override(key, source),
+            IconTarget::Extension(ext) => self.set_icon_extension_override(ext, source),
+        }
+    }
+
+    /// `None` removes the extension.
+    pub fn set_icon_extension_override(
+        &mut self,
+        extension: &str,
+        source: Option<IconSource>,
+    ) -> Result<(), String> {
+        if normalize_extension(extension).is_none() {
+            return Err(format!("\"{}\" não é uma extensão.", extension.trim()));
+        }
+        self.update_icon_config(|cfg| {
+            cfg.active.set_extension_override(extension, source);
+            Ok(())
+        })
+    }
+
+    /// Deletes an image of the library; the choices that drew it inherit again.
+    pub fn remove_library_icon(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let gone = path.clone();
+        self.icon_job(
+            cx,
+            move |dir| remove_from_library(&dir.join(ICON_LIBRARY_DIR), &path),
+            move |state, removed| {
+                removed?;
+                state.update_icon_config(|cfg| {
+                    cfg.active
+                        .map_images(|image| (image != gone).then(|| image.to_path_buf()));
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    /// Writes the user's own choices as a new set.
+    pub fn save_icon_set(&mut self, name: String, cx: &mut Context<Self>) {
+        let choices = self.icon_config.active.clone();
+        self.icon_job(
+            cx,
+            move |dir| save_icon_set(dir, &name, &choices),
+            |_, saved| saved.map(drop),
+        );
+    }
+
+    /// Selects the set drawn below the user's own choices.
+    pub fn select_icon_set(&mut self, id: Option<String>) -> Result<(), String> {
+        self.update_icon_config(|cfg| {
+            cfg.selected_set = id;
+            Ok(())
+        })
+    }
+
+    /// Replaces the user's own choices with those of a set.
+    pub fn load_icon_set_choices(&mut self, id: String, cx: &mut Context<Self>) {
+        self.icon_job(
+            cx,
+            move |dir| icon_set_choices(dir, &id),
+            |state, choices| {
+                let choices = choices?;
+                state.update_icon_config(|cfg| {
+                    cfg.active = choices;
+                    Ok(())
+                })
+            },
+        );
+    }
+
+    pub fn rename_icon_set(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let old = id.clone();
+        self.icon_job(
+            cx,
+            move |dir| rename_icon_set(dir, &id, &name),
+            move |state, renamed| {
+                let new = renamed?;
+                if state.icon_config.selected_set.as_ref() != Some(&old) {
+                    return Ok(());
+                }
+                state.select_icon_set(Some(new))
+            },
+        );
+    }
+
+    pub fn delete_icon_set(&mut self, id: String, cx: &mut Context<Self>) {
+        let old = id.clone();
+        self.icon_job(
+            cx,
+            move |dir| delete_icon_set(dir, &id),
+            move |state, deleted| {
+                deleted?;
+                if state.icon_config.selected_set.as_ref() != Some(&old) {
+                    return Ok(());
+                }
+                state.select_icon_set(None)
+            },
+        );
     }
 
     /// Computes the floors of the frame image again after the palettes changed.
@@ -1257,31 +1610,6 @@ impl AppState {
             cfg.active.set_type_color_override(type_key, color);
             Ok(())
         })
-    }
-
-    pub fn save_icon_preset(&mut self, name: impl Into<String>) -> Result<(), String> {
-        self.update_icon_config(|cfg| cfg.save_preset(name))
-    }
-
-    pub fn apply_icon_preset(&mut self, name: &str) -> Result<(), String> {
-        self.update_icon_config(|cfg| cfg.apply_preset(name))
-    }
-
-    pub fn rename_icon_preset(
-        &mut self,
-        old_name: &str,
-        new_name: impl Into<String>,
-    ) -> Result<(), String> {
-        self.update_icon_config(|cfg| cfg.rename_preset(old_name, new_name))
-    }
-
-    pub fn delete_icon_preset(&mut self, name: &str) -> Result<bool, String> {
-        let mut deleted = false;
-        self.update_icon_config(|cfg| {
-            deleted = cfg.delete_preset(name);
-            Ok(())
-        })?;
-        Ok(deleted)
     }
 
     pub fn reset_icon_preferences(&mut self) -> Result<(), String> {
@@ -1682,6 +2010,7 @@ impl AppState {
             cx: cx.to_async(),
             this: cx.weak_entity(),
         });
+        self.convert_icon_presets(cx);
         if let Some(mut rx) = self.remote_edit_rx.take() {
             let this = cx.weak_entity();
             self.remote_edit_task = Some(cx.spawn(async move |_, cx| {
