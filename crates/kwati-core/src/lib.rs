@@ -74,7 +74,8 @@ pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
 pub use grouping::{sort_entries_grouped, EntryGroup};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
-    is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_type_key,
+    is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_extension,
+    normalize_type_key,
     type_key_for_extension, IconColor, IconConfig, IconGroup, IconPreferences, IconResolver,
     IconSource, IconTypeSpec, ResolvedIcon, ICON_TYPE_SPECS,
 };

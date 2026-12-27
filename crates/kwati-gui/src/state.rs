@@ -1018,8 +1018,8 @@ impl AppState {
                     base: icons.clone(),
                     ..chosen
                 };
-                for (type_key, size) in drawn {
-                    match resolver.warm(&prefs, &type_key, size) {
+                for request in drawn {
+                    match resolver.warm(&prefs, &request) {
                         ResolvedIcon::Image {
                             path,
                             is_symbolic: true,
