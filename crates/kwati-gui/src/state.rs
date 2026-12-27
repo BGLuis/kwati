@@ -2,10 +2,11 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -24,18 +25,17 @@ use kwati_core::thumbnail::{
 };
 use kwati_core::{
     add_to_library, convert_presets, default_icons_path, default_place_entries_with,
-    delete_icon_set, icon_set_choices, icons_dir, is_call_refused, is_icon_theme_value,
-    list_dir_on_volume, list_icon_sets, list_library, list_themes, list_trash, load_icon_set,
-    load_theme, normalize_extension, remove_from_library, rename_icon_set, save_icon_set,
-    settings_path, sort_entries_grouped, sort_entries_with, standard_places, themes_dir,
-    volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile, ConnectionState,
-    Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown, IconColor,
-    IconConfig, IconGroup, IconPreferences, IconResolver, IconSetList, IconSource, ListOptions,
-    Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry, ReconnectingBackend,
-    RemoteEditWatcher, RemoteFileCache, RemoteStreamServer, ResolvedFolderSettings, ResolvedIcon,
-    Selection, Settings, SettingsWarning, SortColumn, SortDirection, SortOrder, ThemeEntry,
-    ThemeIcons, ThemeList, TrashItem, UndoStack, ViewMode, VolumeKind, BUILT_IN_THEME,
-    ICON_LIBRARY_DIR,
+    delete_icon_set, icons_dir, is_call_refused, is_icon_theme_value, list_dir_on_volume,
+    list_themes, list_trash, load_theme, normalize_extension, remove_from_library, rename_icon_set,
+    save_icon_set, settings_path, sort_entries_grouped, sort_entries_with, standard_places,
+    themes_dir, volume_timeout, Backend, BackendError, ConflictPolicy, ConnectionProfile,
+    ConnectionState, Entry, ExecutableOpenPolicy, FolderSettingsScope, History, HostKeyUnknown,
+    IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSetEntry, IconSetList,
+    IconSource, ListOptions, Listing, LocalBackend, Location, NaiveDate, Place, PlaceEntry,
+    ReconnectingBackend, RemoteEditWatcher, RemoteFileCache, RemoteStreamServer,
+    ResolvedFolderSettings, ResolvedIcon, Selection, Settings, SettingsWarning, SortColumn,
+    SortDirection, SortOrder, ThemeEntry, ThemeIcons, ThemeList, TrashItem, UndoStack, ViewMode,
+    VolumeKind, BUILT_IN_THEME, ICON_LIBRARY_DIR,
 };
 
 use crate::actions::navigation::{open_with_system, LocalOpener};
@@ -44,6 +44,7 @@ use crate::actions::remote_files::{
 };
 use crate::components::icon::preload_symbolic_icon;
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
+use crate::icon_work::{IconLane, PendingIcons};
 use crate::layout::PanelLayout;
 use crate::motion::{
     set_active_motion_preference, JOB_COMPLETE_HOLD, MOUNT_INDETERMINATE_DELAY, QUICK,
@@ -391,11 +392,15 @@ fn base_layer(base: IconSource) -> IconPreferences {
     }
 }
 
-/// The set `id`, or a warning; also a warning about what of it was left out. Reads the disk.
-fn read_set_layer(dir: Option<&Path>, id: &str) -> (Option<IconPreferences>, Option<String>) {
-    let file = dir
-        .ok_or_else(|| "Sem pasta de configuração.".to_owned())
-        .and_then(|dir| load_icon_set(dir, id).file);
+/// The set `id` of the ones loaded, or a warning; also a warning about what of it was left out.
+fn set_layer(
+    sets: &HashMap<String, IconSetEntry>,
+    id: &str,
+) -> (Option<IconPreferences>, Option<String>) {
+    let file = sets.get(id).map_or_else(
+        || Err("Sem pasta de configuração.".to_owned()),
+        |entry| entry.file.clone(),
+    );
     match file {
         Ok(set) => {
             let warning = (!set.warnings.is_empty())
@@ -411,7 +416,7 @@ fn read_set_layer(dir: Option<&Path>, id: &str) -> (Option<IconPreferences>, Opt
 
 fn read_icon_layers(
     wanted: &WantedIcons,
-    dir: Option<&Path>,
+    sets: &HashMap<String, IconSetEntry>,
     resolver: &IconResolver,
 ) -> IconLayers {
     let mut layers = IconLayers::default();
@@ -426,14 +431,14 @@ fn read_icon_layers(
         }
         Some(ThemeIcons::Source(source)) => Some(base_layer(source.clone())),
         Some(ThemeIcons::Set(id)) => {
-            let (prefs, warning) = read_set_layer(dir, id);
+            let (prefs, warning) = set_layer(sets, id);
             layers.theme_warning = warning;
             prefs
         }
     }
     .map(Arc::new);
     let set = wanted.set.as_ref().and_then(|id| {
-        let (prefs, warning) = read_set_layer(dir, id);
+        let (prefs, warning) = set_layer(sets, id);
         layers.set_warning = warning;
         prefs
     });
@@ -445,6 +450,29 @@ fn read_icon_layers(
         None => theme,
     };
     layers
+}
+
+/// The choices of a set, to become the user's own. Its images are copied into the library, so
+/// that they stay when the set is deleted.
+async fn set_choices(dir: &Path, id: &str, lane: &IconLane) -> Result<IconPreferences, String> {
+    let mut prefs = lane.load_set(dir, id).await.file?.prefs;
+    let folder = dir.join(id);
+    let mut own = BTreeSet::new();
+    prefs.map_images(|path| {
+        if path.starts_with(&folder) {
+            own.insert(path.to_path_buf());
+        }
+        Some(path.to_path_buf())
+    });
+    let mut copies = HashMap::new();
+    for path in own {
+        let (library, source) = (dir.join(ICON_LIBRARY_DIR), path.clone());
+        if let Some(Ok(copy)) = lane.run(move || add_to_library(&library, &source)).await {
+            copies.insert(path, copy);
+        }
+    }
+    prefs.map_images(|path| Some(copies.get(path).map_or(path, |copy| copy).to_path_buf()));
+    Ok(prefs)
 }
 
 struct Foreground {
@@ -552,6 +580,8 @@ pub struct AppState {
     pub icon_notice: Option<String>,
     icon_listing_task: Option<Task<()>>,
     icon_conversion_task: Option<Task<()>>,
+    icon_lane: IconLane,
+    pending_icon_tasks: Arc<AtomicUsize>,
     frame_floors_generation: Arc<AtomicU64>,
     frame_floors_task: Option<Task<()>>,
     pub icon_config: IconConfig,
@@ -699,6 +729,8 @@ impl AppState {
             icon_notice: None,
             icon_listing_task: None,
             icon_conversion_task: None,
+            icon_lane: IconLane::default(),
+            pending_icon_tasks: Arc::default(),
             frame_floors_generation: Arc::new(AtomicU64::new(0)),
             frame_floors_task: None,
             icon_config: IconConfig::default(),
@@ -1129,8 +1161,20 @@ impl AppState {
         }
         let dir = self.icons_dir();
         let chosen = self.icon_config.active.clone();
+        let lane = self.icon_lane.clone();
+        let pending = PendingIcons::new(&self.pending_icon_tasks);
         let look_up = cx.background_executor().spawn(async move {
-            let layers = read_icon_layers(&wanted, dir.as_deref(), &resolver);
+            let mut sets = HashMap::new();
+            let theme_set = match &wanted.theme {
+                Some(ThemeIcons::Set(id)) => Some(id),
+                _ => None,
+            };
+            for id in theme_set.into_iter().chain(&wanted.set) {
+                if let Some(dir) = &dir {
+                    sets.insert(id.clone(), lane.load_set(dir, id).await);
+                }
+            }
+            let layers = read_icon_layers(&wanted, &sets, &resolver);
             let prefs = IconPreferences {
                 fallback: layers.below.clone(),
                 ..chosen
@@ -1152,6 +1196,7 @@ impl AppState {
         });
         // Replacing the task drops, and so discards, the result of an older change.
         self.theme_icons_task = Some(cx.spawn(async move |this, cx| {
+            let _pending = pending;
             let (theme, layers, images) = look_up.await;
             // The pictures are decoded before the switch, so that no icon shows up blank.
             let Ok(loading) = cx.update(|cx| {
@@ -1191,13 +1236,13 @@ impl AppState {
             cx.notify();
             return;
         };
-        let read = cx.background_executor().spawn(async move {
-            (
-                list_icon_sets(&dir),
-                list_library(&dir.join(ICON_LIBRARY_DIR)),
-            )
-        });
+        let lane = self.icon_lane.clone();
+        let pending = PendingIcons::new(&self.pending_icon_tasks);
+        let read = cx
+            .background_executor()
+            .spawn(async move { lane.list(dir).await });
         self.icon_listing_task = Some(cx.spawn(async move |this, cx| {
+            let _pending = pending;
             let (sets, library) = read.await;
             let _ = this.update(cx, |state, cx| {
                 state.icon_sets = sets;
@@ -1239,12 +1284,18 @@ impl AppState {
         }));
     }
 
+    /// Whether a read or a change of the user's icons is still running.
+    #[doc(hidden)]
+    pub fn icon_work_pending(&self) -> bool {
+        self.pending_icon_tasks.load(Ordering::SeqCst) > 0
+    }
+
     /// Runs `job` on the `icons` folder off the UI thread, hands its result to `done`, and reads
-    /// the folder again.
-    fn icon_job<T: Send + 'static>(
+    /// the folder again. A job that decodes images does it through the lane it is given.
+    fn icon_job<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
-        job: impl FnOnce(&Path) -> T + Send + 'static,
+        job: impl FnOnce(PathBuf, IconLane) -> F + Send + 'static,
         done: impl FnOnce(&mut Self, T) -> Result<(), String> + 'static,
     ) {
         self.icon_notice = None;
@@ -1253,9 +1304,14 @@ impl AppState {
             cx.notify();
             return;
         };
-        let work = cx.background_executor().spawn(async move { job(&dir) });
+        let lane = self.icon_lane.clone();
+        let pending = PendingIcons::new(&self.pending_icon_tasks);
+        let work = cx
+            .background_executor()
+            .spawn(async move { job(dir, lane).await });
         // Each change must reach the disk, so no newer one drops an older one.
         cx.spawn(async move |this, cx| {
+            let _pending = pending;
             let result = work.await;
             let _ = this.update(cx, |state, cx| {
                 if let Err(err) = done(state, result) {
@@ -1277,12 +1333,17 @@ impl AppState {
     ) {
         self.icon_job(
             cx,
-            move |dir| {
+            move |dir, lane| async move {
                 let library = dir.join(ICON_LIBRARY_DIR);
                 let mut added = Vec::new();
                 let mut failed = Vec::new();
                 for file in files {
-                    match add_to_library(&library, &file) {
+                    let (library, source) = (library.clone(), file.clone());
+                    let copied = lane
+                        .run(move || add_to_library(&library, &source))
+                        .await
+                        .unwrap_or_else(|| Err("não foi possível processar".into()));
+                    match copied {
                         Ok(copy) => added.push(copy),
                         Err(why) => {
                             let name = file.file_name().unwrap_or(file.as_os_str());
@@ -1337,7 +1398,7 @@ impl AppState {
         let gone = path.clone();
         self.icon_job(
             cx,
-            move |dir| remove_from_library(&dir.join(ICON_LIBRARY_DIR), &path),
+            move |dir, _| async move { remove_from_library(&dir.join(ICON_LIBRARY_DIR), &path) },
             move |state, removed| {
                 removed?;
                 state.update_icon_config(|cfg| {
@@ -1354,7 +1415,7 @@ impl AppState {
         let choices = self.icon_config.active.clone();
         self.icon_job(
             cx,
-            move |dir| save_icon_set(dir, &name, &choices),
+            move |dir, _| async move { save_icon_set(&dir, &name, &choices) },
             |_, saved| saved.map(drop),
         );
     }
@@ -1371,7 +1432,7 @@ impl AppState {
     pub fn load_icon_set_choices(&mut self, id: String, cx: &mut Context<Self>) {
         self.icon_job(
             cx,
-            move |dir| icon_set_choices(dir, &id),
+            move |dir, lane| async move { set_choices(&dir, &id, &lane).await },
             |state, choices| {
                 let choices = choices?;
                 state.update_icon_config(|cfg| {
@@ -1386,7 +1447,7 @@ impl AppState {
         let old = id.clone();
         self.icon_job(
             cx,
-            move |dir| rename_icon_set(dir, &id, &name),
+            move |dir, _| async move { rename_icon_set(&dir, &id, &name) },
             move |state, renamed| {
                 let new = renamed?;
                 if state.icon_config.selected_set.as_ref() != Some(&old) {
@@ -1401,7 +1462,7 @@ impl AppState {
         let old = id.clone();
         self.icon_job(
             cx,
-            move |dir| delete_icon_set(dir, &id),
+            move |dir, _| async move { delete_icon_set(&dir, &id) },
             move |state, deleted| {
                 deleted?;
                 if state.icon_config.selected_set.as_ref() != Some(&old) {

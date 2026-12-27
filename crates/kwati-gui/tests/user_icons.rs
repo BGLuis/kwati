@@ -78,6 +78,7 @@ impl App {
         cx.simulate_resize(size(px(1024.), px(720.)));
         cx.run_until_parked();
         let state = main.read_with(cx, |main, _| main.app_state.clone());
+        settle(&state, cx);
         (main, state, cx)
     }
 
@@ -89,6 +90,22 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Runs until the icon work, part of which runs on the thumbnail pool's own threads, is done.
+fn settle(state: &Entity<AppState>, cx: &mut TestAppContext) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        cx.run_until_parked();
+        if !state.read_with(cx, |state, _| state.icon_work_pending()) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "icon work never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
 
@@ -106,7 +123,8 @@ fn open_icons(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Entity<Set
             view.focus(window, cx);
         })
     });
-    cx.run_until_parked();
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    settle(&state, cx);
     settings
 }
 
@@ -167,7 +185,7 @@ fn added_icons_are_copied_listed_and_reused(cx: &mut TestAppContext) {
     settings.update(cx, |view, cx| {
         view.add_icons(vec![first.clone(), text, second, svg], None, cx)
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     let added = library(&state, cx);
     assert_eq!(added.len(), 3);
     let notice = state.read_with(cx, |state, _| state.icon_notice.clone());
@@ -179,11 +197,11 @@ fn added_icons_are_copied_listed_and_reused(cx: &mut TestAppContext) {
         settings.update(cx, |view, cx| {
             view.open_icon_chooser(IconTarget::Type(type_key.into()), cx)
         });
-        cx.run_until_parked();
+        settle(&state, cx);
         assert!(cx.debug_bounds("icon-chooser").is_some());
         let copy = added[1].clone();
         settings.update(cx, |view, cx| view.choose_library_icon(copy, cx));
-        cx.run_until_parked();
+        settle(&state, cx);
         assert_eq!(drawn(&state, type_key, "a", cx), image(&added[1]));
     }
 
@@ -212,27 +230,27 @@ fn removing_an_icon_in_use_asks_first(cx: &mut TestAppContext) {
     settings.update(cx, |view, cx| {
         view.add_icons(vec![used], Some(IconTarget::Extension("blend".into())), cx);
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     settings.update(cx, |view, cx| view.add_icons(vec![unused], None, cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     let [unused, used] = <[PathBuf; 2]>::try_from(library(&state, cx)).unwrap();
     settings.update(cx, |view, cx| view.save_icon_set("Kept", cx));
-    cx.run_until_parked();
+    settle(&state, cx);
 
     settings.update(cx, |view, cx| view.request_icon_removal(unused.clone(), cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(!unused.exists());
 
     settings.update(cx, |view, cx| view.request_icon_removal(used.clone(), cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(used.exists());
     assert!(cx.debug_bounds("icon-library-in-use").is_some());
     cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(cx.debug_bounds("icon-library-in-use").is_none());
 
     settings.update(cx, |view, cx| view.remove_library_icon(used.clone(), cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(!used.exists());
     assert!(app.config().active.extensions.is_empty());
     assert_eq!(drawn(&state, "file", "a.blend", cx), IconSource::BuiltIn);
@@ -260,7 +278,7 @@ fn an_extension_icon_shows_in_list_search_and_preview(cx: &mut TestAppContext) {
         }
         cx.notify();
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(app.config().active.extensions.len(), 2);
     assert_eq!(drawn(&state, "file-code", "main.rs", cx), image(&picture));
     assert_eq!(
@@ -284,10 +302,10 @@ fn an_extension_icon_shows_in_list_search_and_preview(cx: &mut TestAppContext) {
             .select(Location::Local(app.path("workspace/scene.blend")));
         cx.notify();
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
+    settle(&state, cx);
     let preview_asked = state.read_with(cx, |state, _| {
         state
             .icon_resolver
@@ -321,7 +339,7 @@ fn an_extension_icon_shows_in_list_search_and_preview(cx: &mut TestAppContext) {
         }];
         cx.notify();
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(asked("file-archive", "tar.gz", 16), "search");
 }
 
@@ -332,7 +350,7 @@ fn every_new_control_works_with_the_keyboard(cx: &mut TestAppContext) {
     let (main, state, cx) = app.open(cx);
     let settings = open_icons(&main, cx);
     settings.update(cx, |view, cx| view.add_icons(vec![picture], None, cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     let copy = library(&state, cx).remove(0);
 
     // An extension: typed, then its icon chosen from the library.
@@ -340,10 +358,10 @@ fn every_new_control_works_with_the_keyboard(cx: &mut TestAppContext) {
     input.update(cx, |input, cx| input.set_text(".blend", cx));
     tab_to(&settings, "ExtensionAdd", PREVIOUS, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     tab_to(&settings, "ChooserImage(0)", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(drawn(&state, "file", "a.blend", cx), image(&copy));
 
     for (control, expected) in [
@@ -352,19 +370,19 @@ fn every_new_control_works_with_the_keyboard(cx: &mut TestAppContext) {
     ] {
         tab_to(&settings, control, NEXT, cx);
         cx.simulate_keystrokes("space");
-        cx.run_until_parked();
+        settle(&state, cx);
         assert_eq!(drawn(&state, "file", "a.blend", cx), expected);
     }
     tab_to(&settings, "ChooserCancel", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     settings.update(cx, |view, cx| {
         view.open_icon_chooser(IconTarget::Extension("blend".into()), cx)
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     tab_to(&settings, "ExtensionRemove(\"blend\")", PREVIOUS, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(app.config().active.extensions.is_empty());
     assert!(cx.debug_bounds("icon-chooser").is_none());
 
@@ -373,37 +391,37 @@ fn every_new_control_works_with_the_keyboard(cx: &mut TestAppContext) {
     name.update(cx, |input, cx| input.set_text("Mine", cx));
     tab_to(&settings, "SetSave", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     tab_to(&settings, "SetUse(\"Mine\")", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(app.config().selected_set.as_deref(), Some("Mine"));
     tab_to(&settings, "SetLoad(\"Mine\")", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     tab_to(&settings, "SetRename(\"Mine\")", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     let rename = settings.read_with(cx, |view, _| view.set_rename_input().clone());
     rename.update(cx, |input, cx| input.set_text("Home", cx));
     tab_to(&settings, "SetRenameConfirm", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(app.config().selected_set.as_deref(), Some("Home"));
     tab_to(&settings, "SetDelete(\"Home\")", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(app.path("config/icons/Home").is_dir());
     tab_to(&settings, "SetDeleteConfirm", NEXT, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(!app.path("config/icons/Home").exists());
     assert_eq!(app.config().selected_set, None);
 
     // The library: removing the last image, which nothing uses by now.
     tab_to(&settings, "LibraryRemove(0)", PREVIOUS, cx);
     cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(library(&state, cx).is_empty());
 }
 
@@ -439,7 +457,7 @@ fn sets_lie_below_the_users_choices_and_above_each_other(cx: &mut TestAppContext
 
     let settings = open_icons(&main, cx);
     settings.update(cx, |view, cx| view.select_icon_set(Some("sel".into()), cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(drawn(&state, "file-pdf", "a.pdf", cx), image(&selected));
     assert_eq!(drawn(&state, "file-text", "a.txt", cx), image(&themed));
 
@@ -449,7 +467,7 @@ fn sets_lie_below_the_users_choices_and_above_each_other(cx: &mut TestAppContext
             .unwrap();
         cx.notify();
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(drawn(&state, "file-pdf", "a.pdf", cx), image(&mine));
 
     state.update(cx, |state, cx| {
@@ -461,7 +479,7 @@ fn sets_lie_below_the_users_choices_and_above_each_other(cx: &mut TestAppContext
             .unwrap();
         cx.notify();
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(drawn(&state, "file-text", "a.txt", cx), IconSource::BuiltIn);
     assert!(state.read_with(cx, |state, _| state
         .icon_theme_warning()
@@ -470,7 +488,7 @@ fn sets_lie_below_the_users_choices_and_above_each_other(cx: &mut TestAppContext
     // A selected set that breaks is skipped, with a warning.
     fs::write(app.path("config/icons/sel/set.toml"), "[types").unwrap();
     state.update(cx, |state, cx| state.refresh_icons(cx));
-    cx.run_until_parked();
+    settle(&state, cx);
     assert!(state.read_with(cx, |state, _| state
         .icon_set_warning()
         .is_some_and(|warning| warning.contains("sel"))));
@@ -497,7 +515,7 @@ fn presets_become_sets_off_the_ui_thread(cx: &mut TestAppContext) {
         assert!(!app.path("config/icons.toml.bak").exists());
         state
     });
-    cx.run_until_parked();
+    settle(&state, cx);
 
     let after = app.config();
     assert_eq!(after.active, before.active);
@@ -513,7 +531,7 @@ fn presets_become_sets_off_the_ui_thread(cx: &mut TestAppContext) {
     state.update(cx, |state, cx| {
         state.load_icon_set_choices("Home".into(), cx)
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(app.config().active.base, before.presets["Home"].base);
 }
 
@@ -529,6 +547,6 @@ fn a_conversion_that_fails_keeps_the_presets(cx: &mut TestAppContext) {
     state.update(cx, |state, _| {
         state.set_icon_base(IconSource::BuiltIn).unwrap()
     });
-    cx.run_until_parked();
+    settle(&state, cx);
     assert_eq!(app.config().presets.len(), 2);
 }

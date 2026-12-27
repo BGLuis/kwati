@@ -8,9 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use toml::{Table, Value};
 
-use crate::icon_library::{
-    add_to_library, check_icon_image, icons_dir, safe_file_name, ICON_LIBRARY_DIR,
-};
+use crate::icon_library::{check_icon_image, icons_dir, safe_file_name, ICON_LIBRARY_DIR};
 use crate::icons::IconPreferences;
 use crate::settings::write_atomic;
 use crate::themes::is_plain_theme_id;
@@ -31,6 +29,32 @@ pub struct IconSet {
     pub preset: Option<String>,
     /// What was ignored, in the language of the interface.
     pub warnings: Vec<String>,
+    /// The images written with a path inside the folder, which [`Self::unchecked_images`] gives.
+    in_folder: Vec<PathBuf>,
+}
+
+impl IconSet {
+    /// The images of the set's folder, which [`check_icon_image`] has to pass before they are
+    /// drawn. Each check decodes a file.
+    pub fn unchecked_images(&self) -> &[PathBuf] {
+        &self.in_folder
+    }
+
+    /// Drops the choices that draw one of `failed`, with why, and says so in the warnings.
+    pub fn refuse_images(&mut self, failed: &BTreeMap<PathBuf, String>) {
+        let folder = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        for (path, why) in failed {
+            self.warnings
+                .push(format!("Imagem {} ignorada: {why}.", folder(path)));
+        }
+        self.prefs
+            .map_images(|path| (!failed.contains_key(path)).then(|| path.to_path_buf()));
+        self.warnings.truncate(MAX_SET_WARNINGS);
+    }
 }
 
 /// One set of the folder, or why it cannot be used.
@@ -99,31 +123,30 @@ fn parse_set(folder: &Path, table: &Table) -> Result<IconSet, String> {
     let preset = text("preset").map(str::to_owned);
     let mut prefs = IconPreferences::from_toml_table(table)
         .map_err(|err| format!("Conjunto inválido: {err}"))?;
+    let mut in_folder = Vec::new();
     prefs.map_images(|path| {
         // Absolute paths are those of converted presets, drawn as they were.
         if path.is_absolute() {
             return Some(path.to_path_buf());
         }
-        let shown = path.display();
         if !stays_inside(path) {
+            let shown = path.display();
             warnings.push(format!("Imagem fora do conjunto ignorada: {shown}."));
             return None;
         }
         let full = folder.join(path);
-        match check_icon_image(&full) {
-            Ok(()) => Some(full),
-            Err(why) => {
-                warnings.push(format!("Imagem {shown} ignorada: {why}."));
-                None
-            }
-        }
+        in_folder.push(full.clone());
+        Some(full)
     });
+    in_folder.sort();
+    in_folder.dedup();
     warnings.truncate(MAX_SET_WARNINGS);
     Ok(IconSet {
         name,
         prefs,
         preset,
         warnings,
+        in_folder,
     })
 }
 
@@ -131,8 +154,22 @@ fn is_set_id(id: &str) -> bool {
     is_plain_theme_id(id) && !id.eq_ignore_ascii_case(ICON_LIBRARY_DIR)
 }
 
-/// Reads the set `id` of the `icons` folder `dir`.
+/// Reads the set `id` of the `icons` folder `dir` and checks its images, which decodes them.
 pub fn load_icon_set(dir: &Path, id: &str) -> IconSetEntry {
+    let mut entry = read_icon_set(dir, id);
+    if let Ok(set) = &mut entry.file {
+        let failed = set
+            .unchecked_images()
+            .iter()
+            .filter_map(|path| Some((path.clone(), check_icon_image(path).err()?)))
+            .collect();
+        set.refuse_images(&failed);
+    }
+    entry
+}
+
+/// [`load_icon_set`] without the check of the images: it reads `set.toml` and nothing else.
+pub fn read_icon_set(dir: &Path, id: &str) -> IconSetEntry {
     let file = if is_set_id(id) {
         let folder = dir.join(id);
         read_set_table(&folder.join(ICON_SET_FILE)).and_then(|table| parse_set(&folder, &table))
@@ -146,7 +183,7 @@ pub fn load_icon_set(dir: &Path, id: &str) -> IconSetEntry {
 }
 
 /// The folders of `dir` that have a `set.toml`, by id.
-fn set_ids(dir: &Path) -> Vec<String> {
+pub fn icon_set_ids(dir: &Path) -> Vec<String> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -158,12 +195,18 @@ fn set_ids(dir: &Path) -> Vec<String> {
     ids
 }
 
-/// The sets of `dir`: every converted preset, and others up to [`MAX_LISTED_ICON_SETS`].
+/// The sets of `dir`, as [`limit_icon_sets`] lists them.
 pub fn list_icon_sets(dir: &Path) -> IconSetList {
-    let entries: Vec<IconSetEntry> = set_ids(dir)
-        .iter()
-        .map(|id| load_icon_set(dir, id))
-        .collect();
+    limit_icon_sets(
+        icon_set_ids(dir)
+            .iter()
+            .map(|id| load_icon_set(dir, id))
+            .collect(),
+    )
+}
+
+/// Every converted preset, and other sets up to [`MAX_LISTED_ICON_SETS`].
+pub fn limit_icon_sets(entries: Vec<IconSetEntry>) -> IconSetList {
     let converted =
         |entry: &IconSetEntry| entry.file.as_ref().is_ok_and(|set| set.preset.is_some());
     let mut room =
@@ -252,10 +295,10 @@ fn with_absolute_images(prefs: &IconPreferences) -> IconPreferences {
 
 fn name_in_use(dir: &Path, name: &str, own: Option<&str>) -> bool {
     let name = name.to_lowercase();
-    set_ids(dir)
+    icon_set_ids(dir)
         .iter()
         .filter(|id| Some(id.as_str()) != own)
-        .any(|id| load_icon_set(dir, id).name().to_lowercase() == name)
+        .any(|id| read_icon_set(dir, id).name().to_lowercase() == name)
 }
 
 fn set_name(name: &str) -> Result<&str, String> {
@@ -270,7 +313,7 @@ pub fn save_icon_set(dir: &Path, name: &str, prefs: &IconPreferences) -> Result<
     if name_in_use(dir, name, None) {
         return Err(format!("Já existe um conjunto chamado \"{name}\"."));
     }
-    if set_ids(dir).len() >= MAX_LISTED_ICON_SETS {
+    if icon_set_ids(dir).len() >= MAX_LISTED_ICON_SETS {
         return Err(format!("Já há {MAX_LISTED_ICON_SETS} conjuntos."));
     }
     let library = dir.join(ICON_LIBRARY_DIR);
@@ -336,21 +379,6 @@ pub fn delete_icon_set(dir: &Path, id: &str) -> Result<(), String> {
     removed.map_err(|err| format!("Não foi possível excluir o conjunto: {err}"))
 }
 
-/// The choices of a set, to become the user's own. Its images are copied into the library, so
-/// that they stay when the set is deleted.
-pub fn icon_set_choices(dir: &Path, id: &str) -> Result<IconPreferences, String> {
-    let mut prefs = load_icon_set(dir, id).file?.prefs;
-    let folder = dir.join(id);
-    let library = dir.join(ICON_LIBRARY_DIR);
-    prefs.map_images(|path| {
-        if !path.starts_with(&folder) {
-            return Some(path.to_path_buf());
-        }
-        Some(add_to_library(&library, path).unwrap_or_else(|_| path.to_path_buf()))
-    });
-    Ok(prefs)
-}
-
 /// Copies `icons.toml` to the first of `icons.toml.bak`, `.bak.1`, … that is free or already has
 /// the same content.
 fn back_up(path: &Path) -> io::Result<()> {
@@ -397,9 +425,9 @@ pub fn convert_presets(
     let dir = icons_dir(icons_path).ok_or("Sem pasta de configuração.")?;
     back_up(icons_path).map_err(failed)?;
     fs::create_dir_all(&dir).map_err(failed)?;
-    let mut converted: Vec<IconSet> = set_ids(&dir)
+    let mut converted: Vec<IconSet> = icon_set_ids(&dir)
         .iter()
-        .filter_map(|id| load_icon_set(&dir, id).file.ok())
+        .filter_map(|id| read_icon_set(&dir, id).file.ok())
         .filter(|set| set.preset.is_some())
         .collect();
     for (name, prefs) in presets {
@@ -421,6 +449,7 @@ pub fn convert_presets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::icon_library::add_to_library;
     use crate::icon_library::tests::TestDir;
     use crate::icons::{IconConfig, IconSource};
 
@@ -587,8 +616,9 @@ mod tests {
 
         let new_id = rename_icon_set(&icons, &id, "Home").unwrap();
         assert_eq!(load_icon_set(&icons, &new_id).name(), "Home");
-        let choices = icon_set_choices(&icons, &new_id).unwrap();
-        assert_eq!(choices, with_type(image(&added)));
+        // Its images go back into the library under the same name.
+        let moved = icons.join(&new_id).join(added.file_name().unwrap());
+        assert_eq!(add_to_library(&library, &moved).unwrap(), added);
         delete_icon_set(&icons, &new_id).unwrap();
         assert!(added.is_file());
         assert!(list_icon_sets(&icons).sets.is_empty());

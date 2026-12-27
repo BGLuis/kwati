@@ -90,6 +90,13 @@ impl ThumbnailWorkerPool {
         cvar.notify_one();
     }
 
+    /// How many jobs wait for a worker, for tests of what fills the queue.
+    #[doc(hidden)]
+    pub fn queued(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// Submits a decode job to the dedicated pool. If `generation` mismatches when picked up, the
     /// work closure is skipped and `None` is returned immediately.
     pub fn submit(

@@ -75,12 +75,13 @@ pub use format::{format_date, format_date_long, format_size, time_until_next_day
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
 pub use grouping::{sort_entries_grouped, EntryGroup};
 pub use icon_library::{
-    add_to_library, check_icon_image, icons_dir, library_image_name, list_library,
-    remove_from_library, ICON_LIBRARY_DIR, MAX_LIBRARY_IMAGES,
+    add_to_library, check_icon_image, icons_dir, library_candidates, library_image_name,
+    list_library, remove_from_library, ICON_LIBRARY_DIR, MAX_LIBRARY_IMAGES,
 };
 pub use icon_sets::{
-    convert_presets, delete_icon_set, icon_set_choices, list_icon_sets, load_icon_set,
-    rename_icon_set, save_icon_set, IconSet, IconSetEntry, IconSetList, MAX_LISTED_ICON_SETS,
+    convert_presets, delete_icon_set, icon_set_ids, limit_icon_sets, list_icon_sets, load_icon_set,
+    read_icon_set, rename_icon_set, save_icon_set, IconSet, IconSetEntry, IconSetList,
+    MAX_LISTED_ICON_SETS,
 };
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,

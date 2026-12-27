@@ -135,11 +135,16 @@ fn library_files(library: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The images of the library that can be drawn, by name.
-pub fn list_library(library: &Path) -> Vec<PathBuf> {
+/// The image files of the library by name, not yet checked.
+pub fn library_candidates(library: &Path) -> Vec<PathBuf> {
     let mut files = library_files(library);
     files.sort_by_cached_key(|path| (library_image_name(path).to_lowercase(), path.clone()));
     files
+}
+
+/// The images of the library that can be drawn, by name.
+pub fn list_library(library: &Path) -> Vec<PathBuf> {
+    library_candidates(library)
         .into_iter()
         .filter(|path| check_icon_image(path).is_ok())
         .take(MAX_LIBRARY_IMAGES)
