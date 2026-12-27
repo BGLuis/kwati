@@ -28,10 +28,10 @@ use kwati_core::{
 
 use crate::actions::operations::validate_entry_name;
 use crate::components::{
-    animated_checkbox_row, animated_icon_sized, icon, modal_card_shell, modal_scrim_color,
-    resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    wrap_modal_card_entrance, Ellipsize, IconMotion, IconName, ScrollbarDrag, SpecialFolders,
-    TextInput, Tooltip, UiButtonTone,
+    animated_checkbox_row, animated_icon_sized, entry_extension, icon, modal_card_shell,
+    modal_scrim_color, resolve_entry_color, resolved_entry_icon, scroll_handle_scrollbar,
+    ui_button, ui_icon_button, wrap_modal_card_entrance, Ellipsize, IconMotion, IconName,
+    ScrollbarDrag, SpecialFolders, TextInput, Tooltip, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
@@ -1454,9 +1454,19 @@ impl PropertiesView {
         };
         let icon_name =
             crate::components::icon_for_with(&props.path, props.is_dir, &self.special_folders);
-        let icon_color = resolve_icon_color(icon_name.key_name(), &icon_prefs, theme);
-        let icon_el = resolved_icon(
+        let extension = props
+            .path
+            .file_name()
+            .and_then(|name| entry_extension(&icon_prefs, &name.to_string_lossy(), props.is_dir));
+        let icon_color = resolve_entry_color(
+            icon_name.key_name(),
+            extension.as_deref(),
+            &icon_prefs,
+            theme,
+        );
+        let icon_el = resolved_entry_icon(
             icon_name,
+            extension.as_deref(),
             IconMotion::Rest,
             px(44.),
             icon_color,

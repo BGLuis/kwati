@@ -34,9 +34,9 @@ use kwati_core::{Location, RemoteSearchOptions, SearchHandle, SearchHit, SearchO
 
 use crate::components::interactive::hover_bg;
 use crate::components::{
-    animated_icon_sized, icon_for_entry, rescale_scroll_y, resolve_icon_color, resolved_icon,
-    ui_icon_button, uniform_list_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag,
-    SpecialFolders, TextInput,
+    animated_icon_sized, entry_extension, icon_for_entry, rescale_scroll_y, resolve_entry_color,
+    resolved_entry_icon, ui_icon_button, uniform_list_scrollbar, Ellipsize, IconMotion, IconName,
+    ScrollbarDrag, SpecialFolders, TextInput,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
@@ -650,7 +650,15 @@ impl SearchView {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| hit_path.to_string_lossy().to_string());
             let hit_icon = icon_for_entry(&hit_path, false, is_remote, &no_specials);
-            let hit_icon_color = resolve_icon_color(hit_icon.key_name(), &icon_prefs, &theme);
+            let extension = hit_path
+                .file_name()
+                .and_then(|name| entry_extension(&icon_prefs, &name.to_string_lossy(), false));
+            let hit_icon_color = resolve_entry_color(
+                hit_icon.key_name(),
+                extension.as_deref(),
+                &icon_prefs,
+                &theme,
+            );
 
             results_elements.push(
                 div()
@@ -684,8 +692,9 @@ impl SearchView {
                             .min_w_0()
                             .items_center()
                             .gap(space::S8)
-                            .child(resolved_icon(
+                            .child(resolved_entry_icon(
                                 hit_icon,
+                                extension.as_deref(),
                                 IconMotion::Rest,
                                 size::ICON,
                                 hit_icon_color,

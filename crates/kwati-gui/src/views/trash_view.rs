@@ -28,9 +28,9 @@ use crate::actions::operations::{
 };
 use crate::components::interactive::{cycle_focus_handles, focus_ring_color};
 use crate::components::{
-    animated_icon_sized, icon_for_entry, rescale_scroll_y, resolve_icon_color, resolved_icon,
-    uniform_list_scroll_metrics, uniform_list_scrollbar, Ellipsize, IconMotion, IconName,
-    ScrollbarDrag, ScrollbarState, SpecialFolders,
+    animated_icon_sized, entry_extension, icon_for_entry, rescale_scroll_y, resolve_entry_color,
+    resolved_entry_icon, uniform_list_scroll_metrics, uniform_list_scrollbar, Ellipsize,
+    IconMotion, IconName, ScrollbarDrag, ScrollbarState, SpecialFolders,
 };
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
@@ -656,13 +656,20 @@ impl Render for TrashView {
                                                                     true,
                                                                     &SpecialFolders::default(),
                                                                 );
-                                                                let item_col = resolve_icon_color(
+                                                                let extension = entry_extension(
+                                                                    &icon_prefs,
+                                                                    &item.name.to_string_lossy(),
+                                                                    false,
+                                                                );
+                                                                let item_col = resolve_entry_color(
                                                                     item_icon.key_name(),
+                                                                    extension.as_deref(),
                                                                     &icon_prefs,
                                                                     &theme_for_rows,
                                                                 );
-                                                                resolved_icon(
+                                                                resolved_entry_icon(
                                                                     item_icon,
+                                                                    extension.as_deref(),
                                                                     IconMotion::Rest,
                                                                     size::ICON * icon_scale,
                                                                     item_col,
