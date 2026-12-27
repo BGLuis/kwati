@@ -119,10 +119,37 @@ A theme can choose the icons too, so that colours and icons change together:
 icons = { theme = "Papirus" }
 ```
 
-- `icons` takes `{ theme = "..." }`, `"theme:..."`, or `"built-in"`. The theme is the name of an installed icon theme or an absolute path to a folder with `index.theme`; relative paths and `~` are not expanded. An icon theme that is not installed leaves the built-in icons, with a warning.
+- `icons` takes `{ theme = "..." }`, `"theme:..."`, `"built-in"`, or `{ set = "..." }`, the folder name of one of your [icon sets](#-your-own-icons). The theme is the name of an installed icon theme or an absolute path to a folder with `index.theme`; relative paths and `~` are not expanded. An icon theme that is not installed leaves the built-in icons, with a warning.
 - `icons` in `[light]` or `[dark]` wins over the top-level one. A file with only a top-level `icons` is a valid theme with the built-in colours.
-- Your choices in `icons.toml` win over the theme: per type, then per group, then `base`. The theme's icons show only while there is no `base`, which is the `Do tema` option of the settings screen.
+- Your choices in `icons.toml` win over the theme: per extension, then per type, then per group, then `base`. An icon theme of the colour theme shows only while there is no `base`, which is the `Do tema` option of the settings screen. A set fills whatever your choices and your selected set leave open.
 - **If your `icons.toml` already has `base = "built-in"`**, which Kwatí used to write on its own, it keeps the built-in icons. Choose `Do tema` once, or delete the line.
+
+# 🖼 Your own icons
+
+In **Configurações → Ícones** you can add PNG and SVG files to **Meus ícones** and use them for a group, a type, or a file extension, such as `.blend` or `.tar.gz`. Kwatí keeps a copy in `<config dir>/kwati/icons/library/`, so the original can be moved or deleted. A file of at most 4 MiB is accepted and stored as a PNG of at most 256 px; a `*-symbolic.svg` stays an SVG and takes the colour of the interface.
+
+The choices are written to `icons.toml`:
+
+```toml
+# set = "work"          # the icon set in use
+[extensions]
+".tar.gz" = { image = "/path/to/archive.png" }
+
+[types]
+file-pdf = { image = "/path/to/pdf.png" }
+```
+
+- The longest extension wins, ignoring case: `backup.tar.gz` takes `tar.gz` if there is one, else `gz`. A file such as `.env` has no extension.
+
+## Icon sets
+
+A set is a folder `<config dir>/kwati/icons/<name>/` with a `set.toml` and, optionally, its images. `set.toml` has a `name` and the same keys as `icons.toml`: `base`, `[extensions]`, `[types]`, `[groups]`, and their colours. Image paths are relative to the folder and cannot leave it; images are at most 512 px. Copy the folder to share the set.
+
+`Salvar como conjunto` writes your choices as a new set, and `Carregar` copies a set back into your choices. `Usar` keeps your choices and draws the set below them.
+
+An icon is looked up in your choices, then in the set in use, then in what the colour theme gives, then among the built-in icons. Each of these answers in full (extension, type, group, base) before the next one, so your `base` hides a specific icon of a set.
+
+Presets saved by an earlier version become sets the first time Kwatí starts. The old file is kept as `icons.toml.bak`, and earlier versions no longer see the presets.
 
 # 🤝 Contributors
 

@@ -119,10 +119,37 @@ Um tema também pode escolher os ícones, para que cores e ícones mudem juntos:
 icons = { theme = "Papirus" }
 ```
 
-- `icons` aceita `{ theme = "..." }`, `"theme:..."` ou `"built-in"`. O tema é o nome de um tema de ícones instalado ou o caminho absoluto de uma pasta com `index.theme`; caminhos relativos e `~` não são expandidos. Um tema de ícones não instalado mantém os ícones embutidos, com um aviso.
+- `icons` aceita `{ theme = "..." }`, `"theme:..."`, `"built-in"` ou `{ set = "..." }`, o nome da pasta de um dos seus [conjuntos de ícones](#-seus-próprios-ícones). O tema é o nome de um tema de ícones instalado ou o caminho absoluto de uma pasta com `index.theme`; caminhos relativos e `~` não são expandidos. Um tema de ícones não instalado mantém os ícones embutidos, com um aviso.
 - `icons` em `[light]` ou `[dark]` vence o do nível de cima. Um arquivo só com `icons` no nível de cima é um tema válido com as cores embutidas.
-- Suas escolhas em `icons.toml` vencem o tema: por tipo, depois por grupo, depois `base`. Os ícones do tema só aparecem enquanto não há `base`, que é a opção `Do tema` da tela de configurações.
+- Suas escolhas em `icons.toml` vencem o tema: por extensão, depois por tipo, depois por grupo, depois `base`. Um tema de ícones do tema de cores só aparece enquanto não há `base`, que é a opção `Do tema` da tela de configurações. Um conjunto preenche o que suas escolhas e o conjunto em uso deixam em aberto.
 - **Se o seu `icons.toml` já tem `base = "built-in"`**, que o Kwatí escrevia por conta própria, ele mantém os ícones embutidos. Escolha `Do tema` uma vez ou apague a linha.
+
+# 🖼 Seus próprios ícones
+
+Em **Configurações → Ícones** você pode adicionar arquivos PNG e SVG a **Meus ícones** e usá-los em um grupo, um tipo ou uma extensão, como `.blend` ou `.tar.gz`. O Kwatí guarda uma cópia em `<pasta de configuração>/kwati/icons/library/`, então o original pode ser movido ou apagado. São aceitos arquivos de até 4 MiB, guardados como PNG de no máximo 256 px; um `*-symbolic.svg` continua sendo SVG e assume a cor da interface.
+
+As escolhas são gravadas em `icons.toml`:
+
+```toml
+# set = "trabalho"      # o conjunto em uso
+[extensions]
+".tar.gz" = { image = "/caminho/para/arquivo.png" }
+
+[types]
+file-pdf = { image = "/caminho/para/pdf.png" }
+```
+
+- A extensão mais longa vence, sem diferenciar maiúsculas: `backup.tar.gz` usa `tar.gz` se houver, senão `gz`. Um arquivo como `.env` não tem extensão.
+
+## Conjuntos de ícones
+
+Um conjunto é uma pasta `<pasta de configuração>/kwati/icons/<nome>/` com um `set.toml` e, se quiser, suas imagens. O `set.toml` tem um `name` e as mesmas chaves de `icons.toml`: `base`, `[extensions]`, `[types]`, `[groups]` e as cores deles. Os caminhos das imagens são relativos à pasta e não podem sair dela; as imagens têm no máximo 512 px. Copie a pasta para compartilhar o conjunto.
+
+`Salvar como conjunto` grava suas escolhas como um conjunto novo, e `Carregar` copia um conjunto de volta para as suas escolhas. `Usar` mantém as suas escolhas e desenha o conjunto abaixo delas.
+
+Um ícone é procurado nas suas escolhas, depois no conjunto em uso, depois no que o tema de cores oferece e por fim nos ícones embutidos. Cada um responde por completo (extensão, tipo, grupo, base) antes do próximo, então o seu `base` esconde um ícone específico de um conjunto.
+
+Presets salvos por uma versão anterior viram conjuntos na primeira vez em que o Kwatí abre. O arquivo antigo é guardado como `icons.toml.bak`, e versões anteriores deixam de ver os presets.
 
 # 🤝 Contribuidores
 
