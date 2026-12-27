@@ -12,6 +12,7 @@ pub mod folder_preview;
 mod format;
 mod ftp;
 pub mod grouping;
+pub mod icon_library;
 pub mod icons;
 mod move_entry;
 pub mod open_with;
@@ -72,6 +73,10 @@ pub use folder_preview::{
 pub use format::{format_date, format_date_long, format_size, time_until_next_day};
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
 pub use grouping::{sort_entries_grouped, EntryGroup};
+pub use icon_library::{
+    add_to_library, check_icon_image, icons_dir, library_image_name, list_library,
+    remove_from_library, ICON_LIBRARY_DIR, MAX_LIBRARY_IMAGES,
+};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
     is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_extension,
