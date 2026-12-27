@@ -13,6 +13,7 @@ mod format;
 mod ftp;
 pub mod grouping;
 pub mod icon_library;
+pub mod icon_sets;
 pub mod icons;
 mod move_entry;
 pub mod open_with;
@@ -76,6 +77,10 @@ pub use grouping::{sort_entries_grouped, EntryGroup};
 pub use icon_library::{
     add_to_library, check_icon_image, icons_dir, library_image_name, list_library,
     remove_from_library, ICON_LIBRARY_DIR, MAX_LIBRARY_IMAGES,
+};
+pub use icon_sets::{
+    convert_presets, delete_icon_set, icon_set_choices, list_icon_sets, load_icon_set,
+    rename_icon_set, save_icon_set, IconSet, IconSetEntry, IconSetList, MAX_LISTED_ICON_SETS,
 };
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
