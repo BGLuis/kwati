@@ -358,10 +358,15 @@ fn every_new_control_works_with_the_keyboard(cx: &mut TestAppContext) {
     tab_to(&settings, "ChooserCancel", NEXT, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
+    settings.update(cx, |view, cx| {
+        view.open_icon_chooser(IconTarget::Extension("blend".into()), cx)
+    });
+    cx.run_until_parked();
     tab_to(&settings, "ExtensionRemove(\"blend\")", PREVIOUS, cx);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(app.config().active.extensions.is_empty());
+    assert!(cx.debug_bounds("icon-chooser").is_none());
 
     // Sets: save, use, load, rename, delete.
     let name = settings.read_with(cx, |view, _| view.set_name_input().clone());

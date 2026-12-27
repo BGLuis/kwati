@@ -106,6 +106,13 @@ impl SettingsView {
         source: Option<IconSource>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // A chooser left open would take the removed row for one being added.
+        let gone = source.is_none()
+            && normalize_extension(extension)
+                .is_some_and(|key| self.choosing == Some(IconTarget::Extension(key)));
+        if gone {
+            self.choosing = None;
+        }
         let res = self.app_state.update(cx, |state, cx| {
             state.set_icon_extension_override(extension, source)?;
             cx.notify();
