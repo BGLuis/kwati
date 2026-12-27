@@ -937,12 +937,12 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
     assert!(!disk_after_rename.presets.contains_key("Escritorio"));
     assert!(disk_after_rename.presets.contains_key("Trabalho"));
 
-    // Restaurar padrões returns every icon to built-in and keeps saved presets
+    // Restaurar padrões leaves the icons to the theme and keeps saved presets
     view.update(cx, |view, cx| {
         view.reset_to_defaults(None, cx).unwrap();
     });
     let disk_after_reset = IconConfig::load_from(&icons_file).unwrap();
-    assert_eq!(disk_after_reset.active.base, IconSource::BuiltIn);
+    assert_eq!(disk_after_reset.active.base, None);
     assert!(disk_after_reset.active.groups.is_empty());
     assert!(disk_after_reset.active.types.is_empty());
     assert!(disk_after_reset.presets.contains_key("Trabalho"));

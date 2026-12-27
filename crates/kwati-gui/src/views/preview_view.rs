@@ -22,7 +22,7 @@ use kwati_core::preview::{preview_from_reader_bounded, read_preview_bounded, Pre
 use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
     file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
-    IconConfig, Local, Location, RemoteFileCache,
+    IconConfig, IconSource, Local, Location, RemoteFileCache,
 };
 
 use crate::components::icon::render_duotone_folder_icon;
@@ -728,6 +728,7 @@ pub struct PreviewView {
     request_generation: u64,
     preview_generation: Arc<AtomicU64>,
     last_icon_config: IconConfig,
+    last_theme_icons: Option<IconSource>,
     last_show_hidden: bool,
     last_is_dark: bool,
     special_folders: SpecialFolders,
@@ -781,6 +782,7 @@ impl PreviewView {
             request_generation: 0,
             preview_generation: Arc::new(AtomicU64::new(0)),
             last_icon_config,
+            last_theme_icons: None,
             last_show_hidden,
             last_is_dark,
             special_folders: SpecialFolders::from_system(),
@@ -1157,9 +1159,11 @@ impl PreviewView {
             } else {
                 None
             };
-            let changed = state.icon_config != self.last_icon_config;
+            let changed = state.icon_config != self.last_icon_config
+                || state.theme_icons() != self.last_theme_icons.as_ref();
             if changed {
                 self.last_icon_config = state.icon_config.clone();
+                self.last_theme_icons = state.theme_icons().cloned();
             }
             let totals_changed = SelectionTotals::refresh(&mut self.selection_totals, state);
             (
@@ -1411,7 +1415,7 @@ impl Render for PreviewView {
             });
             (
                 snap,
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
             )
         };

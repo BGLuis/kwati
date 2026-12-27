@@ -1101,6 +1101,12 @@ fn load_builtin_svg(path: &str) -> Option<&'static [u8]> {
         .map(|part| part.svg())
 }
 
+/// Reads a symbolic icon into the cache of [`Assets`], so that painting it reads nothing. Reads
+/// the disk.
+pub(crate) fn preload_symbolic_icon(path: &std::path::Path) {
+    let _ = Assets.load(&format!("fs-symbolic:{}", path.display()));
+}
+
 /// The app's bundled assets, registered with `Application::with_assets`.
 pub struct Assets;
 

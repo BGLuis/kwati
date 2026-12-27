@@ -112,6 +112,18 @@ mode = "system"        # "system" (padrão), "light" ou "dark"
 
 Uma string é um atalho: `theme = "dark"` é o tema embutido no modo escuro, e `theme = "blunt-block"` é esse tema seguindo o sistema. Arquivos adicionados ou editados com o Kwatí aberto são relidos quando a tela de configurações é aberta.
 
+Um tema também pode escolher os ícones, para que cores e ícones mudem juntos:
+
+```toml
+# no nível de cima, ou dentro de [light] e [dark] para temas de ícones com duas versões
+icons = { theme = "Papirus" }
+```
+
+- `icons` aceita `{ theme = "..." }`, `"theme:..."` ou `"built-in"`. O tema é o nome de um tema de ícones instalado ou o caminho absoluto de uma pasta com `index.theme`; caminhos relativos e `~` não são expandidos. Um tema de ícones não instalado mantém os ícones embutidos, com um aviso.
+- `icons` em `[light]` ou `[dark]` vence o do nível de cima. Um arquivo só com `icons` no nível de cima é um tema válido com as cores embutidas.
+- Suas escolhas em `icons.toml` vencem o tema: por tipo, depois por grupo, depois `base`. Os ícones do tema só aparecem enquanto não há `base`, que é a opção `Do tema` da tela de configurações.
+- **Se o seu `icons.toml` já tem `base = "built-in"`**, que o Kwatí escrevia por conta própria, ele mantém os ícones embutidos. Escolha `Do tema` uma vez ou apague a linha.
+
 # 🤝 Contribuidores
 
 <a href="https://github.com/BGLuis/kwati/graphs/contributors">

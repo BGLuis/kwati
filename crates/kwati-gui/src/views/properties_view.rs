@@ -1448,7 +1448,7 @@ impl PropertiesView {
         let (icon_prefs, icon_resolver) = {
             let state = self.app_state.read(cx);
             (
-                state.icon_config.active.clone(),
+                state.icon_preferences().into_owned(),
                 state.icon_resolver.clone(),
             )
         };
