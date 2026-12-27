@@ -57,10 +57,11 @@ use crate::components::thumbnails::{
     FolderPreviewJob, FolderPreviewKey, ThumbnailCache, ThumbnailJob, ThumbnailKey,
 };
 use crate::components::{
-    animated_icon_sized, fast_icon_for_entry, probe_entry_icon, render_resolved_icon,
-    rescale_scroll_y, resolve_icon_color, scroll_list_to_px, uniform_list_scroll_metrics,
-    uniform_list_scrollbar, variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize,
-    IconMotion, IconName, ScrollbarDrag, ScrollbarState, SpecialFolders,
+    animated_icon_sized, entry_extension, fast_icon_for_entry, probe_entry_icon,
+    render_resolved_icon, rescale_scroll_y, resolve_entry_color, scroll_list_to_px,
+    uniform_list_scroll_metrics, uniform_list_scrollbar, variable_list_scroll_metrics,
+    variable_list_scrollbar, Ellipsize, IconMotion, IconName, ScrollbarDrag, ScrollbarState,
+    SpecialFolders,
 };
 use crate::layout::SHEET_BORDER;
 use crate::motion::{
@@ -548,8 +549,8 @@ pub struct ListView {
     special_folders: SpecialFolders,
     row_cache: RowCache,
     pending_icon_probes: Vec<IconProbe>,
-    resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
-    base_icon_color_cache: HashMap<IconName, Hsla>,
+    resolved_icon_cache: HashMap<(IconName, Option<String>, u16), ResolvedIcon>,
+    base_icon_color_cache: HashMap<(IconName, Option<String>), Hsla>,
     cached_icon_prefs: IconPreferences,
     thumbnails: ThumbnailCache,
     thumbnail_bucket_px: u32,
@@ -4159,16 +4160,18 @@ impl ListView {
     fn cached_resolved_icon(
         &mut self,
         glyph: IconName,
+        extension: Option<&str>,
         icon_size: Pixels,
         icon_prefs: &IconPreferences,
         icon_resolver: &IconResolver,
     ) -> ResolvedIcon {
         let size_px = (icon_size / px(1.0)).round().max(1.0) as u16;
-        let key = (glyph, size_px);
+        let key = (glyph, extension.map(str::to_owned), size_px);
         if let Some(resolved) = self.resolved_icon_cache.get(&key) {
             return resolved.clone();
         }
-        let resolved = icon_resolver.resolve(icon_prefs, glyph.key_name(), size_px);
+        let resolved =
+            icon_resolver.resolve_entry(icon_prefs, glyph.key_name(), extension, size_px);
         self.resolved_icon_cache.insert(key, resolved.clone());
         resolved
     }
@@ -4176,14 +4179,16 @@ impl ListView {
     fn cached_base_icon_color(
         &mut self,
         glyph: IconName,
+        extension: Option<&str>,
         icon_prefs: &IconPreferences,
         theme: &Theme,
     ) -> Hsla {
-        if let Some(&col) = self.base_icon_color_cache.get(&glyph) {
+        let key = (glyph, extension.map(str::to_owned));
+        if let Some(&col) = self.base_icon_color_cache.get(&key) {
             return col;
         }
-        let col = resolve_icon_color(glyph.key_name(), icon_prefs, theme);
-        self.base_icon_color_cache.insert(glyph, col);
+        let col = resolve_entry_color(glyph.key_name(), extension, icon_prefs, theme);
+        self.base_icon_color_cache.insert(key, col);
         col
     }
 
@@ -4394,13 +4399,19 @@ impl ListView {
             IconMotion::Rest
         };
         let glyph = self.cached_entry_icon(loc, entry, is_remote);
+        let extension = entry
+            .path
+            .file_name()
+            .and_then(|name| entry_extension(icon_prefs, &name.to_string_lossy(), is_dir));
         let resolved_icon = self.cached_resolved_icon(
             glyph,
+            extension.as_deref(),
             base_icon_size * icon_scale,
             icon_prefs,
             icon_resolver,
         );
-        let mut glyph_col = self.cached_base_icon_color(glyph, icon_prefs, theme);
+        let mut glyph_col =
+            self.cached_base_icon_color(glyph, extension.as_deref(), icon_prefs, theme);
         if !is_dir && is_hidden && !is_selected {
             let neutral: Hsla = theme.text.into();
             if glyph_col == neutral {
@@ -4670,7 +4681,13 @@ impl ListView {
                     };
                     let icon = first.map(|i| i.icon).unwrap_or(IconName::File);
                     let is_dir = first.is_some_and(|i| i.is_dir);
-                    let icon_color = resolve_icon_color(icon.key_name(), &icon_prefs, &theme);
+                    let extension = entry_extension(&icon_prefs, &name, is_dir);
+                    let icon_color = resolve_entry_color(
+                        icon.key_name(),
+                        extension.as_deref(),
+                        &icon_prefs,
+                        &theme,
+                    );
                     let wayland_icon = if !local_paths.is_empty() {
                         build_wayland_drag_icon(
                             window,
@@ -4700,8 +4717,12 @@ impl ListView {
                     } else {
                         (list_icon_size.max(size::ICON) / px(1.0)).round().max(1.0) as u16
                     };
-                    let resolved_icon =
-                        icon_resolver.resolve(&icon_prefs, icon.key_name(), resolve_size_px);
+                    let resolved_icon = icon_resolver.resolve_entry(
+                        &icon_prefs,
+                        icon.key_name(),
+                        extension.as_deref(),
+                        resolve_size_px,
+                    );
                     cx.new(|_| DragEntriesPreview {
                         name,
                         label,
@@ -5734,8 +5755,13 @@ impl Render for ListView {
                         (self.exiting_scroll_top as isize - current_top as isize) as f32 * row_h_px;
                     let top_px = ex.top_px + scroll_shift_px;
                     let glyph = ex.icon;
-                    let mut glyph_col =
-                        resolve_icon_color(glyph.key_name(), &icon_prefs_for_rows, &theme);
+                    let extension = entry_extension(&icon_prefs_for_rows, &ex.name, ex.is_dir);
+                    let mut glyph_col = resolve_entry_color(
+                        glyph.key_name(),
+                        extension.as_deref(),
+                        &icon_prefs_for_rows,
+                        &theme,
+                    );
                     if !ex.is_dir && ex.is_hidden {
                         let neutral: Hsla = row_text.into();
                         if glyph_col == neutral {
@@ -5744,9 +5770,10 @@ impl Render for ListView {
                             glyph_col.a *= 0.65;
                         }
                     }
-                    let resolved_exiting_icon = icon_resolver.resolve(
+                    let resolved_exiting_icon = icon_resolver.resolve_entry(
                         &icon_prefs_for_rows,
                         glyph.key_name(),
+                        extension.as_deref(),
                         (base_icon_size / px(1.0)).round().max(1.0) as u16,
                     );
 

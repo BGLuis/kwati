@@ -12,6 +12,8 @@ pub mod folder_preview;
 mod format;
 mod ftp;
 pub mod grouping;
+pub mod icon_library;
+pub mod icon_sets;
 pub mod icons;
 mod move_entry;
 pub mod open_with;
@@ -72,11 +74,20 @@ pub use folder_preview::{
 pub use format::{format_date, format_date_long, format_size, time_until_next_day};
 pub use ftp::{CertificateInvalid, FtpBackend, TlsUnavailable};
 pub use grouping::{sort_entries_grouped, EntryGroup};
+pub use icon_library::{
+    add_to_library, check_icon_image, icons_dir, library_candidates, library_image_name,
+    list_library, remove_from_library, ICON_LIBRARY_DIR, MAX_LIBRARY_IMAGES,
+};
+pub use icon_sets::{
+    convert_presets, delete_icon_set, icon_set_ids, limit_icon_sets, list_icon_sets, load_icon_set,
+    read_icon_set, rename_icon_set, save_icon_set, IconSet, IconSetEntry, IconSetList,
+    MAX_LISTED_ICON_SETS,
+};
 pub use icons::{
     default_icon_color, default_icons_path, freedesktop_candidates, group_for_type_key,
-    is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_type_key,
-    type_key_for_extension, IconColor, IconConfig, IconGroup, IconPreferences, IconResolver,
-    IconSource, IconTypeSpec, ResolvedIcon, ICON_TYPE_SPECS,
+    is_icon_theme_value, is_symbolic_icon_path, list_installed_themes, normalize_extension,
+    normalize_type_key, type_key_for_extension, IconColor, IconConfig, IconGroup, IconPreferences,
+    IconResolver, IconSource, IconTypeSpec, ResolvedIcon, ICON_TYPE_SPECS,
 };
 pub use move_entry::{move_entry, move_entry_with};
 pub use open_with::{
@@ -134,8 +145,8 @@ pub use stream::{
 };
 pub use themes::{
     is_plain_theme_id, is_reserved_theme_id, list_themes, load_theme, themes_dir, ThemeColors,
-    ThemeEntry, ThemeFile, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES, MAX_THEME_FILE_BYTES,
-    THEME_FILE_VERSION, THEME_TOKENS,
+    ThemeEntry, ThemeFile, ThemeIcons, ThemeList, BUILT_IN_THEME, MAX_LISTED_THEMES,
+    MAX_THEME_FILE_BYTES, THEME_FILE_VERSION, THEME_TOKENS,
 };
 pub use transfer::{copy_between, move_between};
 pub use trash::{

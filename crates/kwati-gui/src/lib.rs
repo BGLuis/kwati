@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod components;
+mod icon_work;
 pub mod layout;
 pub mod motion;
 pub mod remote;

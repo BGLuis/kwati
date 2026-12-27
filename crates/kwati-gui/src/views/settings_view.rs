@@ -1,22 +1,23 @@
 //! Grouped, data-driven Settings modal view (#29, #34, #50, #52).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
 use futures::StreamExt;
 use gpui::{
-    div, point, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent,
+    div, img, point, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent,
     MouseButton, PathPromptOptions, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
-    list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconSource,
-    ListDensity, MotionPreference, Settings, SortColumn, SortDirection, ThemeEntry,
-    ThemePreference, ViewMode, BUILT_IN_THEME, DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY,
-    DEFAULT_WINDOW_TRANSPARENCY_OPACITY, ICON_TYPE_SPECS, MAX_LISTED_THEMES,
+    list_installed_themes, ExecutableOpenPolicy, FolderSettingsScope, IconGroup, IconPreferences,
+    IconResolver, IconSource, ListDensity, MotionPreference, Settings, SortColumn, SortDirection,
+    ThemeEntry, ThemeIcons, ThemePreference, ViewMode, BUILT_IN_THEME,
+    DEFAULT_WINDOW_SHEET_TRANSPARENCY_OPACITY, DEFAULT_WINDOW_TRANSPARENCY_OPACITY,
+    ICON_TYPE_SPECS, MAX_LISTED_ICON_SETS, MAX_LISTED_THEMES,
 };
 
 use crate::actions::open_with::{
@@ -29,15 +30,16 @@ use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::tooltip::Tooltip;
 use crate::components::{
     animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
-    resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    ui_option_pill, ui_option_pill_disabled, ui_toggle_control, wrap_modal_card_entrance,
-    Ellipsize, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
+    render_resolved_icon, resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button,
+    ui_icon_button, ui_option_pill, ui_option_pill_disabled, ui_toggle_control,
+    wrap_modal_card_entrance, Ellipsize, IconMotion, IconName, ScrollbarDrag, TextInput,
+    UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, INSTANT, QUICK,
     SETTLE,
 };
-use crate::state::AppState;
+use crate::state::{AppState, IconTarget};
 use crate::theme::{theme_contrast_warnings, Theme, ThemePalettes};
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 
@@ -385,12 +387,28 @@ enum SettingsFocusKey {
     TypeBuiltIn(usize),
     TypeTheme(usize),
     TypeImage(usize),
-    PresetSave,
-    PresetApply(usize),
-    PresetRename(usize),
-    PresetRenameConfirm(usize),
-    PresetRenameCancel(usize),
-    PresetDelete(usize),
+    ExtensionAdd,
+    ExtensionBuiltIn(String),
+    ExtensionTheme(String),
+    ExtensionImage(String),
+    ExtensionRemove(String),
+    ChooserImage(usize),
+    ChooserFile,
+    ChooserCancel,
+    LibraryAdd,
+    LibraryRemove(usize),
+    LibraryConfirm,
+    LibraryCancel,
+    SetSave,
+    SetClear,
+    SetUse(String),
+    SetLoad(String),
+    SetRename(String),
+    SetRenameConfirm,
+    SetRenameCancel,
+    SetDelete(String),
+    SetDeleteConfirm,
+    SetDeleteCancel,
     MimeRefresh,
     MimeClearFilter,
     MimeChange(usize),
@@ -411,7 +429,7 @@ fn section_metadata(section: SettingsSectionId) -> (IconName, &'static str) {
         ),
         SettingsSectionId::Icons => (
             IconName::Folder,
-            "Tema base, ícones por grupo/tipo e presets personalizados.",
+            "Tema base, ícones por grupo, tipo e extensão, e conjuntos de ícones.",
         ),
         SettingsSectionId::Thumbnails => (
             IconName::Image,
@@ -445,9 +463,9 @@ fn is_general_listing_key(key: SettingKey) -> bool {
 
 #[derive(Debug, Clone)]
 enum IconPickerTarget {
-    Group(IconGroup),
-    Type(String),
     ThemeDir,
+    /// PNG and SVG files for the library, the first one for the target, if any.
+    Files(Option<IconTarget>),
 }
 
 struct MimePickerState {
@@ -486,11 +504,16 @@ pub struct SettingsView {
     icon_error: Option<String>,
     frame_bg_error: Option<String>,
     installed_themes: Vec<String>,
-    preset_name_input: Entity<TextInput>,
-    preset_rename_input: Entity<TextInput>,
-    renaming_preset: Option<String>,
+    extension_input: Entity<TextInput>,
+    set_name_input: Entity<TextInput>,
+    set_rename_input: Entity<TextInput>,
+    renaming_set: Option<String>,
+    choosing: Option<IconTarget>,
+    confirming_removal: Option<PathBuf>,
+    confirming_set_deletion: Option<String>,
     focus_handles: HashMap<SettingsFocusKey, FocusHandle>,
     focus_order: Vec<FocusHandle>,
+    last_focus_ix: usize,
     picker_task: Option<Task<()>>,
     mime_associations: Vec<MimeDefaultEntry>,
     mime_associations_loaded: bool,
@@ -542,8 +565,9 @@ impl SettingsView {
             subscriptions.push(sub);
         }
 
-        let preset_name_input = cx.new(|cx| TextInput::with_placeholder("Nome do preset", cx));
-        let preset_rename_input = cx.new(|cx| TextInput::with_placeholder("Novo nome", cx));
+        let extension_input = cx.new(|cx| TextInput::with_placeholder("Extensão, como .blend", cx));
+        let set_name_input = cx.new(|cx| TextInput::with_placeholder("Nome do conjunto", cx));
+        let set_rename_input = cx.new(|cx| TextInput::with_placeholder("Novo nome", cx));
         let mime_filter_input =
             cx.new(|cx| TextInput::with_placeholder("Filtrar por MIME ou aplicativo…", cx));
         let mime_filter_sub = cx.observe(&mime_filter_input, |_, _, cx| {
@@ -558,7 +582,7 @@ impl SettingsView {
                 this.errors.clear();
                 this.icon_error = None;
                 this.frame_bg_error = None;
-                this.renaming_preset = None;
+                this.reset_icon_prompts();
                 this.mime_associations_error = None;
                 this.mime_associations_notice = None;
                 this.installed_themes = list_installed_themes();
@@ -598,11 +622,16 @@ impl SettingsView {
             icon_error: None,
             frame_bg_error: None,
             installed_themes: list_installed_themes(),
-            preset_name_input,
-            preset_rename_input,
-            renaming_preset: None,
+            extension_input,
+            set_name_input,
+            set_rename_input,
+            renaming_set: None,
+            choosing: None,
+            confirming_removal: None,
+            confirming_set_deletion: None,
             focus_handles: HashMap::new(),
             focus_order: Vec::new(),
+            last_focus_ix: 0,
             picker_task: None,
             mime_associations: Vec::new(),
             mime_associations_loaded: false,
@@ -653,7 +682,7 @@ impl SettingsView {
         self.errors.clear();
         self.icon_error = None;
         self.frame_bg_error = None;
-        self.renaming_preset = None;
+        self.reset_icon_prompts();
         self.mime_associations_error = None;
         self.mime_associations_notice = None;
         self.installed_themes = list_installed_themes();
@@ -685,7 +714,7 @@ impl SettingsView {
         self.errors.clear();
         self.icon_error = None;
         self.frame_bg_error = None;
-        self.renaming_preset = None;
+        self.reset_icon_prompts();
         self.cancel_mime_tasks();
         self.sync_inputs_from_state(cx);
         self.app_state.update(cx, |state, cx| {
@@ -725,18 +754,6 @@ impl SettingsView {
     pub fn set_installed_themes_for_test(&mut self, themes: Vec<String>, cx: &mut Context<Self>) {
         self.installed_themes = themes;
         cx.notify();
-    }
-
-    pub fn preset_name_input(&self) -> &Entity<TextInput> {
-        &self.preset_name_input
-    }
-
-    pub fn preset_rename_input(&self) -> &Entity<TextInput> {
-        &self.preset_rename_input
-    }
-
-    pub fn renaming_preset(&self) -> Option<&str> {
-        self.renaming_preset.as_deref()
     }
 
     pub fn focus_handles_count(&self) -> usize {
@@ -1604,7 +1621,7 @@ impl SettingsView {
             self.errors.clear();
             self.icon_error = None;
             self.frame_bg_error = None;
-            self.renaming_preset = None;
+            self.reset_icon_prompts();
             self.sync_inputs_from_state(cx);
         }
         cx.notify();
@@ -1669,98 +1686,6 @@ impl SettingsView {
         res
     }
 
-    pub fn save_icon_preset(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, cx| {
-            state.save_icon_preset(name)?;
-            cx.notify();
-            Ok(())
-        });
-        self.record_icon_result(&res);
-        if res.is_ok() {
-            self.preset_name_input
-                .update(cx, |input, cx| input.set_text(String::new(), cx));
-        }
-        cx.notify();
-        res
-    }
-
-    pub fn apply_icon_preset(&mut self, name: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, cx| {
-            state.apply_icon_preset(name)?;
-            cx.notify();
-            Ok(())
-        });
-        self.record_icon_result(&res);
-        cx.notify();
-        res
-    }
-
-    pub fn rename_icon_preset(
-        &mut self,
-        old_name: &str,
-        new_name: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let res = self.app_state.update(cx, |state, cx| {
-            state.rename_icon_preset(old_name, new_name)?;
-            cx.notify();
-            Ok(())
-        });
-        self.record_icon_result(&res);
-        if res.is_ok() {
-            self.renaming_preset = None;
-        }
-        cx.notify();
-        res
-    }
-
-    pub fn delete_icon_preset(
-        &mut self,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<bool, String> {
-        let res: Result<bool, String> = self.app_state.update(cx, |state, cx| {
-            let deleted = state.delete_icon_preset(name)?;
-            cx.notify();
-            Ok(deleted)
-        });
-        match &res {
-            Ok(_) => {
-                self.icon_error = None;
-                if self.renaming_preset.as_deref() == Some(name) {
-                    self.renaming_preset = None;
-                }
-            }
-            Err(err) => self.icon_error = Some(err.clone()),
-        }
-        cx.notify();
-        res
-    }
-
-    fn begin_rename_preset(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.renaming_preset = Some(name.to_string());
-        let text = name.to_string();
-        self.preset_rename_input.update(cx, |input, cx| {
-            input.set_text(text, cx);
-        });
-        self.preset_rename_input.read(cx).focus_handle.focus(window);
-        cx.notify();
-    }
-
-    fn commit_rename_preset(&mut self, cx: &mut Context<Self>) {
-        let Some(old_name) = self.renaming_preset.clone() else {
-            return;
-        };
-        let new_name = self.preset_rename_input.read(cx).text().to_string();
-        let _ = self.rename_icon_preset(&old_name, &new_name, cx);
-    }
-
-    fn cancel_rename_preset(&mut self, cx: &mut Context<Self>) {
-        self.renaming_preset = None;
-        self.icon_error = None;
-        cx.notify();
-    }
-
     fn record_icon_result(&mut self, res: &Result<(), String>) {
         match res {
             Ok(()) => self.icon_error = None,
@@ -1798,11 +1723,11 @@ impl SettingsView {
                 multiple: false,
                 prompt: Some("Selecionar pasta do tema de ícones".into()),
             },
-            IconPickerTarget::Group(_) | IconPickerTarget::Type(_) => PathPromptOptions {
+            IconPickerTarget::Files(ref chosen) => PathPromptOptions {
                 files: true,
                 directories: false,
-                multiple: false,
-                prompt: Some("Selecionar ícone (PNG ou SVG)".into()),
+                multiple: chosen.is_none(),
+                prompt: Some("Selecionar ícones (PNG ou SVG)".into()),
             },
         };
         let rx = cx.prompt_for_paths(options);
@@ -1810,11 +1735,11 @@ impl SettingsView {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
             };
-            let Some(chosen) = paths.into_iter().next() else {
-                return;
-            };
             let _ = this.update(cx, |view, cx| match target {
                 IconPickerTarget::ThemeDir => {
+                    let Some(chosen) = paths.into_iter().next() else {
+                        return;
+                    };
                     if chosen.join("index.theme").is_file() {
                         let _ = view.set_icon_base(
                             IconSource::Theme(chosen.to_string_lossy().into_owned()),
@@ -1826,27 +1751,7 @@ impl SettingsView {
                         cx.notify();
                     }
                 }
-                IconPickerTarget::Group(group) => {
-                    if Self::is_valid_icon_image_path(&chosen) {
-                        let _ = view.set_icon_group_override(
-                            group,
-                            Some(IconSource::Image(chosen)),
-                            cx,
-                        );
-                    } else {
-                        view.icon_error = Some("Selecione uma imagem PNG ou SVG.".into());
-                        cx.notify();
-                    }
-                }
-                IconPickerTarget::Type(key) => {
-                    if Self::is_valid_icon_image_path(&chosen) {
-                        let _ =
-                            view.set_icon_type_override(&key, Some(IconSource::Image(chosen)), cx);
-                    } else {
-                        view.icon_error = Some("Selecione uma imagem PNG ou SVG.".into());
-                        cx.notify();
-                    }
-                }
+                IconPickerTarget::Files(target) => view.add_icons(paths, target, cx),
             });
         }));
     }
@@ -1860,6 +1765,38 @@ impl SettingsView {
             .entry(key)
             .or_insert_with(|| cx.focus_handle())
             .clone()
+    }
+
+    /// The control that has the keyboard focus, for tests that move there with Tab.
+    #[doc(hidden)]
+    pub fn focused_control(&self, window: &Window) -> Option<String> {
+        self.focus_handles
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|(key, _)| format!("{key:?}"))
+    }
+
+    /// A prompt of the Ícones section takes its controls away when it closes. Keys no longer
+    /// reach the screen from a control that is gone, so the focus moves to the one now in its
+    /// place.
+    fn keep_focus_reachable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        if let Some(ix) = self.focus_order.iter().position(|h| *h == focused) {
+            self.last_focus_ix = ix;
+            return;
+        }
+        let gone = self.active_section == SettingsSectionId::Icons
+            && (self.focus_handles.values().any(|h| *h == focused)
+                || self.set_rename_input.read(cx).focus_handle == focused);
+        let last = self.focus_order.len().saturating_sub(1);
+        if let Some(next) = self.focus_order.get(self.last_focus_ix.min(last)) {
+            if gone {
+                next.focus(window);
+                window.refresh();
+            }
+        }
     }
 
     fn register_focus(&mut self, handle: &FocusHandle) {
@@ -1892,8 +1829,7 @@ impl SettingsView {
             }
             "escape" => {
                 cx.stop_propagation();
-                if self.renaming_preset.is_some() {
-                    self.cancel_rename_preset(cx);
+                if self.close_icon_prompt(cx) {
                 } else if self.active_section == SettingsSectionId::DefaultApps
                     && self.mime_picker.is_some()
                 {
@@ -2281,13 +2217,16 @@ impl SettingsView {
 
     fn render_icons_section(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx);
-        let (prefs, chosen_base, theme_icons, presets, resolver) = {
+        let (prefs, chosen_base, theme_icons, notices, resolver) = {
             let state = self.app_state.read(cx);
             (
                 state.icon_preferences().into_owned(),
                 state.icon_config.active.base.clone(),
                 state.theme_icons().cloned(),
-                state.icon_config.presets.clone(),
+                [
+                    state.icon_set_warning().map(str::to_owned),
+                    state.icon_notice.clone(),
+                ],
                 state.icon_resolver.clone(),
             )
         };
@@ -2385,9 +2324,11 @@ impl SettingsView {
                                     .child(match &chosen_base {
                                         None => format!(
                                             "Atual: Do tema de cores ({})",
-                                            source_summary(Some(
-                                                theme_icons.as_ref().unwrap_or(&IconSource::BuiltIn)
-                                            ))
+                                            match &theme_icons {
+                                                Some(ThemeIcons::Set(set)) => format!("Conjunto: {set}"),
+                                                Some(ThemeIcons::Source(source)) => source_summary(Some(source)),
+                                                None => source_summary(Some(&IconSource::BuiltIn)),
+                                            }
                                         ),
                                         Some(_) if !has_themes => "Nenhum tema do sistema encontrado; use Integrado, Pasta de tema… ou imagens.".to_string(),
                                         Some(base) => {
@@ -2453,10 +2394,7 @@ impl SettingsView {
             let override_src = prefs.groups.get(&group);
             let rep = representative_icon_for_group(group);
             let color = prefs
-                .group_colors
-                .get(&group)
-                .copied()
-                .or(prefs.base_color)
+                .group_color(group)
                 .map(|c| theme.resolve_icon_color(c).into())
                 .unwrap_or_else(|| resolve_icon_color(rep.key_name(), &prefs, &theme));
             let mut controls = vec![
@@ -2515,7 +2453,7 @@ impl SettingsView {
                 window,
                 cx,
                 move |this, _, cx| {
-                    this.open_icon_picker(IconPickerTarget::Group(group), cx);
+                    this.open_icon_chooser(IconTarget::Group(group), cx);
                 },
             ));
 
@@ -2560,8 +2498,10 @@ impl SettingsView {
                             .items_center()
                             .gap(space::S4)
                             .children(controls),
-                    ),
+                    )
+                    .into_any_element(),
             );
+            group_rows.extend(self.render_icon_chooser(&IconTarget::Group(group), window, cx));
         }
 
         let groups_block = div()
@@ -2644,7 +2584,7 @@ impl SettingsView {
                 window,
                 cx,
                 move |this, _, cx| {
-                    this.open_icon_picker(IconPickerTarget::Type(type_key.to_string()), cx);
+                    this.open_icon_chooser(IconTarget::Type(type_key.to_string()), cx);
                 },
             ));
 
@@ -2694,8 +2634,11 @@ impl SettingsView {
                             .items_center()
                             .gap(space::S4)
                             .children(controls),
-                    ),
+                    )
+                    .into_any_element(),
             );
+            let target = IconTarget::Type(type_key.to_string());
+            type_rows.extend(self.render_icon_chooser(&target, window, cx));
         }
 
         let types_block = div()
@@ -2713,188 +2656,10 @@ impl SettingsView {
             )
             .children(type_rows);
 
-        // 5. Presets block
-        let preset_input_handle = self.preset_name_input.read(cx).focus_handle.clone();
-        self.register_focus(&preset_input_handle);
-        let save_btn = self.render_action_pill(
-            "icon-preset-save",
-            SettingsFocusKey::PresetSave,
-            "Salvar preset",
-            false,
-            true,
-            window,
-            cx,
-            |this, _, cx| {
-                let name = this.preset_name_input.read(cx).text().to_string();
-                let _ = this.save_icon_preset(&name, cx);
-            },
-        );
-
-        let mut preset_rows = Vec::new();
-        let renaming = self.renaming_preset.clone();
-        for (ix, name) in presets.keys().enumerate() {
-            let preset_name = name.clone();
-            if renaming.as_deref() == Some(name.as_str()) {
-                let rename_handle = self.preset_rename_input.read(cx).focus_handle.clone();
-                self.register_focus(&rename_handle);
-                let confirm_btn = self.render_action_pill(
-                    ("icon-preset-rename-confirm", ix),
-                    SettingsFocusKey::PresetRenameConfirm(ix),
-                    "Confirmar",
-                    false,
-                    true,
-                    window,
-                    cx,
-                    |this, _, cx| {
-                        this.commit_rename_preset(cx);
-                    },
-                );
-                let cancel_btn = self.render_action_pill(
-                    ("icon-preset-rename-cancel", ix),
-                    SettingsFocusKey::PresetRenameCancel(ix),
-                    "Cancelar",
-                    false,
-                    false,
-                    window,
-                    cx,
-                    |this, _, cx| {
-                        this.cancel_rename_preset(cx);
-                    },
-                );
-                preset_rows.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(space::S8)
-                        .py(space::S4)
-                        .child(
-                            div()
-                                .flex_1()
-                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                    if ev.keystroke.key == "enter" {
-                                        cx.stop_propagation();
-                                        this.commit_rename_preset(cx);
-                                    } else if ev.keystroke.key == "escape" {
-                                        cx.stop_propagation();
-                                        this.cancel_rename_preset(cx);
-                                    }
-                                }))
-                                .child(self.preset_rename_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(space::S4)
-                                .child(confirm_btn)
-                                .child(cancel_btn),
-                        )
-                        .into_any_element(),
-                );
-            } else {
-                let apply_name = preset_name.clone();
-                let rename_name = preset_name.clone();
-                let delete_name = preset_name.clone();
-                let apply_btn = self.render_action_pill(
-                    ("icon-preset-apply", ix),
-                    SettingsFocusKey::PresetApply(ix),
-                    "Aplicar",
-                    false,
-                    false,
-                    window,
-                    cx,
-                    move |this, _, cx| {
-                        let _ = this.apply_icon_preset(&apply_name, cx);
-                    },
-                );
-                let rename_btn = self.render_action_pill(
-                    ("icon-preset-rename", ix),
-                    SettingsFocusKey::PresetRename(ix),
-                    "Renomear",
-                    false,
-                    false,
-                    window,
-                    cx,
-                    move |this, window, cx| {
-                        this.begin_rename_preset(&rename_name, window, cx);
-                    },
-                );
-                let delete_btn = self.render_action_pill(
-                    ("icon-preset-delete", ix),
-                    SettingsFocusKey::PresetDelete(ix),
-                    "Excluir",
-                    false,
-                    false,
-                    window,
-                    cx,
-                    move |this, _, cx| {
-                        let _ = this.delete_icon_preset(&delete_name, cx);
-                    },
-                );
-                preset_rows.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(space::S8)
-                        .py(space::S4)
-                        .child(div().text_body().text_color(theme.text).child(preset_name))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(space::S4)
-                                .child(apply_btn)
-                                .child(rename_btn)
-                                .child(delete_btn),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-
-        let presets_block = div()
-            .flex()
-            .flex_col()
-            .gap(space::S8)
-            .py(space::S8)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_label()
-                    .text_color(theme.text_muted)
-                    .child("Presets salvos"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(
-                        div()
-                            .flex_1()
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if ev.keystroke.key == "enter" {
-                                    cx.stop_propagation();
-                                    let name = this.preset_name_input.read(cx).text().to_string();
-                                    let _ = this.save_icon_preset(&name, cx);
-                                }
-                            }))
-                            .child(self.preset_name_input.clone()),
-                    )
-                    .child(save_btn),
-            )
-            .when(preset_rows.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_label()
-                        .text_color(theme.text_muted)
-                        .child("Nenhum preset salvo."),
-                )
-            })
-            .children(preset_rows);
+        // 5. Extensions, the user's own icons, and the sets
+        let extensions_block = self.render_extensions_block(&prefs, &resolver, window, cx);
+        let library_block = self.render_library_block(window, cx);
+        let sets_block = self.render_sets_block(window, cx);
 
         div()
             .flex()
@@ -2904,10 +2669,16 @@ impl SettingsView {
             .child(preview_row)
             .child(groups_block)
             .child(types_block)
-            .child(presets_block)
-            .when_some(self.icon_error.clone(), |el, msg| {
-                el.child(div().text_label().text_color(theme.danger).child(msg))
-            })
+            .child(extensions_block)
+            .child(library_block)
+            .child(sets_block)
+            .children(
+                notices
+                    .into_iter()
+                    .chain([self.icon_error.clone()])
+                    .flatten()
+                    .map(|msg| div().text_label().text_color(theme.danger).child(msg)),
+            )
             .into_any_element()
     }
 
@@ -4021,12 +3792,16 @@ impl SettingsView {
             ));
         }
 
-        let icon_warning = self.app_state.read(cx).icon_theme_warning();
+        let icon_warning = self
+            .app_state
+            .read(cx)
+            .icon_theme_warning()
+            .map(str::to_owned);
         let warnings = match active.as_ref().map(|entry| &entry.file) {
             Some(Ok(file)) => [
                 file.warnings.clone(),
                 theme_contrast_warnings(file),
-                icon_warning.into_iter().collect(),
+                icon_warning.clone().into_iter().collect(),
             ]
             .concat(),
             Some(Err(reason)) => vec![format!("{chosen}: {reason}")],
@@ -4870,11 +4645,7 @@ fn source_summary(source: Option<&IconSource>) -> String {
         Some(IconSource::BuiltIn) => "Integrado".to_string(),
         Some(IconSource::Theme(name)) => format!("Tema: {name}"),
         Some(IconSource::Image(path)) => {
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            format!("Imagem: {file_name}")
+            format!("Imagem: {}", kwati_core::library_image_name(path))
         }
     }
 }
@@ -5056,6 +4827,7 @@ impl Render for SettingsView {
             )
             .into_any_element();
 
+        self.keep_focus_reachable(window, cx);
         request_frame_if_active(self.motion.has_active(now, reduced), window);
 
         div()
@@ -5073,3 +4845,5 @@ impl Render for SettingsView {
             .into_any_element()
     }
 }
+#[path = "settings_icons.rs"]
+mod icon_blocks;

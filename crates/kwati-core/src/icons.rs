@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml::{Table, Value};
@@ -696,7 +696,32 @@ pub fn default_icon_color(type_key: &str) -> IconColor {
     }
 }
 
-/// Active icon resolution preferences: base source/color + optional per-group and per-type overrides.
+/// Longest extension key accepted, in bytes; far above real ones.
+const MAX_EXTENSION_BYTES: usize = 64;
+
+/// An extension as written in `icons.toml` or typed by the user (`".Tar.GZ"`), as the key it is
+/// stored under (`"tar.gz"`), or `None` when it cannot be an extension.
+pub fn normalize_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let ext = trimmed
+        .strip_prefix('.')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let usable = !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_BYTES
+        && !ext.starts_with('.')
+        && !ext.ends_with('.')
+        && !ext.contains(['/', '\\', '\0']);
+    usable.then_some(ext)
+}
+
+/// The suffixes of `ext` that begin an extension, longest first: `tar.gz`, then `gz`.
+fn extension_suffixes(ext: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(ext), |rest| rest.split_once('.').map(|(_, tail)| tail))
+}
+
+/// One layer of icon choices: base source and colour, and per-group, per-type and per-extension
+/// ones. What it lacks is asked of [`Self::fallback`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IconPreferences {
     /// `None` when the user chose none: the icons then come from the colour theme.
@@ -706,44 +731,146 @@ pub struct IconPreferences {
     pub base_color: Option<IconColor>,
     pub group_colors: BTreeMap<IconGroup, IconColor>,
     pub type_colors: BTreeMap<String, IconColor>,
+    /// Keys as given by [`normalize_extension`].
+    pub extensions: BTreeMap<String, IconSource>,
+    pub extension_colors: BTreeMap<String, IconColor>,
+    /// The layer below this one: a set, then the colour theme. Never written to disk.
+    pub fallback: Option<Arc<IconPreferences>>,
 }
 
 impl IconPreferences {
-    /// Returns the effective [`IconSource`] for `type_key` using precedence:
-    /// type override -> group override -> base source, or [`IconSource::BuiltIn`] without one.
-    pub fn effective_source(&self, type_key: &str) -> &IconSource {
-        let canonical = normalize_type_key(type_key);
-        if let Some(src) = self.types.get(&canonical) {
-            return src;
-        }
-        if let Some(src) = self.types.get(type_key) {
-            return src;
-        }
-        let group = group_for_type_key(&canonical);
-        if let Some(src) = self.groups.get(&group) {
-            return src;
-        }
-        self.base.as_ref().unwrap_or(&IconSource::BuiltIn)
+    /// This layer and the ones below it, from the top.
+    fn layers(&self) -> impl Iterator<Item = &IconPreferences> {
+        std::iter::successors(Some(self), |layer| layer.fallback.as_deref())
     }
 
-    /// Returns the effective [`IconColor`] for `type_key` using precedence:
-    /// type color override -> group color override -> base color override -> [`default_icon_color`].
-    pub fn effective_color(&self, type_key: &str) -> IconColor {
+    /// The part of the file name `name` that decides its extension choices: its longest suffix
+    /// that any layer has a choice for. A leading dot starts no extension.
+    pub fn extension_key(&self, name: &str) -> Option<String> {
+        if self
+            .layers()
+            .all(|layer| layer.extensions.is_empty() && layer.extension_colors.is_empty())
+        {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        let dot = lower.char_indices().find(|&(ix, c)| ix > 0 && c == '.')?.0;
+        let found = extension_suffixes(&lower[dot + 1..]).find(|suffix| {
+            self.layers().any(|layer| {
+                layer.extensions.contains_key(*suffix)
+                    || layer.extension_colors.contains_key(*suffix)
+            })
+        });
+        found.map(str::to_owned)
+    }
+
+    /// Returns the effective [`IconSource`] for `type_key` without an extension, or
+    /// [`IconSource::BuiltIn`] when no layer chose one.
+    pub fn effective_source(&self, type_key: &str) -> &IconSource {
+        self.source_for(type_key, None)
+    }
+
+    /// Each layer is asked in full (extension, type, group, base) before the one below it.
+    /// `extension` is what [`Self::extension_key`] gave.
+    pub fn source_for(&self, type_key: &str, extension: Option<&str>) -> &IconSource {
         let canonical = normalize_type_key(type_key);
-        if let Some(&color) = self.type_colors.get(&canonical) {
-            return color;
-        }
-        if let Some(&color) = self.type_colors.get(type_key) {
-            return color;
-        }
         let group = group_for_type_key(&canonical);
-        if let Some(&color) = self.group_colors.get(&group) {
-            return color;
+        self.layers()
+            .find_map(|layer| {
+                extension
+                    .and_then(|ext| extension_suffixes(ext).find_map(|s| layer.extensions.get(s)))
+                    .or_else(|| layer.types.get(&canonical))
+                    .or_else(|| layer.types.get(type_key))
+                    .or_else(|| layer.groups.get(&group))
+                    .or(layer.base.as_ref())
+            })
+            .unwrap_or(&IconSource::BuiltIn)
+    }
+
+    /// The effective [`IconColor`] for `type_key` without an extension, or
+    /// [`default_icon_color`].
+    pub fn effective_color(&self, type_key: &str) -> IconColor {
+        self.color_for(type_key, None)
+    }
+
+    /// The colour counterpart of [`Self::source_for`].
+    pub fn color_for(&self, type_key: &str, extension: Option<&str>) -> IconColor {
+        let canonical = normalize_type_key(type_key);
+        let group = group_for_type_key(&canonical);
+        self.layers()
+            .find_map(|layer| {
+                extension
+                    .and_then(|ext| {
+                        extension_suffixes(ext).find_map(|s| layer.extension_colors.get(s))
+                    })
+                    .or_else(|| layer.type_colors.get(&canonical))
+                    .or_else(|| layer.type_colors.get(type_key))
+                    .or_else(|| layer.group_colors.get(&group))
+                    .or(layer.base_color.as_ref())
+                    .copied()
+            })
+            .unwrap_or_else(|| default_icon_color(&canonical))
+    }
+
+    /// The colour a layer gives to all of `group`, if any.
+    pub fn group_color(&self, group: IconGroup) -> Option<IconColor> {
+        self.layers()
+            .find_map(|layer| layer.group_colors.get(&group).or(layer.base_color.as_ref()))
+            .copied()
+    }
+
+    pub fn set_extension_override(&mut self, extension: &str, source: Option<IconSource>) {
+        let Some(key) = normalize_extension(extension) else {
+            return;
+        };
+        match source {
+            Some(src) => {
+                self.extensions.insert(key, src);
+            }
+            None => {
+                self.extensions.remove(&key);
+                self.extension_colors.remove(&key);
+            }
         }
-        if let Some(color) = self.base_color {
-            return color;
+    }
+
+    /// Passes each image path of this layer to `f`, which gives the path to keep, or `None` to
+    /// drop the choice.
+    pub fn map_images(&mut self, mut f: impl FnMut(&Path) -> Option<PathBuf>) {
+        let mut keep = |source: &mut IconSource| match source {
+            IconSource::Image(path) => match f(path) {
+                Some(new) => {
+                    *path = new;
+                    true
+                }
+                None => false,
+            },
+            _ => true,
+        };
+        if self.base.as_mut().is_some_and(|base| !keep(base)) {
+            self.base = None;
         }
-        default_icon_color(&canonical)
+        self.groups.retain(|_, source| keep(source));
+        self.types.retain(|_, source| keep(source));
+        self.extensions.retain(|_, source| keep(source));
+    }
+
+    /// What of this layer draws the image at `path`, as named in the interface.
+    pub fn uses_of_image(&self, path: &Path) -> Vec<String> {
+        let is = |source: &IconSource| matches!(source, IconSource::Image(p) if p == path);
+        let base = self.base.as_ref().filter(|source| is(source));
+        let groups = self.groups.iter().filter(|(_, source)| is(source));
+        let types = self.types.iter().filter(|(_, source)| is(source));
+        let extensions = self.extensions.iter().filter(|(_, source)| is(source));
+        base.map(|_| "origem base".to_owned())
+            .into_iter()
+            .chain(groups.map(|(group, _)| format!("grupo {}", group.label())))
+            .chain(types.map(|(key, _)| {
+                let spec = ICON_TYPE_SPECS.iter().find(|spec| spec.key == key);
+                format!("tipo {}", spec.map_or(key.as_str(), |spec| spec.label))
+            }))
+            .chain(extensions.map(|(ext, _)| format!("extensão .{ext}")))
+            .collect()
     }
 
     pub fn set_group_override(&mut self, group: IconGroup, source: Option<IconSource>) {
@@ -798,7 +925,7 @@ impl IconPreferences {
         }
     }
 
-    fn to_toml_table(&self) -> Table {
+    pub(crate) fn to_toml_table(&self) -> Table {
         let mut table = Table::new();
         if let Some(Ok(base)) = self.base.as_ref().map(Value::try_from) {
             table.insert("base".into(), base);
@@ -812,10 +939,12 @@ impl IconPreferences {
         insert_type_map(&mut table, "types", &self.types);
         insert_group_map(&mut table, "group_colors", &self.group_colors);
         insert_type_map(&mut table, "type_colors", &self.type_colors);
+        insert_type_map(&mut table, "extensions", &self.extensions);
+        insert_type_map(&mut table, "extension_colors", &self.extension_colors);
         table
     }
 
-    fn from_toml_table(table: &Table) -> io::Result<Self> {
+    pub(crate) fn from_toml_table(table: &Table) -> io::Result<Self> {
         let base = match table.get("base") {
             None => None,
             Some(val) => Some(
@@ -843,8 +972,36 @@ impl IconPreferences {
             base_color,
             group_colors,
             type_colors,
+            extensions: parse_extension_map(table, "extensions", parse_icon_source_value)?,
+            extension_colors: parse_extension_map(
+                table,
+                "extension_colors",
+                parse_icon_color_value,
+            )?,
+            fallback: None,
         })
     }
+}
+
+fn parse_extension_map<V>(
+    table: &Table,
+    field: &str,
+    parse_val: fn(&Value) -> Result<V, String>,
+) -> io::Result<BTreeMap<String, V>> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut out = BTreeMap::new();
+    let Some(val) = table.get(field) else {
+        return Ok(out);
+    };
+    let tbl = val
+        .as_table()
+        .ok_or_else(|| invalid(format!("{field} must be a table")))?;
+    for (k, v) in tbl {
+        let key =
+            normalize_extension(k).ok_or_else(|| invalid(format!("invalid extension '{k}'")))?;
+        out.insert(key, parse_val(v).map_err(invalid)?);
+    }
+    Ok(out)
 }
 
 fn insert_group_map<V: Serialize>(table: &mut Table, field: &str, map: &BTreeMap<IconGroup, V>) {
@@ -929,6 +1086,9 @@ fn parse_type_map<V>(
 pub struct IconConfig {
     pub version: u32,
     pub active: IconPreferences,
+    /// The icon set the user chose, below [`Self::active`].
+    pub selected_set: Option<String>,
+    /// Presets of an earlier version, until [`crate::convert_presets`] turned them into sets.
     pub presets: BTreeMap<String, IconPreferences>,
 }
 
@@ -937,6 +1097,7 @@ impl Default for IconConfig {
         Self {
             version: CURRENT_ICONS_VERSION,
             active: IconPreferences::default(),
+            selected_set: None,
             presets: BTreeMap::new(),
         }
     }
@@ -972,6 +1133,16 @@ impl IconConfig {
                 })?,
         };
         let active = IconPreferences::from_toml_table(&table)?;
+        let selected_set = match table.get("set") {
+            None => None,
+            Some(Value::String(set)) => Some(set.clone()).filter(|set| !set.is_empty()),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "set must be a string",
+                ))
+            }
+        };
 
         let mut presets = BTreeMap::new();
         if let Some(val) = table.get("presets") {
@@ -992,6 +1163,7 @@ impl IconConfig {
         Ok(Self {
             version,
             active,
+            selected_set,
             presets,
         })
     }
@@ -1000,6 +1172,9 @@ impl IconConfig {
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
         let mut table = self.active.to_toml_table();
         table.insert("version".into(), Value::Integer(self.version.into()));
+        if let Some(set) = &self.selected_set {
+            table.insert("set".into(), Value::String(set.clone()));
+        }
         if !self.presets.is_empty() {
             let mut presets = Table::new();
             for (name, prefs) in &self.presets {
@@ -1063,6 +1238,7 @@ impl IconConfig {
     /// Resets `self.active` back to built-in defaults while preserving saved presets.
     pub fn reset_active(&mut self) {
         self.active = IconPreferences::default();
+        self.selected_set = None;
     }
 }
 
@@ -1113,10 +1289,13 @@ pub fn is_icon_theme_value(theme: &str) -> bool {
 pub struct IconResolver {
     base_paths: Option<Vec<PathBuf>>,
     cache: Mutex<HashMap<(String, String, u16), Option<PathBuf>>>,
-    /// The type keys and sizes asked for so far: what a new icon theme has to look up.
-    requested: Mutex<HashSet<(String, u16)>>,
+    /// What was asked for so far: what a change of layers has to look up.
+    requested: Mutex<HashSet<IconRequest>>,
     uncached_resolves: AtomicUsize,
 }
+
+/// A type key, an extension key and a size, as drawn.
+pub type IconRequest = (String, Option<String>, u16);
 
 /// Far above what the views draw; only keeps the set bounded.
 const MAX_REQUESTED_ICONS: usize = 4096;
@@ -1145,17 +1324,29 @@ impl IconResolver {
     /// Resolves `type_key` at `size` px using `prefs`, falling back to [`ResolvedIcon::BuiltIn`]
     /// if a custom image or theme icon cannot be found.
     pub fn resolve(&self, prefs: &IconPreferences, type_key: &str, size: u16) -> ResolvedIcon {
+        self.resolve_entry(prefs, type_key, None, size)
+    }
+
+    /// [`Self::resolve`] for a file with the extension key [`IconPreferences::extension_key`]
+    /// gave.
+    pub fn resolve_entry(
+        &self,
+        prefs: &IconPreferences,
+        type_key: &str,
+        extension: Option<&str>,
+        size: u16,
+    ) -> ResolvedIcon {
         let canonical = normalize_type_key(type_key);
         if let Ok(mut requested) = self.requested.lock() {
             if requested.len() < MAX_REQUESTED_ICONS {
-                requested.insert((canonical.clone(), size));
+                requested.insert((canonical.clone(), extension.map(str::to_owned), size));
             }
         }
-        self.resolve_canonical(prefs, &canonical, size, true)
+        self.resolve_canonical(prefs, &canonical, extension, size, true)
     }
 
-    /// The type keys and sizes passed to [`Self::resolve`] so far.
-    pub fn requested(&self) -> Vec<(String, u16)> {
+    /// What was passed to [`Self::resolve_entry`] so far.
+    pub fn requested(&self) -> Vec<IconRequest> {
         self.requested
             .lock()
             .map(|requested| requested.iter().cloned().collect())
@@ -1163,8 +1354,9 @@ impl IconResolver {
     }
 
     /// Looks an icon up ahead of being drawn, so that [`Self::resolve`] finds it cached.
-    pub fn warm(&self, prefs: &IconPreferences, type_key: &str, size: u16) -> ResolvedIcon {
-        self.resolve_canonical(prefs, &normalize_type_key(type_key), size, false)
+    pub fn warm(&self, prefs: &IconPreferences, request: &IconRequest) -> ResolvedIcon {
+        let (type_key, extension, size) = request;
+        self.resolve_canonical(prefs, type_key, extension.as_deref(), *size, false)
     }
 
     /// Forgets what was looked up in `theme`, for when it may have been installed since.
@@ -1207,10 +1399,11 @@ impl IconResolver {
         &self,
         prefs: &IconPreferences,
         canonical: &str,
+        extension: Option<&str>,
         size: u16,
         drawing: bool,
     ) -> ResolvedIcon {
-        match prefs.effective_source(canonical) {
+        match prefs.source_for(canonical, extension) {
             IconSource::BuiltIn => ResolvedIcon::BuiltIn,
             IconSource::Image(path) => {
                 if path.is_file() {
@@ -1832,11 +2025,11 @@ mod tests {
             base: Some(IconSource::Theme("Absent".into())),
             ..Default::default()
         };
-        resolver.warm(&prefs, "folder", 16);
+        resolver.warm(&prefs, &("folder".into(), None, 16));
         assert!(resolver.requested().is_empty());
         resolver.resolve(&prefs, "folder", 16);
         assert_eq!(resolver.uncached_resolves(), 0);
-        assert_eq!(resolver.requested(), [("folder".to_string(), 16)]);
+        assert_eq!(resolver.requested(), [("folder".to_string(), None, 16)]);
         resolver.resolve(&prefs, "folder", 32);
         assert_eq!(resolver.uncached_resolves(), 1);
     }
@@ -2129,6 +2322,68 @@ file-pdf = "#B3261E"
                 prefs.effective_color("file-code"),
                 default_icon_color("file-code")
             );
+        }
+    }
+
+    #[test]
+    fn a_layer_answers_in_full_before_the_one_below() {
+        let image = |name: &str| IconSource::Image(PathBuf::from(format!("/{name}.png")));
+        let mut theme = IconPreferences::default();
+        theme.set_extension_override("rs", Some(image("theme-rs")));
+        theme.set_type_override("file-pdf", Some(image("theme-pdf")));
+        theme.set_group_color_override(IconGroup::Code, Some(IconColor::Danger));
+        let mut set = IconPreferences {
+            fallback: Some(Arc::new(theme)),
+            ..Default::default()
+        };
+        set.set_extension_override(".Tar.GZ", Some(image("set-targz")));
+        set.set_type_override("file-code", Some(image("set-code")));
+        let mut user = IconPreferences {
+            fallback: Some(Arc::new(set)),
+            ..Default::default()
+        };
+        user.set_extension_override("gz", Some(image("user-gz")));
+        user.extension_colors
+            .insert("rs".into(), IconColor::Warning);
+
+        let of = |prefs: &IconPreferences, type_key: &str, name: &str| {
+            let ext = prefs.extension_key(name);
+            prefs.source_for(type_key, ext.as_deref()).clone()
+        };
+        // The set's type comes before the theme's extension.
+        assert_eq!(of(&user, "file-code", "a.rs"), image("set-code"));
+        assert_eq!(of(&user, "file-pdf", "a.pdf"), image("theme-pdf"));
+        // The user's `gz` answers before the set's longer `tar.gz`.
+        assert_eq!(of(&user, "file-archive", "b.tar.gz"), image("user-gz"));
+        assert_eq!(user.extension_key("B.TAR.GZ").as_deref(), Some("tar.gz"));
+        assert_eq!(user.extension_key("gz"), None);
+        assert_eq!(user.extension_key(".gz"), None);
+        assert_eq!(user.extension_key(".env.gz").as_deref(), Some("gz"));
+        assert_eq!(user.color_for("file-code", Some("rs")), IconColor::Warning);
+        assert_eq!(user.color_for("file-code", None), IconColor::Danger);
+        // A base above hides everything below.
+        user.base = Some(IconSource::BuiltIn);
+        assert_eq!(of(&user, "file-code", "a.rs"), IconSource::BuiltIn);
+    }
+
+    #[test]
+    fn extensions_and_the_selected_set_round_trip() {
+        let dir = TestDir::new("extensions");
+        let path = dir.path.join("icons.toml");
+        fs::write(
+            &path,
+            "set = \"mine\"\n[extensions]\n\".BLEND\" = \"built-in\"\n[types]\nrs = \"built-in\"\n",
+        )
+        .unwrap();
+        let cfg = IconConfig::load_from(&path).unwrap();
+        assert_eq!(cfg.selected_set.as_deref(), Some("mine"));
+        assert!(cfg.active.extensions.contains_key("blend"));
+        // `types` keeps its meaning: `rs` there is another name for source code.
+        assert!(cfg.active.types.contains_key("file-code"));
+        cfg.save_to(&path).unwrap();
+        assert_eq!(IconConfig::load_from(&path).unwrap(), cfg);
+        for bad in ["", ".", "a/b", "tar.", "..gz"] {
+            assert_eq!(normalize_extension(bad), None, "{bad:?}");
         }
     }
 

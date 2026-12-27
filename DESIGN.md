@@ -56,9 +56,15 @@ and dark sets.
 
 A theme may also name an icon theme (`icons`, for both modes or per mode). It
 stands in for the base of the user's icon choices only when there is none; types,
-groups, and icon colours stay the user's. On a change, the new icons are looked
+groups, and icon colours stay the user's. A theme may name an icon set of the
+user instead (`icons = { set = "..." }`). On a change, the new icons are looked
 up off the UI thread and the current ones stay until then, while colours change
 at once.
+
+Icon choices are stacked: the user's own, then the set in use, then what the
+colour theme gives, then the built-in icons. Each layer answers in full
+(extension, type, group, base) before the next one is asked, for icons and for
+their colours.
 
 Rules:
 
@@ -211,6 +217,9 @@ sentence and, where it helps, one action.
   colours (`bg` frame, `surface` sheet, a line in `text`, a mark in `accent`)
   with the name under it. The selected one has an `accent` outline and a check
   mark. A broken theme has an alert icon and the reason, and cannot be chosen.
+- **User icons:** the image choice of a group, type, or extension opens under
+  its row: the user's images with their names, then `Arquivo…` and `Cancelar`.
+  Removing an image in use and deleting a set ask first, under the row.
 - **Menus:** `menu` background, 4 px inset, an icon on every action, and the
   shortcut in mono on the right.
 - **Buttons:** one primary button per dialog (`accent` fill, `on-accent`

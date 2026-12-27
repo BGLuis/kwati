@@ -1039,8 +1039,23 @@ fn draw_network_canvas(icon_size: Pixels, color: Hsla, progress: f32) -> AnyElem
 /// Resolves the foreground color for `type_key` from `prefs` (type -> group -> base -> default)
 /// and adapts theme tokens / light-dark pairs to the active `theme`.
 pub fn resolve_icon_color(type_key: &str, prefs: &IconPreferences, theme: &Theme) -> Hsla {
+    resolve_entry_color(type_key, None, prefs, theme)
+}
+
+/// The extension key of the file or folder `name`, for the calls that take one. Folders have none.
+pub fn entry_extension(prefs: &IconPreferences, name: &str, is_dir: bool) -> Option<String> {
+    (!is_dir).then(|| prefs.extension_key(name)).flatten()
+}
+
+/// [`resolve_icon_color`] for a file with the extension key [`entry_extension`] gave.
+pub fn resolve_entry_color(
+    type_key: &str,
+    extension: Option<&str>,
+    prefs: &IconPreferences,
+    theme: &Theme,
+) -> Hsla {
     theme
-        .resolve_icon_color(prefs.effective_color(type_key))
+        .resolve_icon_color(prefs.color_for(type_key, extension))
         .into()
 }
 
@@ -1086,8 +1101,21 @@ pub fn resolved_icon(
     prefs: &IconPreferences,
     resolver: &IconResolver,
 ) -> AnyElement {
+    resolved_entry_icon(builtin, None, motion, icon_size, color, prefs, resolver)
+}
+
+/// [`resolved_icon`] for a file with the extension key [`entry_extension`] gave.
+pub fn resolved_entry_icon(
+    builtin: IconName,
+    extension: Option<&str>,
+    motion: IconMotion,
+    icon_size: Pixels,
+    color: impl Into<Hsla>,
+    prefs: &IconPreferences,
+    resolver: &IconResolver,
+) -> AnyElement {
     let size_px = (icon_size / px(1.0)).round().max(1.0) as u16;
-    let resolved = resolver.resolve(prefs, builtin.key_name(), size_px);
+    let resolved = resolver.resolve_entry(prefs, builtin.key_name(), extension, size_px);
     render_resolved_icon(&resolved, builtin, motion, icon_size, color)
 }
 

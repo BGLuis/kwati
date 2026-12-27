@@ -22,14 +22,14 @@ use kwati_core::preview::{preview_from_reader_bounded, read_preview_bounded, Pre
 use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
     file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
-    IconConfig, IconSource, Local, Location, RemoteFileCache,
+    IconConfig, Local, Location, RemoteFileCache,
 };
 
 use crate::components::icon::render_duotone_folder_icon;
 use crate::components::thumbnails::{global_thumbnail_pool, render_image_from_rgba};
 use crate::components::{
-    fast_icon_for_entry, icon, resolve_icon_color, resolved_icon, ui_button, Ellipsize, IconMotion,
-    IconName, SpecialFolders, UiButtonTone,
+    entry_extension, fast_icon_for_entry, icon, resolve_entry_color, resolved_entry_icon,
+    ui_button, Ellipsize, IconMotion, IconName, SpecialFolders, UiButtonTone,
 };
 use crate::state::{AppState, PreviewData, PreviewKind};
 use crate::theme::Theme;
@@ -728,7 +728,8 @@ pub struct PreviewView {
     request_generation: u64,
     preview_generation: Arc<AtomicU64>,
     last_icon_config: IconConfig,
-    last_theme_icons: Option<IconSource>,
+    /// What the icons were drawn with: the user's choices over the set and the theme.
+    last_icon_prefs: kwati_core::IconPreferences,
     last_show_hidden: bool,
     last_is_dark: bool,
     special_folders: SpecialFolders,
@@ -782,7 +783,7 @@ impl PreviewView {
             request_generation: 0,
             preview_generation: Arc::new(AtomicU64::new(0)),
             last_icon_config,
-            last_theme_icons: None,
+            last_icon_prefs: Default::default(),
             last_show_hidden,
             last_is_dark,
             special_folders: SpecialFolders::from_system(),
@@ -1160,10 +1161,10 @@ impl PreviewView {
                 None
             };
             let changed = state.icon_config != self.last_icon_config
-                || state.theme_icons() != self.last_theme_icons.as_ref();
+                || *state.icon_preferences() != self.last_icon_prefs;
             if changed {
                 self.last_icon_config = state.icon_config.clone();
-                self.last_theme_icons = state.theme_icons().cloned();
+                self.last_icon_prefs = state.icon_preferences().into_owned();
             }
             let totals_changed = SelectionTotals::refresh(&mut self.selection_totals, state);
             (
@@ -1495,7 +1496,15 @@ impl Render for PreviewView {
         let is_remote = matches!(self.current_location, Some(Location::Remote { .. }));
         let header_icon =
             fast_icon_for_entry(&preview_path, is_dir, is_remote, &self.special_folders).0;
-        let header_icon_color = resolve_icon_color(header_icon.key_name(), &icon_prefs, &theme);
+        let header_extension = preview_path
+            .file_name()
+            .and_then(|name| entry_extension(&icon_prefs, &name.to_string_lossy(), is_dir));
+        let header_icon_color = resolve_entry_color(
+            header_icon.key_name(),
+            header_extension.as_deref(),
+            &icon_prefs,
+            &theme,
+        );
 
         let can_open_with = !is_remote && self.metadata.is_some();
         let open_focused = self.open_handle.is_focused(window);
@@ -1651,8 +1660,9 @@ impl Render for PreviewView {
                             .max_h_full()
                             .object_fit(ObjectFit::Contain)
                             .into_any_element(),
-                        None => resolved_icon(
+                        None => resolved_entry_icon(
                             header_icon,
+                            header_extension.as_deref(),
                             IconMotion::Rest,
                             px(64.),
                             header_icon_color,
@@ -1796,8 +1806,15 @@ impl Render for PreviewView {
                                 &self.special_folders,
                             )
                             .0;
-                            let item_color =
-                                resolve_icon_color(item_icon.key_name(), &icon_prefs, &theme);
+                            let item_extension = item.path.file_name().and_then(|name| {
+                                entry_extension(&icon_prefs, &name.to_string_lossy(), item.is_dir)
+                            });
+                            let item_color = resolve_entry_color(
+                                item_icon.key_name(),
+                                item_extension.as_deref(),
+                                &icon_prefs,
+                                &theme,
+                            );
                             let meta_label: SharedString = if item.is_dir {
                                 "Pasta".into()
                             } else {
@@ -1812,8 +1829,9 @@ impl Render for PreviewView {
                                 .flex()
                                 .items_center()
                                 .gap(space::S8)
-                                .child(resolved_icon(
+                                .child(resolved_entry_icon(
                                     item_icon,
+                                    item_extension.as_deref(),
                                     IconMotion::Rest,
                                     size::ICON,
                                     item_color,

@@ -857,7 +857,7 @@ fn network_view_reads_timeout_from_state_and_triggers_retry_and_cancel(cx: &mut 
 }
 
 #[gpui::test]
-fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut TestAppContext) {
+fn settings_view_icon_overrides_sets_and_reset_keeps_saved_sets(cx: &mut TestAppContext) {
     let dir = temp_dir("settings_icons_full");
     let settings_file = dir.join("settings.toml");
     let icons_file = dir.join("icons.toml");
@@ -906,8 +906,11 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
         view.set_icon_type_override("file-pdf", Some(IconSource::Image(pdf_svg.clone())), cx)
             .unwrap();
 
-        // Save preset, modify, apply, rename, delete
-        view.save_icon_preset("Escritorio", cx).unwrap();
+        // Save as a set, then modify
+        view.save_icon_set("Escritorio", cx);
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
         view.set_icon_type_override("file-pdf", None, cx).unwrap();
     });
 
@@ -918,40 +921,26 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
         disk.active.groups.get(&IconGroup::Images),
         Some(&IconSource::Image(custom_png.clone()))
     );
-    assert!(disk.presets.contains_key("Escritorio"));
 
-    view.update(cx, |view, cx| {
-        view.apply_icon_preset("Escritorio", cx).unwrap();
-    });
-    let disk_after_apply = IconConfig::load_from(&icons_file).unwrap();
+    view.update(cx, |view, cx| view.load_icon_set("Escritorio", cx));
+    cx.run_until_parked();
+    let disk_after_load = IconConfig::load_from(&icons_file).unwrap();
     assert_eq!(
-        disk_after_apply.active.types.get("file-pdf"),
+        disk_after_load.active.types.get("file-pdf"),
         Some(&IconSource::Image(pdf_svg.clone()))
     );
 
+    // Restaurar padrões leaves the icons to the theme and keeps saved sets
     view.update(cx, |view, cx| {
-        view.rename_icon_preset("Escritorio", "Trabalho", cx)
-            .unwrap();
-    });
-    let disk_after_rename = IconConfig::load_from(&icons_file).unwrap();
-    assert!(!disk_after_rename.presets.contains_key("Escritorio"));
-    assert!(disk_after_rename.presets.contains_key("Trabalho"));
-
-    // Restaurar padrões leaves the icons to the theme and keeps saved presets
-    view.update(cx, |view, cx| {
+        view.select_icon_set(Some("Escritorio".into()), cx);
         view.reset_to_defaults(None, cx).unwrap();
     });
     let disk_after_reset = IconConfig::load_from(&icons_file).unwrap();
     assert_eq!(disk_after_reset.active.base, None);
     assert!(disk_after_reset.active.groups.is_empty());
     assert!(disk_after_reset.active.types.is_empty());
-    assert!(disk_after_reset.presets.contains_key("Trabalho"));
-
-    view.update(cx, |view, cx| {
-        assert!(view.delete_icon_preset("Trabalho", cx).unwrap());
-    });
-    let disk_after_delete = IconConfig::load_from(&icons_file).unwrap();
-    assert!(!disk_after_delete.presets.contains_key("Trabalho"));
+    assert_eq!(disk_after_reset.selected_set, None);
+    assert!(dir.join("icons/Escritorio/set.toml").is_file());
 
     // Verify keyboard focus order was populated on render and Tab cycles focus into the modal
     cx.run_until_parked();

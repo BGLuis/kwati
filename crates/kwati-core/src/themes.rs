@@ -40,6 +40,15 @@ pub const THEME_TOKENS: [&str; 16] = [
 /// The `0xRRGGBB` colour of each of [`THEME_TOKENS`] that a mode table sets.
 pub type ThemeColors = [Option<u32>; THEME_TOKENS.len()];
 
+/// What a theme's `icons` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeIcons {
+    /// An icon theme or the built-in icons, for every type.
+    Source(IconSource),
+    /// An icon set of the user's `icons` folder.
+    Set(String),
+}
+
 /// A theme file that could be read. It has `light`, `dark`, or a top-level `icons`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThemeFile {
@@ -47,16 +56,16 @@ pub struct ThemeFile {
     pub light: Option<ThemeColors>,
     pub dark: Option<ThemeColors>,
     /// The `icons` of the top level and of each mode table.
-    pub icons: Option<IconSource>,
-    pub light_icons: Option<IconSource>,
-    pub dark_icons: Option<IconSource>,
+    pub icons: Option<ThemeIcons>,
+    pub light_icons: Option<ThemeIcons>,
+    pub dark_icons: Option<ThemeIcons>,
     /// What was ignored, in the language of the interface.
     pub warnings: Vec<String>,
 }
 
 impl ThemeFile {
     /// The icons of the mode in use. A theme with one mode table uses it in both modes.
-    pub fn icons_for(&self, dark: bool) -> Option<&IconSource> {
+    pub fn icons_for(&self, dark: bool) -> Option<&ThemeIcons> {
         let of_mode = match (self.light.is_some(), self.dark.is_some()) {
             (true, true) if dark => &self.dark_icons,
             (true, _) => &self.light_icons,
@@ -223,24 +232,35 @@ fn parse_theme(text: &str) -> Result<ThemeFile, String> {
     Ok(theme)
 }
 
-/// An icon theme or `"built-in"`; a single image cannot be the icons of a theme.
-fn parse_icons(key: &str, value: &Value, warnings: &mut Vec<String>) -> Option<IconSource> {
-    match parse_icon_source_value(value) {
-        Ok(icons @ (IconSource::BuiltIn | IconSource::Theme(_))) => Some(icons),
-        Ok(IconSource::Image(_)) | Err(_) => {
-            warnings.push(format!(
-                "Ícones inválidos em `{key}`: use \"built-in\" ou {{ theme = \"...\" }}."
-            ));
-            None
-        }
+/// An icon theme, `"built-in"`, or an icon set; a single image cannot be the icons of a theme.
+fn parse_icons(key: &str, value: &Value, warnings: &mut Vec<String>) -> Option<ThemeIcons> {
+    let set = value
+        .get("set")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|set| is_plain_theme_id(set));
+    let icons = match set {
+        Some(set) => Some(ThemeIcons::Set(set.to_owned())),
+        None => match parse_icon_source_value(value) {
+            Ok(icons @ (IconSource::BuiltIn | IconSource::Theme(_))) => {
+                Some(ThemeIcons::Source(icons))
+            }
+            Ok(IconSource::Image(_)) | Err(_) => None,
+        },
+    };
+    if icons.is_none() {
+        warnings.push(format!(
+            "Ícones inválidos em `{key}`: use \"built-in\", {{ theme = \"...\" }} ou {{ set = \"...\" }}."
+        ));
     }
+    icons
 }
 
 fn parse_mode(
     mode: &str,
     table: Table,
     warnings: &mut Vec<String>,
-) -> (ThemeColors, Option<IconSource>) {
+) -> (ThemeColors, Option<ThemeIcons>) {
     let mut colors = ThemeColors::default();
     let mut icons = None;
     for (key, value) in table {
@@ -337,8 +357,8 @@ mod tests {
         assert!(file.warnings.iter().any(|w| w.contains("dark.scrim")));
     }
 
-    fn icon_theme(name: &str) -> IconSource {
-        IconSource::Theme(name.into())
+    fn icon_theme(name: &str) -> ThemeIcons {
+        ThemeIcons::Source(IconSource::Theme(name.into()))
     }
 
     #[test]
@@ -359,11 +379,31 @@ mod tests {
             .load("one", "[dark]\nicons = \"built-in\"\n")
             .file
             .unwrap();
-        assert_eq!(one.icons_for(false), Some(&IconSource::BuiltIn));
-        assert_eq!(one.icons_for(true), Some(&IconSource::BuiltIn));
+        assert_eq!(
+            one.icons_for(false),
+            Some(&ThemeIcons::Source(IconSource::BuiltIn))
+        );
+        assert_eq!(
+            one.icons_for(true),
+            Some(&ThemeIcons::Source(IconSource::BuiltIn))
+        );
 
         let none = dir.load("none", "[dark]\n").file.unwrap();
         assert_eq!(none.icons_for(true), None);
+    }
+
+    #[test]
+    fn a_theme_names_an_icon_set() {
+        let dir = TestDir::new("set");
+        let file = dir
+            .load(
+                "s",
+                "icons = { set = \"Mine\" }\n[dark]\nicons = { set = \"../x\" }\n",
+            )
+            .file
+            .unwrap();
+        assert_eq!(file.icons_for(true), Some(&ThemeIcons::Set("Mine".into())));
+        assert_eq!(file.warnings.len(), 1, "{:?}", file.warnings);
     }
 
     #[test]
