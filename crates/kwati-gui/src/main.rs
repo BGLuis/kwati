@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::{env, thread};
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
-use kwati_core::{profiles_path, ConnectionProfiles, Location};
+use kwati_core::Location;
 use kwati_gui::actions::{register_keybindings, resolve_initial_path};
 use kwati_gui::components::{register_text_input_keybindings, Assets};
 use kwati_gui::layout::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
@@ -14,25 +14,13 @@ use kwati_gui::{diagnostics, hang, logging};
 
 actions!(app, [Quit]);
 
-/// The report for when no window opens to ask for it.
-fn print_diagnostics() {
-    let profiles = profiles_path()
-        .and_then(|path| {
-            ConnectionProfiles::load_from(&path)
-                .inspect_err(|err| {
-                    eprintln!("Saved servers are not hidden, cannot read them: {err}");
-                })
-                .ok()
-        })
-        .unwrap_or_default();
-    let report = diagnostics::report(logging::default_path().as_deref(), &profiles.profiles);
-    println!("{report}");
-}
-
 fn main() {
     let path_arg = env::args_os().nth(1);
     if path_arg.as_deref() == Some(OsStr::new("--diagnostics")) {
-        print_diagnostics();
+        println!(
+            "{}",
+            diagnostics::report(logging::default_path().as_deref())
+        );
         return;
     }
 

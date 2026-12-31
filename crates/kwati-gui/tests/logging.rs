@@ -2,7 +2,7 @@
 
 use std::{env, fs, panic, process, thread};
 
-use kwati_core::Location;
+use kwati_core::{AuthMethod, ConnectionProfile, Location, Protocol};
 use kwati_gui::logging::init_at;
 use kwati_gui::state::AppState;
 
@@ -20,6 +20,23 @@ fn selected_records_and_panics_reach_the_file() {
     state.set_status("Nothing to undo");
     state.set_error("Copy failed: disk full");
     state.set_error("Copy failed: disk full");
+    let mut profile = ConnectionProfile {
+        id: "a1".into(),
+        name: "Trabalho".into(),
+        protocol: Protocol::Sftp,
+        host: "nas.example.org".into(),
+        port: 22,
+        user: "bob".into(),
+        start_path: "/".into(),
+        auth: AuthMethod::Password,
+        private_key_path: None,
+        allow_insecure: false,
+    };
+    state.remote.save_profile(profile.clone(), None).unwrap();
+    profile.host = "new.example.org".into();
+    state.remote.save_profile(profile, None).unwrap();
+    state.remote.remove_profile("a1").unwrap();
+    log::warn!(target: "russh", "bob@nas.example.org and new.example.org (Trabalho) hung up");
     thread::Builder::new()
         .name("doomed".into())
         .spawn(|| panic!("broken invariant"))
@@ -35,6 +52,8 @@ fn selected_records_and_panics_reach_the_file() {
     assert!(!text.contains("Nothing to undo"), "{text}");
     assert_eq!(text.matches("Copy failed: disk full").count(), 1, "{text}");
     assert!(text.contains("[local folder shown, "), "{text}");
+    let removed_server = "<user>@<server a1> and <server a1> (<server a1>) hung up";
+    assert!(text.contains(removed_server), "{text}");
     assert!(text.contains("thread 'doomed' panicked at"), "{text}");
     assert!(text.contains("broken invariant"), "{text}");
     assert!(text.contains(file!()), "{text}");

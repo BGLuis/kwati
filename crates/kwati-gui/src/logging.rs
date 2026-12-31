@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 use std::{env, mem, panic, process, thread};
 
@@ -15,6 +15,9 @@ const DEFAULT_FILTERS: &str = "warn,kwati=info";
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 const MAX_QUEUED_LINES: usize = 1024;
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Lowercase names and what the log shows instead, longest first.
+static HIDDEN: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
 /// `<state dir>/kwati/kwati.log`, or the local data dir on platforms without a state dir.
 pub fn default_path() -> Option<PathBuf> {
@@ -34,7 +37,59 @@ pub fn init() {
     }
 }
 
+/// Writes `placeholder` to the log wherever a message has `name`, from now until the app ends.
+/// Hiding only in the report would miss a server that was removed before it.
+pub fn hide(name: &str, placeholder: &str) {
+    let name = name.to_ascii_lowercase();
+    let mut hidden = HIDDEN.write().unwrap_or_else(PoisonError::into_inner);
+    if name.is_empty() || hidden.iter().any(|(known, _)| *known == name) {
+        return;
+    }
+    hidden.push((name, placeholder.into()));
+    hidden.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+}
+
+fn hide_user(home: &Path) {
+    if home.parent().is_none() {
+        return;
+    }
+    hide(&home.to_string_lossy(), "~");
+    if let Some(user) = home.file_name() {
+        hide(&user.to_string_lossy(), "<user>");
+    }
+}
+
+/// Replaces the names of `hidden` in any ASCII case, but not inside a longer word. A single pass
+/// with the longest name first, so that a name cannot break up a longer one that contains it.
+fn redact(text: &str, hidden: &[(String, String)]) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut redacted = String::with_capacity(text.len());
+    let mut in_word = false;
+    let mut at = 0;
+    while let Some(next) = text[at..].chars().next() {
+        let found = hidden.iter().find(|(name, _)| {
+            !in_word
+                && lower[at..]
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        });
+        if let Some((name, placeholder)) = found {
+            redacted.push_str(placeholder);
+            at += name.len();
+            in_word = name.ends_with(char::is_alphanumeric);
+        } else {
+            redacted.push(next);
+            at += next.len_utf8();
+            in_word = next.is_alphanumeric();
+        }
+    }
+    redacted
+}
+
 pub fn init_at(path: PathBuf, filters: &str) -> io::Result<()> {
+    if let Some(home) = dirs::home_dir() {
+        hide_user(&home);
+    }
     let queue = Arc::new(Queue::default());
     let writer_queue = Arc::clone(&queue);
     thread::Builder::new()
@@ -166,6 +221,10 @@ impl Queue {
         }
         loop {
             let batch = self.take_batch();
+            let batch = redact(
+                &batch,
+                &HIDDEN.read().unwrap_or_else(PoisonError::into_inner),
+            );
             let _ = append(path, &batch);
             self.lock().writing = false;
             self.changed.notify_all();
@@ -203,6 +262,30 @@ pub(crate) fn private_file_options() -> OpenOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_hides_who_and_where_but_keeps_what_failed() {
+        let mut hidden = [
+            ("/home/maria", "~"),
+            ("maria", "<user>"),
+            ("maria.example.org", "<server 1>"),
+            ("10.0.0.1", "<server 2>"),
+        ]
+        .map(|(name, placeholder)| (name.to_string(), placeholder.to_string()));
+        hidden.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+
+        assert_eq!(
+            redact(
+                "Cannot open /home/maria/Ações: denied\n\
+                 MARIA.example.org:22 refused maria, not mariana\n\
+                 /run/media/maria/disk 10.0.0.1 10.0.0.12\n",
+                &hidden
+            ),
+            "Cannot open ~/Ações: denied\n\
+             <server 1>:22 refused <user>, not mariana\n\
+             /run/media/<user>/disk <server 2> 10.0.0.12\n"
+        );
+    }
 
     #[test]
     fn full_queue_drops_lines_and_says_how_many() {

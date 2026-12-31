@@ -88,3 +88,17 @@ fn profiles_corrupt_kept() {
     assert!(ConnectionProfiles::load_from(&path).is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
 }
+
+#[test]
+fn profiles_error_does_not_quote_the_file() {
+    let dir = TestDir::new("profiles_error_no_quote");
+    let path = dir.path.join("connections.toml");
+    fs::write(&path, "[[profiles]]\nid = \"a\"\nhost = nas.example.org\n").unwrap();
+
+    let err = ConnectionProfiles::load_from(&path)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.starts_with("line 3: "), "{err}");
+    assert!(!err.contains("nas.example.org"), "{err}");
+}

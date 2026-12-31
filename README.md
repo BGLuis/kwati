@@ -88,9 +88,9 @@ Kwatí writes warnings, errors, and crashes only to a file on your computer:
 - **macOS:** `~/Library/Application Support/kwati/kwati.log`
 - **Windows:** `%LOCALAPPDATA%\kwati\kwati.log`
 
-At about 1 MiB the file becomes `kwati.log.old`, replacing the previous one. Set `RUST_LOG` (for example, `RUST_LOG=debug`) to change what is recorded. The log can contain file paths and server names, so review it before attaching it to an issue.
+At about 1 MiB the file becomes `kwati.log.old`, replacing the previous one. Set `RUST_LOG` (for example, `RUST_LOG=debug`) to change what is recorded. Your home folder, your user name, and saved servers are hidden in it, but file names can appear, so review it before attaching it to an issue.
 
-To report a bug, use **Relatar problema** in the settings window: it saves `kwati-report.txt` beside the log, with the version, the system, and the end of the log, and opens the issue form. Your home folder, your user name, and the names of saved servers are hidden in it, and nothing is sent automatically. If no window opens, `kwati --diagnostics` prints the same report.
+To report a bug, use **Relatar problema** in the settings window: it saves `kwati-report.txt` beside the log, with the version, the system, and the end of the log, and opens the issue form. Nothing is sent automatically. If no window opens, `kwati --diagnostics` prints the same report.
 
 # 🤝 Contributors
 

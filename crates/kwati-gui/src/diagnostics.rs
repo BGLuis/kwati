@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::{env, fs, io};
 
 use gpui::{App, Window};
-use kwati_core::{format_size, ConnectionProfile};
+use kwati_core::format_size;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::logging::{self, private_file_options};
@@ -80,19 +80,15 @@ pub fn system_info() -> String {
     info
 }
 
-/// The system and the end of the log at `log_path`, without the names in `profiles`.
-pub fn report(log_path: Option<&Path>, profiles: &[ConnectionProfile]) -> String {
+/// The system and the end of the log at `log_path`, which holds no name given to
+/// [`logging::hide`].
+pub fn report(log_path: Option<&Path>) -> String {
     let log = log_path.map(recent_log).unwrap_or_default();
-    format!(
-        "Kwatí: {}\n{}\n\n{}",
-        version(),
-        system_info(),
-        redact(&log, dirs::home_dir().as_deref(), profiles)
-    )
+    format!("Kwatí: {}\n{}\n\n{}", version(), system_info(), log)
 }
 
 /// Writes [`report`] beside the log, where the user can read it before sending it.
-pub fn save_report(log_path: &Path, profiles: &[ConnectionProfile]) -> io::Result<SavedReport> {
+pub fn save_report(log_path: &Path) -> io::Result<SavedReport> {
     log::logger().flush();
     let path = log_path.with_file_name("kwati-report.txt");
     if let Some(dir) = path.parent() {
@@ -103,7 +99,7 @@ pub fn save_report(log_path: &Path, profiles: &[ConnectionProfile]) -> io::Resul
             .write(true)
             .truncate(true)
             .open(&path)?,
-        report(Some(log_path), profiles).as_bytes(),
+        report(Some(log_path)).as_bytes(),
     )?;
     let issue_url = format!(
         "{NEW_ISSUE_URL}&version={}&environment={}",
@@ -124,46 +120,6 @@ fn recent_log(path: &Path) -> String {
     text.split_inclusive('\n').skip(skipped).collect()
 }
 
-fn redact(text: &str, home: Option<&Path>, profiles: &[ConnectionProfile]) -> String {
-    let mut text = text.to_string();
-    if let Some(home) = home.filter(|home| home.parent().is_some()) {
-        text = replace_word(&text, &home.to_string_lossy(), "~");
-        if let Some(user) = home.file_name() {
-            text = replace_word(&text, &user.to_string_lossy(), "<user>");
-        }
-    }
-    for (ix, profile) in profiles.iter().enumerate() {
-        let server = format!("<server {}>", ix + 1);
-        text = replace_word(&text, &profile.host, &server);
-        text = replace_word(&text, &profile.name, &server);
-        text = replace_word(&text, &profile.user, "<user>");
-    }
-    text
-}
-
-/// Replaces `word` in any ASCII case, but not inside a longer word.
-fn replace_word(text: &str, word: &str, with: &str) -> String {
-    let word = word.to_ascii_lowercase();
-    if word.is_empty() {
-        return text.to_string();
-    }
-    let lower = text.to_ascii_lowercase();
-    let mut replaced = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (start, _) in lower.match_indices(&word) {
-        let end = start + word.len();
-        let inside_word = lower[..start].ends_with(char::is_alphanumeric)
-            || lower[end..].starts_with(char::is_alphanumeric);
-        if !inside_word {
-            replaced.push_str(&text[copied..start]);
-            replaced.push_str(with);
-            copied = end;
-        }
-    }
-    replaced.push_str(&text[copied..]);
-    replaced
-}
-
 fn percent_encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {
@@ -178,42 +134,6 @@ fn percent_encode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwati_core::{AuthMethod, Protocol};
-
-    fn profile(name: &str, host: &str, user: &str) -> ConnectionProfile {
-        ConnectionProfile {
-            id: "id".into(),
-            name: name.into(),
-            protocol: Protocol::Sftp,
-            host: host.into(),
-            port: 22,
-            user: user.into(),
-            start_path: "/".into(),
-            auth: AuthMethod::Password,
-            private_key_path: None,
-            allow_insecure: false,
-        }
-    }
-
-    #[test]
-    fn report_hides_who_and_where_but_keeps_what_failed() {
-        let log = "Cannot open /home/maria/Fotos: denied\n\
-                   Cannot connect to Trabalho: NAS.example.org:22 refused bob\n\
-                   mounted /run/media/maria/disk, bobsled 10.0.0.12\n";
-        let profiles = [
-            profile("Trabalho", "nas.example.org", "bob"),
-            profile("Casa", "10.0.0.1", ""),
-        ];
-
-        let text = redact(log, Some(Path::new("/home/maria")), &profiles);
-
-        assert_eq!(
-            text,
-            "Cannot open ~/Fotos: denied\n\
-             Cannot connect to <server 1>: <server 1>:22 refused <user>\n\
-             mounted /run/media/<user>/disk, bobsled 10.0.0.12\n"
-        );
-    }
 
     #[test]
     fn report_joins_the_rotated_log_and_keeps_its_end() {

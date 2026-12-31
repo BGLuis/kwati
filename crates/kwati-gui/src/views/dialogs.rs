@@ -775,13 +775,12 @@ impl DialogsView {
             cx,
         );
         let gen = self.op_generation;
-        let profiles = self.app_state.read(cx).remote.profiles().to_vec();
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move {
                     let log_path = log_path.ok_or("pasta de dados não encontrada")?;
-                    save_report(&log_path, &profiles).map_err(|err| err.to_string())
+                    save_report(&log_path).map_err(|err| err.to_string())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

@@ -14,7 +14,16 @@ use kwati_core::{
     KnownHosts, Location, Protocol, ReconnectingBackend, Secrets, SecretsError,
 };
 
+use crate::logging;
+
 type SharedSecrets = Arc<dyn Secrets + Send + Sync>;
+
+fn hide_in_log(profile: &ConnectionProfile) {
+    let server = format!("<server {}>", profile.id);
+    logging::hide(&profile.host, &server);
+    logging::hide(&profile.name, &server);
+    logging::hide(&profile.user, "<user>");
+}
 
 /// The profiles, where they and their secrets are kept, and the open connections.
 pub struct RemoteSessions {
@@ -33,6 +42,7 @@ impl RemoteSessions {
         secrets: SharedSecrets,
         known_hosts: KnownHosts,
     ) -> Self {
+        profiles.profiles.iter().for_each(hide_in_log);
         Self {
             profiles_path,
             profiles,
@@ -94,6 +104,7 @@ impl RemoteSessions {
         profile: ConnectionProfile,
         secret: Option<String>,
     ) -> Result<(), String> {
+        hide_in_log(&profile);
         let id = profile.id.clone();
         let pending = match &self.profiles_path {
             Some(path) => self
