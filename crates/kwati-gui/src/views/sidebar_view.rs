@@ -1181,7 +1181,7 @@ impl SidebarView {
         if let Some((path, _)) = dragged.single_local_folder() {
             if let Err(err) = self.pin_folder(path.to_path_buf(), cx) {
                 self.app_state.update(cx, |state, _| {
-                    state.set_status(err);
+                    state.set_error(err);
                 });
             }
         } else if !dragged.is_empty() {
@@ -1315,7 +1315,7 @@ impl SidebarView {
                         let now = cx.background_executor().now();
                         this.mark_volume_busy(&mount_point, reason.clone(), now);
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
                         });
@@ -1324,7 +1324,7 @@ impl SidebarView {
                     Err(DriveError::NotFound(reason)) => {
                         this.busy_volumes.remove(&mount_point);
                         this.app_state.update(cx, |state, cx| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
                             cx.notify();
@@ -1334,9 +1334,8 @@ impl SidebarView {
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
-                                "Não foi possível ejetar {volume_name}: {err}"
-                            ));
+                            state
+                                .set_error(format!("Não foi possível ejetar {volume_name}: {err}"));
                         });
                         cx.notify();
                     }
@@ -1381,7 +1380,7 @@ impl SidebarView {
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível montar {}: {err}",
                                 drive.name
                             ));
@@ -1420,7 +1419,7 @@ impl SidebarView {
             });
         } else if let Err(err) = open_system() {
             self.app_state.update(cx, |state, _| {
-                state.set_status(format!(
+                state.set_error(format!(
                     "Não foi possível abrir a lixeira do sistema: {err}"
                 ));
             });

@@ -2108,6 +2108,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "env_filter"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "288efae2d67fb0418d01f837feb55c7a9cdc4c5db38d3dee91324a1c7ec6fd31"
+dependencies = [
+ "log",
+ "regex",
+]
+
+[[package]]
 name = "equator"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3989,10 +3999,13 @@ name = "kwati-gui"
 version = "0.2.0"
 dependencies = [
  "dirs 7.0.0",
+ "env_filter",
  "futures",
  "gpui",
  "image",
  "kwati-core",
+ "log",
+ "sysinfo 0.40.3",
  "unicode-segmentation",
 ]
 

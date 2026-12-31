@@ -630,7 +630,7 @@ fn finish_transfer(
     if let Some(err) = report.error {
         state.remove_job(job_id);
         let msg = format!("{noun} failed: {err}");
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         return Err(msg);
     }
     if report.outcome == CopyOutcome::Cancelled {
@@ -688,7 +688,7 @@ pub fn start_transfer(state: &mut AppState, mut transfer: Transfer) {
         return;
     }
     if let Err(err) = transfer.resolve_backends(state) {
-        state.set_status(err);
+        state.set_error(err);
         return;
     }
     let job_id = begin_transfer(state, &transfer);
@@ -737,7 +737,7 @@ pub fn execute_transfer_unfinished(
     mut transfer: Transfer,
 ) -> Result<impl FnOnce(&mut AppState) -> Result<CopyOutcome, String>, String> {
     if let Err(err) = transfer.resolve_backends(state) {
-        state.set_status(err.clone());
+        state.set_error(err.clone());
         return Err(err);
     }
     let job_id = begin_transfer(state, &transfer);
@@ -1056,7 +1056,7 @@ pub fn apply_trash_report(state: &mut AppState, report: TrashReport) -> TrashOut
 
     if let Some(err) = report.error {
         let msg = format!("Failed to move to trash: {}", err);
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         return TrashOutcome::Failed(msg);
     }
 
@@ -1078,7 +1078,7 @@ pub fn execute_trash_locations(state: &mut AppState, locations: &[Location]) -> 
     for loc in locations {
         let Some(backend) = state.backend_for(loc) else {
             let msg = "Failed to move to trash: server is not connected".to_string();
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             return TrashOutcome::Failed(msg);
         };
         items.push((loc.clone(), backend));
@@ -1101,7 +1101,7 @@ pub fn execute_trash(state: &mut AppState, paths: &[PathBuf]) -> Result<usize, S
                     .map(location_display_name)
                     .unwrap_or_default()
             );
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             Err(msg)
         }
         TrashOutcome::Failed(msg) => Err(msg),
@@ -1151,7 +1151,7 @@ pub fn apply_delete_report(state: &mut AppState, report: DeleteReport) -> Result
 
     if let Some(err) = report.error {
         let msg = format!("Failed to delete permanently: {}", err);
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         Err(msg)
     } else {
         state.set_completion_status(format!(
@@ -1175,7 +1175,7 @@ pub fn execute_permanent_delete_locations(
     for loc in locations {
         let Some(backend) = state.backend_for(loc) else {
             let msg = "Failed to delete permanently: server is not connected".to_string();
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             return Err(msg);
         };
         items.push((loc.clone(), backend));
@@ -1261,7 +1261,7 @@ pub fn apply_restore_trash_outcome(
             state.set_status(format_restore_conflict_message(item_name, destination));
         }
         RestoreTrashOutcome::Failed(err) => {
-            state.set_status(format!("Failed to restore: {err}"));
+            state.set_error(format!("Failed to restore: {err}"));
         }
     }
 }
@@ -1323,7 +1323,7 @@ pub fn apply_empty_trash_result(
         } else {
             format!("Failed to empty trash ({names}): {reason}")
         };
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         Err(msg)
     }
 }
@@ -1473,7 +1473,7 @@ pub fn apply_undo_result(
         }
         Err(err) => {
             let reason = format_undo_error(&err);
-            state.set_status(&reason);
+            state.set_error(&reason);
             Err(reason)
         }
     }

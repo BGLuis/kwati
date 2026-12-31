@@ -108,6 +108,9 @@ jobs:
             libvulkan-dev
 
       - name: Build
+        env:
+          KWATI_COMMIT: ${{ github.sha }}
+          KWATI_DISTRIBUTION: official release
         run: cargo build -p kwati-gui --bin kwati --profile dist --locked
 
       - name: Package

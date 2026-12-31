@@ -80,6 +80,18 @@ nix develop                          # shell com o toolchain Rust e as bibliotec
 
 O flake expõe `packages.<system>.kwati` e `overlays.default`. Fora do NixOS, se ele não encontrar o driver Vulkan do sistema, execute pelo [nixGL](https://github.com/nix-community/nixGL).
 
+### Logs
+
+O Kwatí grava avisos, erros e falhas somente em um arquivo no seu computador:
+
+- **Linux:** `~/.local/state/kwati/kwati.log`
+- **macOS:** `~/Library/Application Support/kwati/kwati.log`
+- **Windows:** `%LOCALAPPDATA%\kwati\kwati.log`
+
+Ao chegar a cerca de 1 MiB, o arquivo vira `kwati.log.old` e substitui o anterior. Defina `RUST_LOG` (por exemplo, `RUST_LOG=debug`) para mudar o que é registrado. O log pode conter caminhos de arquivos e nomes de servidores, então revise-o antes de anexá-lo a uma issue.
+
+Para relatar um bug, use **Relatar problema** na janela de configurações: ele salva o `kwati-report.txt` ao lado do log, com a versão, o sistema e o fim do log, e abre o formulário da issue. A sua pasta pessoal, o seu usuário e os nomes dos servidores salvos são ocultados nele, e nada é enviado automaticamente. Se nenhuma janela abrir, `kwati --diagnostics` mostra o mesmo relatório.
+
 # 🤝 Contribuidores
 
 <a href="https://github.com/BGLuis/kwati/graphs/contributors">

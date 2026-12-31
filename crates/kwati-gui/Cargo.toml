@@ -13,8 +13,11 @@ path = "src/main.rs"
 [dependencies]
 kwati-core = { path = "../kwati-core" }
 dirs = "7.0.0"
+env_filter = { version = "2.1.0", default-features = false, features = ["std"] }
 gpui = "=0.2.2"
 futures = "0.3"
+log = "0.4"
+sysinfo = "0.40.3"
 unicode-segmentation = "1.13"
 image = "0.25.10"
 
