@@ -93,12 +93,16 @@ fn profiles_corrupt_kept() {
 fn profiles_error_does_not_quote_the_file() {
     let dir = TestDir::new("profiles_error_no_quote");
     let path = dir.path.join("connections.toml");
-    fs::write(&path, "[[profiles]]\nid = \"a\"\nhost = nas.example.org\n").unwrap();
+    for wrong_line in [
+        "host = nas.example.org",
+        "port = \"nas.example.org\"",
+        "protocol = \"nas.example.org\"",
+    ] {
+        let text = format!("[[profiles]]\nid = \"a\"\n{wrong_line}\n");
+        fs::write(&path, text).unwrap();
 
-    let err = ConnectionProfiles::load_from(&path)
-        .unwrap_err()
-        .to_string();
+        let err = ConnectionProfiles::load_from(&path).unwrap_err();
 
-    assert!(err.starts_with("line 3: "), "{err}");
-    assert!(!err.contains("nas.example.org"), "{err}");
+        assert_eq!(err.to_string(), "line 3 is not valid", "{wrong_line}");
+    }
 }

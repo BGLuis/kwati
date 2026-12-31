@@ -85,12 +85,12 @@ impl ConnectionProfiles {
             Err(err) => return Err(err),
         };
         toml::from_str(&text).map_err(|err| {
-            // The error of `toml` quotes the line, which can name a server, and it gets logged.
+            // The error of `toml` can quote a line or a value, which name servers, and gets logged.
             let start = err.span().map_or(0, |span| span.start);
             let line = text[..start].matches('\n').count() + 1;
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("line {line}: {}", err.message()),
+                format!("line {line} is not valid"),
             )
         })
     }
