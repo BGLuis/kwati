@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::{env, thread};
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
@@ -9,11 +10,24 @@ use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
 use kwati_gui::tokens::Fonts;
 use kwati_gui::views::MainView;
+use kwati_gui::{diagnostics, hang, logging};
 
 actions!(app, [Quit]);
 
 fn main() {
     let path_arg = env::args_os().nth(1);
+    if path_arg.as_deref() == Some(OsStr::new("--diagnostics")) {
+        println!(
+            "{}",
+            diagnostics::report(logging::default_path().as_deref())
+        );
+        return;
+    }
+
+    logging::init();
+    log::info!("Kwatí {} started", diagnostics::version());
+    thread::spawn(|| log::info!("{}", diagnostics::system_info().replace('\n', "; ")));
+
     let initial_location = Location::Local(resolve_initial_path(path_arg.as_deref()));
 
     // Asks fontconfig while gpui starts, which takes longer.
@@ -22,6 +36,7 @@ fn main() {
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
+            hang::start(cx);
             register_keybindings(cx);
             register_text_input_keybindings(cx);
             cx.set_global(fonts.join().unwrap_or_default());
@@ -36,6 +51,7 @@ fn main() {
                         ..Default::default()
                     },
                     |window, cx| {
+                        diagnostics::record_display(window, cx);
                         let app_state = cx.new(|cx| {
                             let mut state = AppState::load_native(initial_location.clone());
                             state.attach(cx);
@@ -51,4 +67,6 @@ fn main() {
 
             cx.activate(true);
         });
+
+    log::logger().flush();
 }

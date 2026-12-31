@@ -11,6 +11,7 @@
   wayland,
   vulkan-loader,
   aws-lc,
+  rev ? null,
 }:
 
 let
@@ -39,6 +40,11 @@ rustPlatform.buildRustPackage {
     "--bin"
     "kwati"
   ];
+
+  env = {
+    KWATI_DISTRIBUTION = "nix";
+  }
+  // lib.optionalAttrs (rev != null) { KWATI_COMMIT = rev; };
 
   # Same profile as the released binaries (fat LTO, one codegen unit).
   buildType = "dist";

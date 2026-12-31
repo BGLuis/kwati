@@ -24,6 +24,7 @@ use crate::actions::open_with::{
     disambiguate_app_label, list_default_associations, set_default_application, AppInfo,
     MimeDefaultEntry,
 };
+use crate::actions::ReportProblem;
 
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
@@ -397,6 +398,7 @@ enum SettingsFocusKey {
     MimePickerApp(usize),
     MimePickerOtherApp(usize),
     ResetDefaults,
+    ReportProblem,
     FooterClose,
 }
 
@@ -1340,7 +1342,7 @@ impl SettingsView {
                             }
                         }
                         view.mime_associations_error = Some(msg.clone());
-                        view.app_state.update(cx, |state, _| state.set_status(msg));
+                        view.app_state.update(cx, |state, _| state.set_error(msg));
                     }
                 }
                 cx.notify();
@@ -1386,7 +1388,7 @@ impl SettingsView {
                     Err(err) => {
                         let msg = format!("Não foi possível remover o padrão de {mime}: {err}");
                         view.mime_associations_error = Some(msg.clone());
-                        view.app_state.update(cx, |state, _| state.set_status(msg));
+                        view.app_state.update(cx, |state, _| state.set_error(msg));
                     }
                 }
                 cx.notify();
@@ -4576,6 +4578,10 @@ impl Render for SettingsView {
         self.register_focus(&reset_handle);
         let reset_focused = reset_handle.is_focused(window);
 
+        let report_handle = self.ensure_focus_handle(SettingsFocusKey::ReportProblem, cx);
+        self.register_focus(&report_handle);
+        let report_focused = report_handle.is_focused(window);
+
         let footer_close_handle = self.ensure_focus_handle(SettingsFocusKey::FooterClose, cx);
         self.register_focus(&footer_close_handle);
         let footer_close_focused = footer_close_handle.is_focused(window);
@@ -4667,20 +4673,39 @@ impl Render for SettingsView {
                     .items_center()
                     .justify_between()
                     .child(
-                        ui_button(
-                            "settings-reset",
-                            "Restaurar padrões",
-                            UiButtonTone::Ghost,
-                            &reset_handle,
-                            reset_focused,
-                            &theme,
-                            move |window, cx| {
-                                entity_reset.update(cx, |this, cx| {
-                                    let _ = this.reset_to_defaults(Some(window), cx);
-                                });
-                            },
-                        )
-                        .debug_selector(|| "settings-reset".into()),
+                        div()
+                            .flex()
+                            .gap(space::S8)
+                            .child(
+                                ui_button(
+                                    "settings-reset",
+                                    "Restaurar padrões",
+                                    UiButtonTone::Ghost,
+                                    &reset_handle,
+                                    reset_focused,
+                                    &theme,
+                                    move |window, cx| {
+                                        entity_reset.update(cx, |this, cx| {
+                                            let _ = this.reset_to_defaults(Some(window), cx);
+                                        });
+                                    },
+                                )
+                                .debug_selector(|| "settings-reset".into()),
+                            )
+                            .child(
+                                ui_button(
+                                    "settings-report-problem",
+                                    "Relatar problema",
+                                    UiButtonTone::Ghost,
+                                    &report_handle,
+                                    report_focused,
+                                    &theme,
+                                    |window, cx| {
+                                        window.dispatch_action(Box::new(ReportProblem), cx)
+                                    },
+                                )
+                                .debug_selector(|| "settings-report-problem".into()),
+                            ),
                     )
                     .child(ui_button(
                         "settings-close",

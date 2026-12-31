@@ -60,7 +60,7 @@ pub fn open_remote_file(state: &mut AppState, location: Location) {
     };
     let name = location_display_name(&location);
     let Some(backend) = state.backend_for(&location) else {
-        state.set_status(format!("Cannot open '{name}': server is not connected"));
+        state.set_error(format!("Cannot open '{name}': server is not connected"));
         return;
     };
 
@@ -135,7 +135,7 @@ pub fn open_remote_file(state: &mut AppState, location: Location) {
                         state.set_completion_status(format!("Streaming '{name}'"));
                     }
                     Err(err) => {
-                        state.set_status(format!("Cannot stream '{name}': {err}"));
+                        state.set_error(format!("Cannot stream '{name}': {err}"));
                     }
                 }
             }
@@ -166,14 +166,14 @@ pub fn open_remote_file(state: &mut AppState, location: Location) {
                         }
                     }
                     Err(err) => {
-                        state.set_status(format!("Cannot open '{name}': {err}"));
+                        state.set_error(format!("Cannot open '{name}': {err}"));
                     }
                 }
                 let _ = profile_id_owned;
             }
             Err(err) => {
                 state.remove_job(job_id);
-                state.set_status(format!("Cannot open '{name}': {err}"));
+                state.set_error(format!("Cannot open '{name}': {err}"));
             }
         }
     };
@@ -239,7 +239,7 @@ pub fn sync_remote_edit(state: &mut AppState, location: Location) {
 
     let Some(backend) = state.backend_for(&location) else {
         state.finish_remote_edit_upload(&location);
-        state.set_status(format!(
+        state.set_error(format!(
             "Cannot save '{name}': server is not connected (local edits kept)"
         ));
         return;
@@ -275,12 +275,12 @@ pub fn sync_remote_edit(state: &mut AppState, location: Location) {
                 }
             }
             Ok(SyncOutcome::Conflict { .. }) => {
-                state.set_status(format!(
+                state.set_error(format!(
                     "Conflict saving '{name}': remote file changed on {server_name} (local edits kept)"
                 ));
             }
             Err(err) => {
-                state.set_status(format!(
+                state.set_error(format!(
                     "Failed to save '{name}': {}",
                     describe_backend_error(&err)
                 ));

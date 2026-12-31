@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +39,7 @@ use crate::layout::PanelLayout;
 use crate::motion::{
     set_active_motion_preference, JOB_COMPLETE_HOLD, MOUNT_INDETERMINATE_DELAY, QUICK,
 };
-use crate::remote::{start_location, RemoteSessions};
+use crate::remote::{protocol_label, start_location, RemoteSessions};
 use crate::theme::Theme;
 use crate::volume::{VolumeKindQuery, VolumeQueries};
 use crate::watch::{FolderWatchers, WatchEvent, WatcherFactory};
@@ -650,6 +651,9 @@ impl AppState {
         if state.status_message.is_none() {
             state.status_message = problem;
         }
+        if let Some(problem) = &state.status_message {
+            log::error!("{problem}");
+        }
         state
     }
 
@@ -776,7 +780,7 @@ impl AppState {
                 .await;
             if let Err(err) = res {
                 let _ = this.update(cx, |state, cx| {
-                    state.set_status(format!("Cannot save settings: {err}"));
+                    state.set_error(format!("Cannot save settings: {err}"));
                     cx.notify();
                 });
             }
@@ -906,7 +910,7 @@ impl AppState {
                 .await;
             if let Err(err) = res {
                 let _ = this.update(cx, |state, cx| {
-                    state.set_status(format!("Cannot save icon preferences: {err}"));
+                    state.set_error(format!("Cannot save icon preferences: {err}"));
                     cx.notify();
                 });
             }
@@ -1185,7 +1189,7 @@ impl AppState {
             key: "background_image",
             message: message.clone(),
         });
-        self.set_status(message);
+        self.set_error(message);
     }
 
     /// Synchronizes the decoded/blurred frame background texture with `settings.background_image`.
@@ -1412,6 +1416,7 @@ impl AppState {
                 let Ok(problem) = problem.await else {
                     return;
                 };
+                log::error!("{problem}");
                 let _ = this.update(cx, |state, cx| {
                     if state.status_message.is_none() {
                         state.status_message = Some(problem);
@@ -1741,7 +1746,7 @@ impl AppState {
                 }
             }
             Err(err) => {
-                self.set_status(format!("Cannot list trash: {err}"));
+                self.set_error(format!("Cannot list trash: {err}"));
                 self.read_failure_shown = Some(ReadFailure::OnScreen);
             }
         }
@@ -2049,7 +2054,7 @@ impl AppState {
                 let Some(backend) = self.remote.backend(profile_id) else {
                     let name = self.remote.profile(profile_id).map(|p| p.name.clone());
                     self.set_network_status(NetworkMountStatus::Disconnected);
-                    self.set_status(format!(
+                    self.set_error(format!(
                         "Not connected to {}",
                         name.as_deref().unwrap_or("this server")
                     ));
@@ -2288,7 +2293,7 @@ impl AppState {
                 true
             }
             Err(err) => {
-                self.set_status(format!("Cannot open {}: {err}", target.path().display()));
+                self.set_error(format!("Cannot open {}: {err}", target.path().display()));
                 self.read_failure_shown = Some(if arrival == Arrival::Reload {
                     ReadFailure::OnScreen
                 } else {
@@ -2708,7 +2713,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         let effective = self
@@ -2733,7 +2738,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.arrange_as_chosen();
@@ -2751,7 +2756,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.arrange_as_chosen();
@@ -2771,7 +2776,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.re_sort_entries();
@@ -2789,7 +2794,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.arrange_as_chosen();
@@ -2829,7 +2834,7 @@ impl AppState {
                     s.set_folder_view_mode(&location, mode);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 self.arrange_as_chosen();
             }
@@ -2848,7 +2853,7 @@ impl AppState {
                     s.set_folder_sort(&location, column, direction);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 self.re_sort_entries();
             }
@@ -2877,7 +2882,7 @@ impl AppState {
                     s.set_folder_show_hidden(&location, show);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 if self.show_hidden != show {
                     self.show_hidden = show;
@@ -2899,7 +2904,7 @@ impl AppState {
                     s.set_folder_folders_first(&location, folders_first);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 self.arrange_as_chosen();
             }
@@ -2918,7 +2923,7 @@ impl AppState {
                     s.set_folder_hidden_last(&location, hidden_last);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 self.arrange_as_chosen();
             }
@@ -2941,7 +2946,7 @@ impl AppState {
                 }
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.arrange_as_chosen();
@@ -2956,7 +2961,7 @@ impl AppState {
                     s.set_folder_group_items(&location, group_items);
                     Ok(())
                 }) {
-                    self.set_status(err);
+                    self.set_error(err);
                 }
                 self.arrange_as_chosen();
             }
@@ -2989,7 +2994,7 @@ impl AppState {
             s.apply_folder_settings_to_all(resolved);
             Ok(())
         }) {
-            self.set_status(err);
+            self.set_error(err);
         } else {
             self.set_completion_status("Applied folder settings to all folders");
         }
@@ -3002,7 +3007,7 @@ impl AppState {
                 s.show_sidebar = open;
                 Ok(())
             }) {
-                self.set_status(err);
+                self.set_error(err);
             }
         }
         self.panels.sidebar_open = open;
@@ -3177,7 +3182,7 @@ impl AppState {
                 self.clear_status();
                 if let (true, Some(password)) = (remember, &password) {
                     if let Err(message) = self.remote.remember_password(profile_id, password) {
-                        self.set_status(message);
+                        self.set_error(message);
                     }
                 }
                 let dest = self
@@ -3202,7 +3207,7 @@ impl AppState {
             });
         } else if let Some(changed) = err.host_key_changed() {
             self.reconnect_target = None;
-            self.set_status(format!("Connection to {} refused", profile.name));
+            self.set_error(format!("Connection to {} refused", profile.name));
             self.remote_prompt = Some(RemotePrompt::HostKeyChanged {
                 host: changed.host.clone(),
                 port: changed.port,
@@ -3227,7 +3232,7 @@ impl AppState {
             });
         } else if let Some(cert) = err.certificate_invalid() {
             self.reconnect_target = None;
-            self.set_status(format!("Connection to {} refused", profile.name));
+            self.set_error(format!("Connection to {} refused", profile.name));
             self.remote_prompt = Some(RemotePrompt::CertificateInvalid {
                 host: cert.host.clone(),
                 port: cert.port,
@@ -3235,7 +3240,7 @@ impl AppState {
             });
         } else {
             self.reconnect_target = None;
-            self.set_status(format!(
+            self.set_error(format!(
                 "Cannot connect to {}: {}",
                 profile.name,
                 describe(&err)
@@ -3267,7 +3272,7 @@ impl AppState {
             Ok(()) => self.connect(profile_id, password, remember),
             Err(message) => {
                 self.reconnect_target = None;
-                self.set_status(message);
+                self.set_error(message);
             }
         }
     }
@@ -3286,7 +3291,7 @@ impl AppState {
         profile.allow_insecure = true;
         if let Err(message) = self.remote.save_profile(profile, None) {
             self.reconnect_target = None;
-            self.set_status(message);
+            self.set_error(message);
             return;
         }
         self.connect(profile_id, password, remember);
@@ -3779,6 +3784,27 @@ impl AppState {
         self.read_failure_shown = None;
         self.status_revision = self.status_revision.wrapping_add(1);
         self.status_is_completion = false;
+    }
+
+    /// Shows `message` in the footer like [`Self::set_status`] and logs it, for something that failed.
+    #[track_caller]
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        // A folder that keeps failing to reload reports the same message every time.
+        if self.status_message.as_ref() != Some(&message) {
+            let folder = match &self.current_location {
+                Location::Local(_) => "local",
+                Location::Remote { profile_id, .. } => self
+                    .remote
+                    .profile(profile_id)
+                    .map_or("remote", |profile| protocol_label(profile.protocol)),
+            };
+            log::error!(
+                "{message} [{folder} folder shown, {}]",
+                panic::Location::caller()
+            );
+        }
+        self.set_status(message);
     }
 
     /// Sets a completion status message that pops into the footer (`460 ms`, from `0.7`).

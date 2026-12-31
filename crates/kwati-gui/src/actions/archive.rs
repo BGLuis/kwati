@@ -154,12 +154,12 @@ fn finish_extract(
     let outcome = match result {
         None => {
             state.remove_job(job_id);
-            state.set_status("Falha ao extrair: a tarefa foi interrompida inesperadamente.");
+            state.set_error("Falha ao extrair: a tarefa foi interrompida inesperadamente.");
             return;
         }
         Some(Err(panic_msg)) => {
             state.remove_job(job_id);
-            state.set_status(format!("Falha ao extrair: {panic_msg}"));
+            state.set_error(format!("Falha ao extrair: {panic_msg}"));
             return;
         }
         Some(Ok(Err(err))) if err.is_password_error() => {
@@ -175,7 +175,7 @@ fn finish_extract(
         }
         Some(Ok(Err(err))) => {
             state.remove_job(job_id);
-            state.set_status(format_extract_error(&err));
+            state.set_error(format_extract_error(&err));
             return;
         }
         Some(Ok(Ok(outcome))) => outcome,
@@ -216,17 +216,17 @@ fn finish_compress(
     let outcome = match result {
         None => {
             state.remove_job(job_id);
-            state.set_status("Falha ao compactar: a tarefa foi interrompida inesperadamente.");
+            state.set_error("Falha ao compactar: a tarefa foi interrompida inesperadamente.");
             return;
         }
         Some(Err(panic_msg)) => {
             state.remove_job(job_id);
-            state.set_status(format!("Falha ao compactar: {panic_msg}"));
+            state.set_error(format!("Falha ao compactar: {panic_msg}"));
             return;
         }
         Some(Ok(Err(err))) => {
             state.remove_job(job_id);
-            state.set_status(format_compress_error(&err));
+            state.set_error(format_compress_error(&err));
             return;
         }
         Some(Ok(Ok(outcome))) => outcome,

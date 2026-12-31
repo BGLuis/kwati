@@ -12,16 +12,17 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
+      rev = self.rev or self.dirtyRev or null;
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
       packages = forAllSystems (pkgs: rec {
-        kwati = pkgs.callPackage ./nix/package.nix { };
+        kwati = pkgs.callPackage ./nix/package.nix { inherit rev; };
         default = kwati;
       });
 
       overlays.default = final: _prev: {
-        kwati = final.callPackage ./nix/package.nix { };
+        kwati = final.callPackage ./nix/package.nix { inherit rev; };
       };
 
       devShells = forAllSystems (pkgs: {

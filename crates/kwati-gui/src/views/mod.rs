@@ -62,12 +62,13 @@ use crate::actions::operations::{
 use crate::actions::remote_sync::RemotePollerHost;
 use crate::actions::{
     DisconnectRemote, ManageServers, OpenProperties, OpenSettings, ReconnectRemote, RefreshListing,
-    TogglePreview, ToggleSidebar,
+    ReportProblem, TogglePreview, ToggleSidebar,
 };
 use crate::components::{Ellipsize, Tooltip};
 use crate::layout::{
     sheet_left_margin, PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT,
 };
+use crate::logging;
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     ScalarTransition, SETTLE, STATUS_POP_START_SCALE,
@@ -652,6 +653,12 @@ impl MainView {
         cx.notify();
     }
 
+    fn set_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |state, _| state.set_error(message));
+        cx.notify();
+    }
+
     fn open_dialog(
         &mut self,
         window: &mut Window,
@@ -894,7 +901,7 @@ impl MainView {
                     dialogs.open_confirm_executable(path, kind, true, cx)
                 }),
                 Err(err) => {
-                    this.set_status(format!("Falha ao executar {display_name}: {err}"), cx);
+                    this.set_error(format!("Falha ao executar {display_name}: {err}"), cx);
                 }
             });
         })
@@ -943,10 +950,7 @@ impl MainView {
                             .await;
                         if let Err(err) = result {
                             let _ = this.update(cx, |this, cx| {
-                                this.set_status(
-                                    format!("Falha ao abrir com {app_name}: {err}"),
-                                    cx,
-                                );
+                                this.set_error(format!("Falha ao abrir com {app_name}: {err}"), cx);
                             });
                         }
                     })
@@ -977,7 +981,7 @@ impl MainView {
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
                             let _ = this.update(cx, |this, cx| {
-                                this.set_status(format!("Falha ao escolher aplicativo: {err}"), cx);
+                                this.set_error(format!("Falha ao escolher aplicativo: {err}"), cx);
                             });
                             return;
                         }
@@ -992,7 +996,7 @@ impl MainView {
                         .await;
                     if let Err(err) = result {
                         let _ = this.update(cx, |this, cx| {
-                            this.set_status(format!("Falha ao abrir aplicativo: {err}"), cx);
+                            this.set_error(format!("Falha ao abrir aplicativo: {err}"), cx);
                         });
                     }
                 })
@@ -1100,7 +1104,7 @@ impl MainView {
                         .sidebar
                         .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
                     if let Err(err) = res {
-                        self.set_status(err, cx);
+                        self.set_error(err, cx);
                     }
                 }
                 self.list.read(cx).focus_handle.focus(window);
@@ -1170,7 +1174,7 @@ impl MainView {
                     .sidebar
                     .update(cx, |sidebar, cx| sidebar.remove_place_in_state(index, cx));
                 if let Err(err) = res {
-                    self.set_status(err, cx);
+                    self.set_error(err, cx);
                 }
                 self.focus_active_content(window, cx);
             }
@@ -1223,7 +1227,7 @@ impl MainView {
                         .sidebar
                         .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
                     if let Err(err) = res {
-                        self.set_status(err, cx);
+                        self.set_error(err, cx);
                     }
                 }
                 self.focus_active_content(window, cx);
@@ -1432,6 +1436,18 @@ impl MainView {
                 settings.open(cx);
                 settings.focus(window, cx);
             }
+        });
+    }
+
+    fn on_report_problem(
+        &mut self,
+        _: &ReportProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| settings.close(cx));
+        self.open_dialog(window, cx, |dialogs, cx| {
+            dialogs.open_report_problem(logging::default_path(), cx)
         });
     }
 
@@ -1937,6 +1953,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_new_folder))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_report_problem))
             .on_action(cx.listener(Self::on_open_properties))
             .on_action(cx.listener(Self::on_manage_servers))
             .on_action(cx.listener(Self::on_toggle_search))

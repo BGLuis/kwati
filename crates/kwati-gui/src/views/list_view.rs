@@ -780,7 +780,7 @@ impl ListView {
 
         let Some(backend) = self.app_state.read(cx).backend_for(&source) else {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Servidor não está conectado")
+                state.set_error("Servidor não está conectado")
             });
             self.rename_input.update(cx, |input, cx| {
                 input.trigger_shake(cx);
@@ -825,7 +825,7 @@ impl ListView {
                         if let Some(state) = this.rename_state.as_mut() {
                             state.pending = false;
                         }
-                        this.app_state.update(cx, |state, _| state.set_status(err));
+                        this.app_state.update(cx, |state, _| state.set_error(err));
                         this.rename_input.update(cx, |input, cx| {
                             input.trigger_shake(cx);
                         });
@@ -2151,7 +2151,7 @@ impl ListView {
                     let open = self.app_state.read(cx).local_opener();
                     if let Err(err) = open(&path) {
                         self.app_state.update(cx, |state, _cx| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível abrir {}: {err}",
                                 path.display()
                             ));
@@ -2227,7 +2227,7 @@ impl ListView {
                         }
                         OpenOutcome::Done(Err(msg)) => {
                             this.app_state.update(cx, |state, cx| {
-                                state.set_status(msg);
+                                state.set_error(msg);
                                 cx.notify();
                             });
                         }

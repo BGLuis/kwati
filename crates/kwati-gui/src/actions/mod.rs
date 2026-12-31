@@ -24,6 +24,7 @@ actions!(
         DisconnectRemote,
         RefreshListing,
         ManageServers,
+        ReportProblem,
     ]
 );
 

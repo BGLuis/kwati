@@ -1,6 +1,9 @@
 pub mod actions;
 pub mod components;
+pub mod diagnostics;
+pub mod hang;
 pub mod layout;
+pub mod logging;
 pub mod motion;
 pub mod remote;
 pub mod state;
