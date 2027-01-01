@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -409,12 +409,15 @@ pub struct AppState {
     entry_index: Arc<HashMap<PathBuf, usize>>,
     entry_groups: Option<Arc<PreparedGroups>>,
     pub selection: Selection,
-    /// Where the last range ended, and the selection revision this holds for.
+    /// The end of the last range that `Shift` moves, and the selection revision this holds for.
+    /// After any other change of the selection, that end is the anchor.
     selection_cursor: Option<(Location, u64)>,
     pub trash_active: bool,
     pub trash_items: Arc<Vec<TrashItem>>,
     pub trash_selection: HashSet<OsString>,
     pub trash_selection_anchor: Option<OsString>,
+    /// The end of a range that `Shift` moves, when it is not the anchor.
+    trash_selection_cursor: Option<OsString>,
     pub trash_loading: bool,
     pub trash_revision: u64,
     pub trash_sort_column: TrashSortColumn,
@@ -550,6 +553,7 @@ impl AppState {
             trash_items: Arc::new(Vec::new()),
             trash_selection: HashSet::new(),
             trash_selection_anchor: None,
+            trash_selection_cursor: None,
             trash_loading: false,
             trash_revision: 0,
             trash_sort_column: TrashSortColumn::DeletedAt,
@@ -1720,8 +1724,7 @@ impl AppState {
         self.cancel_load();
         self.is_sort_owed = false;
         self.trash_active = true;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         self.preview_state = None;
         self.reload_trash();
     }
@@ -1734,8 +1737,7 @@ impl AppState {
         self.trash_active = false;
         self.trash_task = None;
         self.trash_loading = false;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         // Opening the trash may have cancelled a sort, and reading the folder may fail.
         self.arrange_as_chosen();
         self.reload_entries();
@@ -1781,18 +1783,28 @@ impl AppState {
         }
     }
 
-    /// Replaces the listed trash items while preserving selection by `TrashItem::id`.
+    /// Replaces the listed trash items while preserving selection by `TrashItem::id`. An end of
+    /// the range that left goes to the nearest item still selected.
     pub fn set_trash_items(&mut self, items: Vec<TrashItem>) {
         self.trash_revision = self.trash_revision.wrapping_add(1);
         let valid_ids: HashSet<OsString> = items.iter().map(|i| i.id.clone()).collect();
         self.trash_selection.retain(|id| valid_ids.contains(id));
-        if !self
-            .trash_selection_anchor
-            .as_ref()
-            .is_some_and(|a| valid_ids.contains(a))
-        {
-            self.trash_selection_anchor = None;
-        }
+        let still_listed = |end: OsString| {
+            if valid_ids.contains(&end) {
+                return Some(end);
+            }
+            let end_ix = self.trash_items.iter().position(|item| item.id == end)?;
+            self.trash_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| self.trash_selection.contains(&item.id))
+                .min_by_key(|(ix, _)| ix.abs_diff(end_ix))
+                .map(|(_, item)| item.id.clone())
+        };
+        let anchor = self.trash_selection_anchor.clone().and_then(still_listed);
+        let cursor = self.trash_selection_cursor.clone().and_then(still_listed);
+        self.trash_selection_anchor = anchor;
+        self.trash_selection_cursor = cursor;
         self.trash_items = Arc::new(items);
     }
 
@@ -1842,7 +1854,7 @@ impl AppState {
     }
 
     pub fn select_trash_only(&mut self, id: OsString) {
-        self.trash_selection.clear();
+        self.clear_trash_selection();
         self.trash_selection_anchor = Some(id.clone());
         self.trash_selection.insert(id);
     }
@@ -1850,8 +1862,9 @@ impl AppState {
     pub fn toggle_trash_item(&mut self, id: OsString) {
         if !self.trash_selection.remove(&id) {
             self.trash_selection.insert(id.clone());
-            self.trash_selection_anchor = Some(id);
         }
+        self.trash_selection_anchor = Some(id);
+        self.trash_selection_cursor = None;
     }
 
     pub fn select_trash_index(&mut self, index: usize) {
@@ -1860,16 +1873,31 @@ impl AppState {
         }
     }
 
+    fn trash_index_of(&self, id: &OsStr) -> Option<usize> {
+        self.trash_items.iter().position(|item| item.id == id)
+    }
+
+    fn trash_anchor_index(&self) -> Option<usize> {
+        self.trash_selection_anchor
+            .as_deref()
+            .and_then(|anchor| self.trash_index_of(anchor))
+            .or_else(|| self.selected_trash_index())
+    }
+
+    /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
+    pub fn trash_cursor_index(&self) -> Option<usize> {
+        self.trash_selection_cursor
+            .as_deref()
+            .and_then(|cursor| self.trash_index_of(cursor))
+            .or_else(|| self.trash_anchor_index())
+    }
+
     pub fn select_trash_range_to(&mut self, target_index: usize, keep_existing: bool) {
         let Some(target_item) = self.trash_items.get(target_index) else {
             return;
         };
         let target_id = target_item.id.clone();
-        let anchor_idx = self
-            .trash_selection_anchor
-            .as_ref()
-            .and_then(|anchor| self.trash_items.iter().position(|item| &item.id == anchor));
-        let (start, end, preserved_anchor) = match anchor_idx {
+        let (start, end, preserved_anchor) = match self.trash_anchor_index() {
             Some(a_idx) => {
                 let anchor_id = self.trash_items[a_idx].id.clone();
                 if a_idx <= target_index {
@@ -1878,7 +1906,7 @@ impl AppState {
                     (target_index, a_idx, anchor_id)
                 }
             }
-            None => (target_index, target_index, target_id),
+            None => (target_index, target_index, target_id.clone()),
         };
         if !keep_existing {
             self.trash_selection.clear();
@@ -1887,6 +1915,7 @@ impl AppState {
             self.trash_selection.insert(item.id.clone());
         }
         self.trash_selection_anchor = Some(preserved_anchor);
+        self.trash_selection_cursor = Some(target_id);
     }
 
     pub fn select_all_trash_items(&mut self) {
@@ -1900,9 +1929,14 @@ impl AppState {
         }
     }
 
-    pub fn clear_trash_selection(&mut self) {
+    /// Clears the selection and the anchor, which may be on an item that is not selected. Returns
+    /// whether there was anything to clear.
+    pub fn clear_trash_selection(&mut self) -> bool {
+        let had_any = !self.trash_selection.is_empty() || self.trash_selection_anchor.is_some();
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
+        self.trash_selection_cursor = None;
+        had_any
     }
 
     pub fn select_next_trash(&mut self) -> Option<usize> {
@@ -3540,15 +3574,37 @@ impl AppState {
         self.entries = listing.entries;
         self.entry_index = listing.index;
         self.entry_groups = listing.groups;
+        self.retain_listed_selection(&replaced.index);
         if let Some(foreground) = &self.foreground {
             let background = foreground.cx.background_executor();
             background.spawn(async move { drop(replaced) }).detach();
         }
+    }
+
+    /// Drops the selected entries that are no longer listed. An end of the range that is among
+    /// them goes to the nearest entry still selected, by the order of `previous_index`.
+    fn retain_listed_selection(&mut self, previous_index: &HashMap<PathBuf, usize>) {
+        let anchor = self.selection.anchor().cloned();
+        let cursor = self.range_cursor().cloned();
         let mut selection = std::mem::take(&mut self.selection);
-        selection.retain(|location| {
+        let is_listed = |location: &Location| {
             self.matches_current_backend(location) && self.entry_index.contains_key(location.path())
-        });
+        };
+        selection.retain(is_listed);
+        let still_listed = |end: Location| {
+            if is_listed(&end) {
+                return Some(end);
+            }
+            let end_ix = *previous_index.get(end.path())?;
+            selection
+                .iter()
+                .filter_map(|location| Some((*previous_index.get(location.path())?, location)))
+                .min_by_key(|(ix, _)| (ix.abs_diff(end_ix), *ix))
+                .map(|(_, location)| location.clone())
+        };
+        let (anchor, cursor) = (anchor.and_then(still_listed), cursor.and_then(still_listed));
         self.selection = selection;
+        self.set_range_ends(anchor, cursor);
     }
 
     pub(crate) fn listing(&self) -> PreparedListing {
@@ -3670,21 +3726,63 @@ impl AppState {
     }
 
     /// Selects every listed entry using `location_of` so both local and remote entries work.
+    /// The ends of the range stay where they were.
     pub fn select_all_entries(&mut self) {
-        let first = self.entries.first().map(|e| self.location_of(e));
+        let anchor = self.selection.anchor().cloned();
+        let cursor = self.range_cursor().cloned();
         for entry in self.entries.iter() {
             self.selection.select(self.location_of(entry));
         }
-        if self.selection.anchor().is_none() {
-            if let Some(first) = first {
-                self.selection.set_anchor(Some(first));
-            }
-        }
+        self.set_range_ends(anchor, cursor);
     }
 
-    /// Clears the selection and anchor.
-    pub fn clear_selection(&mut self) {
+    /// Selects only `location`, as a press on it does. A larger selection that holds it stays, for
+    /// a drag or a menu to act on all of it. Returns whether anything changed.
+    pub fn press_location(&mut self, location: Location) -> bool {
+        let is_picked = self.selection.len() > 1 || self.selection.anchor() == Some(&location);
+        if is_picked && self.selection.contains(&location) {
+            return false;
+        }
+        self.selection.select_only(location);
+        true
+    }
+
+    /// Clears the selection and the anchor, which may be on an entry that is not selected. Returns
+    /// whether there was anything to clear.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selection.is_empty() && self.selection.anchor().is_none() {
+            return false;
+        }
         self.selection.clear();
+        true
+    }
+
+    fn listed_index(&self, location: &Location) -> Option<usize> {
+        self.matches_current_backend(location)
+            .then(|| self.entry_index_of(location.path()))
+            .flatten()
+    }
+
+    fn range_cursor(&self) -> Option<&Location> {
+        self.selection_cursor
+            .as_ref()
+            .filter(|(_, revision)| *revision == self.selection.revision())
+            .map(|(cursor, _)| cursor)
+    }
+
+    fn set_range_ends(&mut self, anchor: Option<Location>, cursor: Option<Location>) {
+        self.selection.set_anchor(anchor);
+        self.selection_cursor = cursor.map(|cursor| (cursor, self.selection.revision()));
+    }
+
+    /// Returns the index of the anchor, the end of a range that `Shift` keeps in place: the entry
+    /// last picked by itself, even if that took it out of the selection. Without one, a range
+    /// starts at the first selected entry.
+    fn selection_anchor_index(&self) -> Option<usize> {
+        self.selection
+            .anchor()
+            .and_then(|anchor| self.listed_index(anchor))
+            .or_else(|| self.selected_index())
     }
 
     /// Selects the range between the current anchor and `target_index`, preserving the anchor.
@@ -3694,12 +3792,7 @@ impl AppState {
             return;
         };
         let target_loc = self.location_of(target_entry);
-        let anchor_idx = self
-            .selection
-            .anchor()
-            .filter(|anchor| self.matches_current_backend(anchor))
-            .and_then(|anchor| self.entry_index_of(anchor.path()));
-        let (start, end, preserved_anchor) = match anchor_idx {
+        let (start, end, preserved_anchor) = match self.selection_anchor_index() {
             Some(a_idx) => {
                 let anchor_loc = self.location_of(&self.entries[a_idx]);
                 if a_idx <= target_index {
@@ -3717,34 +3810,14 @@ impl AppState {
         for entry in &self.entries[start..=end] {
             self.selection.select(self.location_of(entry));
         }
-        self.selection.set_anchor(Some(preserved_anchor));
-        self.selection_cursor = Some((target_loc, self.selection.revision()));
+        self.set_range_ends(Some(preserved_anchor), Some(target_loc));
     }
 
     /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
     pub fn selection_cursor_index(&self) -> Option<usize> {
-        let index_of = |location: &Location| {
-            self.matches_current_backend(location)
-                .then(|| self.entry_index_of(location.path()))
-                .flatten()
-        };
-        let cursor = self
-            .selection_cursor
-            .as_ref()
-            .filter(|(_, revision)| *revision == self.selection.revision())
-            .and_then(|(cursor, _)| index_of(cursor));
-        if cursor.is_some() {
-            return cursor;
-        }
-        let first = self.selected_index()?;
-        if self.selection.anchor().and_then(index_of) != Some(first) {
-            return Some(first);
-        }
-        self.selection
-            .iter()
-            .filter(|location| self.matches_current_backend(location))
-            .filter_map(|location| self.entry_index.get(location.path()).copied())
-            .max()
+        self.range_cursor()
+            .and_then(|cursor| self.listed_index(cursor))
+            .or_else(|| self.selection_anchor_index())
     }
 
     /// Replaces (or merges into `base_locations`) the selection with the listed entries at `indices`.
@@ -3759,19 +3832,16 @@ impl AppState {
                 self.selection.select(loc.clone());
             }
         }
-        let mut first_touched = None;
+        let (mut first, mut last) = (None, None);
         for ix in indices {
             if let Some(entry) = self.entries.get(ix) {
-                let loc = self.location_of(entry);
-                if first_touched.is_none() {
-                    first_touched = Some(loc.clone());
-                }
-                self.selection.select(loc);
+                first = first.or(Some(ix));
+                last = Some(ix);
+                self.selection.select(self.location_of(entry));
             }
         }
-        if let Some(first) = first_touched {
-            self.selection.set_anchor(Some(first));
-        }
+        let location_at = |ix: usize| self.location_of(&self.entries[ix]);
+        self.set_range_ends(first.map(location_at), last.map(location_at));
     }
 
     /// Returns whether `entry` (under `current_location`) is selected.

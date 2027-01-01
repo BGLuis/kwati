@@ -664,6 +664,173 @@ fn the_whole_width_of_a_trash_row_selects_it_when_trash_scrolls(cx: &mut TestApp
     );
 }
 
+/// Opens the trash with `item-00` to `item-59`, which the real trash has no part in.
+fn show_trash_rows(main: &Entity<MainView>, cx: &mut VisualTestContext) {
+    main.update_in(cx, |main, window, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.trash_active = true;
+            state.clear_trash_selection();
+            state.set_trash_items(
+                (0..60)
+                    .map(|ix| TrashItem {
+                        id: format!("item-{ix:02}").into(),
+                        name: format!("trashed_{ix:02}.txt").into(),
+                        original_parent: PathBuf::from("/a"),
+                        time_deleted: ix,
+                    })
+                    .collect(),
+            );
+            cx.notify();
+        });
+        main.trash.read(cx).focus_handle.focus(window);
+    });
+    cx.run_until_parked();
+}
+
+fn change_trash(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    change: impl FnOnce(&mut AppState),
+) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            change(state);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn trash_rows_after(main: &Entity<MainView>, cx: &mut VisualTestContext, keys: &str) -> Vec<usize> {
+    cx.simulate_keystrokes(keys);
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        (0..state.trash_items.len())
+            .filter(|&ix| state.trash_selection.contains(&state.trash_items[ix].id))
+            .collect()
+    })
+}
+
+fn rows(range: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+    range.collect()
+}
+
+#[gpui::test]
+fn shift_extends_the_trash_selection_with_the_keys(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("shift_keys");
+    let (main, cx) = open_window(cx, &fixture.root);
+    show_trash_rows(&main, cx);
+
+    change_trash(&main, cx, |state| state.select_trash_index(30));
+    for (key, expected) in [
+        ("shift-down", rows(30..=31)),
+        ("shift-down", rows(30..=32)),
+        ("shift-up", rows(30..=31)),
+        ("shift-pagedown", rows(30..=51)),
+        ("shift-end", rows(30..=59)),
+        ("shift-home", rows(0..=30)),
+        ("shift-pagedown", rows(20..=30)),
+        ("shift-pageup", rows(0..=30)),
+        ("end", vec![59]),
+        ("shift-up", rows(58..=59)),
+    ] {
+        assert_eq!(trash_rows_after(&main, cx, key), expected, "{key}");
+    }
+
+    let offset = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let scroll = main.trash.read(cx).scroll_handle.0.borrow();
+            scroll.base_handle.offset().y
+        })
+    };
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(offset(cx), px(0.));
+    cx.simulate_keystrokes("shift-end");
+    cx.run_until_parked();
+    assert!(offset(cx) < px(0.), "the last row must come into view");
+
+    change_trash(&main, cx, |state| state.set_trash_items(Vec::new()));
+    for key in ["shift-down", "shift-up", "shift-end", "shift-pagedown"] {
+        assert!(trash_rows_after(&main, cx, key).is_empty(), "{key}");
+    }
+}
+
+// The same anchor as in a folder.
+#[gpui::test]
+fn the_trash_extends_from_the_item_last_picked(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("shift_anchor");
+    let (main, cx) = open_window(cx, &fixture.root);
+
+    show_trash_rows(&main, cx);
+    change_trash(&main, cx, |state| {
+        state.toggle_trash_item("item-02".into());
+        state.toggle_trash_item("item-08".into());
+    });
+    assert_eq!(trash_rows_after(&main, cx, "shift-down"), rows(8..=9));
+
+    show_trash_rows(&main, cx);
+    change_trash(&main, cx, |state| {
+        state.toggle_trash_item("item-02".into());
+        state.toggle_trash_item("item-08".into());
+        state.toggle_trash_item("item-08".into());
+    });
+    assert_eq!(trash_rows_after(&main, cx, "shift-pagedown"), rows(8..=28));
+
+    assert_eq!(
+        trash_rows_after(&main, cx, "ctrl-a shift-end"),
+        rows(8..=59)
+    );
+
+    // With the mouse: a click on the only item still selected picks it again, and Escape leaves
+    // nothing to extend from.
+    show_trash_rows(&main, cx);
+    let origin = main.read_with(cx, |main, cx| {
+        let scroll = main.trash.read(cx).scroll_handle.0.borrow();
+        scroll.base_handle.bounds().origin
+    });
+    let click = |cx: &mut VisualTestContext, ix: usize, modifiers: Modifiers| {
+        let position = origin + point(px(80.), px(24.) * ix as f32 + px(12.));
+        cx.simulate_mouse_move(position, None, modifiers);
+        cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+    };
+    let toggle_5_and_twice_8 = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("home escape");
+        cx.run_until_parked();
+        for ix in [5, 8, 8] {
+            click(cx, ix, Modifiers::secondary_key());
+        }
+    };
+    toggle_5_and_twice_8(cx);
+    click(cx, 5, Modifiers::none());
+    assert_eq!(trash_rows_after(&main, cx, "shift-down"), rows(5..=6));
+    toggle_5_and_twice_8(cx);
+    click(cx, 5, Modifiers::secondary_key());
+    assert_eq!(trash_rows_after(&main, cx, "escape shift-down"), [0]);
+
+    for (first, last, gone, key, expected) in [
+        (10, 15, 10, "shift-down", rows(10..=15)),
+        (15, 10, 15, "shift-up", rows(9..=14)),
+        (10, 15, 15, "shift-down", rows(10..=15)),
+    ] {
+        show_trash_rows(&main, cx);
+        change_trash(&main, cx, |state| {
+            state.select_trash_index(first);
+            state.select_trash_range_to(last, false);
+            let mut items = state.trash_items.to_vec();
+            items.remove(gone);
+            state.set_trash_items(items);
+        });
+        assert_eq!(
+            trash_rows_after(&main, cx, key),
+            expected,
+            "{first} to {last} without {gone}"
+        );
+    }
+}
+
 #[gpui::test]
 fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppContext) {
     let fixture = TrashFixture::new("density");
