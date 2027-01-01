@@ -5,6 +5,7 @@ use kwati_core::{
     RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read, Write};
@@ -193,6 +194,10 @@ impl Backend for MemBackend {
             return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into());
         }
         self.delete_permanently(location, Confirmed::user_confirmed())
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(
@@ -787,6 +792,10 @@ impl Backend for AliasingBackend {
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.files.remove_dir(&self.real(location))
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(

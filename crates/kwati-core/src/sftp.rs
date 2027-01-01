@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -591,6 +592,10 @@ impl Backend for SftpBackend {
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.block(self.sftp.remove_dir(self.path(location)?))
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(

@@ -278,6 +278,10 @@ impl Backend for MemBackend {
         Ok(())
     }
 
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,
@@ -378,6 +382,10 @@ impl Backend for CaseInsensitive {
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.files.remove_dir(&lower_case(location))
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(
