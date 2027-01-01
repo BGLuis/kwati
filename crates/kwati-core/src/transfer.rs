@@ -2,7 +2,9 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 
-use crate::same_dir::{is_already_in, refuse_into_itself, refuse_replacing_holder};
+use crate::same_dir::{
+    is_already_in, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
+};
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
     EntryMeta, Location, Progress,
@@ -62,6 +64,15 @@ fn run(
         ))
     })?;
     refuse_into_itself(from, dest_dir)?;
+    let target = dest_dir.join(name);
+    refuse_merging_into_source(from, &target, options.policy, |location| {
+        // Symlinks are not copied between backends, so they replace nothing.
+        Ok::<_, BackendError>(
+            stat_if_exists(src, location)?
+                .filter(|meta| meta.kind != EntryKind::Symlink)
+                .map(|meta| meta.kind == EntryKind::Dir),
+        )
+    })?;
     let mut job = Job {
         src,
         dst,
@@ -74,7 +85,7 @@ fn run(
         buf: Vec::new(),
     };
     job.report();
-    match job.entry(from, &dest_dir.join(name)) {
+    match job.entry(from, &target) {
         Ok(true) => Ok((CopyOutcome::Completed, job.skipped)),
         Ok(false) => {
             job.rollback();

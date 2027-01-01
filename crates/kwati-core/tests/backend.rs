@@ -514,3 +514,143 @@ fn moving_a_remote_entry_onto_itself_keeps_it() {
 
     assert_eq!(server.get("/docs/a.txt"), Some(Some(b"a".to_vec())));
 }
+
+/// Moving or copying `a/x/x` into `a` merges it into `a/x`, where its own `x` lands on the source.
+#[test]
+fn a_merge_between_backends_that_reaches_its_own_source_is_refused() {
+    let files = [
+        ("a/x/x/f", "outer"),
+        ("a/x/x/x/f", "inner"),
+        ("a/x/x/x/g", "only"),
+    ];
+    for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+        for transfer in [move_between, copy_between] {
+            let dir = TestDir::new("merge_reaches_source");
+            fs::create_dir_all(dir.path.join("a/x/x/x")).unwrap();
+            for (path, content) in files {
+                fs::write(dir.path.join(path), content).unwrap();
+            }
+            let local = LocalBackend::new();
+
+            let result = transfer(
+                &local,
+                &Location::Local(dir.path.join("a/x/x")),
+                &local,
+                &Location::Local(dir.path.join("a")),
+                &options(policy),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{policy:?}");
+            for (path, content) in files {
+                let kept = fs::read_to_string(dir.path.join(path)).unwrap();
+                assert_eq!(kept, content, "{path}");
+            }
+            assert!(!dir.path.join("a/x/x/g").exists());
+            assert!(!dir.path.join("a/x/f").exists());
+
+            let server = MemBackend::with(&[
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/x", None),
+                ("/a/x/x/x", None),
+                ("/a/x/x/f", Some("outer")),
+                ("/a/x/x/x/f", Some("inner")),
+                ("/a/x/x/x/g", Some("only")),
+            ]);
+            let before = server.tree.lock().unwrap().clone();
+
+            let result = transfer(
+                &server,
+                &remote("/a/x/x"),
+                &server,
+                &remote("/a"),
+                &options(policy),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{policy:?}");
+            assert_eq!(*server.tree.lock().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn a_remote_folder_still_merges_into_the_one_that_holds_it() {
+    let server = MemBackend::with(&[
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/x", None),
+        ("/a/x/x/f", Some("f")),
+    ]);
+
+    move_between(
+        &server,
+        &remote("/a/x/x"),
+        &server,
+        &remote("/a"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/a/x/f"), Some(Some(b"f".to_vec())));
+    assert_eq!(server.get("/a/x/x"), None);
+}
+
+/// Replacing the folder that holds the source with a file is refused before the other entries
+/// replace anything. The names sort before `x`, so without that they would be replaced first.
+#[test]
+fn a_file_facing_the_folder_that_holds_the_source_is_refused_up_front_between_backends() {
+    let nodes = [
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/d", None),
+        ("/a/x/d/old", Some("old")),
+        ("/a/x/k", Some("old")),
+        ("/a/x/x", None),
+        ("/a/x/x/d", Some("new")),
+        ("/a/x/x/k", Some("new")),
+        ("/a/x/x/x", Some("file")),
+    ];
+    for transfer in [move_between, copy_between] {
+        let server = MemBackend::with(&nodes);
+        let before = server.tree.lock().unwrap().clone();
+
+        let result = transfer(
+            &server,
+            &remote("/a/x/x"),
+            &server,
+            &remote("/a"),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.is_err());
+        assert_eq!(*server.tree.lock().unwrap(), before);
+    }
+}
+
+/// Symlinks are not copied between backends, so one never faces the folder in the target.
+#[cfg(unix)]
+#[test]
+fn a_symlink_facing_the_source_does_not_stop_a_copy_between_backends() {
+    let dir = TestDir::new("symlink_faces_source");
+    let src = dir.path.join("x/x");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), "f").unwrap();
+    std::os::unix::fs::symlink("f", src.join("x")).unwrap();
+
+    copy_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &LocalBackend::new(),
+        &Location::Local(dir.path.clone()),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(dir.path.join("x/f")).unwrap(), "f");
+    assert!(src.join("x").is_symlink());
+}
