@@ -9,7 +9,7 @@ use std::time::Duration;
 use russh::client::{self, Handle};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::error::Error as SftpError;
-use russh_sftp::client::fs::File;
+use russh_sftp::client::fs::{File, ReadDir};
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode, Version};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -381,8 +381,9 @@ impl SftpBackend {
         Ok(self.rt.block_on(op).map_err(sftp_error)?)
     }
 
-    /// `parent` is the real path of the folder that holds `path`, when the server told it. Someone
-    /// may put a link in the place of any folder on the way, and everything goes by path.
+    /// Deletes a folder found in another one. `parent` is the real path of that one, when the server
+    /// told it. Someone may put a link in the place of any folder on the way, and everything goes by
+    /// path.
     fn delete_tree(&self, path: &str, parent: Option<&str>) -> Result<(), BackendError> {
         let entries = self.block(self.sftp.read_dir(path))?;
         let real = self.real_folder(path)?;
@@ -394,6 +395,16 @@ impl SftpBackend {
                 return Err(replaced(path));
             }
         }
+        self.delete_listed(path, entries, real)
+    }
+
+    /// Deletes `entries`, and then the folder `path` that held them while its real path was `real`.
+    fn delete_listed(
+        &self,
+        path: &str,
+        entries: ReadDir,
+        real: Option<String>,
+    ) -> Result<(), BackendError> {
         for (n, entry) in entries.enumerate() {
             let is_dir = entry.file_type() == FileType::Dir;
             // Without resolved real paths, a folder of this name would pass where a link leads.
@@ -421,6 +432,10 @@ impl SftpBackend {
         if self.exists(path)? != Some(FileType::Dir) {
             return Err(replaced(path));
         }
+        self.real_path(path)
+    }
+
+    fn real_path(&self, path: &str) -> Result<Option<String>, BackendError> {
         match self.block(self.sftp.canonicalize(path)) {
             Ok(real) => Ok(Some(real).filter(|real| real.starts_with('/'))),
             // The server does not tell it.
@@ -703,12 +718,18 @@ impl Backend for SftpBackend {
         if self.exists(&path)? != Some(FileType::Dir) {
             return self.block(self.sftp.remove_file(path));
         }
+        // Taken before the listing, so that a link put there after it shows as another path.
+        let real = self.real_path(&path)?;
         if let (Some(dir), Some(name)) = (location.parent(), location.file_name()) {
             if !self.remove_links(&dir, &[name.to_owned()])?.is_empty() {
                 return Ok(());
             }
         }
-        self.delete_tree(&path, None)
+        let entries = self.block(self.sftp.read_dir(path.as_str()))?;
+        if self.real_folder(&path)? != real {
+            return Err(replaced(&path));
+        }
+        self.delete_listed(&path, entries, real)
     }
 }
 

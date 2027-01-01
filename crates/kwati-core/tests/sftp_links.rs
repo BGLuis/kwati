@@ -23,6 +23,12 @@ use russh_sftp::protocol::{
 };
 use tokio::runtime::Runtime;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Swap {
+    AfterTopListing,
+    AfterFirstRemoval,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Answers {
     lstat_follows: bool,
@@ -31,8 +37,8 @@ struct Answers {
     has_lsetstat: bool,
     /// The top folder can be used, but not listed.
     top_is_unlisted: bool,
-    /// Once the first folder is removed, someone puts the link `lk` in the place of the folder `t`.
-    swaps: bool,
+    /// When someone puts the link `lk` in the place of the folder `t`.
+    swap: Option<Swap>,
 }
 
 const PROFTPD: Answers = Answers {
@@ -41,7 +47,7 @@ const PROFTPD: Answers = Answers {
     real_path_resolves: true,
     has_lsetstat: false,
     top_is_unlisted: false,
-    swaps: false,
+    swap: None,
 };
 
 #[derive(Clone)]
@@ -111,6 +117,15 @@ impl Disk {
     fn real(&self, path: &str) -> PathBuf {
         self.ssh.root.join(path.trim_start_matches('/'))
     }
+
+    fn swap_at(&mut self, now: Swap) -> io::Result<()> {
+        if self.ssh.answers.swap != Some(now) {
+            return Ok(());
+        }
+        self.ssh.answers.swap = None;
+        fs::rename(self.real("t"), self.real("gone"))?;
+        fs::rename(self.real("lk"), self.real("t"))
+    }
 }
 
 fn status(err: io::Error) -> StatusCode {
@@ -170,6 +185,9 @@ impl russh_sftp::server::Handler for Disk {
             .map_err(status)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             files.push(File::new(name, attributes(&meta)));
+        }
+        if path == "/" {
+            self.swap_at(Swap::AfterTopListing).map_err(status)?;
         }
         self.listings.insert(path.clone(), files);
         Ok(Handle { id, handle: path })
@@ -248,11 +266,7 @@ impl russh_sftp::server::Handler for Disk {
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
         let removed = fs::remove_dir(self.real(&path));
-        if self.ssh.answers.swaps {
-            self.ssh.answers.swaps = false;
-            fs::rename(self.real("t"), self.real("gone")).map_err(status)?;
-            fs::rename(self.real("lk"), self.real("t")).map_err(status)?;
-        }
+        self.swap_at(Swap::AfterFirstRemoval).map_err(status)?;
         done(id, removed)
     }
 }
@@ -454,7 +468,7 @@ fn a_folder_is_deleted_without_a_listing_of_its_parent_only_if_lstat_is_right() 
 #[test]
 fn a_delete_notices_a_link_in_the_place_of_a_folder_where_real_paths_are_not_resolved() {
     let s = Server::new(Answers {
-        swaps: true,
+        swap: Some(Swap::AfterFirstRemoval),
         ..Answers::default()
     });
     for n in 0..9 {
@@ -469,6 +483,18 @@ fn a_delete_notices_a_link_in_the_place_of_a_folder_where_real_paths_are_not_res
     for n in 0..9 {
         assert!(s.has(&format!("keep/{n}/f")), "keep/{n}/f was lost");
     }
+    let err = stopped.unwrap_err().to_string();
+    assert!(err.contains("was replaced meanwhile"), "{err}");
+}
+
+#[test]
+fn a_delete_notices_a_link_in_the_place_of_the_chosen_folder_after_it_was_listed() {
+    let s = Server::new(Answers {
+        swap: Some(Swap::AfterTopListing),
+        ..PROFTPD
+    });
+    let stopped = s.delete("t");
+    s.assert_keep_is_whole();
     let err = stopped.unwrap_err().to_string();
     assert!(err.contains("was replaced meanwhile"), "{err}");
 }
