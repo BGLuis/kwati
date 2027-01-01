@@ -10,6 +10,7 @@ use kwati_core::{
     Protocol, SearchHit, Settings, SortColumn, SortDirection, SortOrder, ThemePreference,
     ICON_TYPE_SPECS,
 };
+use kwati_gui::motion::MOUNT_INDETERMINATE_DELAY;
 use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
@@ -782,6 +783,10 @@ fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
         };
         state.connecting = Some("srv".into());
         state.set_network_status(NetworkMountStatus::Connecting);
+        // The progress bar appears after a delay, which could end between the two drawings.
+        state.connecting_since = state
+            .connecting_since
+            .and_then(|start| start.checked_sub(MOUNT_INDETERMINATE_DELAY));
         cx.notify();
     });
     assert_follows("a connection in progress", cx);

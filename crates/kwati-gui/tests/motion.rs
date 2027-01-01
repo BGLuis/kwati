@@ -271,6 +271,23 @@ fn tweens_between(from: Instant, low: f32, high: f32, value_at: impl Fn(Instant)
     })
 }
 
+/// When the transition read by `value_at` started, to the millisecond: the last instant since
+/// `before` at which it still had its first value. Reading the clock after the frame that starts
+/// it would add the time a slow runner takes to draw that frame.
+fn started_since(before: Instant, value_at: impl Fn(Instant) -> f32) -> Instant {
+    let first = value_at(before);
+    let (mut waiting, mut moving) = (before, Instant::now());
+    while moving - waiting > Duration::from_millis(1) {
+        let middle = waiting + (moving - waiting) / 2;
+        if value_at(middle) == first {
+            waiting = middle;
+        } else {
+            moving = middle;
+        }
+    }
+    waiting
+}
+
 fn pump_next_dialogs_frame(view: &gpui::Entity<RemoteDialogsView>, cx: &mut VisualTestContext) {
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
@@ -437,13 +454,16 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     let (view, vcx) = cx.add_window_view(|_, cx| RemoteDialogsView::new(state_for_view, cx));
     vcx.run_until_parked();
 
+    let before_toggle = Instant::now();
     view.update(vcx, |v, cx| {
         v.toggle_remember_password();
         cx.notify();
     });
     vcx.run_until_parked();
 
-    let t_toggle = Instant::now();
+    let t_toggle = view.read_with(vcx, |v, _| {
+        started_since(before_toggle, |at| v.remember_checkbox_motion(at, true).0)
+    });
     let (mid_val, mid_active) = view.read_with(vcx, |v, _| {
         v.remember_checkbox_motion(t_toggle + Duration::from_millis(80), true)
     });
@@ -468,10 +488,13 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     });
     vcx.run_until_parked();
 
+    let before_ftp = Instant::now();
     view.update(vcx, |v, cx| v.toggle_form_allow_insecure(cx));
     vcx.run_until_parked();
 
-    let t_ftp = Instant::now();
+    let t_ftp = view.read_with(vcx, |v, _| {
+        started_since(before_ftp, |at| v.insecure_ftp_checkbox_motion(at, true).0)
+    });
     let (ftp_mid_val, ftp_mid_active) = view.read_with(vcx, |v, _| {
         v.insecure_ftp_checkbox_motion(t_ftp + Duration::from_millis(80), true)
     });
@@ -493,10 +516,15 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     });
     vcx.run_until_parked();
 
+    let before_full = Instant::now();
     view.update(vcx, |v, cx| v.toggle_form_allow_insecure(cx));
     vcx.run_until_parked();
 
-    let t_full = Instant::now();
+    let t_full = view.read_with(vcx, |v, _| {
+        started_since(before_full, |at| {
+            v.insecure_ftp_checkbox_motion(at, false).0
+        })
+    });
     let (full_early_val, full_early_active) = view.read_with(vcx, |v, _| {
         v.insecure_ftp_checkbox_motion(t_full + Duration::from_millis(60), false)
     });
