@@ -3,7 +3,8 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 
 use crate::same_dir::{
-    is_already_in, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
+    comparable, is_already_in, path_below, refuse_into_itself, refuse_merging_into_source,
+    refuse_replacing_holder, remote_path_below, replaces_holder,
 };
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
@@ -24,12 +25,14 @@ pub fn copy_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
-    run(src, from, dst, dest_dir, options, on_progress).map(|(outcome, _)| outcome)
+    let known = Known::new(src, from, dest_dir)?;
+    run(src, from, dst, dest_dir, &known, options, on_progress).map(|(outcome, _)| outcome)
 }
 
 /// [`copy_between`], then removes the source once the copy completed. Entries skipped by
 /// [`ConflictPolicy::Skip`] stay on `src`, and so do the folders that still hold them. A failed
 /// or cancelled copy leaves the source intact, and an entry already in `dest_dir` is left alone.
+/// Fails, keeping the source, when what is in the target turns out to be the source itself.
 pub fn move_between(
     src: &dyn Backend,
     from: &Location,
@@ -39,14 +42,32 @@ pub fn move_between(
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
     // Replacing the target with `from` and then removing `from` would delete the only copy.
-    if is_already_in(from, dest_dir) {
+    let known = Known::new(src, from, dest_dir)?;
+    if is_already_in(&known.real_from, &known.real_dest) {
         return Ok(CopyOutcome::Completed);
     }
-    let (outcome, skipped) = run(src, from, dst, dest_dir, options, on_progress)?;
+    let (outcome, skipped) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
     if outcome == CopyOutcome::Completed {
         remove_moved(src, from, &skipped)?;
     }
     Ok(outcome)
+}
+
+/// What tells where a transfer leads, however its paths are spelled.
+struct Known {
+    /// The source and the destination as [`comparable`] gives them.
+    real_from: Location,
+    real_dest: Location,
+}
+
+impl Known {
+    fn new(src: &dyn Backend, from: &Location, dest_dir: &Location) -> Result<Self, BackendError> {
+        let (real_from, real_dest) = comparable(from, dest_dir, src)?;
+        Ok(Self {
+            real_from,
+            real_dest,
+        })
+    }
 }
 
 fn run(
@@ -54,6 +75,7 @@ fn run(
     from: &Location,
     dst: &dyn Backend,
     dest_dir: &Location,
+    known: &Known,
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(CopyOutcome, Vec<Location>), BackendError> {
@@ -63,16 +85,32 @@ fn run(
             "source has no file name",
         ))
     })?;
-    refuse_into_itself(from, dest_dir)?;
+    refuse_into_itself(&known.real_from, &known.real_dest)?;
     let target = dest_dir.join(name);
-    refuse_merging_into_source(from, &target, options.policy, |location| {
+    let below = match (from, &target) {
+        (Location::Local(from), Location::Local(target)) => path_below(from, target),
+        _ => remote_path_below(&known.real_from, &known.real_dest.join(name), src)?,
+    };
+    let is_dir = |location: &Location| {
         // Symlinks are not copied between backends, so they replace nothing.
         Ok::<_, BackendError>(
             stat_if_exists(src, location)?
                 .filter(|meta| meta.kind != EntryKind::Symlink)
                 .map(|meta| meta.kind == EntryKind::Dir),
         )
-    })?;
+    };
+    // Between local folders `Job::resolve_conflict` refuses this, which needs no spelling.
+    if options.policy == ConflictPolicy::Replace
+        && matches!(from, Location::Remote { .. })
+        && below
+            .as_ref()
+            .is_some_and(|below| !below.as_os_str().is_empty())
+        && is_dir(from)? == Some(false)
+        && is_dir(&target)? == Some(true)
+    {
+        return Err(replaces_holder().into());
+    }
+    refuse_merging_into_source(from, &target, below, options.policy, is_dir)?;
     let mut job = Job {
         src,
         dst,

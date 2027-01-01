@@ -197,6 +197,19 @@ fn wire_path(path: &Path) -> io::Result<String> {
     })
 }
 
+/// `text` up to the first quote that is not doubled, with the doubled ones as one.
+fn up_to_lone_quote(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut read = String::new();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next_if_eq(&'"').is_none() {
+            break;
+        }
+        read.push(c);
+    }
+    read
+}
+
 fn split_parent(path: &str) -> Option<(&str, &str)> {
     let (parent, name) = path.rsplit_once('/')?;
     (!name.is_empty()).then_some((if parent.is_empty() { "/" } else { parent }, name))
@@ -346,6 +359,39 @@ impl Session {
 
     fn list(&mut self, path: &str) -> FtpResult<Vec<String>> {
         session!(self, s => s.list(Some(path)))
+    }
+
+    /// The text that the server quotes for the folder `path`, or `None` when it quotes nothing.
+    fn pwd_of(&mut self, path: &str) -> io::Result<Option<String>> {
+        let reply = session!(self, s => s.cwd(path).and_then(|()| s.pwd()));
+        match reply {
+            Ok(reply) => Ok(Some(reply)),
+            Err(FtpError::UnexpectedResponse(reply)) if reply.status == Status::PathCreated => {
+                Ok(None)
+            }
+            Err(err) => Err(ftp_error(err)),
+        }
+    }
+
+    /// The path that the server gives to the folder `path`, or `None` when it gives none.
+    fn real_path(&mut self, path: &str) -> io::Result<Option<String>> {
+        let Some(reply) = self.pwd_of(path)? else {
+            return Ok(None);
+        };
+        if !reply.contains('"') {
+            return Ok(Some(reply));
+        }
+        // `reply` ends at the last quote of the line. RFC 959 doubles those in the path, but not
+        // every server does, so a reading only counts when it leads back to the same reply.
+        for path in [up_to_lone_quote(&reply), reply.clone()] {
+            if matches!(self.pwd_of(&path), Ok(Some(same)) if same == reply) {
+                return Ok(Some(path));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server gives the path of the folder in a form that cannot be read",
+        ))
     }
 
     fn mkdir(&mut self, path: &str) -> FtpResult<()> {
@@ -849,6 +895,23 @@ impl Backend for FtpBackend {
 
     fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
         self.with(location, |inner, path| Ok(inner.stat(path)?.modified))
+    }
+
+    /// Only for folders. Servers that keep the path as it was typed give that back.
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        let real = self.with(location, |inner, path| {
+            let real = inner.session.real_path(path);
+            // No other command depends on it, but a server may keep a folder in use from removal.
+            let _ = inner.session.pwd_of("/");
+            real
+        })?;
+        match real {
+            Some(path) if path.starts_with('/') => Ok(Location::Remote {
+                profile_id: self.profile_id.clone(),
+                path: path.into(),
+            }),
+            _ => Err(BackendError::Unsupported),
+        }
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {

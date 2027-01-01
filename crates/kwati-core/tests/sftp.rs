@@ -16,9 +16,9 @@
 //! `sftp_passphrase_key`.
 
 use kwati_core::{
-    copy_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy, ConnectionProfile,
-    CopyOptions, CopyOutcome, EntryKind, KnownHosts, LocalBackend, Location, Protocol, Secrets,
-    SecretsError, SftpBackend,
+    copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
+    ConnectionProfile, CopyOptions, CopyOutcome, EntryKind, KnownHosts, LocalBackend, Location,
+    Protocol, Secrets, SecretsError, SftpBackend,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -271,6 +271,49 @@ fn sftp_delete_symlink_never_follows() {
         .unwrap();
     assert!(s.backend.stat(&link).is_err());
     assert_eq!(s.get("keep/file"), b"safe");
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_move_recognises_a_folder_reached_through_a_symlink() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    for dir in ["a", "a/x", "a/x/x", "a/x/x/x"] {
+        s.backend.create_dir(&s.at(dir)).unwrap();
+    }
+    s.put("a/x/f", b"file");
+    s.put("a/x/x/x/g", b"only");
+    std::os::unix::fs::symlink(format!("{}/a/x", s.dir), s.at("link").path()).unwrap();
+    let move_to = |from: &str, dest_dir: &str| {
+        move_between(
+            &s.backend,
+            &s.at(from),
+            &s.backend,
+            &s.at(dest_dir),
+            &CopyOptions::new(ConflictPolicy::Replace, Arc::new(AtomicBool::new(false))),
+            &mut |_| {},
+        )
+    };
+
+    move_to("link/f", "a/x").unwrap();
+    assert_eq!(s.get("a/x/f"), b"file");
+
+    assert!(move_to("link/x", "a").is_err());
+    assert_eq!(s.get("a/x/x/x/g"), b"only");
+
+    // The symlink that the folder or the file faces is replaced, and not what it leads to.
+    s.put("a/h", b"file");
+    s.backend.create_dir(&s.at("b")).unwrap();
+    for name in ["x", "h"] {
+        let target = format!("{}/a/{name}", s.dir);
+        std::os::unix::fs::symlink(target, s.at(&format!("b/{name}")).path()).unwrap();
+        move_to(&format!("a/{name}"), "b").unwrap();
+    }
+    assert_eq!(s.get("b/x/x/x/g"), b"only");
+    assert_eq!(s.get("b/h"), b"file");
 }
 
 #[test]

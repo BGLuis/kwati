@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::same_dir::{refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder};
+use crate::same_dir::{
+    path_below, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
+};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -74,6 +76,7 @@ pub fn copy_entry(
     refuse_merging_into_source(
         &src.into(),
         &target.as_path().into(),
+        path_below(src, &target),
         options.policy,
         |location| match fs::symlink_metadata(location.path()) {
             Ok(meta) => Ok(Some(meta.is_dir())),

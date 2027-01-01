@@ -19,9 +19,9 @@
 //! - `_PLAIN_PORT`: a server that refuses `AUTH TLS`.
 
 use kwati_core::{
-    copy_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy, ConnectionProfile,
-    CopyOptions, CopyOutcome, EntryKind, FtpBackend, LocalBackend, Location, Protocol, Secrets,
-    SecretsError,
+    copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
+    ConnectionProfile, CopyOptions, CopyOutcome, EntryKind, FtpBackend, LocalBackend, Location,
+    Protocol, Secrets, SecretsError,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -372,4 +372,34 @@ fn ftps_missing_extra_root_file_is_an_error() {
     .err()
     .unwrap();
     assert!(matches!(err, BackendError::Io(_)));
+}
+
+/// The server may resolve the path or not. The source stays in both cases.
+#[test]
+fn ftp_transfers_keep_the_source_however_its_folder_is_typed() {
+    let s = Server::new();
+    // A connection serves one transfer at a time.
+    let dst = connect("KWATI_FTP_TEST_PORT", false).unwrap();
+    s.backend.create_dir(&s.at("docs")).unwrap();
+    s.put("docs/docs", b"only");
+    let mut typed = vec!["docs/../docs"];
+    let in_another_case = s.backend.list(&s.at("DOCS"));
+    if in_another_case.is_ok_and(|listing| !listing.is_empty()) {
+        typed.push("DOCS");
+    }
+    for folder in typed {
+        for run in [move_between, copy_between] {
+            for dest_dir in [s.dir.clone(), format!("{}/docs", s.dir)] {
+                let _ = run(
+                    &s.backend,
+                    &s.at(&format!("{folder}/docs")),
+                    &dst,
+                    &remote(&dest_dir),
+                    &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+                    &mut |_| {},
+                );
+                assert_eq!(s.get("docs/docs"), b"only", "{folder} to {dest_dir}");
+            }
+        }
+    }
 }

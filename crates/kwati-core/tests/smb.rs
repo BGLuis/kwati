@@ -13,9 +13,9 @@
 //! (`server max protocol = NT1`) to also run `smb_refuses_smb1`.
 
 use kwati_core::{
-    copy_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy, ConnectionProfile,
-    CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Protocol, Secrets, SecretsError,
-    SmbBackend,
+    copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
+    ConnectionProfile, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, Protocol,
+    Secrets, SecretsError, SmbBackend,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -109,16 +109,19 @@ struct Server {
 impl Server {
     fn new() -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
+        Self::in_folder(format!(
+            "/{}/kwati-smb-{}-{}",
+            env("KWATI_SMB_TEST_SHARE"),
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    fn in_folder(dir: String) -> Self {
         let profile = profile(port());
         let backend =
             SmbBackend::connect(&profile, &MapSecrets::with(&env("KWATI_SMB_TEST_PASSWORD")))
                 .unwrap();
-        let dir = format!(
-            "{}/kwati-smb-{}-{}",
-            profile.start_path,
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        );
         backend.create_dir(&remote(&dir)).unwrap();
         Self { backend, dir }
     }
@@ -278,6 +281,29 @@ fn smb_copy_from_local_and_back() {
         b"payload"
     );
     let _ = fs::remove_dir_all(&local);
+}
+
+#[test]
+fn smb_move_recognises_a_folder_spelled_in_another_case() {
+    let s = Server::new();
+    s.backend.create_dir(&s.at("docs")).unwrap();
+    s.backend.create_dir(&s.at("docs/sub")).unwrap();
+    s.put("docs/a.txt", b"only");
+    let move_to = |from: &str, dest_dir: &str| {
+        move_between(
+            &s.backend,
+            &s.at(from),
+            &s.backend,
+            &s.at(dest_dir),
+            &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+            &mut |_| {},
+        )
+    };
+
+    move_to("docs/a.txt", "Docs").unwrap();
+    assert!(move_to("docs", "Docs/sub").is_err());
+
+    assert_eq!(s.get("docs/a.txt"), b"only");
 }
 
 #[test]

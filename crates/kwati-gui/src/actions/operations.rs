@@ -10,11 +10,10 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, find_trashed, is_already_in, move_between, move_entry,
-    purge_trash_items_report, restore_conflict, restore_trash_items, Backend, BackendError,
-    Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location,
-    PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget,
-    UndoAction, UndoStack,
+    copy_between, copy_entry, find_trashed, move_between, move_entry, purge_trash_items_report,
+    restore_conflict, restore_trash_items, AlreadyIn, Backend, BackendError, Confirmed,
+    ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location, PathSnapshot,
+    Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget, UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -507,13 +506,22 @@ fn run_transfer(
         &transfer.cancel,
     );
 
+    let mut already_in = AlreadyIn::new(&transfer.dest_dir, dst_backend);
+
     for (index, src) in transfer.sources.iter().enumerate() {
         if transfer.cancel.load(Ordering::Relaxed) {
             report.outcome = CopyOutcome::Cancelled;
             break;
         }
-        if transfer.is_move() && is_already_in(src, &transfer.dest_dir) {
-            continue;
+        if transfer.is_move() {
+            match already_in.holds(src) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    report.error = Some(describe_backend_error(&err));
+                    break;
+                }
+            }
         }
 
         let Some(src_backend) = transfer.src_backends.get(&backend_key(src)).map(|b| &**b) else {

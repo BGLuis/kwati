@@ -17,7 +17,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 use kwati_core::{
-    is_already_in, suggested_archive_name, ArchiveFormat, Backend, Confirmed, ConflictPolicy,
+    suggested_archive_name, AlreadyIn, ArchiveFormat, Backend, Confirmed, ConflictPolicy,
     ExecutableOpenPolicy, Location, TrashItem,
 };
 
@@ -34,9 +34,9 @@ use crate::actions::operations::{
     apply_create_file_result, apply_create_folder_result, apply_delete_report,
     apply_empty_trash_result, apply_rename_result, apply_trash_report, check_paste_conflict_at,
     create_file_on_backend, create_folder_on_backend, delete_locations_permanently_with_backends,
-    format_restore_conflict_message, location_display_name, purge_trash_items_op,
-    rename_location_on_backend, start_transfer, trash_locations_on_backends, validate_entry_name,
-    Transfer, TrashOutcome,
+    describe_backend_error, format_restore_conflict_message, location_display_name,
+    purge_trash_items_op, rename_location_on_backend, start_transfer, trash_locations_on_backends,
+    validate_entry_name, Transfer, TrashOutcome,
 };
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
@@ -1124,9 +1124,14 @@ impl DialogsView {
             let (sources, nothing_to_do, conflict_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut arriving = sources.clone();
-                    if is_cut {
-                        arriving.retain(|source| !is_already_in(source, &dest_check));
+                    let mut arriving = Vec::new();
+                    let mut already_in = AlreadyIn::new(&dest_check, &*dest_backend);
+                    for source in &sources {
+                        match is_cut.then(|| already_in.holds(source)).transpose() {
+                            Ok(Some(true)) => {}
+                            Ok(_) => arriving.push(source.clone()),
+                            Err(err) => return (sources, false, Err(describe_backend_error(&err))),
+                        }
                     }
                     let conflict = check_paste_conflict_at(&arriving, &dest_check, &*dest_backend);
                     (sources, arriving.is_empty(), conflict)

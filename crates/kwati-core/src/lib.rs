@@ -113,7 +113,7 @@ pub use remote_edit::{
     content_digest, PrepareOutcome, RemoteEditWatcher, RemoteFileCache, SyncOutcome,
 };
 pub use remote_poll::{RemotePoller, MIN_POLL_INTERVAL};
-pub use same_dir::is_already_in;
+pub use same_dir::AlreadyIn;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
@@ -1016,6 +1016,12 @@ pub trait Backend: Send + Sync {
         _location: &Location,
     ) -> Result<Option<std::time::SystemTime>, BackendError> {
         Ok(None)
+    }
+
+    /// The path the server itself gives to the existing `location`, with the symlinks on the way
+    /// resolved when the protocol can tell.
+    fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
+        Err(BackendError::Unsupported)
     }
 
     /// Creates the file, or truncates it if it exists.

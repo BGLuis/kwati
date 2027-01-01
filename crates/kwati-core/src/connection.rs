@@ -183,6 +183,10 @@ impl Backend for ReconnectingBackend {
         self.read(|b| b.stat_modified(location))
     }
 
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        self.read(|b| b.canonicalize(location))
+    }
+
     fn open_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         self.write(|b| b.open_write(location))
     }

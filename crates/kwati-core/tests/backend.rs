@@ -1,7 +1,8 @@
 use kwati_core::{
     copy_between, is_trash_browsing_supported, list_trash, move_between, purge_trash_items,
-    Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry, EntryKind,
-    EntryMeta, Listing, LocalBackend, Location, Progress, TrashItem,
+    AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry,
+    EntryKind, EntryMeta, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
+    RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -653,4 +654,364 @@ fn a_symlink_facing_the_source_does_not_stop_a_copy_between_backends() {
 
     assert_eq!(fs::read_to_string(dir.path.join("x/f")).unwrap(), "f");
     assert!(src.join("x").is_symlink());
+}
+
+/// A server that opens one entry by several paths: `resolve` gives the path the entry is kept at.
+struct AliasingBackend {
+    files: MemBackend,
+    resolve: fn(&Path) -> PathBuf,
+    tells: Tells,
+    /// As FTP does: `stat` looks for the exact name in the listing of the parent.
+    stats_by_listing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tells {
+    Nothing,
+    RealPath,
+}
+
+const TELLING: [Tells; 1] = [Tells::RealPath];
+
+impl AliasingBackend {
+    fn new(nodes: &[(&str, Option<&str>)], resolve: fn(&Path) -> PathBuf, tells: Tells) -> Self {
+        Self {
+            files: MemBackend::with(nodes),
+            resolve,
+            tells,
+            stats_by_listing: false,
+        }
+    }
+
+    fn ignoring_case(nodes: &[(&str, Option<&str>)], stats_by_listing: bool) -> Self {
+        let resolve = |path: &Path| path.to_string_lossy().to_lowercase().into();
+        Self {
+            stats_by_listing,
+            ..Self::new(nodes, resolve, Tells::Nothing)
+        }
+    }
+
+    /// `/link` is a symlink to `/a/x`.
+    fn with_link(nodes: &[(&str, Option<&str>)], tells: Tells) -> Self {
+        let resolve = |path: &Path| match path.strip_prefix("/link") {
+            Ok(rest) => {
+                let target = PathBuf::from("/a/x");
+                rest.iter().fold(target, |dir, name| dir.join(name))
+            }
+            Err(_) => path.to_path_buf(),
+        };
+        Self::new(nodes, resolve, tells)
+    }
+
+    fn real(&self, location: &Location) -> Location {
+        Location::Remote {
+            profile_id: "mem".into(),
+            path: (self.resolve)(location.path()),
+        }
+    }
+
+    fn nodes(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        self.files.tree.lock().unwrap().clone()
+    }
+}
+
+impl Backend for AliasingBackend {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        self.files.list(&self.real(location))
+    }
+
+    fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        if let (true, Some(parent)) = (self.stats_by_listing, location.parent()) {
+            let listing = self.list(&parent)?;
+            if !listing
+                .iter()
+                .any(|e| Some(e.name()) == location.file_name())
+            {
+                return Err(not_found());
+            }
+        }
+        self.files.stat(&self.real(location))
+    }
+
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        if self.tells != Tells::RealPath {
+            return Err(BackendError::Unsupported);
+        }
+        let real = self.real(location);
+        self.files.stat(&real).map(|_| real)
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
+        self.files.open_read(&self.real(location))
+    }
+
+    fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        self.files.open_write(&self.real(location))
+    }
+
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.files.rename(&self.real(from), &self.real(to))
+    }
+
+    fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.create_dir(&self.real(location))
+    }
+
+    fn delete_permanently(
+        &self,
+        location: &Location,
+        confirmed: Confirmed,
+    ) -> Result<(), BackendError> {
+        self.files
+            .delete_permanently(&self.real(location), confirmed)
+    }
+}
+
+/// Runs each `(from, dest_dir)` as a move and as a copy, on a fresh server each time, and expects
+/// it to be refused with nothing changed.
+fn assert_refused(
+    server: impl Fn() -> AliasingBackend,
+    policies: &[ConflictPolicy],
+    cases: &[(&str, &str)],
+) {
+    for (from, dest_dir) in cases {
+        for policy in policies {
+            for transfer in [move_between, copy_between] {
+                let server = server();
+                let before = server.nodes();
+
+                let result = transfer(
+                    &server,
+                    &remote(from),
+                    &server,
+                    &remote(dest_dir),
+                    &options(*policy),
+                    &mut |_| {},
+                );
+
+                assert!(result.is_err(), "{from} to {dest_dir}, {policy:?}");
+                assert_eq!(server.nodes(), before, "{from} to {dest_dir}, {policy:?}");
+            }
+        }
+    }
+}
+
+const SKIP_AND_REPLACE: [ConflictPolicy; 2] = [ConflictPolicy::Skip, ConflictPolicy::Replace];
+
+#[test]
+fn a_folder_does_not_go_into_itself_on_a_server_that_ignores_case() {
+    for stats_by_listing in [false, true] {
+        let server = || {
+            let nodes = [
+                ("/docs", None),
+                ("/docs/a.txt", Some("a")),
+                ("/docs/sub", None),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(
+            server,
+            &SKIP_AND_REPLACE,
+            &[("/docs", "/Docs/sub"), ("/docs", "/Docs")],
+        );
+    }
+}
+
+/// Moving `a/App/app` into `a` lands on `a/App`, which holds it.
+#[test]
+fn the_folder_that_holds_the_source_is_kept_on_a_server_that_ignores_case() {
+    let cases = [
+        ("/a/App/app", "/a"),
+        ("/a/app/app", "/A"),
+        ("/A/APP/app", "/a"),
+    ];
+    for stats_by_listing in [false, true] {
+        let folder = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", None),
+                ("/a/app/app/app", None),
+                ("/a/app/app/app/g", Some("only")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(folder, &SKIP_AND_REPLACE, &cases);
+
+        let holding_a_file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", None),
+                ("/a/app/app/app", Some("binary")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(holding_a_file, &[ConflictPolicy::Replace], &cases);
+
+        let file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", Some("binary")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(file, &[ConflictPolicy::Replace], &cases);
+    }
+}
+
+#[test]
+fn a_path_that_goes_up_is_refused_when_the_server_does_not_resolve_it() {
+    let server = || {
+        let resolve = |path: &Path| {
+            let mut real = PathBuf::new();
+            for name in path {
+                if name == ".." {
+                    real.pop();
+                } else {
+                    real.push(name);
+                }
+            }
+            real
+        };
+        let nodes = [
+            ("/app", None),
+            ("/app/app", Some("binary")),
+            ("/app/f", Some("f")),
+        ];
+        AliasingBackend::new(&nodes, resolve, Tells::Nothing)
+    };
+    assert_refused(
+        server,
+        &SKIP_AND_REPLACE,
+        &[
+            ("/app/app", "/app/.."),
+            ("/app/f", "/app/../app"),
+            ("/app/../app/f", "/app"),
+        ],
+    );
+}
+
+#[test]
+fn a_folder_reached_through_a_symlink_on_the_server_is_recognised() {
+    for tells in TELLING {
+        let server = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/x", None),
+                ("/a/x/x/f", Some("f")),
+                ("/a/x/x/x", None),
+                ("/a/x/x/x/g", Some("only")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(
+            server,
+            &SKIP_AND_REPLACE,
+            &[("/link/x", "/a"), ("/a/x", "/link/x"), ("/a", "/link")],
+        );
+
+        for (from, dest_dir) in [("/link/x", "/a/x"), ("/a/x/x", "/link")] {
+            let server = server();
+            let before = server.nodes();
+            let tree = server.files.tree.clone();
+            let session = Mutex::new(Some(server));
+            let connection = ReconnectingBackend::new(
+                move || Ok(Box::new(session.lock().unwrap().take().unwrap())),
+                RetryPolicy::default(),
+            )
+            .unwrap();
+            let dest = remote(dest_dir);
+            assert!(AlreadyIn::new(&dest, &connection)
+                .holds(&remote(from))
+                .unwrap());
+            move_between(
+                &connection,
+                &remote(from),
+                &connection,
+                &dest,
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(*tree.lock().unwrap(), before, "{from} to {dest_dir}");
+        }
+    }
+}
+
+/// `/link/y/x` is `/a/x/y/x`, so none of the folders above it as typed is the target `/a/x`.
+#[test]
+fn a_symlink_below_the_target_does_not_hide_the_source() {
+    for tells in TELLING {
+        let folder = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/y", None),
+                ("/a/x/y/x", None),
+                ("/a/x/y/x/y", None),
+                ("/a/x/y/x/y/x", None),
+                ("/a/x/y/x/y/x/g", Some("only")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(folder, &SKIP_AND_REPLACE, &[("/link/y/x", "/a")]);
+
+        let file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/y", None),
+                ("/a/x/y/x", Some("binary")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(file, &[ConflictPolicy::Replace], &[("/link/y/x", "/a")]);
+    }
+}
+
+#[test]
+fn folders_that_differ_only_in_case_are_told_apart() {
+    let server = MemBackend::with(&[
+        ("/docs", None),
+        ("/docs/a.txt", Some("a")),
+        ("/Docs", None),
+        ("/Docs/sub", None),
+    ]);
+    copy_between(
+        &server,
+        &remote("/docs"),
+        &server,
+        &remote("/Docs/sub"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        server.get("/Docs/sub/docs/a.txt"),
+        Some(Some(b"a".to_vec()))
+    );
+
+    // `/a/app` is a new folder beside `/a/App`.
+    let server = MemBackend::with(&[
+        ("/a", None),
+        ("/a/App", None),
+        ("/a/App/app", None),
+        ("/a/App/app/app", None),
+        ("/a/App/app/app/g", Some("only")),
+    ]);
+    move_between(
+        &server,
+        &remote("/a/App/app"),
+        &server,
+        &remote("/a"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(server.get("/a/app/app/g"), Some(Some(b"only".to_vec())));
+    assert_eq!(server.get("/a/App"), Some(None));
+    assert_eq!(server.get("/a/App/app"), None);
 }
