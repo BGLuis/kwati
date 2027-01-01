@@ -613,6 +613,23 @@ fn press(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[gpui::test]
+fn setting_label_keeps_its_room_at_the_minimum_window_width(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_label_width");
+    let (_main, cx) = open_main_with_settings(cx, &dir, &dir.join("settings.toml"));
+    let (_view, mut settings_cx) = open_settings(cx);
+    settings_cx.simulate_resize(size(px(520.), px(420.)));
+    settings_cx.run_until_parked();
+
+    // Its many choices would take the whole row.
+    let label = settings_cx
+        .debug_bounds("setting-label-DefaultSortColumn")
+        .expect("the label is drawn");
+    assert!(label.size.width >= px(120.), "{:?}", label.size);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn settings_open_in_one_window_beside_the_explorer(cx: &mut TestAppContext) {
     let dir = temp_dir("settings_window_single");
     let (_main, cx) = open_main_with_settings(cx, &dir, &dir.join("settings.toml"));

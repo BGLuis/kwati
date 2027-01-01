@@ -2164,6 +2164,7 @@ impl SettingsView {
                             .flex_col()
                             .flex_1()
                             .min_w(SETTING_LABEL_MIN)
+                            .debug_selector(move || format!("setting-label-{:?}", spec.key))
                             .gap(space::S2)
                             .child(div().text_body().text_color(theme.text).child(spec.label))
                             .child(
