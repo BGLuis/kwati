@@ -30,13 +30,20 @@ pub fn delete_permanently(paths: &[PathBuf], _confirmed: Confirmed) -> io::Resul
         let file_type = fs::symlink_metadata(path)?.file_type();
         if file_type.is_dir() {
             fs::remove_dir_all(path)?;
-        } else if is_dir_link(file_type) {
-            fs::remove_dir(path)?;
         } else {
-            fs::remove_file(path)?;
+            remove_file_or_link(path, file_type)?;
         }
     }
     Ok(())
+}
+
+/// Removes what is not a folder. Of a link, never what it leads to.
+pub(crate) fn remove_file_or_link(path: &Path, file_type: fs::FileType) -> io::Result<()> {
+    if is_dir_link(file_type) {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 #[cfg(not(windows))]

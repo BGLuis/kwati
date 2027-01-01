@@ -1,18 +1,22 @@
-use crate::copy::{copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress};
+use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Progress};
+use crate::delete::remove_dir;
 use crate::same_dir::is_local_already_in;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Moves `src` into `dest_dir` under its own name.
 ///
 /// Tries a plain rename first. If the target already exists, or the rename fails with
-/// [`io::ErrorKind::CrossesDevices`], falls back to [`copy_entry`] (so `options` and
+/// [`io::ErrorKind::CrossesDevices`], falls back to [`crate::copy_entry`] (so `options` and
 /// `on_progress` behave as there) and removes `src` only after the copy completed. A failed or
-/// cancelled copy leaves `src` intact. Under `Skip`, entries whose target already existed are not
-/// copied and therefore stay in `src`; only what was actually copied is removed. An entry that is
-/// already in `dest_dir` is left alone.
+/// cancelled copy leaves `src` intact. Only what was copied is removed: entries skipped under
+/// `Skip`, those that appeared in `src` during the move, and files that changed since they were
+/// copied stay there, and so do the folders that hold them. The outcome is `Completed` all the
+/// same. Symlinks stay as well on the platforms where they are not copied. An entry that is already
+/// in `dest_dir` is left alone.
 pub fn move_entry(
     src: &Path,
     dest_dir: &Path,
@@ -48,53 +52,58 @@ pub fn move_entry_with(
             Err(err) => return Err(err),
         }
     }
-    let mut skipped = Vec::new();
-    if options.policy == ConflictPolicy::Skip {
-        collect_skipped(src, &target, &mut skipped)?;
-    }
-    let outcome = copy_entry(src, dest_dir, options, on_progress)?;
+    let mut copied = HashMap::new();
+    let outcome = copy_entry_with(src, dest_dir, options, on_progress, &mut |path, meta| {
+        copied.insert(path.to_path_buf(), Version::of(meta));
+    })?;
     if outcome == CopyOutcome::Completed {
-        let skipped_set: HashSet<&Path> = skipped.iter().map(PathBuf::as_path).collect();
-        remove_moved(src, &skipped_set)?;
+        remove_copied(src, &copied)?;
     }
     Ok(outcome)
 }
 
-/// Source entries that `copy_entry` skips under `Skip`: those whose target exists, except
-/// folders merging into folders, which are decided per child.
-fn collect_skipped(src: &Path, dst: &Path, skipped: &mut Vec<PathBuf>) -> io::Result<()> {
-    let Ok(existing) = fs::symlink_metadata(dst) else {
-        return Ok(());
-    };
-    if fs::symlink_metadata(src)?.is_dir() && existing.is_dir() {
-        for child in fs::read_dir(src)? {
-            let child = child?;
-            collect_skipped(&child.path(), &dst.join(child.file_name()), skipped)?;
-        }
-    } else {
-        skipped.push(src.to_path_buf());
-    }
-    Ok(())
+/// Tells whether an entry is still the one that was copied.
+#[derive(PartialEq)]
+struct Version {
+    file_type: fs::FileType,
+    /// Length and modification time. `None` for a folder, which changes as it is emptied.
+    content: Option<(u64, Option<SystemTime>)>,
 }
 
-/// Removes `path` except the skipped entries, then folders left empty, bottom-up.
-/// Returns `true` when `path` was removed entirely.
-fn remove_moved(path: &Path, skipped: &HashSet<&Path>) -> io::Result<bool> {
-    if skipped.contains(path) {
+impl Version {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            file_type: meta.file_type(),
+            content: (!meta.is_dir()).then(|| (meta.len(), meta.modified().ok())),
+        }
+    }
+}
+
+/// Removes what is in `copied` and did not change since, then the folders left empty, bottom-up.
+/// Returns whether `path` was removed.
+fn remove_copied(path: &Path, copied: &HashMap<PathBuf, Version>) -> io::Result<bool> {
+    let Some(version) = copied.get(path) else {
+        return Ok(false);
+    };
+    let meta = fs::symlink_metadata(path)?;
+    if Version::of(&meta) != *version {
         return Ok(false);
     }
-    if fs::symlink_metadata(path)?.is_dir() {
-        let mut emptied = true;
-        for child in fs::read_dir(path)? {
-            emptied &= remove_moved(&child?.path(), skipped)?;
-        }
-        if emptied {
-            fs::remove_dir(path)?;
-            return Ok(true);
-        }
-        Ok(false)
-    } else {
+    if !meta.is_dir() {
         fs::remove_file(path)?;
-        Ok(true)
+        return Ok(true);
+    }
+    let mut emptied = true;
+    for child in fs::read_dir(path)? {
+        emptied &= remove_copied(&child?.path(), copied)?;
+    }
+    if !emptied {
+        return Ok(false);
+    }
+    match remove_dir(path) {
+        Ok(()) => Ok(true),
+        // Something appeared in it after it was read.
+        Err(_) if fs::read_dir(path).is_ok_and(|mut left| left.next().is_some()) => Ok(false),
+        Err(err) => Err(err),
     }
 }

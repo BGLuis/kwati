@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::delete::remove_file_or_link;
 use crate::same_dir::{
     path_below, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
 };
@@ -68,6 +69,18 @@ pub fn copy_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
+    copy_entry_with(src, dest_dir, options, on_progress, &mut |_, _| {})
+}
+
+/// [`copy_entry`], giving `on_entry` each entry of the source that it copies, just before it does,
+/// with the metadata of that moment. Those that it skips or does not see are left out.
+pub(crate) fn copy_entry_with(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    on_entry: &mut dyn FnMut(&Path, &fs::Metadata),
+) -> io::Result<CopyOutcome> {
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
@@ -87,6 +100,7 @@ pub fn copy_entry(
     let mut job = Job {
         options,
         on_progress,
+        on_entry,
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
@@ -200,6 +214,7 @@ fn copy_range_step(
 struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
+    on_entry: &'a mut dyn FnMut(&Path, &fs::Metadata),
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -233,11 +248,18 @@ impl Job<'_> {
             return Ok(false);
         }
         let meta = fs::symlink_metadata(src)?;
+        // Not verified: symlink creation on Windows may need elevated rights, so they are skipped.
+        // This comes first because `Replace` would remove a target that nothing takes the place of.
+        #[cfg(not(unix))]
+        if meta.is_symlink() {
+            return Ok(true);
+        }
         let Some(dst) = self.resolve_conflict(src, &meta, dst)? else {
             self.done += size_of(src)?;
             self.report();
             return Ok(true);
         };
+        (self.on_entry)(src, &meta);
 
         if meta.is_dir() {
             if fs::symlink_metadata(&dst).is_err() {
@@ -254,6 +276,7 @@ impl Job<'_> {
         } else if meta.is_file() {
             self.file(src, &dst, &meta)
         } else {
+            #[cfg(unix)]
             self.symlink(src, &dst)?;
             Ok(true)
         }
@@ -288,7 +311,7 @@ impl Job<'_> {
                     refuse_replacing_holder(&src.into(), &dst.into())?;
                     fs::remove_dir_all(dst)?;
                 } else {
-                    fs::remove_file(dst)?;
+                    remove_file_or_link(dst, existing.file_type())?;
                 }
                 Ok(Some(dst.to_path_buf()))
             }
@@ -347,12 +370,6 @@ impl Job<'_> {
     fn symlink(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         self.created.push(dst.to_path_buf());
-        Ok(())
-    }
-
-    // Not verified: symlink creation on Windows may need elevated rights, so they are skipped.
-    #[cfg(not(unix))]
-    fn symlink(&mut self, _src: &Path, _dst: &Path) -> io::Result<()> {
         Ok(())
     }
 }
