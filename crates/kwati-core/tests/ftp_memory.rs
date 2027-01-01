@@ -138,6 +138,11 @@ impl Server {
                         "" => self.list(Path::new(&folder), all),
                         // Taken for a pattern, which nothing matches.
                         _ if dir.contains('[') => String::new(),
+                        // As Pure-FTPd does.
+                        _ if dir.contains("/ ") => {
+                            let (before, _) = dir.split_once("/ ").unwrap();
+                            self.list(Path::new(before), all)
+                        }
                         _ => self.list(Path::new(dir), all),
                     };
                     let _ = say("150 data");
@@ -209,6 +214,11 @@ impl Server {
     fn list(&self, dir: &Path, all: bool) -> String {
         let dir = self.followed(dir);
         let tree = self.nodes();
+        // Normal where the users come from a Windows domain. Without MLSD, nothing can read it.
+        let group = match self.kind {
+            Links::ListOnly => "users",
+            _ => "domain users",
+        };
         let links = self.links.lock().unwrap();
         let nodes = tree.iter().map(|(path, node)| match node {
             None => (path, "drwxr-xr-x", String::new()),
@@ -220,7 +230,7 @@ impl Server {
         let entries = nodes.chain(links).filter_map(|(path, mode, target)| {
             let name = path.file_name()?.to_str()?;
             let is_shown = path.parent() == Some(&dir) && (all || !name.starts_with('.'));
-            is_shown.then(|| format!("{mode} 1 u g 1 Jan 01 10:00 {name}{target}\r\n"))
+            is_shown.then(|| format!("{mode} 1 u {group} 1 Jan 01 10:00 {name}{target}\r\n"))
         });
         entries.collect()
     }
@@ -441,6 +451,49 @@ fn a_delete_stops_at_a_link_that_it_cannot_remove_or_tell() {
             assert_eq!(server.links(), ["/t/link"]);
         }
     }
+}
+
+#[test]
+fn a_folder_is_told_by_its_exact_name() {
+    const NAMES: [&str; 5] = ["b", " b", "a b", "a  b", "x Jan 01 10:00 b"];
+    for link in [None, Some("b"), Some("a b")] {
+        let paths = NAMES.map(|name| format!("/t/{name}"));
+        let mut nodes = vec![("/keep", None), ("/keep/k", Some("k")), ("/t", None)];
+        let folders = NAMES.iter().zip(&paths);
+        let folders = folders.filter(|(name, _)| Some(**name) != link);
+        nodes.extend(folders.map(|(_, path)| (path.as_str(), None)));
+        let link = link.map(|name| (format!("/t/{name}"), "/keep"));
+        let links: Vec<_> = link.iter().map(|(at, to)| (at.as_str(), *to)).collect();
+        let server = Server::with_links(Links::Stuck, &nodes, &links);
+
+        let deleted = delete(&server, "/t").map_err(|err| err.to_string());
+
+        assert_eq!(kept(&server), 2);
+        match links.first() {
+            None => assert_eq!(deleted, Ok(())),
+            Some((link, _)) => {
+                let said = format!("{link} is a link");
+                assert!(deleted.unwrap_err().contains(&said));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_link_is_not_taken_for_a_folder_of_its_name_elsewhere() {
+    let nodes = [
+        ("/keep", None),
+        ("/keep/k", Some("k")),
+        ("/t", None),
+        ("/t/ a", None),
+        ("/t/link", None),
+    ];
+    let server = Server::with_links(Links::Stuck, &nodes, &[("/t/ a/link", "/keep")]);
+
+    let err = delete(&server, "/t").unwrap_err().to_string();
+
+    assert!(err.contains("/t/ a/link is a link"), "{err}");
+    assert_eq!(kept(&server), 2);
 }
 
 #[test]
