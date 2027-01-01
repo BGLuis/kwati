@@ -364,7 +364,11 @@ impl SmbBackend {
 
     /// Before anything that they lead to is deleted, which would hide them.
     fn delete_links(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
-        if tree.holds(|node| matches!(node, Node::Link)) {
+        if tree
+            .nodes
+            .iter()
+            .any(|(_, node)| matches!(node, Node::Link))
+        {
             self.refuse_replaced(location, tree)?;
         }
         for (name, node) in &tree.nodes {
@@ -379,7 +383,7 @@ impl SmbBackend {
     }
 
     fn delete_rest(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
-        if tree.holds(|node| matches!(node, Node::Entry)) {
+        if !tree.nodes.is_empty() {
             self.refuse_replaced(location, tree)?;
         }
         for (name, node) in &tree.nodes {
@@ -599,12 +603,6 @@ struct Tree {
     /// [`Folder::opened_id`].
     id: Option<u64>,
     nodes: Vec<(String, Node)>,
-}
-
-impl Tree {
-    fn holds(&self, is_kind: impl Fn(&Node) -> bool) -> bool {
-        self.nodes.iter().any(|(_, node)| is_kind(node))
-    }
 }
 
 enum Node {
