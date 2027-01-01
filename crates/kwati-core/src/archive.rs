@@ -29,6 +29,13 @@ use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 use crate::copy::{ConflictPolicy, CopyOutcome, Progress, DEFAULT_CHUNK_SIZE};
 use crate::open_with::resolve_executable;
 
+mod preview;
+mod rar;
+
+pub use preview::{
+    preview_archive, ArchiveListing, ArchiveListingRow, ArchivePreview, ArchivePreviewLimits,
+};
+
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
@@ -38,7 +45,7 @@ const MAX_SYMLINK_HOPS: usize = 40;
 const MAGIC_READ_BYTES: usize = 512;
 const COPY_BUF_SIZE: usize = DEFAULT_CHUNK_SIZE;
 const IO_BUF_SIZE: usize = 256 * 1024;
-const RAR_TOOL_CANDIDATES: &[&str] = &["unrar", "7z", "7za", "bsdtar"];
+const RAR_TOOL_CANDIDATES: &[&str] = &["unrar", "7z", "7za"];
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -988,6 +995,28 @@ impl ExtractState<'_> {
         });
     }
 
+    /// Counts `len` more decompressed bytes against the per-file and total limits.
+    fn charge(&mut self, file_bytes: &mut u64, len: u64) -> Result<(), ArchiveError> {
+        *file_bytes = file_bytes.saturating_add(len);
+        if *file_bytes > self.limits.max_file_bytes {
+            return Err(ArchiveError::LimitExceeded {
+                kind: "file_size",
+                limit: self.limits.max_file_bytes,
+                actual: *file_bytes,
+            });
+        }
+        let next_total = self.bytes_done.saturating_add(len);
+        if next_total > self.limits.max_total_bytes {
+            return Err(ArchiveError::LimitExceeded {
+                kind: "total_size",
+                limit: self.limits.max_total_bytes,
+                actual: next_total,
+            });
+        }
+        self.bytes_done = next_total;
+        Ok(())
+    }
+
     /// Streams `reader` into `writer` enforcing per-file and total decompression limits.
     /// Returns `Ok(false)` when cancelled.
     fn copy_bounded(
@@ -1016,29 +1045,12 @@ impl ExtractState<'_> {
                 }
                 break;
             }
-            let n64 = n as u64;
-            file_bytes = file_bytes.saturating_add(n64);
-            if file_bytes > self.limits.max_file_bytes {
-                return Err(ArchiveError::LimitExceeded {
-                    kind: "file_size",
-                    limit: self.limits.max_file_bytes,
-                    actual: file_bytes,
-                });
-            }
-            let next_total = self.bytes_done.saturating_add(n64);
-            if next_total > self.limits.max_total_bytes {
-                return Err(ArchiveError::LimitExceeded {
-                    kind: "total_size",
-                    limit: self.limits.max_total_bytes,
-                    actual: next_total,
-                });
-            }
+            self.charge(&mut file_bytes, n as u64)?;
             buffered += n;
             if buffered >= IO_BUF_SIZE {
                 writer.write_all(&self.buf[..buffered])?;
                 buffered = 0;
             }
-            self.bytes_done = next_total;
             self.report();
         }
         Ok(true)
@@ -1094,7 +1106,7 @@ pub fn list_archive_entries(
             }])
         }
         ArchiveFormat::SevenZ => list_7z(archive_path, options),
-        ArchiveFormat::Rar => list_rar_cli(archive_path, options),
+        ArchiveFormat::Rar => rar::list(archive_path, options),
     }
 }
 
@@ -1240,7 +1252,7 @@ pub fn extract_archive(
             &mut state,
         ),
         ArchiveFormat::SevenZ => extract_7z(archive_path, staging.path(), options, &mut state),
-        ArchiveFormat::Rar => extract_rar_cli(archive_path, staging.path(), options, &mut state),
+        ArchiveFormat::Rar => rar::extract(archive_path, staging.path(), options, &mut state),
     };
 
     let completed = match extract_res {
@@ -2045,7 +2057,7 @@ fn extract_7z(
 }
 
 // ---------------------------------------------------------------------------
-// RAR (external CLI fallback — extraction only)
+// RAR (external CLI fallback, for what `rar` cannot read)
 // ---------------------------------------------------------------------------
 
 fn find_rar_tool() -> Result<(&'static str, PathBuf), ArchiveError> {
@@ -2119,9 +2131,6 @@ fn list_rar_cli(
                 cmd.arg("-p-");
             }
             cmd.arg("--").arg(&archive_arg);
-        }
-        "bsdtar" => {
-            cmd.args(["-tf", "--"]).arg(&archive_arg);
         }
         _ => unreachable!(),
     }
@@ -2220,13 +2229,6 @@ fn extract_rar_cli(
             let mut out_flag = OsString::from("-o");
             out_flag.push(staging.as_os_str());
             cmd.arg(out_flag).arg("--").arg(&archive_arg);
-        }
-        "bsdtar" => {
-            cmd.arg("-xf")
-                .arg("--")
-                .arg(&archive_arg)
-                .arg("-C")
-                .arg(staging);
         }
         _ => unreachable!(),
     }

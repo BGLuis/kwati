@@ -22,6 +22,7 @@ lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", 
 md-5 = "0.11.0"
 notify = "8.2.2"
 nucleo-matcher = "0.3.1"
+rar-reader = "0.1.0"
 resvg = "0.45.1"
 russh = "0.65.1"
 russh-sftp = "3.0.1"

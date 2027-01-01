@@ -89,14 +89,10 @@ fn format_extract_error(err: &ArchiveError) -> String {
         ArchiveError::InvalidPassword => "Senha incorreta. Tente novamente.".to_string(),
         ArchiveError::ToolMissing { format, searched } => {
             if *format == ArchiveFormat::Rar {
-                if searched.is_empty() {
-                    "Para extrair arquivos .rar, instale unrar, 7z ou bsdtar.".to_string()
-                } else {
-                    format!(
-                        "Para extrair arquivos .rar, instale unrar, 7z ou bsdtar (procurado: {}).",
-                        searched.join(", ")
-                    )
-                }
+                format!(
+                    "Este .rar tem senha ou usa um formato raro. Para extraí-lo, instale unrar ou 7z (procurado: {}).",
+                    searched.join(", ")
+                )
             } else {
                 format!(
                     "Ferramenta externa necessária para extrair {} não encontrada.",

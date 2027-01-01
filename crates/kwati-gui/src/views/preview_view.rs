@@ -5,10 +5,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures::channel::oneshot;
 use gpui::{
     div, img, prelude::*, px, uniform_list, App, Context, Div, Entity, EventEmitter, FocusHandle,
     ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString,
@@ -21,8 +22,9 @@ use kwati_core::folder_preview::{
 use kwati_core::preview::{preview_from_reader_bounded, read_preview_bounded, Preview};
 use kwati_core::thumbnail::{generate_preview_image, generate_thumbnail, is_pe_icon_path};
 use kwati_core::{
-    file_access, format_size, is_streamable_media, Backend, Entry, EntryKind, FileAccess,
-    IconConfig, Local, Location, RemoteFileCache,
+    file_access, format_count_pt, format_size, is_archive_path, is_streamable_media,
+    preview_archive, ArchiveListing, ArchivePreview, ArchivePreviewLimits, Backend, Entry,
+    EntryKind, FileAccess, IconConfig, Local, Location, RemoteFileCache,
 };
 
 use crate::components::icon::render_duotone_folder_icon;
@@ -50,6 +52,8 @@ pub const MAX_PREVIEW_LINES: usize = 80;
 const MAX_PREVIEW_LINE_CHARS: usize = 200;
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(50);
 const PREVIEW_LINE_HEIGHT: Pixels = px(18.);
+/// Deeper folders in an archive are drawn at this level, so their names keep some width.
+const MAX_ARCHIVE_INDENT: usize = 8;
 /// In a short panel the content keeps this height and the information below it scrolls.
 const CONTENT_MIN_HEIGHT: Pixels = px(96.);
 
@@ -137,7 +141,7 @@ pub fn file_kind_label(path: &Path, is_dir: bool, is_binary: bool) -> &'static s
         "c" | "h" => "Código-fonte C",
         "cpp" | "hpp" | "cc" => "Código-fonte C++",
         "pdf" => "Documento PDF",
-        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" => "Arquivo compactado",
+        _ if is_archive_path(path) => "Arquivo compactado",
         _ => {
             if is_binary {
                 "Arquivo binário"
@@ -505,6 +509,76 @@ pub fn generate_preview_for_with_options(
     }
 }
 
+/// Looks inside a local archive. It can take as long as [`ArchivePreviewLimits::time`], so it runs
+/// on a thread of its own.
+pub fn generate_archive_preview(
+    path: &Path,
+    limits: &ArchivePreviewLimits,
+    cancel: &AtomicBool,
+) -> (PreviewKind, PreparedPreviewText) {
+    let mut text = PreparedPreviewText {
+        lines: Vec::new(),
+        truncated: false,
+    };
+    let kind = match preview_archive(path, limits, cancel) {
+        Ok(ArchivePreview::Listing(mut listing)) => {
+            for row in &mut listing.rows {
+                row.name = sanitize_preview_line(&row.name)
+                    .chars()
+                    .take(MAX_PREVIEW_LINE_CHARS)
+                    .collect();
+            }
+            PreviewKind::Archive(Arc::new(listing))
+        }
+        Ok(ArchivePreview::File(Preview::Text(content))) => {
+            text = prepare_preview_text(&content, None);
+            PreviewKind::Text(content)
+        }
+        Ok(ArchivePreview::File(Preview::Binary)) => {
+            PreviewKind::Unavailable("O arquivo compactado contém dados binários".into())
+        }
+        Err(err) if err.is_password_error() => {
+            PreviewKind::Unavailable("Conteúdo protegido por senha".into())
+        }
+        Err(_) => PreviewKind::Unavailable("Não foi possível ler o arquivo compactado".into()),
+    };
+    (kind, text)
+}
+
+/// The totals of an archive, and what the list above them leaves out.
+pub fn archive_listing_summary(listing: &ArchiveListing) -> (String, Option<String>) {
+    let count = |n: usize, one: &str, many: &str| {
+        format!(
+            "{} {}",
+            format_count_pt(n as u64),
+            if n == 1 { one } else { many }
+        )
+    };
+    let totals = format!(
+        "{}, {} · {}",
+        count(listing.file_count, "arquivo", "arquivos"),
+        count(listing.dir_count, "pasta", "pastas"),
+        format_size(Some(listing.total_size)),
+    );
+
+    let items = listing.file_count + listing.dir_count;
+    let mut notes = Vec::new();
+    if listing.incomplete {
+        notes.push("Listagem parcial".to_string());
+    }
+    if listing.rows.len() < items {
+        notes.push(format!(
+            "Mostrando {} de {} itens",
+            format_count_pt(listing.rows.len() as u64),
+            format_count_pt(items as u64)
+        ));
+    }
+    if listing.encrypted {
+        notes.push("Protegido por senha".to_string());
+    }
+    (totals, (!notes.is_empty()).then(|| notes.join(" · ")))
+}
+
 /// Computes preview data and metadata summary for a remote file via its [`Backend`].
 pub fn generate_remote_preview_for(
     backend: &dyn Backend,
@@ -727,6 +801,9 @@ pub struct PreviewView {
     listed: Option<Entry>,
     request_generation: u64,
     preview_generation: Arc<AtomicU64>,
+    /// Stops the look inside an archive when its preview is no longer wanted.
+    #[doc(hidden)]
+    pub archive_cancel: Arc<AtomicBool>,
     last_icon_config: IconConfig,
     last_show_hidden: bool,
     last_is_dark: bool,
@@ -780,6 +857,7 @@ impl PreviewView {
             listed: None,
             request_generation: 0,
             preview_generation: Arc::new(AtomicU64::new(0)),
+            archive_cancel: Arc::new(AtomicBool::new(false)),
             last_icon_config,
             last_show_hidden,
             last_is_dark,
@@ -964,13 +1042,14 @@ impl PreviewView {
     fn spawn_preview_load(
         &mut self,
         target_path: PathBuf,
-        allow_local_pe_icon: bool,
+        is_local: bool,
         cx: &mut Context<Self>,
         compute: impl FnOnce() -> (PreviewData, MetadataSummary) + Send + 'static,
         read_modified: impl FnOnce() -> Option<SystemTime> + Send + 'static,
     ) {
         let generation = self.request_generation;
         let preview_gen = Arc::clone(&self.preview_generation);
+        let archive_cancel = Arc::clone(&self.archive_cancel);
         let listed_before = self.listed.clone();
         let is_dark = Theme::get(cx).is_dark();
         self.load_task = Some(cx.spawn(async move |this, cx| {
@@ -982,7 +1061,7 @@ impl PreviewView {
                 return;
             }
 
-            let (preview_data, summary, prepared_text) = cx
+            let (mut preview_data, summary, mut prepared_text) = cx
                 .background_executor()
                 .spawn(async move {
                     let (preview_data, summary) = compute();
@@ -997,6 +1076,32 @@ impl PreviewView {
                 })
                 .await;
 
+            if is_local
+                && matches!(preview_data.kind, PreviewKind::Binary { .. })
+                && is_archive_path(&preview_data.path)
+            {
+                let (tx, rx) = oneshot::channel();
+                let archive_path = preview_data.path.clone();
+                let limits = ArchivePreviewLimits {
+                    // Room for one more character, which tells that the text goes on.
+                    max_file_bytes: MAX_PREVIEW_TEXT_BYTES + 4,
+                    ..ArchivePreviewLimits::default()
+                };
+                let _ = std::thread::Builder::new()
+                    .name("kwati-archive-preview".into())
+                    .spawn(move || {
+                        let _ = tx.send(generate_archive_preview(
+                            &archive_path,
+                            &limits,
+                            &archive_cancel,
+                        ));
+                    });
+                if let Ok((kind, text)) = rx.await {
+                    preview_data.kind = kind;
+                    prepared_text = text;
+                }
+            }
+
             enum DecodeTarget {
                 Image(PathBuf),
                 PeIcon(PathBuf),
@@ -1010,9 +1115,7 @@ impl PreviewView {
             let decode_target = match &preview_data.kind {
                 PreviewKind::Image(img_path) => Some(DecodeTarget::Image(img_path.clone())),
                 PreviewKind::Binary { .. }
-                    if allow_local_pe_icon
-                        && !summary.is_dir
-                        && is_pe_icon_path(&preview_data.path) =>
+                    if is_local && !summary.is_dir && is_pe_icon_path(&preview_data.path) =>
                 {
                     Some(DecodeTarget::PeIcon(preview_data.path.clone()))
                 }
@@ -1146,6 +1249,8 @@ impl PreviewView {
         self.request_generation = self.request_generation.wrapping_add(1);
         self.preview_generation
             .store(self.request_generation, Ordering::Relaxed);
+        self.archive_cancel.store(true, Ordering::Relaxed);
+        self.archive_cancel = Arc::new(AtomicBool::new(false));
     }
 
     /// Synchronizes preview with the currently selected entry in AppState.
@@ -1346,6 +1451,7 @@ enum RenderPreviewBody {
         summary: Option<FolderPreviewSummary>,
         pile_image: Option<Arc<RenderImage>>,
     },
+    Archive(Arc<ArchiveListing>),
     Unavailable(String),
     Loading,
 }
@@ -1401,6 +1507,9 @@ impl Render for PreviewView {
                             summary: summary.clone(),
                             pile_image,
                         })
+                    }
+                    PreviewKind::Archive(listing) => {
+                        Ok(RenderPreviewBody::Archive(Arc::clone(listing)))
                     }
                     PreviewKind::Unavailable(reason) => {
                         Ok(RenderPreviewBody::Unavailable(reason.clone()))
@@ -1570,7 +1679,13 @@ impl Render for PreviewView {
                     let mono_font = fonts.mono.clone();
                     let truncation_notice = self.text_truncated.then(|| {
                         let line_word = if line_count == 1 { "linha" } else { "linhas" };
-                        match self.metadata.as_ref().and_then(|m| m.size) {
+                        // The size of an archive is not the size of the text in it.
+                        let total = self
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.size)
+                            .filter(|_| !is_archive_path(&preview_path));
+                        match total {
                             Some(total) => format!(
                                 "Prévia parcial ({line_count} {line_word} de {}) · Abra para ver completo",
                                 format_size(Some(total))
@@ -1877,6 +1992,113 @@ impl Render for PreviewView {
                             "Não foi possível ler o conteúdo da pasta"
                         }),
                 },
+                RenderPreviewBody::Archive(listing) if listing.rows.is_empty() => {
+                    centered(content).child(if listing.incomplete {
+                        "Não foi possível listar o conteúdo do arquivo"
+                    } else {
+                        "Arquivo compactado vazio"
+                    })
+                }
+                RenderPreviewBody::Archive(listing) => {
+                    let (totals, note) = archive_listing_summary(&listing);
+                    let row_theme = theme;
+                    let row_fonts = fonts.clone();
+                    content
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(
+                            div()
+                                .debug_selector(|| "preview-archive-list".into())
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    uniform_list(
+                                        "preview_archive_rows",
+                                        listing.rows.len(),
+                                        cx.processor(
+                                            move |this: &mut PreviewView,
+                                                  range: std::ops::Range<usize>,
+                                                  _window,
+                                                  _cx| {
+                                                listing.rows[range]
+                                                    .iter()
+                                                    .map(|row| {
+                                                        let row_icon = fast_icon_for_entry(
+                                                            Path::new(&row.name),
+                                                            row.is_dir,
+                                                            false,
+                                                            &this.special_folders,
+                                                        )
+                                                        .0;
+                                                        let icon_color = resolve_icon_color(
+                                                            row_icon.key_name(),
+                                                            &icon_prefs,
+                                                            &row_theme,
+                                                        );
+                                                        let indent =
+                                                            row.depth.min(MAX_ARCHIVE_INDENT);
+                                                        div()
+                                                            .w_full()
+                                                            .h(size::ROW)
+                                                            .pl(space::S12 * indent as f32)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(space::S8)
+                                                            .child(resolved_icon(
+                                                                row_icon,
+                                                                IconMotion::Rest,
+                                                                size::ICON,
+                                                                icon_color,
+                                                                &icon_prefs,
+                                                                &icon_resolver,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .ellipsize()
+                                                                    .text_size(DATA_SIZE)
+                                                                    .text_color(row_theme.text)
+                                                                    .child(row.name.clone()),
+                                                            )
+                                                            .when(!row.is_dir, |line| {
+                                                                line.child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .text_data(&row_fonts)
+                                                                        .text_color(
+                                                                            row_theme.text_muted,
+                                                                        )
+                                                                        .child(format_size(Some(
+                                                                            row.size,
+                                                                        ))),
+                                                                )
+                                                            })
+                                                            .into_any_element()
+                                                    })
+                                                    .collect()
+                                            },
+                                        ),
+                                    )
+                                    .track_scroll(self.text_scroll_handle.clone())
+                                    .size_full(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "preview-archive-summary".into())
+                                .flex_none()
+                                .pt(space::S4)
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_label()
+                                .text_color(theme.text_muted)
+                                .child(div().ellipsize().child(totals))
+                                .children(note.map(|note| div().ellipsize().child(note))),
+                        )
+                }
                 RenderPreviewBody::Unavailable(reason) => centered(content).child(reason),
                 RenderPreviewBody::Loading => {
                     centered(content).child("Carregando pré-visualização...")
