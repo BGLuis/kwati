@@ -42,7 +42,8 @@ fn a_large_folder_keeps_the_memory_of_one_listing(cx: &mut TestAppContext) {
     let sorted = used();
     let _ = fs::remove_dir_all(&root);
 
-    let limit = one_listing * 4 / 3;
+    // Huge pages round up what is in use; a second listing that is kept still passes the limit.
+    let limit = one_listing * 3 / 2;
     assert!(
         reloaded < limit && sorted < limit,
         "pages of one listing: {one_listing}, after a reload: {reloaded}, after a sort: {sorted}"
