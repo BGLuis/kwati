@@ -432,6 +432,8 @@ pub struct AppState {
     pub status_is_completion: bool,
     pub listing_revision: u64,
     pub last_arrival: NavigationDirection,
+    /// The `listing_revision` of the listing that the last navigation showed.
+    pub arrival_revision: u64,
     pub last_change_origin: EntryChangeOrigin,
     pending_change_origin: EntryChangeOrigin,
     pub highlighted_inserts: HashMap<Location, Instant>,
@@ -558,6 +560,7 @@ impl AppState {
             status_is_completion: false,
             listing_revision: 0,
             last_arrival: NavigationDirection::Initial,
+            arrival_revision: 0,
             last_change_origin: EntryChangeOrigin::UserAction,
             pending_change_origin: EntryChangeOrigin::UserAction,
             highlighted_inserts: HashMap::new(),
@@ -2286,6 +2289,9 @@ impl AppState {
                     return cleared_err || self.network_status != prev_net;
                 }
                 self.show_as_chosen(listing);
+                if arrival != Arrival::Reload {
+                    self.arrival_revision = self.listing_revision;
+                }
                 self.settle_read_failure(arrival);
                 if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
                     self.run_owed_reload(reload);

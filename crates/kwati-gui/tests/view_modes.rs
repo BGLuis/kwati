@@ -931,6 +931,60 @@ fn grid_two_line_labels_fit_within_tile_width_and_ellipsize_on_overflow(cx: &mut
 }
 
 #[gpui::test]
+fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppContext) {
+    let dir = fixture("grid_label_breaks", 0);
+    let (_main, cx) = open_window(cx, &dir);
+
+    cx.update(|window, cx| {
+        let font = gpui::font(Fonts::get(cx).sans);
+        let width_of = |text: &str| -> Pixels {
+            let mut wrapper = window.text_system().line_wrapper(font.clone(), BODY_SIZE);
+            // A line is as wide as the narrowest space that it is not cut in.
+            (1..4000)
+                .map(|quarters| px(quarters as f32 / 4.))
+                .find(|width| {
+                    let fragments = [gpui::LineFragment::text(text)];
+                    let is_cut = wrapper.wrap_line(&fragments, *width).next().is_some();
+                    !is_cut
+                })
+                .unwrap()
+        };
+        let label = |name: &str, width: Pixels| {
+            fit_two_line_label(name, width, font.clone(), BODY_SIZE, window)
+        };
+
+        for (name, line1, line2) in [
+            ("Foto da praia (2).jpg", "Foto da praia", "(2).jpg"),
+            ("IMG_20261230(1).jpg", "IMG_20261230", "(1).jpg"),
+            ("Feliz ano novo!.png", "Feliz ano", "novo!.png"),
+            ("fotografias).zip", "fotografia", "s).zip"),
+            ("你好世界！你好", "你好世", "界！你好"),
+        ] {
+            let mark = name.rfind([')', '!', '！']).unwrap();
+            // The line has no room for the mark, or none for what follows it.
+            for end in [mark, mark + name[mark..].chars().next().unwrap().len_utf8()] {
+                let width = width_of(&name[..end]) + px(2.);
+                let (l1, l2) = label(name, width);
+                assert_eq!((l1.as_str(), l2.as_deref()), (line1, Some(line2)), "{name}");
+            }
+        }
+
+        for name in ["Relatorio anual.pdf", "relatorio_anual_2026.pdf", "a b"] {
+            for quarters in 80..800 {
+                let width = px(quarters as f32 / 4.);
+                let (l1, l2) = label(name, width);
+                for line in [Some(l1), l2].into_iter().flatten() {
+                    assert_ne!(line, "…", "{name} in {width}");
+                    assert!(width_of(&line) <= width + px(0.25), "{line} in {width}");
+                }
+            }
+        }
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn scrollbar_follows_scroll_and_supports_track_click_and_drag(cx: &mut TestAppContext) {
     let dir = fixture("scrollbar_sync", 120);
     let (main, cx) = open_window(cx, &dir);
