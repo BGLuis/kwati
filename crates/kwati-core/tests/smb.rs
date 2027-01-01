@@ -788,7 +788,17 @@ fn smb_a_link_to_what_is_not_listed_is_not_followed() {
 /// Samba lists these under another name.
 #[test]
 fn smb_entries_with_names_that_windows_cannot_hold_are_deleted() {
-    const NAMES: [&str; 6] = ["Notes: 2024", "what?", "dot.", "space ", "aux", "é: .txt"];
+    const NAMES: [&str; 9] = [
+        "Notes: 2024",
+        "what?",
+        "dot.",
+        "space ",
+        "aux",
+        "é: .txt",
+        "Poșta S.R.L.",
+        "Φάκελος Α.Ε.",
+        "საბუთი ა.",
+    ];
     let mut script = String::from("mkdir t dest");
     for name in NAMES {
         script += &format!(" && mkdir -p 't/{name}/{name}' && printf 1 | tee 't/{name}/plain.txt' > 't/{name}/{name}/{name}'");

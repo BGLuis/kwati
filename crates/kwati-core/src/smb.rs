@@ -674,16 +674,7 @@ fn mangled(name: &str, prefix: usize) -> String {
         }
         _ => (name, String::new()),
     };
-    let uppercase = |c: char| {
-        let upper = c.to_uppercase().next().unwrap_or(c);
-        let is_known = c.len_utf8() < 4 && upper.to_lowercase().eq([c]);
-        if is_known {
-            upper
-        } else {
-            c
-        }
-    };
-    let stem: String = stem.chars().map(uppercase).collect();
+    let stem: String = stem.chars().map(samba_uppercase).collect();
     let hash = stem.bytes().fold(0xa6b9_3095_u32, |hash, byte| {
         hash.wrapping_mul(0x0100_0193) ^ byte as i8 as u32
     });
@@ -703,6 +694,25 @@ fn mangled(name: &str, prefix: usize) -> String {
         .chain(['~', last])
         .collect();
     (name + &extension).to_ascii_uppercase()
+}
+
+/// By the table of Samba, which leaves the letters that got an uppercase in a later Unicode. The
+/// server cannot be asked instead: a search for the real name does not find a mangled one.
+fn samba_uppercase(c: char) -> char {
+    let is_known = matches!(u32::from(c),
+        0..=0x17e | 0x183..=0x192 | 0x199 | 0x1a1..=0x1bd | 0x1c6..=0x1f5 | 0x1fb..=0x217
+        | 0x253..=0x25b | 0x260 | 0x263 | 0x268..=0x269 | 0x26f | 0x272..=0x275 | 0x283 | 0x288
+        | 0x28a..=0x28b | 0x292 | 0x3ac..=0x3ce | 0x3e3..=0x3ef | 0x430..=0x44f | 0x451..=0x45c
+        | 0x45e..=0x481 | 0x491..=0x4c4 | 0x4c8 | 0x4cc | 0x4d1..=0x4eb | 0x4ef..=0x4f5 | 0x4f9
+        | 0x561..=0x586 | 0x1e01..=0x1ef9 | 0x1f00..=0x1fe5 | 0x2170..=0x217f | 0x24d0..=0x24e9
+        | 0xff41..=0xff5a);
+    let upper = c.to_uppercase().next().unwrap_or(c);
+    // Of the others, such as a letter with two lowercase forms, only this one is in the table.
+    if c == 'ς' || is_known && upper.to_lowercase().eq([c]) {
+        upper
+    } else {
+        c
+    }
 }
 
 /// What the server tells about an open file or folder.
@@ -1278,6 +1288,9 @@ mod tests {
             ("a:b", "A4WTMA~A"),
             ("Notes: 2024.txt", "N0O8UQ~6.TXT"),
             ("é:x.TXTT", "_UYZVH~R"),
+            ("Poșta S.R.L.", "P4VPQ0~F"),
+            ("Φάκελος Α.Ε.", "_L23UC~V"),
+            ("საბუთი ა.", "_O4XDT~V"),
         ] {
             assert_eq!(mangled(real, 1), listed);
             assert!(is_name_of(listed, real) && is_name_of(real, real));
