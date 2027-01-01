@@ -415,13 +415,18 @@ impl Folder {
     fn has_written(&self, name: &OsStr, meta: &fs::Metadata) -> bool {
         let mut traces = traces(name, Some(meta));
         if self.lists(name) {
-            return traces.any(|trace| self.written_to_listed.contains(&trace));
+            // Someone else may have deleted the listed entry since, and only the inode tells that.
+            return traces.any(|trace| {
+                let is_inode = !matches!(trace, Trace::Name(_) | Trace::Version(..));
+                self.written_to_listed.contains(&trace) || is_inode && self.written.contains(&trace)
+            });
         }
         // Times may be coarse or missing, so they do not count when the name leads to an old entry.
         let alike = self.listed.get(&without_case(name));
         let is_old = alike.is_some_and(|alike| !alike.is_empty());
         traces.any(|trace| {
-            self.written.contains(&trace) && !(is_old && matches!(trace, Trace::Version(..)))
+            let counts = !is_old || !matches!(trace, Trace::Version(..));
+            self.written_to_listed.contains(&trace) || counts && self.written.contains(&trace)
         })
     }
 
@@ -874,6 +879,21 @@ mod tests {
 
         folder.note_written("another form of b".as_ref(), Some(&new), true);
         assert!(folder.has_written("b".as_ref(), &old));
+        assert!(folder.has_written("B".as_ref(), &old));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_name_whose_entry_was_deleted_may_lead_to_a_written_file() {
+        let dir = test_dir("deleted_entry");
+        let old = create(&dir.join("a"), "", SystemTime::UNIX_EPOCH);
+        let mut folder = Folder::of(&dir);
+        let new = create(&dir.join("new"), "", SystemTime::UNIX_EPOCH);
+        fs::remove_dir_all(&dir).unwrap();
+
+        folder.note_written("A".as_ref(), Some(&new), false);
+        assert!(folder.has_written("a".as_ref(), &new));
+        assert!(!folder.has_written("a".as_ref(), &old));
     }
 
     #[test]
