@@ -5602,9 +5602,7 @@ impl Render for ListView {
                 // This frame tells where the new rows are.
                 cx.defer_in(window, |list, _, cx| list.select_under_rubber_band(cx));
             }
-            cx.background_executor()
-                .spawn(async move { drop(listing) })
-                .detach();
+            listing.free_on(cx.background_executor());
         }
         self.drop_evicted_thumbnails(window);
         if mode_changed {
