@@ -591,3 +591,202 @@ fn replacing_a_link_to_a_folder_keeps_what_it_leads_to() {
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     assert!(!outside.join("new.txt").exists());
 }
+
+/// Every file below `root`, by content.
+fn contents(root: &Path) -> Vec<String> {
+    let mut contents = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.symlink_metadata().unwrap().is_dir() {
+            contents.extend(self::contents(&path));
+        } else {
+            contents.push(fs::read_to_string(&path).unwrap());
+        }
+    }
+    contents.sort();
+    contents
+}
+
+/// The names `a`, `b` and `c` stand for two that the target takes for one: while the second file
+/// is copied, the first one gets the name of the third.
+#[test]
+fn a_file_that_the_move_itself_wrote_is_not_replaced() {
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::Skip] {
+        for transfer in [Transfer::Move, Transfer::Copy] {
+            let case = format!("{policy:?} {transfer:?}");
+            let t = TestDir::new("move_onto_written");
+            let (src, dest) = (t.path().join("src"), t.path().join("dest"));
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&dest).unwrap();
+            for name in ["a", "b", "c"] {
+                fs::write(src.join(name), format!("content of {name}")).unwrap();
+            }
+            let arrived = dest.join("src");
+            let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+            let mut renamed = false;
+
+            let outcome = transfer.run(&src, &dest, &opts, &mut |_| {
+                let names = ["a", "b", "c"];
+                let Some(first) = names.iter().find(|name| arrived.join(name).exists()) else {
+                    return;
+                };
+                let is_partial =
+                    |name: &&&str| arrived.join(format!(".{name}.kwati-partial")).exists();
+                let Some(second) = names.iter().find(is_partial) else {
+                    return;
+                };
+                if !renamed {
+                    let third = names.iter().find(|name| ![first, second].contains(name));
+                    fs::rename(arrived.join(first), arrived.join(third.unwrap())).unwrap();
+                    renamed = true;
+                }
+            });
+
+            assert_eq!(outcome.unwrap(), CopyOutcome::Completed, "{case}");
+            assert!(renamed, "{case}");
+            let expected = ["content of a", "content of b", "content of c"];
+            assert_eq!(contents(&arrived), expected, "{case}");
+            assert_eq!(src.exists(), transfer == Transfer::Copy, "{case}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Transfer {
+    Copy,
+    Move,
+}
+
+impl Transfer {
+    fn run(
+        self,
+        src: &Path,
+        dest: &Path,
+        options: &CopyOptions,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> io::Result<CopyOutcome> {
+        match self {
+            Self::Copy => copy_entry(src, dest, options, on_progress),
+            Self::Move => move_entry_with(src, dest, options, on_progress, &crosses_devices),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const CASEFOLD_DIR: &str = "KWATI_TEST_CASEFOLD_DIR";
+
+/// Runs itself again in a namespace of its own, with a file system that ignores case. Skips itself
+/// where the system does not allow that.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_differ_only_in_case_are_all_kept() {
+    if let Some(root) = std::env::var_os(CASEFOLD_DIR) {
+        return keep_names_that_differ_in_case(Path::new(&root));
+    }
+    let t = TestDir::new("casefold");
+    let in_namespace = |script: &str| {
+        std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+            .arg(format!(
+                "mount -t tmpfs -o casefold tmpfs \"$0\" && mkdir \"$0/fold\" \
+                 && chattr +F \"$0/fold\" && {script}"
+            ))
+            .arg(t.path())
+            .arg(std::env::current_exe().unwrap())
+            .env(CASEFOLD_DIR, t.path().join("fold"))
+            .output()
+    };
+    if !in_namespace("true").is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: no file system that ignores case can be mounted here");
+        return;
+    }
+    let script = "exec \"$1\" --exact names_that_differ_only_in_case_are_all_kept";
+    let output = in_namespace(script).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn keep_names_that_differ_in_case(dest: &Path) {
+    fs::write(dest.join("probe"), "").unwrap();
+    assert!(dest.join("PROBE").exists());
+    let sources: [&[&str]; 5] = [
+        &["A", "a"],
+        // One letter in its two Unicode forms.
+        &["\u{e9}", "e\u{301}"],
+        &["D/f", "d/F", "D/only", "d/sub/f"],
+        &["D/f", "d"],
+        &["D/x/f", "d/X"],
+    ];
+    let targets: [&[&str]; 4] = [&[], &["a"], &["D/f", "D/x/f"], &["A", "d/f"]];
+    for (files, in_target) in sources
+        .iter()
+        .flat_map(|files| targets.iter().map(move |target| (files, target)))
+    {
+        for policy in [
+            ConflictPolicy::Replace,
+            ConflictPolicy::Skip,
+            ConflictPolicy::KeepBoth,
+        ] {
+            for transfer in [Transfer::Move, Transfer::Copy] {
+                let case = format!("{files:?} onto {in_target:?}, {policy:?} {transfer:?}");
+                let t = TestDir::new("casefold_source");
+                let src = t.path().join("src");
+                let arrived = dest.join("src");
+                fs::create_dir(&src).unwrap();
+                fs::create_dir(&arrived).unwrap();
+                let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+                for path in *in_target {
+                    let path = arrived.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, "old").unwrap();
+                    let file = fs::File::options().write(true).open(&path).unwrap();
+                    file.set_modified(long_ago).unwrap();
+                }
+                let mut expected = Vec::new();
+                for path in *files {
+                    let content = format!("new {path}");
+                    let path = src.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, &content).unwrap();
+                    expected.push(content);
+                }
+                let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+
+                let outcome = transfer.run(&src, dest, &opts, &mut |_| {});
+
+                assert_eq!(outcome.unwrap(), CopyOutcome::Completed, "{case}");
+                // KeepBoth puts all in `src (1)`.
+                let mut kept = contents(dest);
+                if src.exists() {
+                    kept.extend(contents(&src));
+                }
+                for content in &expected {
+                    assert!(kept.contains(content), "{case}: {content} is lost");
+                }
+                if in_target.is_empty() || policy != ConflictPolicy::Skip {
+                    let arrived = contents(dest);
+                    for content in &expected {
+                        assert!(
+                            arrived.contains(content),
+                            "{case}: {content} did not arrive"
+                        );
+                    }
+                }
+                if policy == ConflictPolicy::KeepBoth || policy == ConflictPolicy::Skip {
+                    let old = contents(dest).iter().filter(|c| *c == "old").count();
+                    assert_eq!(old, in_target.len(), "{case}");
+                }
+                for entry in fs::read_dir(dest).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        fs::remove_dir_all(path).unwrap();
+                    }
+                }
+            }
+        }
+    }
+}

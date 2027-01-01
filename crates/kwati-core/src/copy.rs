@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::delete::remove_file_or_link;
 use crate::same_dir::{
@@ -13,7 +15,8 @@ use crate::same_dir::{
 pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// What to do when a target already exists. Applied per entry, so inside a merged folder each
-/// file is decided on its own.
+/// file is decided on its own. It is about what others put there: two entries of the source that
+/// have the same name for the target, as `A` and `a` may, are both kept under any policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// Leave the existing target untouched; its bytes still count as done.
@@ -104,6 +107,8 @@ pub(crate) fn copy_entry_with(
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
+        written: HashSet::new(),
+        folders: Vec::new(),
         buf: Vec::new(),
     };
     job.report();
@@ -211,6 +216,29 @@ fn copy_range_step(
     Err(err)
 }
 
+/// What tells that an entry is one seen before, whatever name leads to it. Either is enough: some
+/// file systems (FAT, FUSE) give an entry another inode later or under another spelling, and some
+/// servers change the modification time afterwards.
+#[derive(PartialEq, Eq, Hash)]
+enum Trace {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Version(u64, SystemTime),
+}
+
+fn traces(meta: &fs::Metadata) -> impl Iterator<Item = Trace> {
+    let version = meta.modified().ok();
+    let version = version.map(|modified| Trace::Version(meta.len(), modified));
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        Some(Trace::Inode(meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let inode = None;
+    version.into_iter().chain(inode)
+}
+
 struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
@@ -218,6 +246,10 @@ struct Job<'a> {
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
+    /// The files and links that this job put in the target.
+    written: HashSet<Trace>,
+    /// The folders in the target that this job created or merged into.
+    folders: Vec<PathBuf>,
     buf: Vec<u8>,
 }
 
@@ -240,6 +272,22 @@ impl Job<'_> {
                 _ => fs::remove_file(path),
             };
         }
+    }
+
+    fn is_written(&self, path: &Path, meta: &fs::Metadata) -> bool {
+        if meta.is_dir() {
+            let mut folders = self.folders.iter();
+            return folders.any(|folder| path_below(folder, path).is_some());
+        }
+        traces(meta).any(|trace| self.written.contains(&trace))
+    }
+
+    fn note_written(&mut self, path: &Path) -> io::Result<()> {
+        // It never replaces anything, so it does not have to know.
+        if self.options.policy != ConflictPolicy::KeepBoth {
+            self.written.extend(traces(&fs::symlink_metadata(path)?));
+        }
+        Ok(())
     }
 
     /// Returns `Ok(false)` when cancelled.
@@ -266,6 +314,7 @@ impl Job<'_> {
                 fs::create_dir(&dst)?;
                 self.created.push(dst.clone());
             }
+            self.folders.push(dst.clone());
             for child in fs::read_dir(src)? {
                 let child = child?;
                 if !self.entry(&child.path(), &dst.join(child.file_name()))? {
@@ -296,9 +345,12 @@ impl Job<'_> {
             }
             Err(err) => return Err(err),
         };
-        let policy = self.options.policy;
+        let mut policy = self.options.policy;
         if src_meta.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
             return Ok(Some(dst.to_path_buf()));
+        }
+        if policy != ConflictPolicy::KeepBoth && self.is_written(dst, &existing) {
+            policy = ConflictPolicy::KeepBoth;
         }
         match policy {
             ConflictPolicy::Skip => Ok(None),
@@ -363,6 +415,7 @@ impl Job<'_> {
         if !existed {
             self.created.push(dst.to_path_buf());
         }
+        self.note_written(dst)?;
         Ok(true)
     }
 
@@ -370,6 +423,6 @@ impl Job<'_> {
     fn symlink(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         self.created.push(dst.to_path_buf());
-        Ok(())
+        self.note_written(dst)
     }
 }
