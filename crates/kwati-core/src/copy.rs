@@ -873,4 +873,18 @@ mod tests {
         folder.note_written("another form of b".as_ref(), Some(&new), true);
         assert!(folder.has_written("b".as_ref(), &old));
     }
+
+    #[test]
+    fn a_folder_is_known_by_a_name_that_differs_in_case_unless_both_are_listed() {
+        let dir = test_dir("listed_folders");
+        fs::create_dir(dir.join("a")).unwrap();
+        let mut folder = Folder::of(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        folder.note_folder("A".as_ref(), 1, false);
+        assert_eq!(folder.folder("a".as_ref()), None);
+
+        folder.note_folder("A".as_ref(), 1, true);
+        assert_eq!(folder.folder("a".as_ref()), Some(1));
+    }
 }

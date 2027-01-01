@@ -188,6 +188,46 @@ mod tests {
         move_to_failing_disk("folder_full", &disk);
     }
 
+    /// A folder to merge into may be on a file system of its own, so each has to be looked at. One
+    /// that cannot be opened for that has its files synced one by one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_merged_into_is_synced_too() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("kwati_merged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        let merged = dest.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&merged).unwrap();
+        fs::write(src.join("a.txt"), "content").unwrap();
+        fs::set_permissions(&merged, fs::Permissions::from_mode(0o300)).unwrap();
+        let is_root = fs::read_dir(&merged).is_ok();
+        let mut disk = Disk::REAL;
+        disk.sync = full;
+        let options = CopyOptions::new(ConflictPolicy::Replace, Default::default());
+
+        let result = move_entry_on(
+            &src,
+            &dest,
+            &options,
+            &mut |_| {},
+            &|_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            &disk,
+        );
+
+        let kept = src.join("a.txt").exists();
+        fs::set_permissions(&merged, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        if is_root {
+            eprintln!("skipped: root can open every folder");
+            return;
+        }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(kept);
+    }
+
     #[test]
     fn a_disk_found_full_when_the_copy_is_synced_keeps_the_source() {
         let mut disk = Disk::REAL;

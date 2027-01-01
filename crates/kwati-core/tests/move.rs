@@ -849,10 +849,11 @@ fn names_that_differ_only_in_case_are_all_kept() {
 fn keep_names_that_differ_in_case(dest: &Path) {
     fs::write(dest.join("probe"), "").unwrap();
     assert!(dest.join("PROBE").exists());
-    let sources: [&[&str]; 5] = [
+    let sources: [&[&str]; 6] = [
         &["A", "a"],
         // One letter in its two Unicode forms.
         &["\u{e9}", "e\u{301}"],
+        &["\u{e9}/f", "e\u{301}/f"],
         &["D/f", "d/F", "D/only", "d/sub/f"],
         &["D/f", "d"],
         &["D/x/f", "d/X"],
