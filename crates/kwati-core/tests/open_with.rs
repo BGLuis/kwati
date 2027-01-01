@@ -162,6 +162,25 @@ fn open_with_lists_default() {
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_default_handler_is_first_and_unique() {
+    for name in ["sample.txt", "sample.png"] {
+        let apps = applications_for(Path::new(name));
+        let defaults = apps.iter().filter(|app| app.is_default).count();
+
+        assert!(defaults <= 1, "{name}: {apps:#?}");
+        assert!(
+            defaults == 0 || apps[0].is_default,
+            "{name}: the default must come first: {apps:#?}"
+        );
+        assert!(
+            defaults == 1 || name != "sample.txt",
+            "{name}: Windows always has a default for text files: {apps:#?}"
+        );
+    }
+}
+
+#[test]
 fn open_with_missing_app() {
     let root = TestDir::new("missing_app");
     let target = root.path.join("sample.txt");

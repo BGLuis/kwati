@@ -3174,6 +3174,42 @@ text/plain=unwanted.desktop;
     }
 }
 
+/// Marks the default among `handlers`, each paired with its AppUserModelID, and moves it to the
+/// front.
+///
+/// The AppUserModelID wins over the executable because packaged apps can share an executable, and
+/// the executable settles which handler it is when several declare the same AppUserModelID.
+#[cfg(any(windows, test))]
+fn default_handler_first(
+    handlers: Vec<(AppInfo, Option<String>)>,
+    default_executable: Option<&str>,
+    default_app_id: Option<&str>,
+) -> Vec<AppInfo> {
+    let same = |a: Option<&str>, b: Option<&str>| {
+        a.zip(b)
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+    };
+    let by_app_id = |(app, app_id): &(AppInfo, Option<String>)| {
+        same(app_id.as_deref(), default_app_id) || same(Some(&app.id), default_app_id)
+    };
+    let by_executable =
+        |(app, _): &(AppInfo, Option<String>)| same(Some(&app.id), default_executable);
+    let default = handlers
+        .iter()
+        .position(|handler| by_app_id(handler) && by_executable(handler))
+        .or_else(|| handlers.iter().position(by_app_id))
+        .or_else(|| handlers.iter().position(by_executable));
+
+    let mut apps: Vec<AppInfo> = handlers.into_iter().map(|(app, _)| app).collect();
+    if let Some(index) = default {
+        let mut app = apps.remove(index);
+        app.is_default = true;
+        app.match_kind = AppMatchKind::Default;
+        apps.insert(0, app);
+    }
+    apps
+}
+
 /// Windows Shell association backend (`SHAssocEnumHandlers` / `IAssocHandler` + `AssocQueryStringW`).
 #[cfg(windows)]
 mod windows {
@@ -3183,7 +3219,7 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows::core::{PCWSTR, PWSTR};
+    use windows::core::{Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{S_FALSE, S_OK};
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, IDataObject, COINIT_APARTMENTTHREADED,
@@ -3191,13 +3227,14 @@ mod windows {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         AssocQueryStringW, BHID_DataObject, IAssocHandler, IEnumAssocHandlers, ILCreateFromPathW,
-        ILFree, IShellItem, SHAssocEnumHandlers, SHCreateItemFromParsingName,
-        SHCreateShellItemArrayFromIDLists, ShellExecuteExW, ASSOCF_INIT_IGNOREUNKNOWN,
-        ASSOCSTR_EXECUTABLE, ASSOC_FILTER_NONE, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        ILFree, IObjectWithAppUserModelID, IShellItem, SHAssocEnumHandlers,
+        SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, ShellExecuteExW,
+        ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE,
+        ASSOC_FILTER_NONE, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    use super::{resolve_executable, AppInfo, AppMatchKind};
+    use super::{default_handler_first, resolve_executable, AppInfo, AppMatchKind};
 
     struct ComGuard {
         initialized: bool,
@@ -3239,26 +3276,26 @@ mod windows {
         s
     }
 
-    fn default_executable_for_ext(ext_with_dot: &[u16]) -> Option<String> {
+    fn association_string(ext_with_dot: &[u16], kind: ASSOCSTR) -> Option<String> {
         let mut len = 0u32;
         let hr = unsafe {
             AssocQueryStringW(
                 ASSOCF_INIT_IGNOREUNKNOWN,
-                ASSOCSTR_EXECUTABLE,
+                kind,
                 PCWSTR::from_raw(ext_with_dot.as_ptr()),
                 None,
                 None,
                 &mut len,
             )
         };
-        if len == 0 && hr.is_err() {
+        if hr.is_err() || len == 0 {
             return None;
         }
         let mut buf = vec![0u16; len as usize];
         let hr = unsafe {
             AssocQueryStringW(
                 ASSOCF_INIT_IGNOREUNKNOWN,
-                ASSOCSTR_EXECUTABLE,
+                kind,
                 PCWSTR::from_raw(ext_with_dot.as_ptr()),
                 None,
                 Some(PWSTR::from_raw(buf.as_mut_ptr())),
@@ -3270,6 +3307,12 @@ mod windows {
         }
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    /// `GetName` of a packaged app can be its display name, so only this identifies it.
+    fn app_user_model_id(handler: &IAssocHandler) -> Option<String> {
+        let object = handler.cast::<IObjectWithAppUserModelID>().ok()?;
+        unsafe { object.GetAppID().ok().and_then(|p| take_pwstr(p)) }
     }
 
     /// Lists handlers registered for `path`'s extension via `SHAssocEnumHandlers`.
@@ -3287,7 +3330,8 @@ mod windows {
             return Vec::new();
         };
 
-        let default_exe = default_executable_for_ext(&ext_wide).map(|s| s.to_ascii_lowercase());
+        let default_executable = association_string(&ext_wide, ASSOCSTR_EXECUTABLE);
+        let default_app_id = association_string(&ext_wide, ASSOCSTR_APPID);
 
         let Ok(enumerator): Result<IEnumAssocHandlers, _> = (unsafe {
             SHAssocEnumHandlers(PCWSTR::from_raw(ext_wide.as_ptr()), ASSOC_FILTER_NONE)
@@ -3295,7 +3339,7 @@ mod windows {
             return Vec::new();
         };
 
-        let mut apps = Vec::new();
+        let mut handlers = Vec::new();
         let mut seen_ids = HashSet::new();
         loop {
             let mut slot = [None];
@@ -3312,8 +3356,7 @@ mod windows {
             else {
                 continue;
             };
-            let key = raw_name.to_ascii_lowercase();
-            if !seen_ids.insert(key.clone()) {
+            if !seen_ids.insert(raw_name.to_ascii_lowercase()) {
                 continue;
             }
 
@@ -3333,34 +3376,26 @@ mod windows {
                 }
             };
 
-            let is_default = default_exe.as_ref().is_some_and(|d| d == &key);
-
-            apps.push(AppInfo {
+            let app = AppInfo {
                 id: raw_name.clone(),
                 name: ui_name,
                 executable: raw_name,
                 icon,
-                is_default,
+                is_default: false,
                 no_display: false,
                 terminal: false,
                 generic_name: None,
                 comment: None,
-                match_kind: if is_default {
-                    AppMatchKind::Default
-                } else {
-                    AppMatchKind::Exact
-                },
-            });
+                match_kind: AppMatchKind::Exact,
+            };
+            handlers.push((app, app_user_model_id(&handler)));
         }
 
-        if let Some(idx) = apps.iter().position(|a| a.is_default) {
-            if idx != 0 {
-                let def = apps.remove(idx);
-                apps.insert(0, def);
-            }
-        }
-
-        apps
+        default_handler_first(
+            handlers,
+            default_executable.as_deref(),
+            default_app_id.as_deref(),
+        )
     }
 
     /// Launches `paths` via `IAssocHandler::CreateInvoker` / `Invoke`.
@@ -3614,5 +3649,140 @@ mod macos {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod default_handler_tests {
+    use super::{default_handler_first, AppInfo, AppMatchKind};
+
+    const PHOTOS: &str = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App";
+    const PAINT: &str = "Microsoft.Paint_8wekyb3d8bbwe!App";
+    const VIEWER: &str = r"C:\Program Files\Viewer\viewer.exe";
+
+    fn handler(name: &str, app_id: Option<&str>) -> (AppInfo, Option<String>) {
+        let app = AppInfo {
+            id: name.to_string(),
+            name: name.to_string(),
+            executable: name.to_string(),
+            icon: None,
+            is_default: false,
+            no_display: false,
+            terminal: false,
+            generic_name: None,
+            comment: None,
+            match_kind: AppMatchKind::Exact,
+        };
+        (app, app_id.map(str::to_string))
+    }
+
+    fn ids(apps: &[AppInfo]) -> Vec<&str> {
+        apps.iter().map(|app| app.id.as_str()).collect()
+    }
+
+    #[track_caller]
+    fn assert_only_first_is_default(apps: &[AppInfo]) {
+        for (index, app) in apps.iter().enumerate() {
+            assert_eq!(app.is_default, index == 0, "{} at {index}", app.id);
+            assert_eq!(app.match_kind == AppMatchKind::Default, index == 0);
+        }
+    }
+
+    #[test]
+    fn packaged_default_is_found_by_app_id_when_its_name_is_not_a_path() {
+        let apps = default_handler_first(
+            vec![
+                handler(VIEWER, None),
+                handler("Paint", Some(PAINT)),
+                handler("Photos", Some(PHOTOS)),
+            ],
+            None,
+            Some(&PHOTOS.to_uppercase()),
+        );
+
+        assert_eq!(ids(&apps), ["Photos", VIEWER, "Paint"]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn handler_named_by_its_app_id_is_the_default() {
+        let apps = default_handler_first(
+            vec![handler(VIEWER, None), handler(PHOTOS, None)],
+            None,
+            Some(PHOTOS),
+        );
+
+        assert_eq!(ids(&apps), [PHOTOS, VIEWER]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn classic_default_is_found_by_executable_in_any_case() {
+        let apps = default_handler_first(
+            vec![handler("Photos", Some(PHOTOS)), handler(VIEWER, None)],
+            Some(&VIEWER.to_uppercase()),
+            None,
+        );
+
+        assert_eq!(ids(&apps), [VIEWER, "Photos"]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn classic_default_is_found_by_executable_when_its_app_id_matches_no_handler() {
+        let apps = default_handler_first(
+            vec![handler("Photos", Some(PHOTOS)), handler(VIEWER, None)],
+            Some(VIEWER),
+            Some("Vendor.Viewer"),
+        );
+
+        assert_eq!(ids(&apps), [VIEWER, "Photos"]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn app_id_wins_when_another_handler_has_the_default_executable() {
+        let apps = default_handler_first(
+            vec![handler(VIEWER, None), handler("Photos", Some(PHOTOS))],
+            Some(VIEWER),
+            Some(PHOTOS),
+        );
+
+        assert_eq!(ids(&apps), ["Photos", VIEWER]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn executable_chooses_between_handlers_that_share_an_app_id() {
+        let writer = r"C:\Suite\writer.exe";
+        let apps = default_handler_first(
+            vec![
+                handler(writer, Some("Vendor.Suite")),
+                handler(VIEWER, Some("Vendor.Suite")),
+            ],
+            Some(VIEWER),
+            Some("Vendor.Suite"),
+        );
+
+        assert_eq!(ids(&apps), [VIEWER, writer]);
+        assert_only_first_is_default(&apps);
+    }
+
+    #[test]
+    fn no_handler_is_the_default_without_a_match() {
+        for (executable, app_id) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some(r"C:\other.exe"), Some("Other!App")),
+        ] {
+            let apps = default_handler_first(
+                vec![handler("", Some("")), handler("Photos", Some(PHOTOS))],
+                executable,
+                app_id,
+            );
+
+            assert_eq!(ids(&apps), ["", "Photos"]);
+            assert!(apps.iter().all(|app| !app.is_default));
+        }
     }
 }
