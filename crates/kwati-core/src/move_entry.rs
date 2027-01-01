@@ -1,5 +1,6 @@
 use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Progress};
 use crate::delete::remove_dir;
+use crate::rename_noreplace;
 use crate::same_dir::is_local_already_in;
 use std::collections::HashMap;
 use std::fs;
@@ -23,9 +24,7 @@ pub fn move_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
-    move_entry_with(src, dest_dir, options, on_progress, &|from, to| {
-        fs::rename(from, to)
-    })
+    move_entry_with(src, dest_dir, options, on_progress, &rename_noreplace)
 }
 
 /// [`move_entry`] with the rename operation supplied, so callers can simulate a failure.
@@ -48,7 +47,11 @@ pub fn move_entry_with(
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
             Ok(()) => return Ok(CopyOutcome::Completed),
-            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::CrossesDevices | io::ErrorKind::AlreadyExists
+                ) => {}
             Err(err) => return Err(err),
         }
     }

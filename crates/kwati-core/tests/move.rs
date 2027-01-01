@@ -651,6 +651,70 @@ fn a_file_that_the_move_itself_wrote_is_not_replaced() {
     }
 }
 
+#[test]
+fn a_target_that_appears_while_its_file_is_copied_is_not_replaced() {
+    for policy in [
+        ConflictPolicy::Replace,
+        ConflictPolicy::Skip,
+        ConflictPolicy::KeepBoth,
+    ] {
+        for transfer in [Transfer::Move, Transfer::Copy] {
+            let case = format!("{policy:?} {transfer:?}");
+            let t = TestDir::new("late_target");
+            let (src, dest) = (t.path().join("f.txt"), t.path().join("dest"));
+            fs::create_dir(&dest).unwrap();
+            fs::write(&src, "mine").unwrap();
+            let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+            let mut take_name =
+                when_all_is_copied(|| fs::write(dest.join("f.txt"), "theirs").unwrap());
+
+            let outcome = transfer.run(&src, &dest, &opts, &mut take_name);
+
+            assert_eq!(outcome.unwrap(), CopyOutcome::Completed, "{case}");
+            let theirs = fs::read_to_string(dest.join("f.txt")).unwrap();
+            assert_eq!(theirs, "theirs", "{case}");
+            let skips = policy == ConflictPolicy::Skip;
+            let arrived: &[&str] = if skips {
+                &["theirs"]
+            } else {
+                &["mine", "theirs"]
+            };
+            assert_eq!(contents(&dest), arrived, "{case}");
+            assert_eq!(src.exists(), skips || transfer == Transfer::Copy, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_late_target_survives_a_cancelled_copy() {
+    let t = TestDir::new("late_target_cancelled");
+    let (src, dest) = tree(t.path());
+    let opts = replace();
+    let cancel = opts.cancel.clone();
+    let arrived = dest.join("src");
+    let mut theirs = None;
+
+    let outcome = copy_entry(&src, &dest, &opts, &mut |_| {
+        for name in ["small.txt", "sub/big.bin"] {
+            let path = arrived.join(name);
+            let partial = format!(".{}.kwati-partial", path.file_name().unwrap().display());
+            if !path.with_file_name(partial).exists() {
+                continue;
+            }
+            if theirs.is_some() {
+                cancel.store(true, Ordering::Relaxed);
+            } else {
+                fs::write(&path, "theirs").unwrap();
+                theirs = Some(path);
+            }
+        }
+    });
+
+    assert_eq!(outcome.unwrap(), CopyOutcome::Cancelled);
+    assert_eq!(fs::read_to_string(theirs.unwrap()).unwrap(), "theirs");
+    assert_eq!(contents(&dest), ["theirs"]);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Transfer {
     Copy,

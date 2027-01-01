@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::delete::remove_file_or_link;
+use crate::rename_noreplace;
 use crate::same_dir::{
     path_below, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
 };
@@ -17,6 +18,10 @@ pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 /// What to do when a target already exists. Applied per entry, so inside a merged folder each
 /// file is decided on its own. It is about what others put there: two entries of the source that
 /// have the same name for the target, as `A` and `a` may, are both kept under any policy.
+///
+/// It is decided when the copy of an entry starts. A file that takes the name after that is never
+/// replaced: under `Skip` the entry is skipped after all, otherwise it gets a name as `KeepBoth`
+/// gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// Leave the existing target untouched; its bytes still count as done.
@@ -75,8 +80,8 @@ pub fn copy_entry(
     copy_entry_with(src, dest_dir, options, on_progress, &mut |_, _| {})
 }
 
-/// [`copy_entry`], giving `on_entry` each entry of the source that it copies, just before it does,
-/// with the metadata of that moment. Those that it skips or does not see are left out.
+/// [`copy_entry`], giving `on_entry` each entry of the source that it copies, with the metadata from
+/// just before. Those that it skips or does not see are left out.
 pub(crate) fn copy_entry_with(
     src: &Path,
     dest_dir: &Path,
@@ -239,6 +244,21 @@ fn traces(meta: &fs::Metadata) -> impl Iterator<Item = Trace> {
     version.into_iter().chain(inode)
 }
 
+struct Target {
+    path: PathBuf,
+    /// Whether the policy decided to replace the file that is there.
+    replaces: bool,
+}
+
+impl Target {
+    fn free(path: PathBuf) -> Self {
+        Self {
+            path,
+            replaces: false,
+        }
+    }
+}
+
 struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
@@ -302,13 +322,17 @@ impl Job<'_> {
         if meta.is_symlink() {
             return Ok(true);
         }
-        let Some(dst) = self.resolve_conflict(src, &meta, dst)? else {
+        let Some(target) = self.resolve_conflict(src, &meta, dst)? else {
             self.done += size_of(src)?;
             self.report();
             return Ok(true);
         };
+        if meta.is_file() {
+            return self.file(src, &target, &meta);
+        }
         (self.on_entry)(src, &meta);
 
+        let dst = target.path;
         if meta.is_dir() {
             if fs::symlink_metadata(&dst).is_err() {
                 fs::create_dir(&dst)?;
@@ -322,8 +346,6 @@ impl Job<'_> {
                 }
             }
             Ok(true)
-        } else if meta.is_file() {
-            self.file(src, &dst, &meta)
         } else {
             #[cfg(unix)]
             self.symlink(src, &dst)?;
@@ -337,17 +359,17 @@ impl Job<'_> {
         src: &Path,
         src_meta: &fs::Metadata,
         dst: &Path,
-    ) -> io::Result<Option<PathBuf>> {
+    ) -> io::Result<Option<Target>> {
         let existing = match fs::symlink_metadata(dst) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(Some(dst.to_path_buf()))
+                return Ok(Some(Target::free(dst.to_path_buf())))
             }
             Err(err) => return Err(err),
         };
         let mut policy = self.options.policy;
         if src_meta.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
-            return Ok(Some(dst.to_path_buf()));
+            return Ok(Some(Target::free(dst.to_path_buf())));
         }
         if policy != ConflictPolicy::KeepBoth && self.is_written(dst, &existing) {
             policy = ConflictPolicy::KeepBoth;
@@ -357,7 +379,10 @@ impl Job<'_> {
             ConflictPolicy::Replace => {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
                 if src_meta.is_file() && !existing.is_dir() {
-                    return Ok(Some(dst.to_path_buf()));
+                    return Ok(Some(Target {
+                        path: dst.to_path_buf(),
+                        replaces: true,
+                    }));
                 }
                 if existing.is_dir() {
                     refuse_replacing_holder(&src.into(), &dst.into())?;
@@ -365,16 +390,16 @@ impl Job<'_> {
                 } else {
                     remove_file_or_link(dst, existing.file_type())?;
                 }
-                Ok(Some(dst.to_path_buf()))
+                Ok(Some(Target::free(dst.to_path_buf())))
             }
-            ConflictPolicy::KeepBoth => Ok(Some(unique_name(dst))),
+            ConflictPolicy::KeepBoth => Ok(Some(Target::free(unique_name(dst)))),
         }
     }
 
-    fn file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<bool> {
-        let existed = fs::symlink_metadata(dst).is_ok();
+    /// Returns `Ok(false)` when cancelled.
+    fn file(&mut self, src: &Path, target: &Target, meta: &fs::Metadata) -> io::Result<bool> {
         let mut reader = fs::File::open(src)?;
-        let (partial, mut writer) = create_partial_file(dst)?;
+        let (partial, mut writer) = create_partial_file(&target.path)?;
         self.created.push(partial.clone());
         let chunk_size = self.options.chunk_size.max(1);
         #[cfg(target_os = "linux")]
@@ -410,13 +435,44 @@ impl Job<'_> {
         }
         writer.set_permissions(meta.permissions())?;
         drop(writer);
-        fs::rename(&partial, dst)?;
+        let Some(dst) = self.put_in_place(&partial, target)? else {
+            fs::remove_file(&partial)?;
+            self.created.pop();
+            return Ok(true);
+        };
         self.created.pop();
-        if !existed {
-            self.created.push(dst.to_path_buf());
+        if !target.replaces {
+            self.created.push(dst.clone());
         }
-        self.note_written(dst)?;
+        self.note_written(&dst)?;
+        (self.on_entry)(src, meta);
         Ok(true)
+    }
+
+    /// Gives the finished `partial` its name and returns it, or `None` when it is skipped.
+    fn put_in_place(&self, partial: &Path, target: &Target) -> io::Result<Option<PathBuf>> {
+        let mut dst = target.path.clone();
+        if target.replaces {
+            fs::rename(partial, &dst)?;
+            return Ok(Some(dst));
+        }
+        loop {
+            let err = match rename_noreplace(partial, &dst) {
+                Ok(()) => return Ok(Some(dst)),
+                Err(err) => err,
+            };
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+            if self.options.policy == ConflictPolicy::Skip {
+                return Ok(None);
+            }
+            let free = unique_name(&target.path);
+            if free == dst {
+                return Err(err);
+            }
+            dst = free;
+        }
     }
 
     #[cfg(unix)]
