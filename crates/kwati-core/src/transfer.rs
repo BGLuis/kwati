@@ -11,7 +11,7 @@ use crate::same_dir::{
 };
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
-    EntryMeta, Location, Progress,
+    EntryMeta, ListOptions, Listing, Location, Progress,
 };
 
 /// Copies `from` (file or folder) on `src` into `dest_dir` on `dst` under its own name,
@@ -290,7 +290,7 @@ fn remove_moved(
         return Ok(true);
     }
     let mut emptied = true;
-    for entry in src.list(location)?.iter() {
+    for entry in list_all(src, location)?.iter() {
         let child = location.join(entry.name());
         if entry.is_dir() {
             emptied &= remove_moved(src, &child, moved)?;
@@ -306,7 +306,7 @@ fn remove_moved(
     match src.remove_dir(location) {
         Ok(()) => Ok(true),
         // Not every server says why it refuses.
-        Err(_) if src.list(location).is_ok_and(|left| !left.is_empty()) => Ok(false),
+        Err(_) if list_all(src, location).is_ok_and(|left| !left.is_empty()) => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -330,6 +330,12 @@ fn stat_if_exists(
     }
 }
 
+/// What [`Backend::list`] gives may leave out the hidden entries, as the view does. A transfer that
+/// does not see them loses them.
+fn list_all(backend: &dyn Backend, location: &Location) -> Result<Listing, BackendError> {
+    backend.list_with_options(location, &ListOptions::default().show_hidden(true))
+}
+
 /// Adds to `folders` those found on the way, each after the one that holds it.
 fn size_of(
     backend: &dyn Backend,
@@ -341,7 +347,7 @@ fn size_of(
         EntryKind::Dir => {
             folders.push(location.clone());
             let mut sum = 0;
-            for entry in backend.list(location)?.iter() {
+            for entry in list_all(backend, location)?.iter() {
                 sum += size_of(backend, &location.join(entry.name()), folders)?;
             }
             Ok(sum)
@@ -460,7 +466,7 @@ impl Job<'_> {
             } else {
                 self.merged.insert(to.clone(), false);
             }
-            for entry in self.src.list(from)?.iter() {
+            for entry in list_all(self.src, from)?.iter() {
                 if !self.entry(&from.join(entry.name()), &to.join(entry.name()))? {
                     return Ok(false);
                 }

@@ -1116,6 +1116,77 @@ fn folders_that_differ_only_in_case_are_told_apart() {
     assert_eq!(server.get("/a/App/app"), None);
 }
 
+#[test]
+fn hidden_entries_of_a_local_folder_go_with_the_rest() {
+    let transfers = [copy_between, move_between];
+    for (transfer, removes_source) in transfers.into_iter().zip([false, true]) {
+        let dir = TestDir::new("transfer_hidden");
+        let src = dir.path.join("docs");
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join(".env"), "only copy").unwrap();
+        fs::write(src.join(".git/config"), "config").unwrap();
+        let server = MemBackend::with(&[("/dest", None)]);
+        let mut total = 0;
+
+        let outcome = transfer(
+            &LocalBackend::new(),
+            &Location::Local(src.clone()),
+            &server,
+            &remote("/dest"),
+            &options(ConflictPolicy::Replace),
+            &mut |progress| total = progress.bytes_total,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, CopyOutcome::Completed);
+        for (path, content) in [
+            ("/dest/docs/a.txt", "a"),
+            ("/dest/docs/.env", "only copy"),
+            ("/dest/docs/.git/config", "config"),
+        ] {
+            assert_eq!(server.get(path), Some(Some(content.into())), "{path}");
+        }
+        assert_eq!(total, "aonly copyconfig".len() as u64);
+        assert_eq!(src.exists(), !removes_source);
+    }
+}
+
+#[test]
+fn a_move_keeps_the_hidden_files_that_it_did_not_copy() {
+    let dir = TestDir::new("keep_hidden");
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join(".env"), "new").unwrap();
+    let server = MemBackend::with(&[
+        ("/dest", None),
+        ("/dest/docs", None),
+        ("/dest/docs/.env", Some("old")),
+    ]);
+
+    let outcome = move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Skip),
+        &mut |progress| {
+            if progress.bytes_done == progress.bytes_total {
+                fs::write(src.join(".late"), "late").unwrap();
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Completed);
+    assert_eq!(server.get("/dest/docs/.env"), Some(Some("old".into())));
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some("a".into())));
+    assert_eq!(fs::read_to_string(src.join(".env")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(src.join(".late")).unwrap(), "late");
+    assert!(!src.join("a.txt").exists());
+}
+
 /// Explorer sets the attribute on every folder with an icon of its own.
 #[cfg(windows)]
 #[test]
@@ -1124,6 +1195,13 @@ fn a_read_only_local_folder_is_moved_to_a_server() {
     let src = dir.path.join("docs");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join("desktop.ini"), "icon").unwrap();
+    let hidden = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(src.join("desktop.ini"))
+        .status()
+        .unwrap();
+    assert!(hidden.success());
     kwati_core::apply_windows_readonly(&src, true).unwrap();
     let server = MemBackend::with(&[("/dest", None)]);
 
@@ -1138,6 +1216,10 @@ fn a_read_only_local_folder_is_moved_to_a_server() {
     .unwrap();
 
     assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
+    assert_eq!(
+        server.get("/dest/docs/desktop.ini"),
+        Some(Some(b"icon".to_vec()))
+    );
     assert!(!src.exists());
 }
 
