@@ -36,6 +36,7 @@ use kwati_core::{
     LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE,
     MIN_LIST_ICON_SIZE,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::actions::navigation::{
     open_with_system, ClearSelection, GoBack, GoForward, GoUp, OpenContextMenu, OpenSelected,
@@ -2830,7 +2831,7 @@ pub fn fit_two_line_label(
         return (clean.into_owned(), None);
     };
 
-    let split_ix = boundary.ix;
+    let split_ix = readable_split(&clean, boundary.ix);
     if split_ix == 0 || split_ix >= clean.len() {
         return (
             truncate_line_with_wrapper(&mut wrapper, &clean, safe_width),
@@ -2868,17 +2869,46 @@ pub fn fit_two_line_label(
 
 fn truncate_line_with_wrapper(wrapper: &mut LineWrapper, text: &str, max_width: Pixels) -> String {
     let mut runs = Vec::new();
-    let truncated = wrapper.truncate_line(
-        SharedString::from(text.to_owned()),
-        max_width,
-        "…",
-        &mut runs,
-    );
-    if truncated.ends_with('…') {
-        truncated.to_string()
-    } else {
-        "…".to_string()
+    // Returns `text` whole when it is wider than `max_width` by less than 1 px, which is the margin
+    // that `fit_two_line_label` leaves.
+    wrapper
+        .truncate_line(
+            SharedString::from(text.to_owned()),
+            max_width,
+            "…",
+            &mut runs,
+        )
+        .to_string()
+}
+
+/// Moves `split_ix`, where the line wrapper cuts `text`, back to the nearest earlier place that
+/// does not leave a closing mark at the start of the second line: the wrapper cuts before any
+/// character that is not part of a word. Without such a place, the character before the marks goes
+/// with them.
+fn readable_split(text: &str, split_ix: usize) -> usize {
+    let is_closing = |c| ")]}!?;’”»…、。，．）］｝」』】》〉！？：；".contains::<char>(c);
+    let is_opening = |c| "([{‘“«（［｛「『【《〈".contains::<char>(c);
+    if !text[split_ix..].trim_start().starts_with(is_closing) {
+        return split_ix;
     }
+    let mut before_marks = None;
+    let mut characters = text[..split_ix].grapheme_indices(true).rev().peekable();
+    while let Some((ix, character)) = characters.next() {
+        let Some(&(_, previous)) = characters.peek() else {
+            break;
+        };
+        if character.starts_with(is_closing)
+            || character.starts_with(char::is_whitespace)
+            || previous.starts_with(is_opening)
+        {
+            continue;
+        }
+        if character.starts_with(is_opening) || previous.starts_with(char::is_whitespace) {
+            return ix;
+        }
+        before_marks.get_or_insert(ix);
+    }
+    before_marks.unwrap_or(split_ix)
 }
 
 /// Computes how many `104 px` tiles fit horizontally inside `width` with `12 px` outer

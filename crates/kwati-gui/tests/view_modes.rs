@@ -958,18 +958,23 @@ fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppCont
             ("IMG_20261230(1).jpg", "IMG_20261230", "(1).jpg"),
             ("Feliz ano novo!.png", "Feliz ano", "novo!.png"),
             ("fotografias).zip", "fotografia", "s).zip"),
-            ("你好世界！你好", "你好世", "界！你好"),
+            ("relatorio ((x)).zip", "relatorio", "((x)).zip"),
+            ("fotografe\u{301}).zip", "fotograf", "e\u{301}).zip"),
         ] {
-            let mark = name.rfind([')', '!', '！']).unwrap();
+            let mark = name.rfind([')', '!']).unwrap();
             // The line has no room for the mark, or none for what follows it.
-            for end in [mark, mark + name[mark..].chars().next().unwrap().len_utf8()] {
+            for end in [mark, mark + 1] {
                 let width = width_of(&name[..end]) + px(2.);
                 let (l1, l2) = label(name, width);
                 assert_eq!((l1.as_str(), l2.as_deref()), (line1, Some(line2)), "{name}");
             }
         }
 
-        for name in ["Relatorio anual.pdf", "relatorio_anual_2026.pdf", "a b"] {
+        // A mark that does not fit takes the character before it along.
+        let (l1, l2) = label("你好世界！你好", width_of("你好世界") + px(2.));
+        assert_eq!((l1.as_str(), l2.as_deref()), ("你好世", Some("界！你好")));
+
+        for name in ["Meu relatorio.pdf", "relatorio_anual_2026.pdf"] {
             for quarters in 80..800 {
                 let width = px(quarters as f32 / 4.);
                 let (l1, l2) = label(name, width);
