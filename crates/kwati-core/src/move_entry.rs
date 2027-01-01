@@ -175,6 +175,19 @@ mod tests {
         move_to_failing_disk("close_full", &disk);
     }
 
+    /// The name of a file alone is written with its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_keeps_the_source_of_a_file() {
+        let mut disk = Disk::REAL;
+        disk.sync = |file| match file.metadata()?.is_dir() {
+            true => full(file),
+            false => Ok(()),
+        };
+        disk.sync_file_system = full;
+        move_to_failing_disk("folder_full", &disk);
+    }
+
     #[test]
     fn a_disk_found_full_when_the_copy_is_synced_keeps_the_source() {
         let mut disk = Disk::REAL;

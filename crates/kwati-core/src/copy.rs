@@ -172,7 +172,8 @@ fn sync_file_system(_file: &fs::File) -> io::Result<()> {
 
 /// [`copy_entry`] for a caller that removes the source afterwards when it gives `on_entry`. That
 /// gets each entry of the source that is copied, with the metadata from just before; those skipped
-/// or not seen are left out. The copy is then on the disk when this returns.
+/// or not seen are left out. The copy is then on the disk when this returns, though on Windows the
+/// new names may not be.
 pub(crate) fn copy_entry_with(
     src: &Path,
     dest_dir: &Path,
@@ -205,6 +206,7 @@ pub(crate) fn copy_entry_with(
         syncs_each_file: on_entry.is_some() && fs::symlink_metadata(src)?.is_file(),
         on_entry: on_entry.map(|on_entry| on_entry as _),
         file_systems: Vec::new(),
+        folders_to_sync: Vec::new(),
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
@@ -472,6 +474,8 @@ struct Job<'a> {
     syncs_each_file: bool,
     /// Each file system that is written to, by device, as a folder opened before.
     file_systems: Vec<(u64, fs::File)>,
+    /// The folders that files which were synced one by one went to, for the names of those.
+    folders_to_sync: Vec<PathBuf>,
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -510,14 +514,14 @@ impl Job<'_> {
         }
     }
 
-    /// Prepares [`Job::sync`] for what goes into the existing folder `dir`. Syncing a file system
-    /// once takes a fraction of the time that syncing each file does.
+    /// Prepares [`Job::sync`] for what goes into the folder `dir`. Syncing a file system once takes
+    /// a fraction of the time that syncing each file does.
     fn will_write_in(&mut self, dir: &Path) {
-        if self.on_entry.is_none() || self.syncs_each_file {
+        if self.on_entry.is_none() {
             return;
         }
         #[cfg(target_os = "linux")]
-        {
+        if !self.syncs_each_file {
             use std::os::unix::fs::MetadataExt;
 
             let opened = fs::File::open(dir).and_then(|dir| Ok((dir.metadata()?.dev(), dir)));
@@ -528,14 +532,17 @@ impl Job<'_> {
                 return;
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = dir;
         self.syncs_each_file = true;
+        self.folders_to_sync.push(dir.to_path_buf());
     }
 
     fn sync(&self) -> io::Result<()> {
-        let mut folders = self.file_systems.iter();
-        folders.try_for_each(|(_, folder)| (self.disk.sync_file_system)(folder))
+        for (_, folder) in &self.file_systems {
+            (self.disk.sync_file_system)(folder)?;
+        }
+        // Windows does not open folders this way, nor does a system open those it cannot read.
+        let folders = self.folders_to_sync.iter().map(fs::File::open);
+        folders.flatten().try_for_each(|dir| (self.disk.sync)(&dir))
     }
 
     /// The folder `name` in `parent`, if the job created it or merged into it, under any spelling.
@@ -612,9 +619,8 @@ impl Job<'_> {
             if fs::symlink_metadata(&dst).is_err() {
                 fs::create_dir(&dst)?;
                 self.created.push(dst.clone());
-            } else {
-                self.will_write_in(&dst);
             }
+            self.will_write_in(&dst);
             let folder = self.enter_folder(parent, &dst, target.existed);
             for child in fs::read_dir(src)? {
                 let child = child?;
