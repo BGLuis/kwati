@@ -35,13 +35,15 @@ enum Marks {
     Stuck,
 }
 
+type Late = Box<dyn FnOnce() + Send>;
+
 /// A server that keeps its tree in a temporary folder.
 struct Server {
     root: PathBuf,
     kind: Kind,
     marks: Marks,
-    /// A file that someone else creates when the first entry is deleted.
-    late: Mutex<Option<PathBuf>>,
+    /// What someone else does when the first entry is deleted.
+    late: Mutex<Option<Late>>,
 }
 
 impl Server {
@@ -239,7 +241,7 @@ impl Backend for Server {
         self.stat(location)?;
         if !self.marks_as(Marks::Normal, &path) {
             if let Some(late) = self.late.lock().unwrap().take() {
-                fs::write(late, "late")?;
+                late();
             }
         }
         Ok(self.delete(&path)?)
@@ -533,7 +535,9 @@ fn a_move_keeps_what_appears_while_it_removes_the_source() {
     for kind in KINDS {
         for late in ["a/x/late", "a/x/sub/late"] {
             let server = Server::new(kind, &nodes);
-            *server.late.lock().unwrap() = Some(server.root.join(late));
+            let path = server.root.join(late);
+            let write = move || fs::write(path, "late").unwrap();
+            *server.late.lock().unwrap() = Some(Box::new(write));
 
             let skip = ConflictPolicy::Skip;
             server.transfer(true, "/a/x", "/b", skip).unwrap();
@@ -546,6 +550,39 @@ fn a_move_keeps_what_appears_while_it_removes_the_source() {
                 assert_eq!(arrived.unwrap(), content);
             }
         }
+    }
+}
+
+#[test]
+fn a_move_keeps_what_a_folder_was_replaced_with_while_it_removes_the_source() {
+    let nodes = [
+        ("a", None),
+        ("a/x", None),
+        ("a/x/f", Some("f")),
+        ("a/x/sub", None),
+        ("a/x/sub/g", Some("g")),
+        ("b", None),
+        ("keep", None),
+        ("keep/g", Some("other")),
+    ];
+    for kind in KINDS {
+        let server = Server::new(kind, &nodes);
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x/sub"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x/sub")).unwrap();
+        };
+        *server.late.lock().unwrap() = Some(Box::new(swap));
+
+        let moved = server.transfer(true, "/a/x", "/b", ConflictPolicy::Skip);
+
+        for (file, content) in [("keep/g", "other"), ("gone/g", "g"), ("b/x/sub/g", "g")] {
+            let kept = fs::read_to_string(server.root.join(file));
+            let kept = kept.unwrap_or_default();
+            assert_eq!(kept, content, "{kind:?} {file} {moved:?}");
+        }
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x/sub was replaced"), "{kind:?} {err}");
     }
 }
 

@@ -66,7 +66,7 @@ pub fn move_between(
             _ => false,
         };
         if !is_link {
-            remove_moved(src, from, &done.moved)?;
+            remove_moved(src, from, &done.moved, &known.ids)?;
         }
     }
     Ok(outcome)
@@ -289,66 +289,103 @@ fn remove_moved(
     src: &dyn Backend,
     location: &Location,
     moved: &HashSet<Location>,
+    ids: &FolderIds,
 ) -> Result<(), BackendError> {
-    let mut left = Vec::new();
-    remove_moved_links(src, location, moved, &mut left)?;
-    for (location, is_folder) in left {
-        if !is_folder {
-            src.delete_permanently(&location, Confirmed::user_confirmed())?;
-            continue;
-        }
-        match src.remove_dir(&location) {
-            Ok(()) => {}
-            // Not every server says why it refuses.
-            Err(_) if list_all(src, &location).is_ok_and(|left| !left.is_empty()) => {}
-            Err(err) => return Err(err),
-        }
+    if src.stat(location)?.kind != EntryKind::Dir {
+        return src.delete_permanently(location, Confirmed::user_confirmed());
     }
-    Ok(())
+    let folder = MovedFolder::survey(src, location, moved, ids)?;
+    folder.remove(src, ids).map(drop)
 }
 
-/// Removes the links to folders, before what they lead to is gone: a server may not list them
-/// after that. Adds the rest to `left`, each folder after what it holds and only when all of that
-/// goes. Returns whether all of `location` goes.
-fn remove_moved_links(
-    src: &dyn Backend,
-    location: &Location,
-    moved: &HashSet<Location>,
-    left: &mut Vec<(Location, bool)>,
-) -> Result<bool, BackendError> {
-    if !moved.contains(location) {
-        return Ok(false);
+/// A folder of the source, with what the move takes from it.
+struct MovedFolder {
+    location: Location,
+    files: Vec<Location>,
+    folders: Vec<MovedFolder>,
+    goes: bool,
+}
+
+impl MovedFolder {
+    /// Removes the links to folders on the way, before what they lead to is gone: a server may not
+    /// list them after that.
+    fn survey(
+        src: &dyn Backend,
+        location: &Location,
+        moved: &HashSet<Location>,
+        ids: &FolderIds,
+    ) -> Result<Self, BackendError> {
+        let entries = list_all(src, location)?;
+        let folders: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
+            .map(|entry| entry.name.clone())
+            .collect();
+        let links = match folders.as_slice() {
+            [] => Vec::new(),
+            folders => src.remove_links(location, folders)?,
+        };
+        let mut folder = Self {
+            location: location.clone(),
+            files: Vec::new(),
+            folders: Vec::new(),
+            goes: true,
+        };
+        for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
+            let child = location.join(entry.name());
+            if !moved.contains(&child) {
+                folder.goes = false;
+            // A listing shows a symlink to a folder as a folder.
+            } else if entry.is_dir() && src.stat(&child)?.kind == EntryKind::Dir {
+                folder.folders.push(Self::survey(src, &child, moved, ids)?);
+            } else {
+                folder.files.push(child);
+            }
+        }
+        if !folder.files.is_empty() {
+            ids.get(location)?;
+        }
+        Ok(folder)
     }
-    // A listing shows a symlink to a folder as a folder.
-    if src.stat(location)?.kind != EntryKind::Dir {
-        left.push((location.clone(), false));
-        return Ok(true);
-    }
-    let entries = list_all(src, location)?;
-    let folders: Vec<_> = entries
-        .iter()
-        .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
-        .map(|entry| entry.name.clone())
-        .collect();
-    let links = match folders.as_slice() {
-        [] => Vec::new(),
-        folders => src.remove_links(location, folders)?,
-    };
-    let mut emptied = true;
-    for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
-        let child = location.join(entry.name());
-        if entry.is_dir() {
-            emptied &= remove_moved_links(src, &child, moved, left)?;
-        } else if moved.contains(&child) {
-            left.push((child, false));
-        } else {
-            emptied = false;
+
+    /// Returns whether the folder itself was removed too.
+    fn remove(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
+        if !self.files.is_empty() && !self.is_still_there(src, ids)? {
+            let path = self.location.path().display();
+            let message = format!("{path} was replaced during the move, so what is there was kept");
+            return Err(io::Error::other(message).into());
+        }
+        for file in &self.files {
+            src.delete_permanently(file, Confirmed::user_confirmed())?;
+        }
+        let mut emptied = self.goes;
+        for folder in &self.folders {
+            emptied &= folder.remove(src, ids)?;
+        }
+        if !emptied {
+            return Ok(false);
+        }
+        match src.remove_dir(&self.location) {
+            Ok(()) => Ok(true),
+            // Not every server says why it refuses.
+            Err(_) if list_all(src, &self.location).is_ok_and(|left| !left.is_empty()) => Ok(false),
+            Err(err) => Err(err),
         }
     }
-    if emptied {
-        left.push((location.clone(), true));
+
+    /// Whether no one has put a link in its place since.
+    fn is_still_there(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
+        if let Some(is_same) = ids.is_unchanged(&self.location)? {
+            return Ok(is_same);
+        }
+        if src.stat(&self.location)?.kind != EntryKind::Dir {
+            return Ok(false);
+        }
+        match (self.location.parent(), self.location.file_name()) {
+            (Some(dir), Some(name)) => Ok(src.remove_links(&dir, &[name.to_owned()])?.is_empty()),
+            _ => Ok(true),
+        }
     }
-    Ok(emptied)
 }
 
 fn is_denied(err: &BackendError) -> bool {
