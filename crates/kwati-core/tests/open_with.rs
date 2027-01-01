@@ -1063,3 +1063,127 @@ fn desktop_entry_without_icon_inherits_icon_by_exec_basename() {
         .expect("text/plain default");
     assert_eq!(txt.icon.as_deref(), Some("myeditor-icon"));
 }
+
+#[cfg(target_os = "linux")]
+fn write_argv_recorder(path: &Path, marker: &Path) {
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"${{0##*/}}\" \"$@\" > '{}'\n",
+        marker.display()
+    );
+    write_executable_bytes(path, script.as_bytes());
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_app(executable: String) -> AppInfo {
+    AppInfo {
+        id: "cli.desktop".into(),
+        name: "CLI".into(),
+        executable,
+        icon: None,
+        is_default: false,
+        no_display: false,
+        terminal: true,
+        generic_name: None,
+        comment: None,
+        match_kind: AppMatchKind::Exact,
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_apps_run_in_each_terminal_with_the_flags_it_documents() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("term_flags");
+    let target = root.path.join("a file.txt");
+    write_file(&target, "abc");
+    let app_bin = root.path.join("cli_app");
+    write_executable_bytes(&app_bin, b"#!/bin/sh\nexit 0\n");
+    let app = terminal_app(format!("{} --flag %f", app_bin.display()));
+
+    let cases: &[(&str, &[&str])] = &[
+        ("xdg-terminal-exec", &[]),
+        ("x-terminal-emulator", &["-e"]),
+        ("kitty", &["--"]),
+        ("alacritty", &["-e"]),
+        ("foot", &["--"]),
+        ("wezterm", &["start", "--"]),
+        ("gnome-terminal", &["--"]),
+        ("ptyxis", &["--"]),
+        ("konsole", &["-e"]),
+        ("xfce4-terminal", &["-x"]),
+        ("mate-terminal", &["-x"]),
+        ("terminator", &["-x"]),
+        ("xterm", &["-e"]),
+    ];
+    for &(terminal, flags) in cases {
+        let bin_dir = root.path.join(format!("bin-{terminal}"));
+        let marker = root.path.join(format!("{terminal}.argv"));
+        write_argv_recorder(&bin_dir.join(terminal), &marker);
+        let mut env = EnvGuard::set(&[("PATH", &bin_dir)]);
+        env.set_str("TERMINAL", terminal);
+
+        open_with(&app, &[target.as_path()]).expect("launch terminal app");
+
+        let app_path = app_bin.display().to_string();
+        let target_path = target.display().to_string();
+        let mut expected = vec![terminal];
+        expected.extend(flags);
+        expected.extend([app_path.as_str(), "--flag", target_path.as_str()]);
+        let recorded = wait_for_marker(&marker);
+        assert_eq!(recorded.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_discovery_prefers_the_choice_of_the_user_then_of_the_system() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("term_order");
+    let bin_dir = root.path.join("bin");
+    let app_bin = root.path.join("cli_app");
+    write_executable_bytes(&app_bin, b"#!/bin/sh\nexit 0\n");
+    let app = terminal_app(app_bin.display().to_string());
+    let by_preference = [
+        "my-terminal",
+        "xdg-terminal-exec",
+        "x-terminal-emulator",
+        "kitty",
+    ];
+    for terminal in by_preference {
+        write_argv_recorder(
+            &bin_dir.join(terminal),
+            &root.path.join(format!("{terminal}.argv")),
+        );
+    }
+    let mut env = EnvGuard::set(&[("PATH", &bin_dir)]);
+    env.set_str("TERMINAL", "my-terminal");
+
+    for terminal in by_preference {
+        open_with(&app, &[] as &[&Path]).expect("launch terminal app");
+        let recorded = wait_for_marker(&root.path.join(format!("{terminal}.argv")));
+        assert_eq!(recorded.lines().next(), Some(terminal));
+        fs::remove_file(bin_dir.join(terminal)).expect("uninstall the terminal");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn terminal_app_without_any_terminal_fails_instead_of_running_unseen() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("term_missing");
+    let empty_bin = root.path.join("bin");
+    fs::create_dir_all(&empty_bin).expect("create bin dir");
+    let marker = root.path.join("app.argv");
+    let app_bin = root.path.join("cli_app");
+    write_argv_recorder(&app_bin, &marker);
+    let app = terminal_app(app_bin.display().to_string());
+    let mut env = EnvGuard::set(&[("PATH", &empty_bin)]);
+
+    for terminal in ["", "not-installed-terminal"] {
+        env.set_str("TERMINAL", terminal);
+        let err = open_with(&app, &[] as &[&Path]).expect_err("there is no terminal to use");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!marker.exists(), "the application ran without a terminal");
+}

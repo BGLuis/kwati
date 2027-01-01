@@ -786,6 +786,8 @@ mod linux {
     }
 
     const FALLBACK_TERMINALS: &[&str] = &[
+        "xdg-terminal-exec",
+        "x-terminal-emulator",
         "kitty",
         "alacritty",
         "foot",
@@ -2707,13 +2709,14 @@ mod linux {
 
         let mut cmd = Command::new(&term);
         match name.as_str() {
-            "kitty" | "gnome-terminal" | "foot" => {
+            "xdg-terminal-exec" => {}
+            "kitty" | "gnome-terminal" | "foot" | "ptyxis" => {
                 cmd.arg("--");
             }
             "wezterm" => {
                 cmd.arg("start").arg("--");
             }
-            "xfce4-terminal" => {
+            "xfce4-terminal" | "mate-terminal" | "terminator" => {
                 cmd.arg("-x");
             }
             _ => {
