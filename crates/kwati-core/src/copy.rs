@@ -94,7 +94,7 @@ impl Disk {
     pub(crate) const REAL: Self = Self {
         close,
         sync: |file| unless_unsupported(sync(file)),
-        sync_file_system: |file| unless_unsupported(sync_file_system(file)),
+        sync_file_system,
     };
 }
 
@@ -125,38 +125,43 @@ fn sync(file: &fs::File) -> io::Result<()> {
 fn sync(file: &fs::File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
-    match unsafe { libc::fsync(file.as_raw_fd()) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    loop {
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
-/// Some file systems cannot sync, and a move to them must still work.
+/// Some file systems cannot sync a file, and a move to them must still work.
 fn unless_unsupported(synced: io::Result<()>) -> io::Result<()> {
-    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
-    let is_windows_code =
-        |err: &io::Error| cfg!(windows) && matches!(err.raw_os_error(), Some(1 | 50));
+    #[cfg(unix)]
+    let codes = [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP];
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER and
+    // ERROR_CALL_NOT_IMPLEMENTED.
+    #[cfg(not(unix))]
+    let codes = [1, 50, 87, 120];
     match synced {
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) || is_windows_code(&err) =>
-        {
-            Ok(())
-        }
+        Err(err) if err.raw_os_error().is_some_and(|code| codes.contains(&code)) => Ok(()),
         synced => synced,
     }
 }
 
-/// Fails too when something could not be written since `file` was opened.
+/// Fails too when something could not be written since `file` was opened. That may be any error, so
+/// only a system without the call passes for one that cannot sync.
 #[cfg(target_os = "linux")]
 fn sync_file_system(file: &fs::File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
-    match unsafe { libc::syncfs(file.as_raw_fd()) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+    if unsafe { libc::syncfs(file.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        err if err.raw_os_error() == Some(libc::ENOSYS) => Ok(()),
+        err => Err(err),
     }
 }
 
@@ -792,6 +797,25 @@ mod tests {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(modified).unwrap();
         fs::symlink_metadata(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_file_system_that_cannot_sync_is_excused() {
+        let excused = |code| unless_unsupported(Err(io::Error::from_raw_os_error(code))).is_ok();
+
+        for code in [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP] {
+            assert!(excused(code), "{code}");
+        }
+        for code in [
+            libc::EIO,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EROFS,
+            libc::ESTALE,
+        ] {
+            assert!(!excused(code), "{code}");
+        }
     }
 
     /// Each file shares one thing with the one that was written, which is all that some file
