@@ -396,8 +396,8 @@ impl SftpBackend {
         }
         for (n, entry) in entries.enumerate() {
             let is_dir = entry.file_type() == FileType::Dir;
-            // Without real paths, a folder of this name would pass where a link leads.
-            let is_due = n > 0 && n % FILES_PER_CHECK == 0 || is_dir && real.is_none();
+            // Without resolved real paths, a folder of this name would pass where a link leads.
+            let is_due = n > 0 && n % FILES_PER_CHECK == 0 || is_dir;
             if is_due && self.real_folder(path)? != real {
                 return Err(replaced(path));
             }

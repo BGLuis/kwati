@@ -1,5 +1,5 @@
 //! The SFTP backend against a server of this process, which answers about links as some servers do:
-//! ProFTPD follows them in every answer but a listing.
+//! ProFTPD follows them in every answer but a listing, and SFTPGo resolves no real path.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -31,6 +31,8 @@ struct Answers {
     has_lsetstat: bool,
     /// The top folder can be used, but not listed.
     top_is_unlisted: bool,
+    /// Once the first folder is removed, someone puts the link `lk` in the place of the folder `t`.
+    swaps: bool,
 }
 
 const PROFTPD: Answers = Answers {
@@ -39,6 +41,7 @@ const PROFTPD: Answers = Answers {
     real_path_resolves: true,
     has_lsetstat: false,
     top_is_unlisted: false,
+    swaps: false,
 };
 
 #[derive(Clone)]
@@ -244,7 +247,13 @@ impl russh_sftp::server::Handler for Disk {
     }
 
     async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
-        done(id, fs::remove_dir(self.real(&path)))
+        let removed = fs::remove_dir(self.real(&path));
+        if self.ssh.answers.swaps {
+            self.ssh.answers.swaps = false;
+            fs::rename(self.real("t"), self.real("gone")).map_err(status)?;
+            fs::rename(self.real("lk"), self.real("t")).map_err(status)?;
+        }
+        done(id, removed)
     }
 }
 
@@ -440,4 +449,26 @@ fn a_folder_is_deleted_without_a_listing_of_its_parent_only_if_lstat_is_right() 
     s.delete("t").unwrap();
     s.assert_keep_is_whole();
     assert!(!s.has("lk") && !s.has("t"));
+}
+
+#[test]
+fn a_delete_notices_a_link_in_the_place_of_a_folder_where_real_paths_are_not_resolved() {
+    let s = Server::new(Answers {
+        swaps: true,
+        ..Answers::default()
+    });
+    for n in 0..9 {
+        for folder in ["t", "keep"] {
+            let folder = s.root.join(format!("server/{folder}/{n}"));
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("f"), "f").unwrap();
+        }
+    }
+    let stopped = s.delete("t");
+    s.assert_keep_is_whole();
+    for n in 0..9 {
+        assert!(s.has(&format!("keep/{n}/f")), "keep/{n}/f was lost");
+    }
+    let err = stopped.unwrap_err().to_string();
+    assert!(err.contains("was replaced meanwhile"), "{err}");
 }
