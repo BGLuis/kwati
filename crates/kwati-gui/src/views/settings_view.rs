@@ -1719,19 +1719,27 @@ impl SettingsView {
         }
         self.checked_icon_themes = Some(chosen.clone());
         let resolver = state.icon_resolver.clone();
+        let refresh = cx.background_executor().spawn({
+            let resolver = resolver.clone();
+            async move { resolver.refresh() }
+        });
+        // The explorer draws the icons, so closing this window must not stop the refresh.
+        let app_state = self.app_state.clone();
+        cx.spawn(async move |_, cx| {
+            if refresh.await {
+                let _ = app_state.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+
         let look_up = cx.background_executor().spawn(async move {
-            let changed = resolver.refresh();
-            let without_icons = chosen
+            chosen
                 .into_iter()
-                .find(|theme| !resolver.theme_has_icons(theme));
-            (changed, without_icons)
+                .find(|theme| !resolver.theme_has_icons(theme))
         });
         self.icon_theme_check = Some(cx.spawn(async move |this, cx| {
-            let (changed, without_icons) = look_up.await;
+            let without_icons = look_up.await;
             let _ = this.update(cx, |view, cx| {
-                if changed {
-                    view.app_state.update(cx, |_, cx| cx.notify());
-                }
                 view.icon_theme_warning = without_icons.map(|theme| {
                     format!(
                         "Tema de ícones \"{theme}\" não instalado ou sem ícones de arquivos e \
