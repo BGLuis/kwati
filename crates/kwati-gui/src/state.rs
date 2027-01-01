@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -401,6 +401,8 @@ pub struct AppState {
     pub trash_items: Arc<Vec<TrashItem>>,
     pub trash_selection: HashSet<OsString>,
     pub trash_selection_anchor: Option<OsString>,
+    /// The end of a range that `Shift` moves, when it is not the anchor.
+    trash_selection_cursor: Option<OsString>,
     pub trash_loading: bool,
     pub trash_revision: u64,
     pub trash_sort_column: TrashSortColumn,
@@ -531,6 +533,7 @@ impl AppState {
             trash_items: Arc::new(Vec::new()),
             trash_selection: HashSet::new(),
             trash_selection_anchor: None,
+            trash_selection_cursor: None,
             trash_loading: false,
             trash_revision: 0,
             trash_sort_column: TrashSortColumn::DeletedAt,
@@ -1692,8 +1695,7 @@ impl AppState {
         self.cancel_load();
         self.is_sort_owed = false;
         self.trash_active = true;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         self.preview_state = None;
         self.reload_trash();
     }
@@ -1706,8 +1708,7 @@ impl AppState {
         self.trash_active = false;
         self.trash_task = None;
         self.trash_loading = false;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         // Opening the trash may have cancelled a sort, and reading the folder may fail.
         self.arrange_as_chosen();
         self.reload_entries();
@@ -1753,18 +1754,28 @@ impl AppState {
         }
     }
 
-    /// Replaces the listed trash items while preserving selection by `TrashItem::id`.
+    /// Replaces the listed trash items while preserving selection by `TrashItem::id`. An end of
+    /// the range that left goes to the nearest item still selected.
     pub fn set_trash_items(&mut self, items: Vec<TrashItem>) {
         self.trash_revision = self.trash_revision.wrapping_add(1);
         let valid_ids: HashSet<OsString> = items.iter().map(|i| i.id.clone()).collect();
         self.trash_selection.retain(|id| valid_ids.contains(id));
-        if !self
-            .trash_selection_anchor
-            .as_ref()
-            .is_some_and(|a| valid_ids.contains(a))
-        {
-            self.trash_selection_anchor = None;
-        }
+        let still_listed = |end: OsString| {
+            if valid_ids.contains(&end) {
+                return Some(end);
+            }
+            let end_ix = self.trash_items.iter().position(|item| item.id == end)?;
+            self.trash_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| self.trash_selection.contains(&item.id))
+                .min_by_key(|(ix, _)| ix.abs_diff(end_ix))
+                .map(|(_, item)| item.id.clone())
+        };
+        let anchor = self.trash_selection_anchor.clone().and_then(still_listed);
+        let cursor = self.trash_selection_cursor.clone().and_then(still_listed);
+        self.trash_selection_anchor = anchor;
+        self.trash_selection_cursor = cursor;
         self.trash_items = Arc::new(items);
     }
 
@@ -1814,7 +1825,7 @@ impl AppState {
     }
 
     pub fn select_trash_only(&mut self, id: OsString) {
-        self.trash_selection.clear();
+        self.clear_trash_selection();
         self.trash_selection_anchor = Some(id.clone());
         self.trash_selection.insert(id);
     }
@@ -1822,8 +1833,9 @@ impl AppState {
     pub fn toggle_trash_item(&mut self, id: OsString) {
         if !self.trash_selection.remove(&id) {
             self.trash_selection.insert(id.clone());
-            self.trash_selection_anchor = Some(id);
         }
+        self.trash_selection_anchor = Some(id);
+        self.trash_selection_cursor = None;
     }
 
     pub fn select_trash_index(&mut self, index: usize) {
@@ -1832,16 +1844,31 @@ impl AppState {
         }
     }
 
+    fn trash_index_of(&self, id: &OsStr) -> Option<usize> {
+        self.trash_items.iter().position(|item| item.id == id)
+    }
+
+    fn trash_anchor_index(&self) -> Option<usize> {
+        self.trash_selection_anchor
+            .as_deref()
+            .and_then(|anchor| self.trash_index_of(anchor))
+            .or_else(|| self.selected_trash_index())
+    }
+
+    /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
+    pub fn trash_cursor_index(&self) -> Option<usize> {
+        self.trash_selection_cursor
+            .as_deref()
+            .and_then(|cursor| self.trash_index_of(cursor))
+            .or_else(|| self.trash_anchor_index())
+    }
+
     pub fn select_trash_range_to(&mut self, target_index: usize, keep_existing: bool) {
         let Some(target_item) = self.trash_items.get(target_index) else {
             return;
         };
         let target_id = target_item.id.clone();
-        let anchor_idx = self
-            .trash_selection_anchor
-            .as_ref()
-            .and_then(|anchor| self.trash_items.iter().position(|item| &item.id == anchor));
-        let (start, end, preserved_anchor) = match anchor_idx {
+        let (start, end, preserved_anchor) = match self.trash_anchor_index() {
             Some(a_idx) => {
                 let anchor_id = self.trash_items[a_idx].id.clone();
                 if a_idx <= target_index {
@@ -1850,7 +1877,7 @@ impl AppState {
                     (target_index, a_idx, anchor_id)
                 }
             }
-            None => (target_index, target_index, target_id),
+            None => (target_index, target_index, target_id.clone()),
         };
         if !keep_existing {
             self.trash_selection.clear();
@@ -1859,6 +1886,7 @@ impl AppState {
             self.trash_selection.insert(item.id.clone());
         }
         self.trash_selection_anchor = Some(preserved_anchor);
+        self.trash_selection_cursor = Some(target_id);
     }
 
     pub fn select_all_trash_items(&mut self) {
@@ -1872,9 +1900,14 @@ impl AppState {
         }
     }
 
-    pub fn clear_trash_selection(&mut self) {
+    /// Clears the selection and the anchor, which may be on an item that is not selected. Returns
+    /// whether there was anything to clear.
+    pub fn clear_trash_selection(&mut self) -> bool {
+        let had_any = !self.trash_selection.is_empty() || self.trash_selection_anchor.is_some();
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
+        self.trash_selection_cursor = None;
+        had_any
     }
 
     pub fn select_next_trash(&mut self) -> Option<usize> {

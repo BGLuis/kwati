@@ -65,6 +65,8 @@ enum TrashMotionKey {
 const DATE_COLUMN: Pixels = px(140.);
 const SCROLLBAR_WIDTH: Pixels = size::ROW_INSET;
 const ACTION_BAR_HEIGHT: Pixels = px(32.);
+/// Items that `pageup` and `pagedown` pass.
+const PAGE_SIZE: usize = 20;
 
 /// Text of the deletion date column, as seen in `tz` on the day `today`.
 pub fn deleted_text<Tz: TimeZone>(item: &TrashItem, today: NaiveDate, tz: &Tz) -> String {
@@ -195,11 +197,45 @@ impl TrashView {
     }
 
     pub fn select_page_up(&mut self, cx: &mut Context<Self>) {
-        self.update_selection(cx, |s| s.select_page_up_trash(20), Self::scroll_to_item);
+        self.update_selection(
+            cx,
+            |s| s.select_page_up_trash(PAGE_SIZE),
+            Self::scroll_to_item,
+        );
     }
 
     pub fn select_page_down(&mut self, cx: &mut Context<Self>) {
-        self.update_selection(cx, |s| s.select_page_down_trash(20), Self::scroll_to_item);
+        self.update_selection(
+            cx,
+            |s| s.select_page_down_trash(PAGE_SIZE),
+            Self::scroll_to_item,
+        );
+    }
+
+    fn shift_extend_selection(&mut self, key: &str, cx: &mut Context<Self>) {
+        let state = self.app_state.read(cx);
+        let Some(last) = state.trash_items.len().checked_sub(1) else {
+            return;
+        };
+        let cursor = state.trash_cursor_index();
+        let target = match key {
+            "home" => 0,
+            "end" => last,
+            "pageup" => cursor.map_or(0, |ix| ix.saturating_sub(PAGE_SIZE)),
+            "pagedown" => (cursor.unwrap_or(0) + PAGE_SIZE).min(last),
+            "up" => cursor.map_or(last, |ix| ix.saturating_sub(1)),
+            _ => cursor.map_or(0, |ix| (ix + 1).min(last)),
+        };
+        self.app_state.update(cx, |state, cx| {
+            state.select_trash_range_to(target, false);
+            cx.notify();
+        });
+        match key {
+            "home" => self.scroll_to_top(),
+            "end" => self.scroll_to_bottom(),
+            _ => self.scroll_to_item(target),
+        }
+        cx.notify();
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -212,8 +248,7 @@ impl TrashView {
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            if !state.trash_selection.is_empty() {
-                state.clear_trash_selection();
+            if state.clear_trash_selection() {
                 cx.notify();
             }
         });
@@ -240,7 +275,10 @@ impl TrashView {
             } else if event.modifiers.secondary() {
                 state.toggle_trash_item(id);
                 cx.notify();
-            } else if state.trash_selection.len() != 1 || !state.trash_selection.contains(&id) {
+            } else if state.trash_selection.len() != 1
+                || !state.trash_selection.contains(&id)
+                || state.trash_selection_anchor.as_ref() != Some(&id)
+            {
                 state.select_trash_only(id);
                 cx.notify();
             }
@@ -776,6 +814,7 @@ impl Render for TrashView {
                         !s.trash_items.is_empty() && !s.trash_loading && !this.pending_restore,
                     )
                 };
+                let modifiers = event.keystroke.modifiers;
                 match event.keystroke.key.as_str() {
                     "tab" => {
                         let mut handles = vec![this.focus_handle.clone()];
@@ -787,8 +826,13 @@ impl Render for TrashView {
                         }
                         if handles.len() > 1 {
                             cx.stop_propagation();
-                            cycle_focus_handles(&handles, event.keystroke.modifiers.shift, window);
+                            cycle_focus_handles(&handles, modifiers.shift, window);
                         }
+                    }
+                    key @ ("down" | "up" | "home" | "end" | "pageup" | "pagedown")
+                        if modifiers.shift && !modifiers.secondary() =>
+                    {
+                        this.shift_extend_selection(key, cx)
                     }
                     "down" => this.select_next(cx),
                     "up" => this.select_previous(cx),
