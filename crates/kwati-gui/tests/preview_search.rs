@@ -2517,3 +2517,22 @@ fn the_search_builds_only_visible_rows(cx: &mut TestAppContext) {
         last.bottom()
     );
 }
+
+/// A platform hands text to the input handler it took out of the window, and the window can be
+/// drawn before the handler is back. The panes below the field are then reused without it.
+#[gpui::test]
+fn the_search_takes_text_when_the_window_is_drawn_while_it_arrives(cx: &mut TestAppContext) {
+    let (main, _state, cx) = window_listing(cx, PathBuf::from("/kwati-search-typing"), Vec::new());
+
+    cx.simulate_keystrokes("ctrl-f");
+    for text in ["n", "o"] {
+        cx.simulate_ime_commit(text);
+    }
+    cx.simulate_input("t");
+
+    let typed = main.read_with(cx, |main, cx| {
+        let search = main.search.read(cx);
+        search.search_input.read(cx).text().to_string()
+    });
+    assert_eq!(typed, "not");
+}

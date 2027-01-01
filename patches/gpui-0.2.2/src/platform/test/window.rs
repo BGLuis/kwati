@@ -109,6 +109,16 @@ impl TestWindow {
         self.0.lock().input_callback = Some(callback);
         !result.propagate
     }
+
+    /// Takes the input handler out of the window while it receives `text`, as the X11, Wayland,
+    /// Windows, and macOS windows do.
+    pub fn simulate_ime_commit(&mut self, text: &str) {
+        let Some(mut input_handler) = self.0.lock().input_handler.take() else {
+            return;
+        };
+        input_handler.replace_text_in_range(None, text);
+        self.0.lock().input_handler = Some(input_handler);
+    }
 }
 
 impl PlatformWindow for TestWindow {
