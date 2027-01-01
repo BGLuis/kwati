@@ -707,12 +707,23 @@ impl DialogsView {
         }
     }
 
+    fn reveal_focused_app(&self, window: &Window) {
+        let Some(rows) = &self.open_with_rows else {
+            return;
+        };
+        let focused = rows.focus_handles.iter().position(|h| h.is_focused(window));
+        if let Some(row_ix) = focused.and_then(|app_ix| rows.row_of_app(app_ix)) {
+            reveal_list_row(&self.open_with_list, &rows.row_tops, row_ix);
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         match key {
             "tab" => {
                 cx.stop_propagation();
                 cycle_focus_handles(&self.focus_order, event.keystroke.modifiers.shift, window);
+                self.reveal_focused_app(window);
                 cx.notify();
             }
             "escape" => {

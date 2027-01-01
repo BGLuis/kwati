@@ -2417,21 +2417,24 @@ fn open_with_builds_only_visible_rows(cx: &mut TestAppContext) {
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
+/// Fails unless the whole row at `selector` is in the visible part of the applications.
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn shown(cx: &mut VisualTestContext, selector: &'static str) {
+    let list = cx.debug_bounds("open-with-apps").unwrap();
+    let row = cx.debug_bounds(selector).expect(selector);
+    assert!(
+        row.top() >= list.top() && row.bottom() <= list.bottom(),
+        "{selector} is cut: {row:?} in {list:?}"
+    );
+}
+
 #[gpui::test]
 #[cfg(target_os = "linux")]
 fn open_with_keys_reach_every_app_in_a_long_list(cx: &mut TestAppContext) {
     let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (temp_dir, _env) = isolated_open_with_env("open_with_long_list_keys");
     let (main, cx) = open_with_many_apps(cx, &temp_dir, 30);
-    let shown = |cx: &mut VisualTestContext, selector: &'static str| {
-        let list = cx.debug_bounds("open-with-apps").unwrap();
-        let row = cx.debug_bounds(selector).expect(selector);
-        assert!(
-            row.top() >= list.top() && row.bottom() <= list.bottom(),
-            "{selector} is cut: {row:?} in {list:?}"
-        );
-    };
-
     cx.simulate_keystrokes("up");
     assert_eq!(selected_app(&main, cx), Some(29));
     shown(cx, "open-with-app-29");
@@ -2463,6 +2466,29 @@ fn open_with_keys_reach_every_app_in_a_long_list(cx: &mut TestAppContext) {
     tab(cx, 1);
     cx.simulate_keystrokes("enter");
     assert_eq!(open_with_dialog_state(&main, cx).0, DialogKind::None);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+#[cfg(target_os = "linux")]
+fn tab_brings_the_focused_application_into_view(cx: &mut TestAppContext) {
+    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp_dir, _env) = isolated_open_with_env("open_with_tab_scrolls");
+    let (_main, cx) = open_with_many_apps(cx, &temp_dir, 30);
+
+    let show_hidden = 1;
+    cx.simulate_keystrokes(&vec!["tab"; show_hidden + 21].join(" "));
+    shown(cx, "open-with-app-20");
+    cx.simulate_keystrokes(&["shift-tab"; 20].join(" "));
+    shown(cx, "open-with-app-0");
+
+    // From the other side, the last application comes first.
+    let filter = 1;
+    let controls_after_the_list = 5;
+    let back = show_hidden + filter + controls_after_the_list + 1;
+    cx.simulate_keystrokes(&vec!["shift-tab"; back].join(" "));
+    shown(cx, "open-with-app-29");
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
