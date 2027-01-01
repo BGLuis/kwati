@@ -7252,7 +7252,7 @@ mod tests {
         }
     }
 
-    /// Lists `entries` on their own, in a window of 1000 x 700 px and with every animation on.
+    /// Shows a list on its own, in a window of 1000 x 700 px and with full motion.
     fn show_list(
         cx: &mut TestAppContext,
         set_up: impl FnOnce(&mut AppState),
