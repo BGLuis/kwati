@@ -9,7 +9,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use gpui::{
     div, point, prelude::*, px, AnyElement, Context, Entity, FocusHandle, KeyDownEvent,
-    MouseButton, PathPromptOptions, ScrollHandle, Subscription, Task, Window,
+    MouseButton, PathPromptOptions, Pixels, ScrollHandle, Subscription, Task, Window,
 };
 use kwati_core::thumbnail::SUPPORTED_THUMBNAIL_EXTENSIONS;
 use kwati_core::{
@@ -472,6 +472,9 @@ const SAMPLE_PREVIEW_ICONS: &[(IconName, &str)] = &[
     (IconName::FileAudio, "Áudio"),
     (IconName::File, "Outro"),
 ];
+
+/// A control that leaves its label less room than this wraps or shrinks.
+const SETTING_LABEL_MIN: Pixels = px(120.);
 
 pub struct SettingsView {
     pub app_state: Entity<AppState>,
@@ -2132,7 +2135,10 @@ impl SettingsView {
                     self.register_focus(&field.read(cx).focus_handle);
                 }
                 div()
-                    .children(input.map(|field| div().w(px(220.)).text_data(&fonts).child(field)))
+                    .w(px(220.))
+                    .min_w_0()
+                    .text_data(&fonts)
+                    .children(input)
                     .into_any_element()
             }
         };
@@ -2155,7 +2161,7 @@ impl SettingsView {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(SETTING_LABEL_MIN)
                             .gap(space::S2)
                             .child(div().text_body().text_color(theme.text).child(spec.label))
                             .child(
