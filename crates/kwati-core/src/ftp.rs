@@ -953,6 +953,12 @@ impl Backend for FtpBackend {
         })
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.with(location, |inner, path| {
+            inner.session.rmdir(path).map_err(ftp_error)
+        })
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,

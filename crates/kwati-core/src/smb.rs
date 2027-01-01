@@ -590,6 +590,18 @@ impl Backend for SmbBackend {
         self.open(location, &args)?.with(|_| Ok(()))
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        let access = FileAccessMask::new()
+            .with_delete(true)
+            .with_file_read_attributes(true);
+        let args = FileCreateArgs {
+            options: CreateOptions::new().with_directory_file(true),
+            ..FileCreateArgs::make_open_existing(access)
+        };
+        let handle = self.open(location, &args)?;
+        handle.with(|resource| handle_of(resource).set_info(FileDispositionInformation::default()))
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,

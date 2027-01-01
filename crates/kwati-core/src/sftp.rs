@@ -589,6 +589,10 @@ impl Backend for SftpBackend {
         self.block(self.sftp.create_dir(path))
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.block(self.sftp.remove_dir(self.path(location)?))
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,

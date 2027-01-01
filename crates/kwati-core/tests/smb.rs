@@ -415,3 +415,21 @@ fn smb_refuses_smb1() {
     .expect("an SMB1-only server must be refused");
     assert_eq!(kind(err), ErrorKind::Unsupported);
 }
+
+#[test]
+fn smb_remove_dir_refuses_a_folder_that_holds_something() {
+    let s = Server::new();
+    s.backend.create_dir(&s.at("d")).unwrap();
+    s.put("d/f", b"kept");
+
+    assert!(s.backend.remove_dir(&s.at("d")).is_err());
+    assert!(s.backend.remove_dir(&s.at("d/f")).is_err());
+    assert_eq!(s.get("d/f"), b"kept");
+
+    let file = s.at("d/f");
+    s.backend
+        .delete_permanently(&file, Confirmed::user_confirmed())
+        .unwrap();
+    s.backend.remove_dir(&s.at("d")).unwrap();
+    assert!(s.backend.stat(&s.at("d")).is_err());
+}

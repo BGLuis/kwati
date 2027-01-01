@@ -1,11 +1,13 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::folder_ids::FolderIds;
 use crate::same_dir::{
-    comparable, is_already_in, path_below, refuse_into_itself, refuse_merging_into_source,
-    refuse_replacing_holder, remote_path_below, replaces_holder,
+    comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
+    refuse_merging_into_source, refuse_replacing_holder, remote_path_below, replaces_holder,
 };
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
@@ -17,7 +19,8 @@ use crate::{
 ///
 /// `options` and `on_progress` behave as in [`crate::copy_entry`]: files go to a hidden
 /// `.name.kwati-partial` sibling renamed into place when complete, and a cancel or error removes
-/// what the job created. Symlinks are not copied between backends; they count as 0 bytes.
+/// what the job created. A folder that appears in the source meanwhile is not copied. Symlinks are
+/// not copied between backends; they count as 0 bytes.
 pub fn copy_between(
     src: &dyn Backend,
     from: &Location,
@@ -31,9 +34,10 @@ pub fn copy_between(
 }
 
 /// [`copy_between`], then removes the source once the copy completed. Entries skipped by
-/// [`ConflictPolicy::Skip`] stay on `src`, and so do the folders that still hold them. A failed
-/// or cancelled copy leaves the source intact, and an entry already in `dest_dir` is left alone.
-/// Fails, keeping the source, when what is in the target turns out to be the source itself.
+/// [`ConflictPolicy::Skip`] stay on `src`, as does what appeared there during the move, and so do
+/// the folders that still hold them. A failed or cancelled copy leaves the source intact, and an
+/// entry already in `dest_dir` is left alone. Fails, keeping the source, when what is in the target
+/// turns out to be the source itself.
 pub fn move_between(
     src: &dyn Backend,
     from: &Location,
@@ -52,9 +56,10 @@ pub fn move_between(
     if is_in_dest {
         return Ok(CopyOutcome::Completed);
     }
-    let (outcome, skipped) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
-    if outcome == CopyOutcome::Completed {
-        remove_moved(src, from, &skipped)?;
+    let (outcome, done) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
+    if outcome == CopyOutcome::Completed && done.moved.contains(from) {
+        refuse_removing_written(src, from, dst, dest_dir, &done)?;
+        remove_moved(src, from, &done.moved)?;
     }
     Ok(outcome)
 }
@@ -93,7 +98,7 @@ fn run(
     known: &Known,
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
-) -> Result<(CopyOutcome, Vec<Location>), BackendError> {
+) -> Result<(CopyOutcome, Done), BackendError> {
     let name = from.file_name().ok_or_else(|| {
         BackendError::from(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -144,17 +149,26 @@ fn run(
         total,
         ids: &known.ids,
         root: from,
+        scanned: folders.iter().cloned().collect(),
         folders,
         created: Vec::new(),
-        skipped: Vec::new(),
+        merged: HashMap::new(),
+        moved: HashSet::new(),
         buf: Vec::new(),
     };
     job.report();
     match job.entry(from, &target) {
-        Ok(true) => Ok((CopyOutcome::Completed, job.skipped)),
+        Ok(true) => {
+            let done = Done {
+                folders: job.folders,
+                merged: job.merged,
+                moved: job.moved,
+            };
+            Ok((CopyOutcome::Completed, done))
+        }
         Ok(false) => {
             job.rollback();
-            Ok((CopyOutcome::Cancelled, Vec::new()))
+            Ok((CopyOutcome::Cancelled, Done::default()))
         }
         Err(err) => {
             job.rollback();
@@ -163,30 +177,142 @@ fn run(
     }
 }
 
-/// Returns whether `location` was removed entirely.
+/// What [`run`] did with the source.
+#[derive(Default)]
+struct Done {
+    /// The folder that was copied and those in it. Empty when it is a file.
+    folders: Vec<Location>,
+    /// The folders in the target that were there before, and whether something was put directly in
+    /// them.
+    merged: HashMap<Location, bool>,
+    /// Every entry of the source but those that were skipped or not seen.
+    moved: HashSet<Location>,
+}
+
+/// The last check before the source is removed, which trusts neither the paths nor the ids: an
+/// empty file left in the folders that the move merged into must not show up in those that it is
+/// about to remove from.
+fn refuse_removing_written(
+    src: &dyn Backend,
+    from: &Location,
+    dst: &dyn Backend,
+    dest_dir: &Location,
+    done: &Done,
+) -> Result<(), BackendError> {
+    if !matches!(
+        (from, dest_dir),
+        (Location::Remote { .. }, Location::Remote { .. })
+    ) {
+        return Ok(());
+    }
+    let mut merged: Vec<_> = done.merged.iter().map(|(dir, used)| (dir, *used)).collect();
+    if merged.is_empty() {
+        merged.push((dest_dir, true));
+    }
+    let parent = from.parent();
+    let mut removed: Vec<_> = done.folders.iter().collect();
+    if removed.is_empty() {
+        removed.extend(&parent);
+    }
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = since_epoch.unwrap_or_default().as_nanos();
+    // Some FTP servers leave the names that start with a dot out of their listings.
+    let name = OsString::from(format!("kwati-move-{}-{nanos}.tmp", std::process::id()));
+    let mut marks = Vec::new();
+    let mut hidden = false;
+    let check = || {
+        for (folder, used) in merged {
+            let mark = folder.join(&name);
+            match dst.open_write(&mark).and_then(|mut file| Ok(file.flush()?)) {
+                // Nothing was put here, so no moved file has its only copy here.
+                Err(err) if !used && is_denied(&err) => {}
+                made => {
+                    marks.push(mark);
+                    made?;
+                }
+            }
+        }
+        for mark in &marks {
+            if stat_if_exists(dst, mark)?.is_none() {
+                hidden = true;
+                let message = "cannot tell whether the item was moved onto itself, so it was kept";
+                return Err(io::Error::other(message).into());
+            }
+        }
+        for folder in removed {
+            if stat_if_exists(src, &folder.join(&name))?.is_some() {
+                return Err(moved_onto_itself().into());
+            }
+        }
+        Ok(())
+    };
+    let checked = check();
+    marks.retain(|mark| {
+        match dst.delete_permanently(mark, Confirmed::user_confirmed()) {
+            Ok(()) => false,
+            // Two of the folders may be the same one.
+            Err(err) => hidden || !is_not_found(&err),
+        }
+    });
+    let Some(mark) = marks.first() else {
+        return checked;
+    };
+    let left = format!(
+        "an empty file may be left at {} ({} in all)",
+        mark.path().display(),
+        marks.len()
+    );
+    match checked {
+        Ok(()) => {
+            log::warn!("{left}");
+            Ok(())
+        }
+        Err(BackendError::Io(err)) => {
+            Err(io::Error::new(err.kind(), format!("{err}; {left}")).into())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes only what is in `moved`: a symlink that led nowhere before the move may now show what
+/// has just arrived, and others may add to the source. Returns whether `location` was removed.
 fn remove_moved(
     src: &dyn Backend,
     location: &Location,
-    skipped: &[Location],
+    moved: &HashSet<Location>,
 ) -> Result<bool, BackendError> {
-    if skipped.contains(location) {
+    if !moved.contains(location) {
         return Ok(false);
     }
-    let holds_skipped = skipped
-        .iter()
-        .any(|s| s.path().starts_with(location.path()));
-    if !holds_skipped {
+    // A listing shows a symlink to a folder as a folder.
+    if src.stat(location)?.kind != EntryKind::Dir {
         src.delete_permanently(location, Confirmed::user_confirmed())?;
         return Ok(true);
     }
     let mut emptied = true;
     for entry in src.list(location)?.iter() {
-        emptied &= remove_moved(src, &location.join(entry.name()), skipped)?;
+        let child = location.join(entry.name());
+        if entry.is_dir() {
+            emptied &= remove_moved(src, &child, moved)?;
+        } else if moved.contains(&child) {
+            src.delete_permanently(&child, Confirmed::user_confirmed())?;
+        } else {
+            emptied = false;
+        }
     }
-    if emptied {
-        src.delete_permanently(location, Confirmed::user_confirmed())?;
+    if !emptied {
+        return Ok(false);
     }
-    Ok(emptied)
+    match src.remove_dir(location) {
+        Ok(()) => Ok(true),
+        // Not every server says why it refuses.
+        Err(_) if src.list(location).is_ok_and(|left| !left.is_empty()) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_denied(err: &BackendError) -> bool {
+    matches!(err, BackendError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
 }
 
 fn is_not_found(err: &BackendError) -> bool {
@@ -270,8 +396,11 @@ struct Job<'a> {
     root: &'a Location,
     /// The folder `root` and those in it. Empty when it is a file.
     folders: Vec<Location>,
+    /// `folders`, to look one up.
+    scanned: HashSet<Location>,
     created: Vec<Location>,
-    skipped: Vec<Location>,
+    merged: HashMap<Location, bool>,
+    moved: HashSet<Location>,
     buf: Vec<u8>,
 }
 
@@ -296,6 +425,12 @@ impl Job<'_> {
         }
     }
 
+    fn put(&mut self, to: &Location) {
+        if let Some(used) = to.parent().and_then(|dir| self.merged.get_mut(&dir)) {
+            *used = true;
+        }
+    }
+
     /// Returns `Ok(false)` when cancelled.
     fn entry(&mut self, from: &Location, to: &Location) -> Result<bool, BackendError> {
         if self.cancelled() {
@@ -303,19 +438,27 @@ impl Job<'_> {
         }
         let meta = self.src.stat(from)?;
         if meta.kind == EntryKind::Symlink {
+            self.moved.insert(from.clone());
+            return Ok(true);
+        }
+        // One that was not there at the start may be the copy itself, which would nest without end.
+        if meta.kind == EntryKind::Dir && !self.scanned.contains(from) {
             return Ok(true);
         }
         let Some(to) = self.resolve_conflict(from, &meta, to)? else {
             self.done += size_of(self.src, from, &mut Vec::new())?;
-            self.skipped.push(from.clone());
             self.report();
             return Ok(true);
         };
+        self.moved.insert(from.clone());
 
         if meta.kind == EntryKind::Dir {
             if stat_if_exists(self.dst, &to)?.is_none() {
                 self.dst.create_dir(&to)?;
+                self.put(&to);
                 self.created.push(to.clone());
+            } else {
+                self.merged.insert(to.clone(), false);
             }
             for entry in self.src.list(from)?.iter() {
                 if !self.entry(&from.join(entry.name()), &to.join(entry.name()))? {
@@ -389,6 +532,7 @@ impl Job<'_> {
         drop(writer);
         self.dst.rename(&partial, to)?;
         self.created.pop();
+        self.put(to);
         if !existed {
             self.created.push(to.clone());
         }

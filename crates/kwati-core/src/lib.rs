@@ -1064,6 +1064,11 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Removes an empty folder. Fails, without deleting anything, when it holds an entry.
+    fn remove_dir(&self, _location: &Location) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
     /// Deletes a file, a symlink (never followed) or a folder with its contents.
     fn delete_permanently(
         &self,
@@ -1198,6 +1203,10 @@ impl Backend for LocalBackend {
 
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
         Ok(create_file(local_path(location)?)?)
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        Ok(std::fs::remove_dir(local_path(location)?)?)
     }
 
     fn delete_permanently(

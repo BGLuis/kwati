@@ -207,6 +207,10 @@ impl Backend for ReconnectingBackend {
         self.write(|b| b.create_file(location))
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.write(|b| b.remove_dir(location))
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,

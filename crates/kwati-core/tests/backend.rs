@@ -188,6 +188,13 @@ impl Backend for MemBackend {
         Ok(())
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        if !self.list(location)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into());
+        }
+        self.delete_permanently(location, Confirmed::user_confirmed())
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,
@@ -776,6 +783,10 @@ impl Backend for AliasingBackend {
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.files.create_dir(&self.real(location))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.remove_dir(&self.real(location))
     }
 
     fn delete_permanently(
