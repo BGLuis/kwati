@@ -32,7 +32,9 @@ use kwati_core::{
     SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
 
-use crate::actions::navigation::{open_with_system, LocalOpener};
+use crate::actions::navigation::{
+    open_with_system, resolve_initial_folder, resolve_typed_path, LocalOpener,
+};
 use crate::actions::remote_files::{
     default_remote_opener, sync_remote_edit, RemoteExternalOpener, StreamLauncherResolver,
 };
@@ -227,6 +229,14 @@ enum Arrival {
     Back,
     Forward,
     Reload,
+}
+
+/// A navigation that has not arrived yet.
+enum PendingNavigation {
+    /// The disk was asked about the path the user gave, and no folder is being read. This is not a
+    /// navigation when it is an [`Arrival::Reload`]: it is the first read of the startup folder.
+    Check(Arrival),
+    Read(Location, Arrival),
 }
 
 /// Whether a reload of the current folder shows that it is connecting. How it ends always shows.
@@ -476,7 +486,10 @@ pub struct AppState {
     /// Entries moved away since `MainView`, which can reach the OS clipboard, last took them.
     pub(crate) moved_sources: Vec<Location>,
     foreground: Option<Foreground>,
-    pending_navigation: Option<(Location, Arrival)>,
+    pending_navigation: Option<PendingNavigation>,
+    // The current location is the path Kwatí was started with, as given: the disk has not said yet
+    // which folder that is.
+    is_initial_unresolved: bool,
     reconnect_target: Option<Location>,
     connect_generation: u64,
     // Set while the status bar shows a failed read, so a later successful read clears that
@@ -599,6 +612,7 @@ impl AppState {
             icons_path: None,
             foreground: None,
             pending_navigation: None,
+            is_initial_unresolved: false,
             reconnect_target: None,
             connect_generation: 0,
             read_failure_shown: None,
@@ -1612,6 +1626,13 @@ impl AppState {
         self.begin_load(self.current_location.clone(), Arrival::Reload);
     }
 
+    /// Reads the folder that Kwatí was started with for the first time. Its path may be a file, or
+    /// have `..`, which only the disk can resolve.
+    pub fn open_initial_folder(&mut self) {
+        self.is_initial_unresolved = true;
+        self.reload_entries();
+    }
+
     /// Reloads from a filesystem watcher or background remote poll (no accent insert flash).
     /// While a navigation is pending the reload waits, and runs only if that navigation does
     /// not leave the current folder. A change during a reload is read after it, and changes that
@@ -1953,12 +1974,25 @@ impl AppState {
         if let Some((reload, _)) = &mut self.paused_reload {
             *reload = OwedReload::Quiet;
         }
-        let was_navigating = self.pending_navigation.take().is_some();
+        let was_navigating = match self.pending_navigation.take() {
+            Some(PendingNavigation::Check(arrival) | PendingNavigation::Read(_, arrival)) => {
+                arrival != Arrival::Reload
+            }
+            None => false,
+        };
         if self.reload_owed.take().is_some() && was_navigating {
             // Any other would bring back the banner that was just cancelled.
             self.run_owed_reload(OwedReload::Quiet);
         }
         self.end_connecting();
+    }
+
+    /// Gives up on the folder of [`Self::open_typed_folder`] while the disk has not answered, and on
+    /// nothing else: another navigation may have taken its place already.
+    pub fn cancel_typed_folder(&mut self) {
+        if let Some(PendingNavigation::Check(Arrival::Visit)) = self.pending_navigation {
+            self.cancel_load();
+        }
     }
 
     /// Ends the `Connecting` status of a read that is over without reaching its folder.
@@ -1978,6 +2012,105 @@ impl AppState {
     /// to history. A failed read reports in the status bar and leaves the listing as it was.
     pub fn navigate_to(&mut self, location: Location) {
         self.begin_load(location, Arrival::Visit);
+    }
+
+    /// Opens the folder at `path`, as typed by the user, once the disk says that it is one. The
+    /// receiver gets whether it is. It gets nothing when something else took the place of this
+    /// navigation, or when the disk did not answer, which is reported as for any other folder.
+    pub fn open_typed_folder(&mut self, path: PathBuf) -> oneshot::Receiver<bool> {
+        let (sender, is_folder) = oneshot::channel();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.check_path(
+            path,
+            Arrival::Visit,
+            |path| Some(resolve_typed_path(path)).filter(|folder| folder.is_dir()),
+            move |state, folder| {
+                let _ = sender.send(folder.is_some());
+                match folder {
+                    Some(folder) => {
+                        state.clear_status();
+                        state.navigate_to(folder.into());
+                    }
+                    None => state.cancel_load(),
+                }
+            },
+        );
+        is_folder
+    }
+
+    fn resolve_initial_location(&mut self) {
+        let path = self.current_location.path().to_path_buf();
+        self.check_path(
+            path,
+            Arrival::Reload,
+            resolve_initial_folder,
+            |state, folder| {
+                state.is_initial_unresolved = false;
+                state.pending_navigation = None;
+                let folder = Location::Local(folder);
+                if folder != state.current_location {
+                    state.history = History::with_initial(folder.clone());
+                    state.current_location = folder;
+                }
+                state.begin_load(state.current_location.clone(), Arrival::Reload);
+            },
+        );
+    }
+
+    /// Asks the disk about `path`, which the user gave, and hands the answer to `done`. Takes the
+    /// place of any load, as the navigation to `path` would, and another one takes its place.
+    fn check_path<T: Send + 'static>(
+        &mut self,
+        path: PathBuf,
+        arrival: Arrival,
+        check: impl FnOnce(&Path) -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T) + 'static,
+    ) {
+        let Some(foreground) = &self.foreground else {
+            let found = check(&path);
+            done(self, found);
+            return;
+        };
+        let this = foreground.this.clone();
+        let background = foreground.cx.background_executor().clone();
+        let queries = self.volume_queries();
+        let timeout = self.list_timeout();
+        self.pending_navigation = Some(PendingNavigation::Check(arrival));
+        self.load_task = Some(foreground.cx.spawn(async move |cx| {
+            let (expects_network, limit) = {
+                let (queries, path) = (queries.clone(), path.clone());
+                background
+                    .spawn(async move {
+                        let expects_network = queries.is_named_on_network(&path);
+                        (expects_network, volume_timeout(&path, timeout))
+                    })
+                    .await
+            };
+            let question = {
+                let (queries, path) = (queries.clone(), path.clone());
+                move || queries.check(&path, check)
+            };
+            let found = ask_in_time(&queries, &background, &path, limit, question, || {
+                this.update(cx, |state, cx| {
+                    if state.show_connecting(arrival, expects_network) {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .await;
+            this.update(cx, |state, cx| {
+                match found {
+                    Ok(found) => done(state, found),
+                    Err(err) => {
+                        let target = Location::Local(path);
+                        state.finish_load(target, arrival, None, expects_network, Err(err));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Navigates back in history, returning true if there was a previous location.
@@ -2014,9 +2147,18 @@ impl AppState {
         // A reload must not cancel a navigation still being read; restart that navigation
         // instead so it picks up the current listing options.
         let (target, arrival) = match (arrival, self.pending_navigation.take()) {
-            (Arrival::Reload, Some(pending)) => pending,
+            (Arrival::Reload, Some(PendingNavigation::Read(target, arrival))) => (target, arrival),
+            // The folder is read after the check, with the options of that time.
+            (Arrival::Reload, Some(check @ PendingNavigation::Check(_))) => {
+                self.pending_navigation = Some(check);
+                return;
+            }
             _ => (target, arrival),
         };
+        if arrival == Arrival::Reload && self.is_initial_unresolved {
+            self.resolve_initial_location();
+            return;
+        }
         self.reload_started = None;
         let paused = self.paused_reload.take().map(|(reload, _)| reload);
         let unread_change = std::mem::take(&mut self.changed_during_reload)
@@ -2121,7 +2263,7 @@ impl AppState {
         if arrival == Arrival::Reload {
             self.reload_started = Some(background.now());
         } else {
-            self.pending_navigation = Some((target.clone(), arrival));
+            self.pending_navigation = Some(PendingNavigation::Read(target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
             let (expects_network, volume) = match &target {
@@ -2142,7 +2284,11 @@ impl AppState {
                             .spawn(async move { volume_timeout(&path, timeout) })
                             .await
                     };
-                    let volume = find_volume(&queries, &background, path, limit, || {
+                    let question = {
+                        let (queries, path) = (queries.clone(), path.clone());
+                        move || queries.kind(&path)
+                    };
+                    let volume = ask_in_time(&queries, &background, path, limit, question, || {
                         this.update(cx, |state, cx| {
                             // A banner that is already up may be about another folder.
                             let needs_banner = known_volume != Some(VolumeKind::Local)
@@ -2396,6 +2542,7 @@ impl AppState {
                 self.history.forward();
             }
         }
+        self.is_initial_unresolved = false;
         self.reload_pause_end = None;
         self.trash_active = false;
         self.trash_task = None;
@@ -3889,18 +4036,16 @@ impl AppState {
     }
 }
 
-/// Asks for the volume of `path` until `timeout`, calling `on_slow` once if it takes long.
-async fn find_volume(
+/// Asks `question`, about something at `path`, until `timeout`, calling `on_slow` once if it takes
+/// long.
+async fn ask_in_time<T: Send + 'static>(
     queries: &VolumeQueries,
     background: &BackgroundExecutor,
     path: &Path,
     timeout: Duration,
+    question: impl FnOnce() -> T + Send + 'static,
     mut on_slow: impl FnMut(),
-) -> io::Result<VolumeKind> {
-    let question = {
-        let (queries, path) = (queries.clone(), path.to_path_buf());
-        move || queries.kind(&path)
-    };
+) -> io::Result<T> {
     // Clicking a folder again while its disk wakes must not make it fail, so only the deadline
     // below ends the wait.
     let mut answer = pin!(queries
