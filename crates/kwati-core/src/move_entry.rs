@@ -1,4 +1,5 @@
 use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Progress};
+use crate::delete::remove_dir;
 use crate::same_dir::is_local_already_in;
 use std::collections::HashMap;
 use std::fs;
@@ -14,7 +15,8 @@ use std::time::SystemTime;
 /// cancelled copy leaves `src` intact. Only what was copied is removed: entries skipped under
 /// `Skip`, those that appeared in `src` during the move, and files that changed since they were
 /// copied stay there, and so do the folders that hold them. The outcome is `Completed` all the
-/// same. An entry that is already in `dest_dir` is left alone.
+/// same. Symlinks stay as well on the platforms where they are not copied. An entry that is already
+/// in `dest_dir` is left alone.
 pub fn move_entry(
     src: &Path,
     dest_dir: &Path,
@@ -98,7 +100,7 @@ fn remove_copied(path: &Path, copied: &HashMap<PathBuf, Version>) -> io::Result<
     if !emptied {
         return Ok(false);
     }
-    match fs::remove_dir(path) {
+    match remove_dir(path) {
         Ok(()) => Ok(true),
         // Something appeared in it after it was read.
         Err(_) if fs::read_dir(path).is_ok_and(|mut left| left.next().is_some()) => Ok(false),

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::delete::remove_file_or_link;
 use crate::same_dir::{
     path_below, refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder,
 };
@@ -247,6 +248,12 @@ impl Job<'_> {
             return Ok(false);
         }
         let meta = fs::symlink_metadata(src)?;
+        // Not verified: symlink creation on Windows may need elevated rights, so they are skipped.
+        // This comes first because `Replace` would remove a target that nothing takes the place of.
+        #[cfg(not(unix))]
+        if meta.is_symlink() {
+            return Ok(true);
+        }
         let Some(dst) = self.resolve_conflict(src, &meta, dst)? else {
             self.done += size_of(src)?;
             self.report();
@@ -269,6 +276,7 @@ impl Job<'_> {
         } else if meta.is_file() {
             self.file(src, &dst, &meta)
         } else {
+            #[cfg(unix)]
             self.symlink(src, &dst)?;
             Ok(true)
         }
@@ -303,7 +311,7 @@ impl Job<'_> {
                     refuse_replacing_holder(&src.into(), &dst.into())?;
                     fs::remove_dir_all(dst)?;
                 } else {
-                    fs::remove_file(dst)?;
+                    remove_file_or_link(dst, existing.file_type())?;
                 }
                 Ok(Some(dst.to_path_buf()))
             }
@@ -362,12 +370,6 @@ impl Job<'_> {
     fn symlink(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         self.created.push(dst.to_path_buf());
-        Ok(())
-    }
-
-    // Not verified: symlink creation on Windows may need elevated rights, so they are skipped.
-    #[cfg(not(unix))]
-    fn symlink(&mut self, _src: &Path, _dst: &Path) -> io::Result<()> {
         Ok(())
     }
 }

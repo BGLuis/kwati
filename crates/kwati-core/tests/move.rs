@@ -505,3 +505,89 @@ fn links_are_moved_without_what_they_lead_to() {
     }
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
 }
+
+/// Explorer sets the attribute on every folder with an icon of its own.
+#[cfg(windows)]
+#[test]
+fn a_read_only_folder_is_moved_to_another_drive() {
+    let t = TestDir::new("move_read_only");
+    let (src, dest) = tree(t.path());
+    kwati_core::apply_windows_readonly(&src.join("sub"), true).unwrap();
+    kwati_core::apply_windows_readonly(&src, true).unwrap();
+
+    move_entry_with(&src, &dest, &options(), &mut |_| {}, &crosses_devices).unwrap();
+
+    assert!(!src.exists());
+    assert_eq!(fs::read(dest.join("src/sub/big.bin")).unwrap(), [7u8; 64]);
+    assert_eq!(fs::read(dest.join("src/small.txt")).unwrap(), b"hi");
+}
+
+/// Links to `target`: to a folder, to the file `keep.txt` in it, and a junction.
+#[cfg(windows)]
+fn windows_links(dir: &Path, target: &Path) -> [PathBuf; 3] {
+    let links = ["folder", "file", "junction"].map(|name| dir.join(name));
+    std::os::windows::fs::symlink_dir(target, &links[0]).unwrap();
+    std::os::windows::fs::symlink_file(target.join("keep.txt"), &links[1]).unwrap();
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&links[2])
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(junction.success());
+    links
+}
+
+/// They are not copied there, so removing them would lose them.
+#[cfg(windows)]
+#[test]
+fn links_stay_behind_when_their_folder_is_moved_to_another_drive() {
+    let t = TestDir::new("move_windows_links");
+    let (src, dest) = tree(t.path());
+    let outside = t.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    let links = windows_links(&src, &outside);
+    fs::create_dir(dest.join("src")).unwrap();
+    for link in &links {
+        let facing = dest.join("src").join(link.file_name().unwrap());
+        fs::write(facing, "theirs").unwrap();
+    }
+
+    let outcome = move_entry_with(&src, &dest, &replace(), &mut |_| {}, &crosses_devices).unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Completed);
+    assert!(!src.join("sub").exists());
+    assert!(!src.join("small.txt").exists());
+    assert_eq!(fs::read(dest.join("src/sub/big.bin")).unwrap(), [7u8; 64]);
+    for link in &links {
+        assert!(link.is_symlink(), "{link:?}");
+        let facing = dest.join("src").join(link.file_name().unwrap());
+        assert_eq!(fs::read_to_string(facing).unwrap(), "theirs");
+    }
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn replacing_a_link_to_a_folder_keeps_what_it_leads_to() {
+    let t = TestDir::new("replace_windows_links");
+    let (src, dest) = (t.path().join("src"), t.path().join("dest"));
+    let outside = t.path().join("outside");
+    for dir in [&src, &dest, &outside] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    for link in windows_links(&dest, &outside) {
+        let from = src.join(link.file_name().unwrap());
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("new.txt"), "new").unwrap();
+
+        copy_entry(&from, &dest, &replace(), &mut |_| {}).unwrap();
+
+        assert!(!link.is_symlink(), "{link:?}");
+        assert_eq!(fs::read_to_string(link.join("new.txt")).unwrap(), "new");
+    }
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert!(!outside.join("new.txt").exists());
+}
