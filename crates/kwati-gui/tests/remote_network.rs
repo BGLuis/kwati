@@ -1012,6 +1012,28 @@ fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
 
 #[gpui::test]
 fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui::TestAppContext) {
+    // The connection row does this on every frame while the folder is read.
+    the_header_shows_a_dropped_connection_after(
+        |main, cx| main.network.update(cx, |_, cx| cx.notify()),
+        cx,
+    );
+}
+
+#[gpui::test]
+fn the_header_shows_a_connection_that_drops_while_a_job_runs(cx: &mut gpui::TestAppContext) {
+    the_header_shows_a_dropped_connection_after(
+        |main, cx| {
+            main.app_state
+                .update(cx, |state, cx| state.update_job_progress(|_| {}, cx))
+        },
+        cx,
+    );
+}
+
+fn the_header_shows_a_dropped_connection_after(
+    draw: fn(&mut kwati_gui::views::MainView, &mut gpui::Context<kwati_gui::views::MainView>),
+    cx: &mut gpui::TestAppContext,
+) {
     let remote = |path: &str| Location::Remote {
         profile_id: "srv".into(),
         path: path.into(),
@@ -1046,8 +1068,7 @@ fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui
 
     let read = std::thread::spawn(move || backend.list(&remote("/b")).is_err());
     is_retrying.recv().unwrap();
-    // The connection row does this on every frame while the folder is read.
-    main.update(vcx, |main, cx| main.network.update(cx, |_, cx| cx.notify()));
+    main.update(vcx, draw);
     vcx.run_until_parked();
     assert!(header_draws(vcx) > before);
 

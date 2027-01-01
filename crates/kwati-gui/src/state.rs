@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{select_biased, FutureExt, StreamExt};
-use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
+use gpui::{
+    App, AsyncApp, BackgroundExecutor, Context, EventEmitter, RenderImage, Task, WeakEntity, Window,
+};
 use kwati_core::grouping::{
     build_entry_groups_with_date, local_today, sort_entries_grouped_with_date,
     system_time_to_local_date, EntryGroup,
@@ -166,6 +168,9 @@ impl JobStatus {
         }
     }
 }
+
+/// Emitted by [`AppState`] when nothing but the progress of its jobs may have changed.
+pub struct JobsProgressed;
 
 /// Kind of preview content (owned by inspect-worker).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +515,8 @@ pub struct AppState {
     frame_bg_requested_path: Option<PathBuf>,
     frame_bg_task: Option<Task<()>>,
 }
+
+impl EventEmitter<JobsProgressed> for AppState {}
 
 impl AppState {
     /// Creates an isolated in-memory state suitable for headless tests (no disk config/keyring I/O).
@@ -2407,7 +2414,7 @@ impl AppState {
     pub(crate) fn track_job<T: Send + 'static>(
         &mut self,
         rx: futures::channel::oneshot::Receiver<T>,
-        tick: impl Fn(&mut AppState) + 'static,
+        tick: impl Fn(&mut [JobStatus]) + 'static,
         done: impl FnOnce(&mut AppState, Option<T>) + 'static,
     ) {
         let Some(foreground) = &self.foreground else {
@@ -2422,10 +2429,8 @@ impl AppState {
                     let this = this.clone();
                     cx.spawn(async move |cx| loop {
                         timer.timer(JOB_TICK).await;
-                        let ticked = this.update(cx, |state, cx| {
-                            tick(state);
-                            cx.notify();
-                        });
+                        let ticked =
+                            this.update(cx, |state, cx| state.update_job_progress(&tick, cx));
                         if ticked.is_err() {
                             break;
                         }
@@ -2448,7 +2453,7 @@ impl AppState {
     pub(crate) fn spawn_job<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
-        tick: impl Fn(&mut AppState) + 'static,
+        tick: impl Fn(&mut [JobStatus]) + 'static,
         done: impl FnOnce(&mut AppState, T) + 'static,
     ) {
         let Some(foreground) = &self.foreground else {
@@ -2466,10 +2471,8 @@ impl AppState {
                     let timer = background.clone();
                     cx.spawn(async move |cx| loop {
                         timer.timer(JOB_TICK).await;
-                        let ticked = this.update(cx, |state, cx| {
-                            tick(state);
-                            cx.notify();
-                        });
+                        let ticked =
+                            this.update(cx, |state, cx| state.update_job_progress(&tick, cx));
                         if ticked.is_err() {
                             break;
                         }
@@ -3827,6 +3830,17 @@ impl AppState {
         self.active_jobs.push(job);
     }
 
+    /// Updates how far the running jobs are. Everything that observes the state draws again when
+    /// it is notified, so this emits [`JobsProgressed`] instead.
+    pub fn update_job_progress(
+        &mut self,
+        update: impl FnOnce(&mut [JobStatus]),
+        cx: &mut Context<Self>,
+    ) {
+        update(&mut self.active_jobs);
+        cx.emit(JobsProgressed);
+    }
+
     /// Completes a job and keeps a transient summary record for the `secondary` 1s completion fade,
     /// while removing it from `active_jobs` immediately.
     pub fn complete_job(&mut self, id: u64) {
@@ -4018,7 +4032,9 @@ fn describe(err: &BackendError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwati_core::PlaceKind;
+    use crate::views::MainView;
+    use gpui::{px, size, AppContext as _, TestAppContext, VisualTestContext};
+    use kwati_core::{MotionPreference, PlaceKind};
 
     #[test]
     fn a_default_place_gone_from_disk_is_the_one_removed() {
@@ -4040,5 +4056,48 @@ mod tests {
 
         assert!(listing.has_entries_of(&shown));
         assert!(listing.groups.is_some());
+    }
+
+    #[gpui::test]
+    fn the_ticks_of_a_job_draw_its_bar_and_not_the_list(cx: &mut TestAppContext) {
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(Location::Local("/kwati-none".into()));
+                state.settings.motion_preference = MotionPreference::Reduced;
+                state.never_watch_for_test();
+                state.attach(cx);
+                state
+            });
+            MainView::new(state, window, cx)
+        });
+        cx.simulate_resize(size(px(1024.), px(700.)));
+        cx.run_until_parked();
+        let state = main.read_with(cx, |main, _| main.app_state.clone());
+        let (_running, result) = oneshot::channel::<()>();
+        state.update(cx, |state, cx| {
+            state.add_job(JobStatus::new(1, "Copiando", JobKind::Copy, 100));
+            let tick = |jobs: &mut [JobStatus]| {
+                let processed = jobs[0].bytes_processed + 10;
+                jobs[0].update_progress(processed);
+            };
+            state.track_job(result, tick, |_, _| {});
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let list_draws = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| main.list.read(cx).render_count)
+        };
+        let before = list_draws(cx);
+        let mut shown = cx.debug_bounds("job-progress").unwrap().size.width;
+        for _ in 0..10 {
+            cx.executor().advance_clock(JOB_TICK);
+            cx.run_until_parked();
+            let width = cx.debug_bounds("job-progress").unwrap().size.width;
+            assert!(width > shown, "the bar stayed at {width:?}");
+            shown = width;
+        }
+        let drawn = list_draws(cx) - before;
+        assert!(drawn <= 1, "the list was drawn {drawn} times in ten ticks");
     }
 }

@@ -11,7 +11,7 @@ use crate::motion::{
     color_lerp, is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker,
     JOB_COMPLETE_HOLD, QUICK, SETTLE,
 };
-use crate::state::AppState;
+use crate::state::{AppState, JobsProgressed};
 use crate::theme::Theme;
 use crate::tokens::{radius, space, Fonts, TextRole};
 
@@ -26,7 +26,9 @@ pub struct JobsView {
 }
 
 impl JobsView {
-    pub fn new(app_state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
+    pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&app_state, |_, _, _: &JobsProgressed, cx| cx.notify())
+            .detach();
         Self {
             app_state,
             motion: MotionTracker::new(),
