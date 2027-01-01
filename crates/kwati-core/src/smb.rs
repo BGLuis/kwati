@@ -207,17 +207,12 @@ impl SmbBackend {
     }
 
     fn folder(&self, location: &Location) -> Result<Folder, BackendError> {
-        let (items, name) = if self.shows_links(location)? {
-            let (items, ()) = self.query_dir(location, DirAccessMask::new(), |_| Ok(()))?;
-            (items, None)
-        } else {
-            let access = DirAccessMask::new().with_read_attributes(true);
-            let (items, opened) = self.query_dir(location, access, |dir| opened(dir))?;
-            (items, Some(opened.name))
-        };
+        let access = DirAccessMask::new().with_read_attributes(true);
+        let (items, opened) = self.query_dir(location, access, |dir| opened(dir))?;
         let mut folder = Folder {
-            name,
+            name: (!self.shows_links(location)?).then_some(opened.name),
             items: Vec::new(),
+            opened_id: opened.id,
             id: None,
             holder: None,
         };
@@ -340,6 +335,7 @@ impl SmbBackend {
         }
         Ok(Tree {
             name: folder.name,
+            id: folder.opened_id,
             nodes,
         })
     }
@@ -368,6 +364,9 @@ impl SmbBackend {
 
     /// Before anything that they lead to is deleted, which would hide them.
     fn delete_links(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
+        if tree.holds(|node| matches!(node, Node::Link)) {
+            self.refuse_replaced(location, tree)?;
+        }
         for (name, node) in &tree.nodes {
             let location = location.join(name.as_ref());
             match node {
@@ -380,16 +379,40 @@ impl SmbBackend {
     }
 
     fn delete_rest(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
+        if tree.holds(|node| matches!(node, Node::Entry)) {
+            self.refuse_replaced(location, tree)?;
+        }
         for (name, node) in &tree.nodes {
-            let location = location.join(name.as_ref());
-            match node {
-                Node::Link => continue,
-                Node::Folder(inner) => self.delete_rest(&location, inner)?,
-                Node::Entry => {}
+            if matches!(node, Node::Entry) {
+                self.delete_listed(&location.join(name.as_ref()), name, tree, false)?;
             }
-            self.delete_listed(&location, name, tree, false)?;
+        }
+        for (name, node) in &tree.nodes {
+            if let Node::Folder(inner) = node {
+                let location = location.join(name.as_ref());
+                self.delete_rest(&location, inner)?;
+                self.delete_listed(&location, name, tree, false)?;
+            }
         }
         Ok(())
+    }
+
+    /// Fails when `location` is no longer the folder that was surveyed. Someone may have put a link
+    /// in its place, and not every server tells where an entry behind one really is.
+    fn refuse_replaced(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
+        let now = self
+            .open_itself(location)
+            .and_then(|handle| handle.with(|resource| opened(handle_of(resource))))
+            .map_err(|err| stopped(location, err))?;
+        let is_same = match (tree.id, now.id) {
+            (Some(surveyed), Some(now)) => surveyed == now,
+            _ => !now.is_link,
+        };
+        if is_same {
+            return Ok(());
+        }
+        let replaced = io::Error::other("it was replaced by something else");
+        Err(stopped(location, replaced.into()))
     }
 
     fn delete_listed(
@@ -513,13 +536,18 @@ impl SmbBackend {
 
     /// Whether `location` is a folder, or a link to one on a server that does not open the link.
     fn is_folder(&self, location: &Location) -> Result<bool, BackendError> {
+        let handle = self.open_itself(location)?;
+        Ok(matches!(handle.resource(), Resource::Directory(_)))
+    }
+
+    /// Opens a link and not what it leads to, where the server can.
+    fn open_itself(&self, location: &Location) -> Result<Handle, BackendError> {
         let access = FileAccessMask::new().with_file_read_attributes(true);
         let args = FileCreateArgs {
             options: CreateOptions::new().with_open_reparse_point(true),
             ..FileCreateArgs::make_open_existing(access)
         };
-        let handle = self.open(location, &args)?;
-        Ok(matches!(handle.resource(), Resource::Directory(_)))
+        self.open(location, &args)
     }
 
     fn opened_at(&self, location: &Location) -> Result<Opened, BackendError> {
@@ -538,6 +566,8 @@ struct Folder {
     /// leads. `None` when the server shows its links.
     name: Option<String>,
     items: Vec<Item>,
+    /// The id that its handle has. Only the others are compared to those in a listing.
+    opened_id: Option<u64>,
     id: Option<u64>,
     /// The id of the folder that really holds it.
     holder: Option<u64>,
@@ -566,7 +596,15 @@ struct Item {
 struct Tree {
     /// As in [`Folder`].
     name: Option<String>,
+    /// [`Folder::opened_id`].
+    id: Option<u64>,
     nodes: Vec<(String, Node)>,
+}
+
+impl Tree {
+    fn holds(&self, is_kind: impl Fn(&Node) -> bool) -> bool {
+        self.nodes.iter().any(|(_, node)| is_kind(node))
+    }
 }
 
 enum Node {
@@ -674,6 +712,8 @@ struct Opened {
     /// Its path in the share.
     name: String,
     id: Option<u64>,
+    /// Only where [`SmbBackend::open_itself`] opens one.
+    is_link: bool,
 }
 
 fn opened(handle: &ResourceHandle) -> smb::Result<Opened> {
@@ -681,6 +721,7 @@ fn opened(handle: &ResourceHandle) -> smb::Result<Opened> {
     Ok(Opened {
         name: info.name.to_string().trim_start_matches('\\').to_owned(),
         id: known_id(info.internal.index_number),
+        is_link: info.basic.file_attributes.reparse_point(),
     })
 }
 

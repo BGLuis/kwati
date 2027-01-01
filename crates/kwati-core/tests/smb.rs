@@ -724,6 +724,38 @@ fn smb_a_link_to_a_folder_of_links_is_told_from_it() {
     });
 }
 
+/// Someone replaces `t/sub` once the first of the files next to it is gone.
+#[test]
+fn smb_a_folder_replaced_with_a_link_meanwhile_is_not_followed() {
+    let script = "mkdir -p t/sub keep dest && touch t/1 t/2 t/3 t/4 t/5 && \
+                  printf old > t/sub/f && printf k > keep/f";
+    for moves in [false, true] {
+        let Some(linked) = Linked::with_script(script) else {
+            return;
+        };
+
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                linked.shell(
+                    "while [ -e t/1 ] && [ -e t/2 ] && [ -e t/3 ] && [ -e t/4 ] && [ -e t/5 ]; \
+                     do :; done; mv t/sub gone && ln -s ../keep t/sub",
+                )
+            });
+            match moves {
+                true => linked.move_to_dest("t").map(drop),
+                false => linked.delete("t"),
+            }
+        });
+
+        println!("{moves}: {done:?}");
+        assert_eq!(linked.entries("keep*"), "./keep\n./keep/f\n", "{done:?}");
+        assert_eq!(linked.entries("gone*"), "./gone\n./gone/f\n", "{done:?}");
+        let err = done.unwrap_err().to_string();
+        let path = format!("{}/t/sub", linked.server.dir);
+        assert!(err.contains(&path), "{err}");
+    }
+}
+
 /// With `hide unreadable`, the link is all there is to see.
 #[test]
 fn smb_a_link_to_what_is_not_listed_is_not_followed() {
