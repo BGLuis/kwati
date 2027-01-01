@@ -12,7 +12,10 @@
 //! it. Set `KWATI_SMB_TEST_SMB1_PORT` to the port of a server limited to SMB1
 //! (`server max protocol = NT1`) to also run `smb_refuses_smb1`. Set `KWATI_SMB_TEST_LINK` to the
 //! name of a symlink in the root of the share that leads to `kwati-linked/` and that same name,
-//! which need not exist, to also run `smb_transfers_recognise_a_folder_behind_a_symlink`.
+//! which need not exist, to also run `smb_transfers_recognise_a_folder_behind_a_symlink`. Set
+//! `KWATI_SMB_TEST_SHELL` to a command that runs its last argument in a shell on the server, such
+//! as `docker exec samba sh -c`, to also run the tests with other symlinks. The share is expected
+//! at `/share` there.
 
 use kwati_core::{
     copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
@@ -432,4 +435,229 @@ fn smb_remove_dir_refuses_a_folder_that_holds_something() {
         .unwrap();
     s.backend.remove_dir(&s.at("d")).unwrap();
     assert!(s.backend.stat(&s.at("d")).is_err());
+}
+
+/// A folder with what links lead to beside `t`, which is to be deleted or moved.
+struct Linked {
+    server: Server,
+}
+
+const LINKS: [(&str, &str); 10] = [
+    ("t/out", "../keep"),
+    ("t/real/out", "../../keep"),
+    ("t/empty", "../empty"),
+    ("t/file", "../keep/k.txt"),
+    ("t/k.txt", "../keep/k.txt"),
+    ("t/up", ".."),
+    ("t/self", "."),
+    ("t/sibling", "real"),
+    ("t/broken", "nowhere"),
+    ("t/real/cousin", "../other"),
+];
+
+const FILES: [&str; 5] = [
+    "t/f.txt",
+    "t/real/r.txt",
+    "t/other/o.txt",
+    "keep/k.txt",
+    "keep/sub/s.txt",
+];
+
+/// Runs `test` with each link in a tree of its own.
+fn for_each_link(test: impl Fn(Linked, (&str, &str)) + Sync) {
+    std::thread::scope(|scope| {
+        for link in LINKS {
+            let test = &test;
+            scope.spawn(move || {
+                if let Some(linked) = Linked::new(&[link]) {
+                    test(linked, link);
+                }
+            });
+        }
+    });
+}
+
+/// A copy follows these as far as the server does.
+fn is_endless(link: (&str, &str)) -> bool {
+    [".", ".."].contains(&link.1)
+}
+
+impl Linked {
+    fn new(links: &[(&str, &str)]) -> Option<Self> {
+        if std::env::var("KWATI_SMB_TEST_SHELL").is_err() {
+            eprintln!("KWATI_SMB_TEST_SHELL is not set; skipping");
+            return None;
+        }
+        let linked = Self {
+            server: Server::new(),
+        };
+        let mut script = String::from("mkdir -p t/real t/other keep/sub empty dest");
+        for file in FILES {
+            script += &format!(" && printf {file} > {file}");
+        }
+        for (link, target) in links {
+            script += &format!(" && ln -s {target} {link}");
+        }
+        linked.shell(&format!("{script} && chown -hR $(stat -c %u:%g .) ."));
+        Some(linked)
+    }
+
+    fn shell(&self, script: &str) -> String {
+        let shell = env("KWATI_SMB_TEST_SHELL");
+        let mut shell = shell.split_whitespace();
+        let dir =
+            self.server
+                .dir
+                .replacen(&format!("/{}", env("KWATI_SMB_TEST_SHARE")), "/share", 1);
+        let output = std::process::Command::new(shell.next().unwrap())
+            .args(shell)
+            .arg(format!("cd {dir} && {script}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The entries whose path matches, as they are on the disk of the server.
+    fn entries(&self, pattern: &str) -> String {
+        self.shell(&format!("find . -path './{pattern}' | sort"))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), BackendError> {
+        let path = self.server.at(path);
+        self.server
+            .backend
+            .delete_permanently(&path, Confirmed::user_confirmed())
+    }
+
+    fn move_to_dest(&self, path: &str) -> Result<CopyOutcome, BackendError> {
+        move_between(
+            &self.server.backend,
+            &self.server.at(path),
+            &self.server.backend,
+            &self.server.at("dest"),
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        )
+    }
+
+    fn assert_targets_kept(&self, step: &str) {
+        let keep = "./keep\n./keep/k.txt\n./keep/sub\n./keep/sub/s.txt\n";
+        assert_eq!(self.entries("keep*"), keep, "{step}");
+        assert_eq!(self.entries("empty*"), "./empty\n", "{step}");
+        assert_eq!(self.server.get("keep/k.txt"), b"keep/k.txt", "{step}");
+    }
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        // What the server does not let be deleted would stay in the share.
+        self.shell("rm -rf t dest");
+    }
+}
+
+#[test]
+fn smb_deleting_a_folder_keeps_what_its_links_lead_to() {
+    for_each_link(|linked, link| {
+        let deleted = linked.delete("t");
+
+        linked.assert_targets_kept(link.0);
+        let left = linked.entries("t*");
+        match deleted {
+            Ok(()) => assert_eq!(left, "", "{link:?}"),
+            Err(err) => {
+                let err = err.to_string();
+                println!("{link:?}: {err}");
+                assert!(err.contains(&format!("{}/t", linked.server.dir)), "{err}");
+                assert!(left.contains(link.0), "{link:?}: {err}");
+            }
+        }
+    });
+}
+
+#[test]
+fn smb_deleting_a_link_keeps_what_it_leads_to() {
+    for_each_link(|linked, link| check_chosen(&linked, link, || linked.delete(link.0)));
+}
+
+#[test]
+fn smb_moving_a_link_keeps_what_it_leads_to() {
+    for_each_link(|linked, link| {
+        if !is_endless(link) {
+            check_chosen(&linked, link, || linked.move_to_dest(link.0).map(drop));
+        }
+    });
+}
+
+fn check_chosen(linked: &Linked, link: (&str, &str), run: impl Fn() -> Result<(), BackendError>) {
+    let mut expected = linked.entries("t*");
+
+    let result = run();
+
+    linked.assert_targets_kept(link.0);
+    match result {
+        Ok(()) => expected = expected.replace(&format!("./{}\n", link.0), ""),
+        // It is not even listed.
+        Err(_) if link.0 == "t/broken" => {}
+        Err(err) => {
+            let err = err.to_string();
+            println!("{link:?} chosen: {err}");
+            let path = format!("{}/{}", linked.server.dir, link.0);
+            assert!(err.contains(&path), "{err}");
+        }
+    }
+    assert_eq!(linked.entries("t*"), expected, "{link:?}");
+}
+
+#[test]
+fn smb_moving_a_folder_keeps_what_its_links_lead_to() {
+    for_each_link(|linked, link| {
+        if is_endless(link) {
+            return;
+        }
+
+        let moved = linked.move_to_dest("t");
+
+        linked.assert_targets_kept(link.0);
+        println!("{link:?} in a moved folder: {moved:?}");
+        if moved.is_ok() {
+            assert_eq!(linked.entries("t*"), "", "{link:?}");
+        }
+        for file in ["f.txt", "real/r.txt", "other/o.txt"] {
+            let is_kept = ["t", "dest/t"]
+                .iter()
+                .any(|dir| !linked.entries(&format!("{dir}/{file}")).is_empty());
+            assert!(is_kept, "{link:?} {file}");
+        }
+    });
+}
+
+#[test]
+fn smb_deletes_what_was_chosen_behind_a_link() {
+    let Some(linked) = Linked::new(&[("t/out", "../keep"), ("t/twin", "real")]) else {
+        return;
+    };
+
+    linked.delete("t/out/k.txt").unwrap();
+    linked.delete("t/out/sub").unwrap();
+    assert_eq!(linked.entries("keep*"), "./keep\n");
+
+    // Listed under another name, as Windows cannot hold this one.
+    linked.shell("printf odd > t/real/o:d && ln -s o:d t/real/link && ln -s 'real/o:d' t/odd");
+    let list = || {
+        let listing = linked.server.backend.list(&linked.server.at("t/real"));
+        let names = listing.unwrap();
+        names.iter().map(|e| e.display_name()).collect::<Vec<_>>()
+    };
+    for link in ["t/odd", "t/real/link"] {
+        let deleted = linked.delete(link);
+        let left = linked.entries("t/*");
+        assert!(left.contains("./t/real/o:d\n"), "{deleted:?}");
+        assert_eq!(left.contains(link), deleted.is_err(), "{deleted:?}");
+    }
+    linked.shell("rm -f t/real/link");
+    for name in list() {
+        linked.delete(&format!("t/real/{name}")).unwrap();
+    }
+    assert_eq!(linked.entries("t/real*"), "./t/real\n");
 }

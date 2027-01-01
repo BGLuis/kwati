@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
@@ -6,13 +7,14 @@ use std::time::{Duration, SystemTime};
 
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateOptions, Dialect, DirAccessMask, Directory,
-    FileAccessMask, FileAttributes, FileBasicInformation, FileCreateArgs,
-    FileDispositionInformation, FileIdBothDirectoryInformation, FileInternalInformation,
-    FileRenameInformation, FileStandardInformation, GetLen, Resource, ResourceHandle, Status,
-    UncPath,
+    FileAccessMask, FileAllInformation, FileAttributes, FileBasicInformation, FileCreateArgs,
+    FileDispositionInformation, FileFsAttributeInformation, FileIdBothDirectoryInformation,
+    FileInternalInformation, FileRenameInformation, FileStandardInformation, GetLen, Resource,
+    ResourceHandle, Status, UncPath,
 };
 
 use crate::chunking::split_range;
+use crate::same_dir::{is_unsupported, link_kept, link_unknown};
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
     EntryMeta, FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
@@ -42,6 +44,7 @@ pub struct SmbBackend {
     password: String,
     client: Client,
     connected: Mutex<HashSet<String>>,
+    shows_links: Mutex<HashMap<String, bool>>,
 }
 
 impl SmbBackend {
@@ -80,7 +83,8 @@ impl SmbBackend {
             user: profile.user.clone(),
             password,
             client,
-            connected: Mutex::new(HashSet::new()),
+            connected: Mutex::default(),
+            shows_links: Mutex::default(),
         };
         backend
             .ensure_share(&share)
@@ -131,44 +135,55 @@ impl SmbBackend {
         Ok(Handle(Some(resource)))
     }
 
-    fn list_dir(&self, location: &Location) -> Result<Vec<Entry>, BackendError> {
-        let access = DirAccessMask::new()
-            .with_list_directory(true)
-            .with_synchronize(true);
+    /// What the folder holds, `.` and `..` included, and what `also` reads from it.
+    fn query_dir<T>(
+        &self,
+        location: &Location,
+        access: DirAccessMask,
+        also: impl FnOnce(&Directory) -> smb::Result<T>,
+    ) -> Result<(Vec<FileIdBothDirectoryInformation>, T), BackendError> {
+        let access = access.with_list_directory(true).with_synchronize(true);
         let handle = self.open(location, &FileCreateArgs::make_open_existing(access.into()))?;
         let dir = Arc::new(handle.into_dir()?);
-        let mut entries = Vec::new();
         let result = (|| {
-            for item in
-                Directory::query::<FileIdBothDirectoryInformation>(&dir, "*").map_err(smb_error)?
-            {
-                let item = item.map_err(smb_error)?;
-                let name = item.file_name.to_string();
-                if name == "." || name == ".." {
-                    continue;
-                }
-                let attributes = item.file_attributes;
-                let mut entry = Entry::new(
-                    name.clone().into(),
-                    location.path().join(&name),
-                    attributes.directory(),
-                );
-                if !attributes.directory() {
-                    entry = entry.with_size(item.end_of_file);
-                }
-                if !item.last_write_time.is_zero() {
-                    entry = entry.with_modified(SystemTime::from(item.last_write_time));
-                }
-                if attributes.hidden() {
-                    entry = entry.with_hidden(true);
-                }
-                entries.push(entry);
-            }
-            Ok::<_, BackendError>(())
-        })();
+            let items = Directory::query::<FileIdBothDirectoryInformation>(&dir, "*")?
+                .collect::<smb::Result<Vec<_>>>()?;
+            Ok((items, also(&dir)?))
+        })()
+        .map_err(smb_error);
         let closed = dir.close().map_err(smb_error);
-        result?;
+        let value = result?;
         closed?;
+        Ok(value)
+    }
+
+    fn list_dir(&self, location: &Location) -> Result<Vec<Entry>, BackendError> {
+        let mut entries = Vec::new();
+        for item in self
+            .query_dir(location, DirAccessMask::new(), |_| Ok(()))?
+            .0
+        {
+            let name = item.file_name.to_string();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let attributes = item.file_attributes;
+            let mut entry = Entry::new(
+                name.clone().into(),
+                location.path().join(&name),
+                attributes.directory(),
+            );
+            if !attributes.directory() {
+                entry = entry.with_size(item.end_of_file);
+            }
+            if !item.last_write_time.is_zero() {
+                entry = entry.with_modified(SystemTime::from(item.last_write_time));
+            }
+            if attributes.hidden() {
+                entry = entry.with_hidden(true);
+            }
+            entries.push(entry);
+        }
         Ok(entries)
     }
 
@@ -191,25 +206,285 @@ impl SmbBackend {
         })
     }
 
-    fn delete_tree(&self, location: &Location) -> Result<(), BackendError> {
-        for entry in self.list_dir(location)? {
-            let child = location.join(entry.name());
-            if entry.is_dir {
-                self.delete_tree(&child)?;
-            } else {
-                self.delete_one(&child)?;
+    fn folder(&self, location: &Location) -> Result<Folder, BackendError> {
+        let (items, name) = if self.shows_links(location)? {
+            let (items, ()) = self.query_dir(location, DirAccessMask::new(), |_| Ok(()))?;
+            (items, None)
+        } else {
+            let access = DirAccessMask::new().with_read_attributes(true);
+            let (items, opened) = self.query_dir(location, access, |dir| opened(dir))?;
+            (items, Some(opened.name))
+        };
+        let mut folder = Folder {
+            name,
+            items: Vec::new(),
+            id: None,
+            holder: None,
+        };
+        for item in items {
+            let id = known_id(item.file_id);
+            match item.file_name.to_string() {
+                name if name == "." => folder.id = id,
+                name if name == ".." => folder.holder = id,
+                name => folder.items.push(Item {
+                    name,
+                    is_dir: item.file_attributes.directory(),
+                    is_link: item
+                        .reparse_tag
+                        .is_some_and(|tag| tag as u32 & NAME_SURROGATE != 0),
+                    id,
+                }),
             }
         }
-        self.delete_one(location)
+        Ok(folder)
     }
 
-    fn delete_one(&self, location: &Location) -> Result<(), BackendError> {
+    /// Whether the server marks the links it lists in the share of `folder` and, when asked to,
+    /// opens the link itself. Windows does. Samba does not say so, and follows symlinks without a
+    /// word.
+    fn shows_links(&self, folder: &Location) -> Result<bool, BackendError> {
+        let share = share_of(folder.path()).unwrap_or_default();
+        let known = || self.shows_links.lock().unwrap_or_else(|p| p.into_inner());
+        let shows = known().get(share).copied();
+        if let Some(shows) = shows {
+            return Ok(shows);
+        }
+        let access = FileAccessMask::new().with_file_read_attributes(true);
+        let shows = self
+            .open(folder, &FileCreateArgs::make_open_existing(access))?
+            .with(|folder| handle_of(folder).query_fs_info::<FileFsAttributeInformation>())
+            .map(|info| {
+                let has_no_links = ["FAT", "FAT32", "exFAT"];
+                info.attributes.supports_reparse_points()
+                    || has_no_links.contains(&info.file_system_name.to_string().as_str())
+            });
+        let shows = match shows {
+            Err(err) if is_unsupported(&err) => false,
+            shows => shows?,
+        };
+        known().insert(share.to_owned(), shows);
+        Ok(shows)
+    }
+
+    /// Whether `folder`, listed as `item` of `parent`, is really in there. `false` when it is a
+    /// link to a folder, and an error when the server does not tell.
+    fn is_held(
+        &self,
+        location: &Location,
+        item: &Item,
+        folder: &Folder,
+        parent: &Folder,
+    ) -> Result<bool, BackendError> {
+        let dir = location.parent().ok_or(BackendError::Unsupported)?;
+        let trust_listing = || match self.shows_links(&dir) {
+            Ok(false) => Err(link_unknown(location.path()).into()),
+            shows => shows,
+        };
+        let Some(id) = parent.id else {
+            return trust_listing();
+        };
+        if folder.id == parent.id {
+            return Ok(false);
+        }
+        match folder.holder {
+            Some(holder) if holder != id => return Ok(false),
+            Some(_) => {}
+            // Only the root of a share has none on a server that gives the others one.
+            None if parent.holder.is_some() => return Ok(false),
+            None => return trust_listing(),
+        }
+        let twins: Vec<_> = parent
+            .items
+            .iter()
+            .filter(|twin| twin.name != item.name && twin.id == item.id)
+            .collect();
+        let Some(inner) = folder.items.first().filter(|_| !twins.is_empty()) else {
+            return Ok(true);
+        };
+        // One is a symlink to the other, which shows in the names of what they hold.
+        let real_name = |name: &str| {
+            let inner = dir.join(name.as_ref()).join(inner.name.as_ref());
+            let access = FileAccessMask::new().with_file_read_attributes(true);
+            let opened = self
+                .open(&inner, &FileCreateArgs::make_open_existing(access))?
+                .with(|resource| opened(handle_of(resource)))?;
+            Ok::<_, BackendError>(opened.name.rsplit('\\').nth(1).map(str::to_owned))
+        };
+        let real = real_name(&item.name)?;
+        if twins.iter().any(|twin| real.as_ref() == Some(&twin.name)) {
+            return Ok(false);
+        }
+        for twin in twins {
+            if real_name(&twin.name)?.as_ref() == Some(&item.name) {
+                return Ok(true);
+            }
+        }
+        Err(link_unknown(location.path()).into())
+    }
+
+    /// Deletes `item` of `parent`, never what is only reached through a link.
+    fn delete_item(
+        &self,
+        location: &Location,
+        item: &Item,
+        parent: &Folder,
+    ) -> Result<(), BackendError> {
+        let mut is_link = item.is_link;
+        if item.is_dir && !is_link {
+            let folder = self
+                .folder(location)
+                .map_err(|err| stopped(location, err))?;
+            is_link = !self.is_held(location, item, &folder, parent)?;
+            if !is_link {
+                for inner in &folder.items {
+                    self.delete_item(&location.join(inner.name.as_ref()), inner, &folder)?;
+                }
+            }
+        }
+        self.open_to_delete(location, CreateOptions::new())
+            .and_then(|handle| self.delete_opened(handle, location, Some(parent), is_link))
+            .map_err(|err| match is_link {
+                true => err,
+                false => stopped(location, err),
+            })
+    }
+
+    /// Opens a link itself where the server can.
+    fn open_to_delete(
+        &self,
+        location: &Location,
+        options: CreateOptions,
+    ) -> Result<Handle, BackendError> {
         let access = FileAccessMask::new()
             .with_delete(true)
             .with_file_read_attributes(true);
-        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
-        handle.with(|resource| handle_of(resource).set_info(FileDispositionInformation::default()))
+        let args = FileCreateArgs {
+            options: options.with_open_reparse_point(true),
+            ..FileCreateArgs::make_open_existing(access)
+        };
+        self.open(location, &args)
     }
+
+    fn delete_opened(
+        &self,
+        handle: Handle,
+        location: &Location,
+        parent: Option<&Folder>,
+        is_link: bool,
+    ) -> Result<(), BackendError> {
+        let dir = location.parent().ok_or(BackendError::Unsupported)?;
+        if !self.shows_links(&dir)? {
+            let opened = opened(handle_of(handle.resource())).map_err(smb_error)?;
+            if !self.is_entry(&opened, location, parent)? {
+                let reason = "it would delete what the link leads to";
+                let reason = io::Error::new(io::ErrorKind::Unsupported, reason);
+                return Err(link_kept(location.path(), reason).into());
+            }
+        }
+        let deleted = handle
+            .with(|resource| handle_of(resource).set_info(FileDispositionInformation::default()));
+        match deleted {
+            Err(BackendError::Io(err)) if is_link => Err(link_kept(location.path(), err).into()),
+            deleted => deleted,
+        }
+    }
+
+    /// Whether what was opened at `location` is the entry itself. Samba 4.20 and 4.21 open what a
+    /// symlink leads to, and would delete that.
+    fn is_entry(
+        &self,
+        opened: &Opened,
+        location: &Location,
+        parent: Option<&Folder>,
+    ) -> Result<bool, BackendError> {
+        let (_, typed) = self.unc(location)?;
+        if opened.name == typed {
+            return Ok(true);
+        }
+        let (dir, last) = opened.name.rsplit_once('\\').unwrap_or(("", &opened.name));
+        let has_own_name = Some(last) == typed.rsplit('\\').next();
+        if has_own_name && parent.is_some_and(|parent| parent.name.as_deref() == Some(dir)) {
+            return Ok(true);
+        }
+        let share = share_of(location.path()).unwrap_or_default();
+        let dir = Location::Remote {
+            profile_id: self.profile_id.clone(),
+            path: Path::new("/").join(share).join(dir.replace('\\', "/")),
+        };
+        let typed_dir = location.parent().ok_or(BackendError::Unsupported)?;
+        let id = self.folder_id(&typed_dir)?;
+        if id.is_none() || id != self.folder_id(&dir)? {
+            return Ok(false);
+        }
+        if has_own_name {
+            return Ok(true);
+        }
+        // Names that Windows cannot hold are listed in another form. A link and what it leads to
+        // are two entries with one id.
+        let is_only = |parent: &Folder| {
+            let same = parent.items.iter().filter(|item| item.id == opened.id);
+            opened.id.is_some() && same.count() == 1
+        };
+        Ok(match parent {
+            Some(parent) => is_only(parent),
+            None => is_only(&self.folder(&typed_dir)?),
+        })
+    }
+}
+
+/// Set in the tags of the reparse points that stand for another file or folder.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// A folder as its listing shows it.
+struct Folder {
+    /// The path in the share that the server gives it, which since Samba 4.20 is where a symlink
+    /// leads. `None` when the server shows its links.
+    name: Option<String>,
+    items: Vec<Item>,
+    id: Option<u64>,
+    /// The id of the folder that really holds it.
+    holder: Option<u64>,
+}
+
+struct Item {
+    name: String,
+    is_dir: bool,
+    is_link: bool,
+    id: Option<u64>,
+}
+
+/// `None` for what a file system without such numbers reports.
+fn known_id(id: u64) -> Option<u64> {
+    (id != 0 && id != u64::MAX).then_some(id)
+}
+
+/// Names what a recursive delete stopped at. Samba leaves the symlinks that lead nowhere out of a
+/// listing, or lists them and then does not find them.
+fn stopped(location: &Location, err: BackendError) -> BackendError {
+    use io::ErrorKind::{DirectoryNotEmpty, NotFound};
+    match err {
+        BackendError::Io(err) if matches!(err.kind(), DirectoryNotEmpty | NotFound) => {
+            let path = location.path().display();
+            let message = format!("{path} was not deleted, maybe because of a broken link: {err}");
+            io::Error::new(err.kind(), message).into()
+        }
+        err => err,
+    }
+}
+
+/// What the server tells about an open file or folder.
+struct Opened {
+    /// Its path in the share.
+    name: String,
+    id: Option<u64>,
+}
+
+fn opened(handle: &ResourceHandle) -> smb::Result<Opened> {
+    let info = handle.query_info::<FileAllInformation>()?;
+    Ok(Opened {
+        name: info.name.to_string().trim_start_matches('\\').to_owned(),
+        id: known_id(info.internal.index_number),
+    })
 }
 
 /// An open file or folder that is closed when dropped: the `smb` client only closes handles on
@@ -217,6 +492,10 @@ impl SmbBackend {
 struct Handle(Option<Resource>);
 
 impl Handle {
+    fn resource(&self) -> &Resource {
+        self.0.as_ref().expect("open until consumed")
+    }
+
     fn with<T>(mut self, op: impl FnOnce(&Resource) -> smb::Result<T>) -> Result<T, BackendError> {
         let resource = self.0.take().expect("open until consumed");
         let result = op(&resource).map_err(smb_error);
@@ -541,11 +820,7 @@ impl Backend for SmbBackend {
             }
             Err(err) => return Err(err),
         };
-        // What a file system without such numbers reports.
-        if index == 0 || index == u64::MAX {
-            return Ok(None);
-        }
-        Ok(Some(FolderId {
+        Ok(known_id(index).map(|index| FolderId {
             share: share.to_lowercase(),
             index,
             created,
@@ -591,15 +866,36 @@ impl Backend for SmbBackend {
     }
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
-        let access = FileAccessMask::new()
-            .with_delete(true)
-            .with_file_read_attributes(true);
-        let args = FileCreateArgs {
-            options: CreateOptions::new().with_directory_file(true),
-            ..FileCreateArgs::make_open_existing(access)
-        };
-        let handle = self.open(location, &args)?;
-        handle.with(|resource| handle_of(resource).set_info(FileDispositionInformation::default()))
+        let options = CreateOptions::new().with_directory_file(true);
+        let handle = self.open_to_delete(location, options)?;
+        self.delete_opened(handle, location, None, false)
+    }
+
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parent = self.folder(folder)?;
+        let mut removed = Vec::new();
+        for item in &parent.items {
+            let Some(name) = names.iter().find(|name| **name == *item.name) else {
+                continue;
+            };
+            let location = folder.join(name);
+            let is_link = item.is_link
+                || item.is_dir
+                    && !self.is_held(&location, item, &self.folder(&location)?, &parent)?;
+            if is_link {
+                let handle = self.open_to_delete(&location, CreateOptions::new())?;
+                self.delete_opened(handle, &location, Some(&parent), true)?;
+                removed.push(name.clone());
+            }
+        }
+        Ok(removed)
     }
 
     fn delete_permanently(
@@ -607,10 +903,18 @@ impl Backend for SmbBackend {
         location: &Location,
         _confirmed: Confirmed,
     ) -> Result<(), BackendError> {
-        match self.stat(location)?.kind {
-            EntryKind::Dir => self.delete_tree(location),
-            _ => self.delete_one(location),
+        let handle = self.open_to_delete(location, CreateOptions::new())?;
+        if !matches!(handle.resource(), Resource::Directory(_)) {
+            return self.delete_opened(handle, location, None, false);
         }
+        drop(handle);
+        let (Some(dir), Some(name)) = (location.parent(), location.file_name()) else {
+            return Err(BackendError::Unsupported);
+        };
+        let parent = self.folder(&dir)?;
+        let item = parent.items.iter().find(|item| *item.name == *name);
+        let item = item.ok_or_else(|| link_unknown(location.path()))?;
+        self.delete_item(location, item, &parent)
     }
 }
 
