@@ -10,7 +10,9 @@
 //!
 //! The user must be able to write to the share. The tests create and delete their own folder in
 //! it. Set `KWATI_SMB_TEST_SMB1_PORT` to the port of a server limited to SMB1
-//! (`server max protocol = NT1`) to also run `smb_refuses_smb1`.
+//! (`server max protocol = NT1`) to also run `smb_refuses_smb1`. Set `KWATI_SMB_TEST_LINK` to the
+//! name of a symlink in the root of the share that leads to `kwati-linked/` and that same name,
+//! which need not exist, to also run `smb_transfers_recognise_a_folder_behind_a_symlink`.
 
 use kwati_core::{
     copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
@@ -304,6 +306,79 @@ fn smb_move_recognises_a_folder_spelled_in_another_case() {
     assert!(move_to("docs", "Docs/sub").is_err());
 
     assert_eq!(s.get("docs/a.txt"), b"only");
+}
+
+#[test]
+fn smb_transfers_recognise_a_folder_behind_a_symlink() {
+    let Ok(x) = std::env::var("KWATI_SMB_TEST_LINK") else {
+        eprintln!("KWATI_SMB_TEST_LINK is not set; skipping");
+        return;
+    };
+    let share = format!("/{}", env("KWATI_SMB_TEST_SHARE"));
+    let link = format!("{share}/{x}");
+    let s = Server::in_folder(format!("{share}/kwati-linked"));
+    let folders = ["", "/y", "/y/X", "/y/X/y", "/y/X/y/X", "/d"];
+    for folder in folders {
+        let folder = format!("X{folder}").replace('X', &x);
+        s.backend.create_dir(&s.at(&folder)).unwrap();
+    }
+    s.backend.create_dir(&s.at("other")).unwrap();
+    let files = ["X/X", "X/d/X", "X/y/X/y/X/g"].map(|file| file.replace('X', &x));
+    for file in &files {
+        s.put(file, file.as_bytes());
+    }
+    let transfer = |moves: bool, from: &str, dest_dir: &str, policy| {
+        let run = if moves { move_between } else { copy_between };
+        run(
+            &s.backend,
+            &remote(from),
+            &s.backend,
+            &remote(dest_dir),
+            &CopyOptions::new(policy, Default::default()),
+            &mut |_| {},
+        )
+    };
+    let assert_unchanged = |step: &str| {
+        for file in &files {
+            assert_eq!(s.get(file), file.as_bytes(), "{step}");
+        }
+        let nested = s.at(&format!("{x}/kwati-linked"));
+        assert!(s.backend.stat(&nested).is_err(), "{step}");
+        let names = s.backend.list(&remote(&link)).unwrap();
+        assert_eq!(names.len(), 3, "{step}");
+    };
+
+    let (skip, replace) = (ConflictPolicy::Skip, ConflictPolicy::Replace);
+    for (from, dest_dir, policies) in [
+        (format!("{link}/y/{x}"), &s.dir, &[skip, replace][..]),
+        (s.dir.clone(), &link, &[skip, replace]),
+        (format!("{link}/{x}"), &s.dir, &[replace]),
+        (format!("{link}/d/{x}"), &s.dir, &[replace]),
+    ] {
+        for policy in policies {
+            for moves in [true, false] {
+                let result = transfer(moves, &from, dest_dir, *policy);
+                assert!(result.is_err(), "{from} to {dest_dir}");
+                assert_unchanged(&from);
+            }
+        }
+    }
+
+    // In the root of the share the folder faces the symlink to itself.
+    let folder = format!("{}/{x}", s.dir);
+    for policy in [skip, replace] {
+        assert!(transfer(true, &folder, &share, policy).is_err());
+        assert_unchanged("onto a symlink to itself");
+    }
+    let file = format!("{link}/{x}");
+    transfer(true, &file, &folder, replace).unwrap();
+    assert_unchanged("into its own folder");
+
+    transfer(true, &file, &format!("{}/other", s.dir), replace).unwrap();
+    assert_eq!(s.get(&format!("other/{x}")), files[0].as_bytes());
+    assert!(s.backend.stat(&s.at(&files[0])).is_err());
+    let other = s.backend.list(&s.at("other")).unwrap();
+    assert_eq!(other.len(), 1, "the mark of the move is gone");
 }
 
 #[test]

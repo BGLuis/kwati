@@ -1,5 +1,5 @@
 use crate::{
-    Backend, BackendError, Confirmed, EntryMeta, Listing, Location, RangeSource, ReadSeek,
+    Backend, BackendError, Confirmed, EntryMeta, FolderId, Listing, Location, RangeSource, ReadSeek,
 };
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
@@ -185,6 +185,10 @@ impl Backend for ReconnectingBackend {
 
     fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
         self.read(|b| b.canonicalize(location))
+    }
+
+    fn folder_id(&self, location: &Location) -> Result<Option<FolderId>, BackendError> {
+        self.read(|b| b.folder_id(location))
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {

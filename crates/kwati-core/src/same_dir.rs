@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::folder_ids::FolderIds;
 use crate::{Backend, BackendError, ConflictPolicy, Location};
 
 /// Whether `a` and `b` are the same existing folder, even through symlinks or mounts.
@@ -75,11 +76,11 @@ pub(crate) fn comparable(
     Ok((src, dest_dir))
 }
 
-fn invalid(message: &str) -> io::Error {
+pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn on_one_server(a: &Location, b: &Location) -> bool {
+pub(crate) fn on_one_server(a: &Location, b: &Location) -> bool {
     matches!(
         (a, b),
         (Location::Remote { profile_id: a, .. }, Location::Remote { profile_id: b, .. }) if a == b
@@ -194,6 +195,7 @@ pub(crate) fn remote_path_below(
 pub struct AlreadyIn<'a> {
     dir: &'a Location,
     backend: &'a dyn Backend,
+    ids: FolderIds<'a>,
     remote_folders: HashMap<Location, bool>,
 }
 
@@ -203,6 +205,7 @@ impl<'a> AlreadyIn<'a> {
         Self {
             dir,
             backend,
+            ids: FolderIds::new(backend),
             remote_folders: HashMap::new(),
         }
     }
@@ -216,7 +219,8 @@ impl<'a> AlreadyIn<'a> {
             return Ok(*held);
         }
         let (real_entry, real_dir) = comparable(entry, self.dir, self.backend)?;
-        let held = is_already_in(&real_entry, &real_dir);
+        let held =
+            is_already_in(&real_entry, &real_dir) || self.ids.same_folder(&folder, self.dir)?;
         self.remote_folders.insert(folder, held);
         Ok(held)
     }
@@ -285,6 +289,10 @@ pub(crate) fn refuse_replacing_holder(src: &Location, target: &Location) -> io::
         return Err(replaces_holder());
     }
     Ok(())
+}
+
+pub(crate) fn moved_onto_itself() -> io::Error {
+    invalid("the item is already there under another path, so it was kept")
 }
 
 pub(crate) fn replaces_holder() -> io::Error {

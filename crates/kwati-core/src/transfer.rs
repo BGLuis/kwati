@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 
+use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, path_below, refuse_into_itself, refuse_merging_into_source,
     refuse_replacing_holder, remote_path_below, replaces_holder,
@@ -25,7 +26,7 @@ pub fn copy_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
-    let known = Known::new(src, from, dest_dir)?;
+    let known = Known::new(src, from, dest_dir, false)?;
     run(src, from, dst, dest_dir, &known, options, on_progress).map(|(outcome, _)| outcome)
 }
 
@@ -42,8 +43,13 @@ pub fn move_between(
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
     // Replacing the target with `from` and then removing `from` would delete the only copy.
-    let known = Known::new(src, from, dest_dir)?;
-    if is_already_in(&known.real_from, &known.real_dest) {
+    let known = Known::new(src, from, dest_dir, true)?;
+    let is_in_dest = match from.parent() {
+        _ if is_already_in(&known.real_from, &known.real_dest) => true,
+        Some(parent) => known.ids.same_folder(&parent, dest_dir)?,
+        None => false,
+    };
+    if is_in_dest {
         return Ok(CopyOutcome::Completed);
     }
     let (outcome, skipped) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
@@ -54,18 +60,27 @@ pub fn move_between(
 }
 
 /// What tells where a transfer leads, however its paths are spelled.
-struct Known {
+struct Known<'a> {
     /// The source and the destination as [`comparable`] gives them.
     real_from: Location,
     real_dest: Location,
+    ids: FolderIds<'a>,
+    removes_source: bool,
 }
 
-impl Known {
-    fn new(src: &dyn Backend, from: &Location, dest_dir: &Location) -> Result<Self, BackendError> {
+impl<'a> Known<'a> {
+    fn new(
+        src: &'a dyn Backend,
+        from: &Location,
+        dest_dir: &Location,
+        removes_source: bool,
+    ) -> Result<Self, BackendError> {
         let (real_from, real_dest) = comparable(from, dest_dir, src)?;
         Ok(Self {
             real_from,
             real_dest,
+            ids: FolderIds::new(src),
+            removes_source,
         })
     }
 }
@@ -111,13 +126,25 @@ fn run(
         return Err(replaces_holder().into());
     }
     refuse_merging_into_source(from, &target, below, options.policy, is_dir)?;
+    let mut folders = Vec::new();
+    let total = size_of(src, from, &mut folders)?;
+    known.ids.refuse_writing_into_source(
+        &folders,
+        dest_dir,
+        &target,
+        options.policy,
+        known.removes_source,
+    )?;
     let mut job = Job {
         src,
         dst,
         options,
         on_progress,
         done: 0,
-        total: size_of(src, from)?,
+        total,
+        ids: &known.ids,
+        root: from,
+        folders,
         created: Vec::new(),
         skipped: Vec::new(),
         buf: Vec::new(),
@@ -177,13 +204,19 @@ fn stat_if_exists(
     }
 }
 
-fn size_of(backend: &dyn Backend, location: &Location) -> Result<u64, BackendError> {
+/// Adds to `folders` those found on the way, each after the one that holds it.
+fn size_of(
+    backend: &dyn Backend,
+    location: &Location,
+    folders: &mut Vec<Location>,
+) -> Result<u64, BackendError> {
     let meta = backend.stat(location)?;
     match meta.kind {
         EntryKind::Dir => {
+            folders.push(location.clone());
             let mut sum = 0;
             for entry in backend.list(location)?.iter() {
-                sum += size_of(backend, &location.join(entry.name()))?;
+                sum += size_of(backend, &location.join(entry.name()), folders)?;
             }
             Ok(sum)
         }
@@ -233,6 +266,10 @@ struct Job<'a> {
     on_progress: &'a mut dyn FnMut(Progress),
     done: u64,
     total: u64,
+    ids: &'a FolderIds<'a>,
+    root: &'a Location,
+    /// The folder `root` and those in it. Empty when it is a file.
+    folders: Vec<Location>,
     created: Vec<Location>,
     skipped: Vec<Location>,
     buf: Vec<u8>,
@@ -269,7 +306,7 @@ impl Job<'_> {
             return Ok(true);
         }
         let Some(to) = self.resolve_conflict(from, &meta, to)? else {
-            self.done += size_of(self.src, from)?;
+            self.done += size_of(self.src, from, &mut Vec::new())?;
             self.skipped.push(from.clone());
             self.report();
             return Ok(true);
@@ -316,6 +353,7 @@ impl Job<'_> {
                 }
                 if existing_is_dir {
                     refuse_replacing_holder(from, to)?;
+                    self.ids.refuse_deleting(to, self.root, &self.folders)?;
                 }
                 self.dst
                     .delete_permanently(to, Confirmed::user_confirmed())?;

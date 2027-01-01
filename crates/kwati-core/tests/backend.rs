@@ -1,11 +1,12 @@
 use kwati_core::{
     copy_between, is_trash_browsing_supported, list_trash, move_between, purge_trash_items,
     AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry,
-    EntryKind, EntryMeta, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
+    EntryKind, EntryMeta, FolderId, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
     RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -661,6 +662,7 @@ struct AliasingBackend {
     files: MemBackend,
     resolve: fn(&Path) -> PathBuf,
     tells: Tells,
+    denies_id: fn(&Path) -> bool,
     /// As FTP does: `stat` looks for the exact name in the listing of the parent.
     stats_by_listing: bool,
 }
@@ -669,9 +671,10 @@ struct AliasingBackend {
 enum Tells {
     Nothing,
     RealPath,
+    FolderId,
 }
 
-const TELLING: [Tells; 1] = [Tells::RealPath];
+const TELLING: [Tells; 2] = [Tells::RealPath, Tells::FolderId];
 
 impl AliasingBackend {
     fn new(nodes: &[(&str, Option<&str>)], resolve: fn(&Path) -> PathBuf, tells: Tells) -> Self {
@@ -679,6 +682,7 @@ impl AliasingBackend {
             files: MemBackend::with(nodes),
             resolve,
             tells,
+            denies_id: |_| false,
             stats_by_listing: false,
         }
     }
@@ -739,6 +743,23 @@ impl Backend for AliasingBackend {
         }
         let real = self.real(location);
         self.files.stat(&real).map(|_| real)
+    }
+
+    fn folder_id(&self, location: &Location) -> Result<Option<FolderId>, BackendError> {
+        let real = self.real(location);
+        if self.tells != Tells::FolderId || self.files.stat(&real)?.kind != EntryKind::Dir {
+            return Ok(None);
+        }
+        if (self.denies_id)(location.path()) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        let mut hasher = DefaultHasher::new();
+        real.hash(&mut hasher);
+        Ok(Some(FolderId {
+            share: "mem".into(),
+            index: hasher.finish(),
+            created: None,
+        }))
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -969,6 +990,74 @@ fn a_symlink_below_the_target_does_not_hide_the_source() {
             AliasingBackend::with_link(&nodes, tells)
         };
         assert_refused(file, &[ConflictPolicy::Replace], &[("/link/y/x", "/a")]);
+    }
+}
+
+#[test]
+fn nothing_is_replaced_when_the_id_of_a_folder_cannot_be_read() {
+    let nodes = [
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/f", Some("f")),
+        ("/a/x/x", Some("binary")),
+    ];
+    let denied: [fn(&Path) -> bool; 2] = [
+        |path| path == Path::new("/link"),
+        |path| path == Path::new("/a/x"),
+    ];
+    for denies_id in denied {
+        for (from, dest_dir) in [("/link/f", "/a/x"), ("/link/x", "/a")] {
+            let server = AliasingBackend {
+                denies_id,
+                ..AliasingBackend::with_link(&nodes, Tells::FolderId)
+            };
+            let before = server.nodes();
+
+            let result = move_between(
+                &server,
+                &remote(from),
+                &server,
+                &remote(dest_dir),
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{from} to {dest_dir}");
+            assert_eq!(server.nodes(), before, "{from} to {dest_dir}");
+        }
+    }
+}
+
+#[test]
+fn a_root_that_cannot_be_opened_does_not_stop_the_transfers_below_it() {
+    for from in ["/a/x", "/a/f"] {
+        for transfer in [move_between, copy_between] {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/g", Some("g")),
+                ("/a/f", Some("f")),
+                ("/b", None),
+                ("/b/x", None),
+            ];
+            let server = AliasingBackend {
+                denies_id: |path| path == Path::new("/"),
+                ..AliasingBackend::with_link(&nodes, Tells::FolderId)
+            };
+
+            transfer(
+                &server,
+                &remote(from),
+                &server,
+                &remote("/b"),
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            )
+            .unwrap();
+
+            let arrived = if from == "/a/x" { "/b/x/g" } else { "/b/f" };
+            assert!(server.files.get(arrived).is_some());
+        }
     }
 }
 

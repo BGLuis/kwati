@@ -8,6 +8,7 @@ mod delete;
 pub mod drag_preview;
 pub mod drive_health;
 pub mod drives;
+mod folder_ids;
 pub mod folder_preview;
 mod format;
 mod ftp;
@@ -63,6 +64,7 @@ pub use drive_health::{
     BenchmarkSize, DriveHealthReport, DriveHealthStatus, SmartAttrStatus, SmartAttribute,
 };
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
+pub use folder_ids::FolderId;
 pub use folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
     FolderPreviewItem, FolderPreviewItemKind, FolderPreviewPalette, FolderPreviewSummary,
@@ -1022,6 +1024,13 @@ pub trait Backend: Send + Sync {
     /// resolved when the protocol can tell.
     fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
         Err(BackendError::Unsupported)
+    }
+
+    /// Recognises a folder however its path is spelled, for a protocol that follows symlinks
+    /// without telling where they lead. `None` when `location` is not a folder or has no id; an id
+    /// that cannot be read is an error, because the folder may be any other.
+    fn folder_id(&self, _location: &Location) -> Result<Option<FolderId>, BackendError> {
+        Ok(None)
     }
 
     /// Creates the file, or truncates it if it exists.
