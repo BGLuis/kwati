@@ -5542,7 +5542,6 @@ impl Render for ListView {
             self.last_view_mode = view_mode;
             self.last_grouped_grid = is_grouped_grid;
             self.exiting_rows.clear();
-            self.reorder_offsets.clear();
             self.hovered_location = None;
             self.pressed_location = None;
             if view_mode != ViewMode::Grid {
@@ -5611,6 +5610,10 @@ impl Render for ListView {
                 now,
                 r,
             );
+            if mode_changed {
+                // The rows of the previous view had other heights.
+                self.reorder_offsets.clear();
+            }
             if state.icon_config.active != self.cached_icon_prefs {
                 self.cached_icon_prefs = state.icon_config.active.clone();
                 self.resolved_icon_cache.clear();
@@ -7371,6 +7374,47 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The rows of the previous view had other heights, so no tile has a place to slide from.
+    #[gpui::test]
+    fn nothing_slides_when_the_view_changes(cx: &mut TestAppContext) {
+        let list_as = |view_mode, is_grouped| {
+            move |state: &mut AppState| {
+                state.set_group_items(is_grouped);
+                state.set_view_mode(view_mode);
+            }
+        };
+        let grid = list_as(ViewMode::Grid, false);
+        let grouped_grid = list_as(ViewMode::Grid, true);
+        let details = list_as(ViewMode::Details, true);
+        for (case, before, after) in [
+            ("grouped", grid, grouped_grid),
+            ("ungrouped", grouped_grid, grid),
+            ("from details", details, grouped_grid),
+            ("to details", grouped_grid, details),
+        ] {
+            // A folder comes first, or under its letter in a grouped grid, so the order changes.
+            let (list, cx) = show_list(cx, |state| {
+                let file = |name: String| {
+                    let path = Path::new("/nowhere").join(&name);
+                    Entry::new(name.into(), path, false)
+                };
+                let folder = Entry::new("z".into(), "/nowhere/z".into(), true);
+                let files = ('a'..='y').map(|letter| file(format!("{letter}.txt")));
+                state.set_entries(std::iter::once(folder).chain(files).collect());
+                before(state);
+            });
+            let first = |cx: &mut gpui::VisualTestContext| {
+                list.read_with(cx, |list, _| list.drawn_listing.entries[0].display_name())
+            };
+            let first_before = first(cx);
+            change(&list, cx, after);
+            assert_ne!(first(cx), first_before, "{case}");
+            list.read_with(cx, |list, _| {
+                assert!(list.reorder_offsets.is_empty(), "{case}");
+            });
+        }
     }
 
     /// The screen starts in the middle of the list, where as many rows are titles as are tiles.
