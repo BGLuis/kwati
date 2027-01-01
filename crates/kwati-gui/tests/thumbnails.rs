@@ -892,6 +892,89 @@ fn unreadable_folders_on_screen_are_not_retried() {
     );
 }
 
+/// Draws `on_screen` and runs every job that follows, answering with `data`, until nothing is asked
+/// for. Returns the keys built.
+fn settle_folders(
+    cache: &mut FolderPreviewCache,
+    on_screen: &[FolderPreviewKey],
+    data: impl Fn() -> Option<FolderPreviewData>,
+) -> Vec<FolderPreviewKey> {
+    let mut built = Vec::new();
+    loop {
+        cache.begin_frame();
+        for k in on_screen {
+            cache.get_or_request(k);
+        }
+        let built_before = built.len();
+        loop {
+            let jobs = cache.start_jobs();
+            if jobs.is_empty() {
+                break;
+            }
+            for job in jobs {
+                assert!(cache.finish(&job, data()));
+                assert!(cache.ready_count() <= MAX_READY_FOLDER_PREVIEWS);
+                built.push(job.key);
+            }
+        }
+        if built.len() == built_before {
+            return built;
+        }
+    }
+}
+
+#[test]
+fn a_size_change_keeps_folder_previews_until_replaced() {
+    let mut settings = Settings::default();
+    let mut cache = FolderPreviewCache::default();
+    cache.sync_settings(&settings, 96, 64);
+    let folders = |prefix: &str, count: usize| -> Vec<_> {
+        (0..count)
+            .map(|i| folder_key(&format!("{prefix}_{i}"), false, false))
+            .collect()
+    };
+    // More than the queue holds, so some tiles wait without a place in it.
+    let screen = folders("screen", MAX_QUEUED_FOLDER_PREVIEWS + 20);
+    let off_screen = folders("off", MAX_READY_FOLDER_PREVIEWS - screen.len());
+    for tiles in [&off_screen, &screen] {
+        settle_folders(&mut cache, tiles, || Some(folder_data(2, true)));
+    }
+    assert_eq!(cache.ready_count(), MAX_READY_FOLDER_PREVIEWS);
+
+    cache.sync_settings(&settings, 152, 100);
+    cache.begin_frame();
+    for k in &screen {
+        assert!(
+            cache.get_or_request(k).is_some(),
+            "the preview of the old size is still shown"
+        );
+    }
+    assert!(
+        cache.take_evicted().is_empty(),
+        "nothing is released while it is still shown"
+    );
+
+    let rebuilt = settle_folders(&mut cache, &screen, || Some(folder_data(2, true)));
+    assert_eq!(rebuilt.len(), screen.len(), "each tile is rebuilt once");
+    assert_eq!(cache.ready_count(), MAX_READY_FOLDER_PREVIEWS);
+    assert_eq!(
+        cache.take_evicted().len(),
+        screen.len() * 3,
+        "the pile and item images of replaced previews go back to the GPU atlas"
+    );
+
+    cache.sync_settings(&settings, 184, 124);
+    let failed = settle_folders(&mut cache, &screen, || None);
+    assert_eq!(failed.len(), screen.len(), "failures are not retried");
+    assert!(cache.get_or_request(&screen[0]).is_some());
+    assert!(cache.take_evicted().is_empty());
+
+    settings.thumbnails_enabled = false;
+    cache.sync_settings(&settings, 184, 124);
+    assert!(cache.get_cached(&screen[0]).is_none());
+    assert_eq!(cache.take_evicted().len(), MAX_READY_FOLDER_PREVIEWS * 3);
+}
+
 #[test]
 fn folder_preview_cache_cancel_pending_bumps_generation_and_preserves_running() {
     let mut cache = FolderPreviewCache::default();
