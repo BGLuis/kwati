@@ -551,6 +551,7 @@ pub struct ListView {
     resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
     base_icon_color_cache: HashMap<IconName, Hsla>,
     cached_icon_prefs: IconPreferences,
+    cached_icon_generation: u64,
     thumbnails: ThumbnailCache,
     thumbnail_bucket_px: u32,
     thumbnail_generation: Arc<AtomicU64>,
@@ -658,6 +659,7 @@ impl ListView {
             resolved_icon_cache: HashMap::new(),
             base_icon_color_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
+            cached_icon_generation: 0,
             thumbnails: ThumbnailCache::default(),
             thumbnail_bucket_px: initial_thumbnail_bucket_px,
             thumbnail_generation: Arc::new(AtomicU64::new(0)),
@@ -5550,6 +5552,11 @@ impl Render for ListView {
                 self.cached_icon_prefs = state.icon_config.active.clone();
                 self.resolved_icon_cache.clear();
                 self.base_icon_color_cache.clear();
+            }
+            let icon_generation = state.icon_resolver.generation();
+            if icon_generation != self.cached_icon_generation {
+                self.cached_icon_generation = icon_generation;
+                self.resolved_icon_cache.clear();
             }
             let desired_bucket = thumbnail_bucket_px(grid_icon_px);
             let desired_folder_bucket = folder_preview_bucket_px(grid_icon_px);
