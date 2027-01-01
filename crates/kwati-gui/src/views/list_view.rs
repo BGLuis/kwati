@@ -567,6 +567,7 @@ pub struct ListView {
     resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
     base_icon_color_cache: HashMap<IconName, Hsla>,
     cached_icon_prefs: IconPreferences,
+    cached_icon_generation: u64,
     thumbnails: ThumbnailCache,
     thumbnail_bucket_px: u32,
     thumbnail_generation: Arc<AtomicU64>,
@@ -675,6 +676,7 @@ impl ListView {
             resolved_icon_cache: HashMap::new(),
             base_icon_color_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
+            cached_icon_generation: 0,
             thumbnails: ThumbnailCache::default(),
             thumbnail_bucket_px: initial_thumbnail_bucket_px,
             thumbnail_generation: Arc::new(AtomicU64::new(0)),
@@ -1348,11 +1350,9 @@ impl ListView {
             } else if event.modifiers.secondary() {
                 state.toggle_select_location(location);
                 cx.notify();
-            } else if state.selection.len() > 1 && state.selection.contains(&location) {
-                // Keep multi-selection intact on press so dragging moves all selected items;
+            } else if state.press_location(location) {
+                // A multi-selection stays intact on press so dragging moves all selected items;
                 // a plain click without drag collapses it on mouse release.
-            } else if state.selection.len() != 1 || !state.selection.contains(&location) {
-                state.selection.select_only(location);
                 cx.notify();
             }
         });
@@ -1384,8 +1384,7 @@ impl ListView {
 
         self.app_state.update(cx, |state, cx| {
             let location = state.location_of(&entry);
-            if !state.selection.contains(&location) {
-                state.selection.select_only(location);
+            if state.press_location(location) {
                 cx.notify();
             }
         });
@@ -1417,8 +1416,7 @@ impl ListView {
             }
         }
         self.app_state.update(cx, |state, cx| {
-            if !state.selection.is_empty() {
-                state.clear_selection();
+            if state.clear_selection() {
                 cx.notify();
             }
         });
@@ -1529,8 +1527,7 @@ impl ListView {
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            if !state.selection.is_empty() {
-                state.clear_selection();
+            if state.clear_selection() {
                 cx.notify();
             }
         });
@@ -1672,8 +1669,7 @@ impl ListView {
             ))
         } else {
             self.app_state.update(cx, |state, cx| {
-                if !state.selection.is_empty() {
-                    state.clear_selection();
+                if state.clear_selection() {
                     cx.notify();
                 }
             });
@@ -3433,11 +3429,11 @@ fn build_wayland_drag_icon(
     })
 }
 
-fn entry_element_id(loc: &Location) -> usize {
+fn entry_element_id(loc: &Location) -> (&'static str, u64) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     loc.hash(&mut hasher);
-    hasher.finish() as usize
+    ("dir-entry", hasher.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5579,6 +5575,11 @@ impl Render for ListView {
                 self.resolved_icon_cache.clear();
                 self.base_icon_color_cache.clear();
             }
+            let icon_generation = state.icon_resolver.generation();
+            if icon_generation != self.cached_icon_generation {
+                self.cached_icon_generation = icon_generation;
+                self.resolved_icon_cache.clear();
+            }
             let desired_bucket = thumbnail_bucket_px(grid_icon_px);
             let desired_folder_bucket = folder_preview_bucket_px(grid_icon_px);
             if mode_changed || dir_changed || view_mode != ViewMode::Grid {
@@ -6975,6 +6976,175 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn list_of_two_folders_and_two_files<'a>(
+        root: &Path,
+        view_mode: ViewMode,
+        group_items: bool,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<ListView>, &'a mut gpui::VisualTestContext) {
+        let _ = fs::remove_dir_all(root);
+        for folder in ["folder_a", "folder_b"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["m.txt", "n.txt"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let root = root.to_path_buf();
+        cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| {
+                let mut state = AppState::new(Location::Local(root));
+                // Rows that slide to their new place would not be under the pointer yet.
+                state.settings.motion_preference = kwati_core::MotionPreference::Reduced;
+                state.set_view_mode(view_mode);
+                state.set_group_items(group_items);
+                state.reload_entries();
+                state
+            });
+            ListView::new(state, cx)
+        })
+    }
+
+    fn point_on(list: &ListView, location: &Location, cx: &gpui::App) -> Point<Pixels> {
+        let state = list.app_state.read(cx);
+        let ix = state.entry_index_of(location.path());
+        assert!(ix.is_some());
+        let (count, grouped) = (state.entries.len(), state.is_grouped_grid());
+        (0..200)
+            .flat_map(|y| (0..200).map(move |x| point(px(x as f32 * 10.), px(y as f32 * 10.))))
+            .find(|at| list.entry_index_at(*at, count, state.view_mode, grouped) == ix)
+            .expect("the entry is on screen")
+    }
+
+    /// GPUI keeps the press of a row under its element id: with an id taken from the position,
+    /// the drag would take, and the drop would move, another file.
+    #[gpui::test]
+    fn a_drag_takes_the_pressed_entry_after_the_listing_moved_it(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("kwati_row_id_drag_{}", std::process::id()));
+        type Change = fn(&mut AppState, &Path);
+        let changes: [(&str, Change); 3] = [
+            ("insert", |state, root| {
+                fs::create_dir(root.join("folder_0")).unwrap();
+                state.reload_entries();
+            }),
+            ("delete", |state, root| {
+                fs::remove_dir(root.join("folder_a")).unwrap();
+                state.reload_entries();
+            }),
+            ("sort", |state, _| {
+                state.set_sort(SortColumn::Name, SortDirection::Descending)
+            }),
+        ];
+        for (view_mode, group_items) in [
+            (ViewMode::Details, false),
+            (ViewMode::CompactList, false),
+            (ViewMode::Grid, false),
+            (ViewMode::Grid, true),
+        ] {
+            for (change_name, change) in changes {
+                for name in ["folder_b", "n.txt"] {
+                    let (list, cx) =
+                        list_of_two_folders_and_two_files(&root, view_mode, group_items, cx);
+                    let pressed = Location::Local(root.join(name));
+                    let index = |list: &ListView, cx: &gpui::App| {
+                        let state = list.app_state.read(cx);
+                        state.entry_index_of(pressed.path())
+                    };
+                    let (at, index_before) = list.read_with(cx, |list, cx| {
+                        (point_on(list, &pressed, cx), index(list, cx))
+                    });
+
+                    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+                    list.update(cx, |list, cx| {
+                        list.app_state.update(cx, |state, _| change(state, &root));
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                    cx.simulate_mouse_move(
+                        point(at.x + px(12.), at.y),
+                        MouseButton::Left,
+                        Modifiers::none(),
+                    );
+
+                    let case = format!("{view_mode:?}, grouped {group_items}, {change_name}");
+                    list.read_with(cx, |list, cx| {
+                        assert_ne!(index(list, cx), index_before, "{case}: {name} did not move");
+                        let dragged: Vec<_> = list.dragging_locations.iter().collect();
+                        assert_eq!(dragged, [&pressed], "{case}");
+                    });
+                    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn a_release_does_not_click_the_entry_that_came_under_the_pointer(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("kwati_row_id_click_{}", std::process::id()));
+        let (list, cx) = list_of_two_folders_and_two_files(&root, ViewMode::Details, false, cx);
+        let pressed = Location::Local(root.join("m.txt"));
+        let at = list.read_with(cx, |list, cx| point_on(list, &pressed, cx));
+        list.update(cx, |list, cx| {
+            list.app_state
+                .update(cx, |state, _| state.select_indices(2..=3, None));
+            cx.notify();
+        });
+
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        fs::remove_dir(root.join("folder_a")).unwrap();
+        list.update(cx, |list, cx| {
+            list.app_state.update(cx, |state, _| state.reload_entries());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+
+        list.read_with(cx, |list, cx| {
+            let under_pointer = Location::Local(root.join("n.txt"));
+            assert_eq!(point_on(list, &under_pointer, cx).y, at.y);
+            assert_eq!(list.app_state.read(cx).selection.len(), 2);
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entries_with_the_same_name_have_different_element_ids() {
+        let remote = |profile: &str| Location::Remote {
+            profile_id: profile.into(),
+            path: "/srv/a.txt".into(),
+        };
+        let locations = [
+            Location::Local("/srv/a.txt".into()),
+            remote("one"),
+            remote("two"),
+        ];
+        let ids: HashSet<gpui::ElementId> = locations
+            .iter()
+            .map(|location| entry_element_id(location).into())
+            .collect();
+        assert_eq!(ids.len(), locations.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_look_the_same_but_differ_in_bytes_have_different_element_ids() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let entry = |byte| {
+            let name = std::ffi::OsString::from_vec(vec![b'a', byte]);
+            let path = Path::new("/srv").join(&name);
+            Entry::new(name, path, false)
+        };
+        let (first, second) = (entry(0xfe), entry(0xff));
+        assert_eq!(first.display_name(), second.display_name());
+        assert_ne!(
+            entry_element_id(&Location::from(&first)),
+            entry_element_id(&Location::from(&second))
+        );
     }
 
     #[test]

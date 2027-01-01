@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::same_dir::{refuse_into_itself, refuse_replacing_holder};
+use crate::same_dir::{refuse_into_itself, refuse_merging_into_source, refuse_replacing_holder};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -70,6 +70,17 @@ pub fn copy_entry(
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     refuse_into_itself(&src.into(), &dest_dir.into())?;
+    let target = dest_dir.join(name);
+    refuse_merging_into_source(
+        &src.into(),
+        &target.as_path().into(),
+        options.policy,
+        |location| match fs::symlink_metadata(location.path()) {
+            Ok(meta) => Ok(Some(meta.is_dir())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        },
+    )?;
     let mut job = Job {
         options,
         on_progress,
@@ -79,7 +90,7 @@ pub fn copy_entry(
         buf: Vec::new(),
     };
     job.report();
-    match job.entry(src, &dest_dir.join(name)) {
+    match job.entry(src, &target) {
         Ok(true) => Ok(CopyOutcome::Completed),
         Ok(false) => {
             job.rollback();

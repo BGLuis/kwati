@@ -5,11 +5,12 @@ use gpui::{
     TestAppContext, VisualTestContext,
 };
 use kwati_core::{
-    group_for_type_key, AuthMethod, ConnectionProfile, ExecutableOpenPolicy, FolderSettingsScope,
-    IconConfig, IconGroup, IconSource, ListDensity, Location, MotionPreference, PlaceEntry,
-    Protocol, SearchHit, Settings, SortColumn, SortDirection, SortOrder, ThemePreference,
-    ICON_TYPE_SPECS,
+    group_for_type_key, AuthMethod, Bookmark, ConnectionProfile, ExecutableOpenPolicy,
+    FolderSettingsScope, IconConfig, IconGroup, IconSource, ListDensity, Location,
+    MotionPreference, PlaceEntry, Protocol, SearchHit, Settings, SortColumn, SortDirection,
+    SortOrder, ThemePreference, ViewMode, ICON_TYPE_SPECS,
 };
+use kwati_gui::motion::MOUNT_INDETERMINATE_DELAY;
 use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
@@ -266,6 +267,101 @@ fn settings_view_reset_to_defaults_restores_all_and_persists(cx: &mut TestAppCon
 
     let (disk, _) = Settings::load_from(&settings_file).unwrap();
     assert_eq!(disk, Settings::default());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_reset_button_keeps_places_bookmarks_and_folder_views(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_reset_keeps_data");
+    let settings_file = dir.join("settings.toml");
+    let here = Location::Local(dir.clone());
+    let elsewhere = Location::Local(dir.join("elsewhere"));
+
+    let mut kept = Settings::default();
+    kept.places = Some(vec![
+        PlaceEntry::folder("Renomeado", dir.join("b")),
+        PlaceEntry::Trash,
+        PlaceEntry::folder("Projeto", dir.join("a")),
+    ]);
+    kept.add_bookmark(Bookmark::new("Segundo", dir.join("2")));
+    kept.add_bookmark(Bookmark::new("Primeiro", dir.join("1")));
+    kept.set_folder_view_mode(&here, ViewMode::Grid);
+    kept.set_folder_sort(&elsewhere, SortColumn::Size, SortDirection::Descending);
+
+    let mut changed = kept.clone();
+    changed.show_hidden = true;
+    changed.view_mode = ViewMode::CompactList;
+    changed.default_sort = SortOrder::new(SortColumn::Date, SortDirection::Descending);
+    changed.folder_settings_scope = FolderSettingsScope::AllFolders;
+    changed.list_timeout_secs = 30;
+    changed.motion_preference = MotionPreference::Reduced;
+    changed.save_to(&settings_file).unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(here.clone());
+            state.load_settings_from(&settings_file).unwrap();
+            state.attach(cx);
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    settings.update(cx, |view, cx| view.open(cx));
+    cx.run_until_parked();
+
+    let reset = cx
+        .debug_bounds("settings-reset")
+        .expect("reset button bounds")
+        .center();
+    cx.simulate_click(reset, Modifiers::none());
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.settings, kept);
+        assert_eq!(
+            state.view_mode,
+            ViewMode::Grid,
+            "the open folder is still shown in its own view"
+        );
+        let shown: Vec<_> = main
+            .sidebar
+            .read(cx)
+            .places
+            .iter()
+            .filter(|place| !place.is_trash())
+            .map(|place| place.name.to_string())
+            .collect();
+        assert_eq!(shown, ["Renomeado", "Projeto"]);
+    });
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk, kept);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_reset_keeps_what_a_newer_version_saved() {
+    let dir = temp_dir("settings_reset_newer_file");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(
+        &settings_file,
+        "version = 7\nlist_timeout_secs = 30\nfuture_data = \"x\"\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::new(Location::Local(dir.clone()));
+    state.load_settings_from(&settings_file).unwrap();
+    state.reset_settings().unwrap();
+
+    assert_eq!(state.settings.list_timeout_secs, 10);
+    let saved = std::fs::read_to_string(&settings_file).unwrap();
+    assert!(saved.contains("future_data = \"x\""), "{saved}");
+    assert!(saved.contains("version = 7"), "{saved}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -782,6 +878,10 @@ fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
         };
         state.connecting = Some("srv".into());
         state.set_network_status(NetworkMountStatus::Connecting);
+        // The progress bar appears after a delay, which could end between the two drawings.
+        state.connecting_since = state
+            .connecting_since
+            .and_then(|start| start.checked_sub(MOUNT_INDETERMINATE_DELAY));
         cx.notify();
     });
     assert_follows("a connection in progress", cx);

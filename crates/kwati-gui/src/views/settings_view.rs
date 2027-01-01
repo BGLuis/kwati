@@ -1,7 +1,7 @@
 //! Grouped, data-driven Settings modal view (#29, #34, #50, #52).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -485,6 +485,11 @@ pub struct SettingsView {
     icon_error: Option<String>,
     frame_bg_error: Option<String>,
     installed_themes: Vec<String>,
+    installed_themes_task: Option<Task<()>>,
+    /// The chosen icon themes `icon_theme_warning` is about; `None` to look at them again.
+    checked_icon_themes: Option<BTreeSet<String>>,
+    icon_theme_warning: Option<String>,
+    icon_theme_check: Option<Task<()>>,
     preset_name_input: Entity<TextInput>,
     preset_rename_input: Entity<TextInput>,
     renaming_preset: Option<String>,
@@ -560,7 +565,8 @@ impl SettingsView {
                 this.renaming_preset = None;
                 this.mime_associations_error = None;
                 this.mime_associations_notice = None;
-                this.installed_themes = list_installed_themes();
+                this.load_installed_themes(cx);
+                this.checked_icon_themes = None;
                 this.sync_inputs_from_state(cx);
                 if this.active_section == SettingsSectionId::DefaultApps {
                     this.ensure_mime_associations_loaded(cx);
@@ -579,6 +585,9 @@ impl SettingsView {
             } else if !open && this.last_open {
                 this.cancel_mime_tasks();
             }
+            if open {
+                this.check_icon_themes(cx);
+            }
             this.last_open = open;
             cx.notify();
         });
@@ -595,7 +604,11 @@ impl SettingsView {
             errors: HashMap::new(),
             icon_error: None,
             frame_bg_error: None,
-            installed_themes: list_installed_themes(),
+            installed_themes: Vec::new(),
+            installed_themes_task: None,
+            checked_icon_themes: None,
+            icon_theme_warning: None,
+            icon_theme_check: None,
             preset_name_input,
             preset_rename_input,
             renaming_preset: None,
@@ -654,7 +667,8 @@ impl SettingsView {
         self.renaming_preset = None;
         self.mime_associations_error = None;
         self.mime_associations_notice = None;
-        self.installed_themes = list_installed_themes();
+        self.load_installed_themes(cx);
+        self.checked_icon_themes = None;
         self.app_state.update(cx, |state, cx| {
             state.open_settings();
             cx.notify();
@@ -721,6 +735,7 @@ impl SettingsView {
     /// Overrides the detected system themes list (for platform-independent view tests).
     pub fn set_installed_themes_for_test(&mut self, themes: Vec<String>, cx: &mut Context<Self>) {
         self.installed_themes = themes;
+        self.installed_themes_task = None;
         cx.notify();
     }
 
@@ -1728,6 +1743,55 @@ impl SettingsView {
         }
     }
 
+    /// Lists the themes off the UI thread. Those listed before stay until then.
+    fn load_installed_themes(&mut self, cx: &mut Context<Self>) {
+        let list = cx
+            .background_executor()
+            .spawn(async { list_installed_themes() });
+        self.installed_themes_task = Some(cx.spawn(async move |this, cx| {
+            let themes = list.await;
+            let _ = this.update(cx, |view, cx| {
+                view.installed_themes = themes;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Warns about a chosen icon theme that gives no icon, and draws the icons of one installed
+    /// since it was chosen. The themes are read off the UI thread.
+    fn check_icon_themes(&mut self, cx: &mut Context<Self>) {
+        let state = self.app_state.read(cx);
+        let prefs = &state.icon_config.active;
+        let chosen: BTreeSet<String> = prefs.themes().into_iter().map(String::from).collect();
+        if self.checked_icon_themes.as_ref() == Some(&chosen) {
+            return;
+        }
+        self.checked_icon_themes = Some(chosen.clone());
+        let resolver = state.icon_resolver.clone();
+        let look_up = cx.background_executor().spawn(async move {
+            let changed = resolver.refresh();
+            let without_icons = chosen
+                .into_iter()
+                .find(|theme| !resolver.theme_has_icons(theme));
+            (changed, without_icons)
+        });
+        self.icon_theme_check = Some(cx.spawn(async move |this, cx| {
+            let (changed, without_icons) = look_up.await;
+            let _ = this.update(cx, |view, cx| {
+                if changed {
+                    view.app_state.update(cx, |_, cx| cx.notify());
+                }
+                view.icon_theme_warning = without_icons.map(|theme| {
+                    format!(
+                        "Tema de ícones \"{theme}\" não instalado ou sem ícones de arquivos e \
+                         pastas: usando os ícones integrados."
+                    )
+                });
+                cx.notify();
+            });
+        }));
+    }
+
     fn next_theme_choice(&self, current: Option<&IconSource>, base: &IconSource) -> Option<String> {
         if self.installed_themes.is_empty() {
             return None;
@@ -2309,7 +2373,25 @@ impl SettingsView {
                             ),
                     ),
             )
-            .child(div().flex().flex_wrap().gap(space::S4).children(base_buttons));
+            .child(div().flex().flex_wrap().gap(space::S4).children(base_buttons))
+            .when_some(self.icon_theme_warning.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .debug_selector(|| "settings-icon-theme-warning".into())
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .child(icon(IconName::Alert).text_color(theme.warning))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_label()
+                                .text_color(theme.warning)
+                                .child(msg),
+                        ),
+                )
+            });
 
         // 2. Live preview row
         let preview_items = SAMPLE_PREVIEW_ICONS.iter().map(|&(builtin, label)| {

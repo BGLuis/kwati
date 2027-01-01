@@ -1,9 +1,9 @@
 //! Comparisons between folders that hold however their paths are spelled.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::Location;
+use crate::{ConflictPolicy, Location};
 
 /// Whether `a` and `b` are the same existing folder, even through symlinks or mounts.
 #[cfg(unix)]
@@ -30,10 +30,16 @@ fn parent_of(path: &Path) -> Option<&Path> {
     }
 }
 
+/// The path of `dir` below the folder `ancestor`, empty when they are the same folder.
+fn path_below(dir: &Path, ancestor: &Path) -> Option<PathBuf> {
+    let dir = dir.canonicalize().ok()?;
+    let holder = dir.ancestors().find(|dir| is_same_dir(dir, ancestor))?;
+    dir.strip_prefix(holder).ok().map(Path::to_path_buf)
+}
+
 /// Whether `dir` is the folder `ancestor` or somewhere below it.
 fn is_within(dir: &Path, ancestor: &Path) -> bool {
-    dir.canonicalize()
-        .is_ok_and(|dir| dir.ancestors().any(|dir| is_same_dir(dir, ancestor)))
+    path_below(dir, ancestor).is_some()
 }
 
 /// Whether `entry` is already what `dir` holds under its name, so moving it there changes nothing.
@@ -101,4 +107,59 @@ pub(crate) fn refuse_replacing_holder(src: &Location, target: &Location) -> io::
         ));
     }
     Ok(())
+}
+
+/// Fails when merging the folder `src` into the folder `target` would reach `src` itself: `target`
+/// holds `src`, and `src` holds that same relative path again. A folder there would be merged into
+/// `src`, and a file on the way would, under `Replace`, replace a folder that holds `src`.
+///
+/// `is_dir` tells whether a location is a folder, without following symlinks, or `None` when the
+/// transfer finds nothing to write there.
+pub(crate) fn refuse_merging_into_source<E: From<io::Error>>(
+    src: &Location,
+    target: &Location,
+    policy: ConflictPolicy,
+    is_dir: impl Fn(&Location) -> Result<Option<bool>, E>,
+) -> Result<(), E> {
+    // Keep both renames the folder instead of merging it.
+    if policy == ConflictPolicy::KeepBoth {
+        return Ok(());
+    }
+    let below = match (src, target) {
+        (Location::Local(src), Location::Local(target)) => path_below(src, target),
+        (
+            Location::Remote { profile_id, path },
+            Location::Remote {
+                profile_id: target_profile,
+                path: target_path,
+            },
+        ) if profile_id == target_profile => {
+            path.strip_prefix(target_path).ok().map(Path::to_path_buf)
+        }
+        _ => None,
+    };
+    let Some(below) = below.filter(|below| !below.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if is_dir(src)? != Some(true) || is_dir(target)? != Some(true) {
+        return Ok(());
+    }
+    let mut inner = src.clone();
+    let mut facing = target.clone();
+    for name in &below {
+        inner = inner.join(name);
+        facing = facing.join(name);
+        match is_dir(&inner)? {
+            Some(true) => {}
+            Some(false) if policy == ConflictPolicy::Replace => {
+                return refuse_replacing_holder(&inner, &facing).map_err(E::from);
+            }
+            _ => return Ok(()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "merging the folder would write into the folder itself",
+    )
+    .into())
 }

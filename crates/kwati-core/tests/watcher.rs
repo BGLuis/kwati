@@ -127,8 +127,10 @@ fn watcher_picks_backend() {
 #[test]
 fn poll_watcher_signals() {
     let dir = TestDir::new("poll_watcher_signals");
-    let poll_interval = Duration::from_millis(100);
-    let window = Duration::from_millis(20);
+    let poll_interval = Duration::from_millis(20);
+    // The file and its folder can be reported by two scans in a row; the window has to hold both.
+    let window = Duration::from_millis(200);
+    let quiet = (poll_interval + window) * 2;
     let (tx, rx) = mpsc::channel();
 
     let watcher = DirWatcher::new_with_backend_and_interval(
@@ -145,24 +147,17 @@ fn poll_watcher_signals() {
     assert_eq!(watcher.backend(), WatcherBackend::Poll);
 
     // Initial state: no signals
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(rx.recv_timeout(quiet).is_err());
 
     // Create a file in the watched directory
     std::fs::write(dir.path.join("created.txt"), b"poll content").unwrap();
 
-    // With polling, a file created in the directory produces one signal within two intervals
-    let received = rx.recv_timeout(poll_interval * 2 + window + Duration::from_millis(100));
-    assert!(
-        received.is_ok(),
-        "expected signal within two intervals, got: {:?}",
-        received
-    );
+    // Less than the default interval of 5 s, so that ignoring `poll_interval` fails.
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("no signal after creating a file");
 
     // Verify coalescing: no extra burst of signals
-    assert!(
-        rx.recv_timeout(poll_interval * 2).is_err(),
-        "unexpected extra signal"
-    );
+    assert!(rx.recv_timeout(quiet).is_err(), "unexpected extra signal");
 }
 
 #[test]
