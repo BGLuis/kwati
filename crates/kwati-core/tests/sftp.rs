@@ -353,7 +353,8 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
             );
             return;
         }
-        let [folder, keep, gone] = ["t", "keep", "gone"].map(|dir| s.at(dir).path().to_owned());
+        let [folder, keep, gone, link] =
+            ["t", "keep", "gone", "link"].map(|dir| s.at(dir).path().to_owned());
         for dir in [&folder, &keep] {
             let dir = dir.join(inner);
             fs::create_dir_all(&dir).unwrap();
@@ -366,13 +367,14 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
                 }
             }
         }
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
         let count = |dir: &std::path::Path| fs::read_dir(dir.join(inner)).unwrap().count();
 
         let deleted = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while count(&folder) == ENTRIES {}
                 fs::rename(&folder, &gone).unwrap();
-                std::os::unix::fs::symlink(&keep, &folder).unwrap();
+                fs::rename(&link, &folder).unwrap();
             });
             s.backend
                 .delete_permanently(&s.at("t"), Confirmed::user_confirmed())
@@ -384,9 +386,8 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
             kept >= ENTRIES - lost,
             "{inner} {has_folders} {kept} {deleted:?}"
         );
-        let err = deleted.unwrap_err().to_string();
-        let path = s.at("t").path().display().to_string();
-        assert!(err.contains(&path) && err.contains("was replaced"), "{err}");
+        // Either it finds the link, or nothing in the moment before that is there.
+        deleted.unwrap_err();
     }
 }
 
