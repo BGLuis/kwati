@@ -406,7 +406,6 @@ pub struct AppState {
     pub trash_sort_direction: SortDirection,
     pub history: History,
     pub settings: Settings,
-    pub settings_open: bool,
     pub settings_warnings: Vec<SettingsWarning>,
     pub frame_background: Option<LoadedFrameBackground>,
     pub frame_background_drops: usize,
@@ -535,7 +534,6 @@ impl AppState {
             trash_sort_column: TrashSortColumn::DeletedAt,
             trash_sort_direction: SortDirection::Descending,
             settings,
-            settings_open: false,
             settings_warnings: Vec::new(),
             frame_background: None,
             frame_background_drops: 0,
@@ -1119,18 +1117,6 @@ impl AppState {
                 Err("Place index out of range.".into())
             }
         })
-    }
-
-    pub fn open_settings(&mut self) {
-        self.settings_open = true;
-    }
-
-    pub fn close_settings(&mut self) {
-        self.settings_open = false;
-    }
-
-    pub fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
     }
 
     /// Returns `true` while a frame background decode/blur job is running on the thumbnail pool.

@@ -1,4 +1,4 @@
-//! Grouped, data-driven Settings modal view (#29, #34, #50, #52).
+//! Grouped, data-driven view of the Settings window (#29, #34, #50, #52).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -28,20 +28,19 @@ use crate::actions::ReportProblem;
 
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
-    animated_icon, cycle_focus_handles, icon, modal_card_shell, modal_scrim_color,
-    resolve_icon_color, resolved_icon, scroll_handle_scrollbar, ui_button, ui_icon_button,
-    ui_option_pill, ui_toggle_control, wrap_modal_card_entrance, Ellipsize, IconMotion, IconName,
-    ScrollbarDrag, TextInput, UiButtonTone,
+    animated_icon, cycle_focus_handles, icon, resolve_icon_color, resolved_icon,
+    scroll_handle_scrollbar, ui_button, ui_icon_button, ui_option_pill, ui_toggle_control,
+    Ellipsize, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, INSTANT, QUICK,
-    SETTLE,
 };
 use crate::state::AppState;
 use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
+use crate::windows::WindowRegistry;
 
-/// Logical groups in the Settings modal.
+/// Logical groups in the Settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSectionId {
     General,
@@ -346,7 +345,6 @@ fn spec_for(key: SettingKey) -> Option<&'static SettingRowSpec> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsMotionKey {
-    ModalOpen,
     Toggle(SettingKey),
     HeaderSettingsIcon,
     MimeRefreshIcon,
@@ -508,7 +506,6 @@ pub struct SettingsView {
     app_icon_inflight: Vec<String>,
     app_icon_task: Option<Task<()>>,
     motion: MotionTracker<SettingsMotionKey>,
-    last_open: bool,
     is_syncing: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -516,7 +513,6 @@ pub struct SettingsView {
 impl SettingsView {
     pub fn new(app_state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let initial = app_state.read(cx).settings.clone();
-        let last_open = app_state.read(cx).settings_open;
         let mut inputs = HashMap::new();
         let mut last_input_texts = HashMap::new();
         let mut subscriptions = Vec::new();
@@ -553,39 +549,16 @@ impl SettingsView {
         });
         subscriptions.push(mime_filter_sub);
 
-        let state_sub = cx.observe(&app_state, |this, app_state, cx| {
-            let open = app_state.read(cx).settings_open;
-            if open && !this.last_open {
-                let now = Instant::now();
-                this.errors.clear();
-                this.icon_error = None;
-                this.frame_bg_error = None;
-                this.renaming_preset = None;
-                this.mime_associations_error = None;
-                this.mime_associations_notice = None;
-                this.installed_themes = list_installed_themes();
-                this.sync_inputs_from_state(cx);
-                if this.active_section == SettingsSectionId::DefaultApps {
-                    this.ensure_mime_associations_loaded(cx);
-                }
-                this.motion.set_immediate(
-                    SettingsMotionKey::ModalOpen,
-                    0.0,
-                    MotionKind::MovementOrScale,
-                );
-                this.motion.trigger_pulse(
-                    SettingsMotionKey::HeaderSettingsIcon,
-                    QUICK,
-                    MotionKind::MovementOrScale,
-                    now,
-                );
-            } else if !open && this.last_open {
-                this.cancel_mime_tasks();
-            }
-            this.last_open = open;
-            cx.notify();
-        });
+        let state_sub = cx.observe(&app_state, |_, _, cx| cx.notify());
         subscriptions.push(state_sub);
+
+        let mut motion = MotionTracker::new();
+        motion.trigger_pulse(
+            SettingsMotionKey::HeaderSettingsIcon,
+            QUICK,
+            MotionKind::MovementOrScale,
+            Instant::now(),
+        );
 
         Self {
             app_state,
@@ -618,8 +591,7 @@ impl SettingsView {
             app_icons: AppIconCache::default(),
             app_icon_inflight: Vec::new(),
             app_icon_task: None,
-            motion: MotionTracker::new(),
-            last_open,
+            motion,
             is_syncing: false,
             _subscriptions: subscriptions,
         }
@@ -645,59 +617,21 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub fn is_open(&self, cx: &gpui::App) -> bool {
-        self.app_state.read(cx).settings_open
-    }
-
-    pub fn open(&mut self, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        self.errors.clear();
-        self.icon_error = None;
-        self.frame_bg_error = None;
-        self.renaming_preset = None;
-        self.mime_associations_error = None;
-        self.mime_associations_notice = None;
-        self.installed_themes = list_installed_themes();
-        self.app_state.update(cx, |state, cx| {
-            state.open_settings();
-            cx.notify();
+    fn on_report_problem(
+        &mut self,
+        _: &ReportProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.remove_window();
+        cx.defer(|cx| {
+            if let Some(explorer) = WindowRegistry::explorer(cx) {
+                let _ = explorer.update(cx, |main, window, cx| {
+                    window.activate_window();
+                    main.on_report_problem(&ReportProblem, window, cx);
+                });
+            }
         });
-        self.sync_inputs_from_state(cx);
-        if self.active_section == SettingsSectionId::DefaultApps {
-            self.ensure_mime_associations_loaded(cx);
-        }
-        self.motion.set_immediate(
-            SettingsMotionKey::ModalOpen,
-            0.0,
-            MotionKind::MovementOrScale,
-        );
-        self.motion.trigger_pulse(
-            SettingsMotionKey::HeaderSettingsIcon,
-            QUICK,
-            MotionKind::MovementOrScale,
-            now,
-        );
-        self.last_open = true;
-        cx.notify();
-    }
-
-    pub fn close(&mut self, cx: &mut Context<Self>) {
-        self.errors.clear();
-        self.icon_error = None;
-        self.frame_bg_error = None;
-        self.renaming_preset = None;
-        self.cancel_mime_tasks();
-        self.sync_inputs_from_state(cx);
-        self.app_state.update(cx, |state, cx| {
-            state.close_settings();
-            cx.notify();
-        });
-        self.last_open = false;
-        cx.notify();
-    }
-
-    pub fn focus(&self, window: &mut Window, _cx: &mut Context<Self>) {
-        self.focus_handle.focus(window);
     }
 
     pub fn field_error(&self, key: SettingKey) -> Option<&str> {
@@ -1120,13 +1054,6 @@ impl SettingsView {
         &self.mime_filter_input
     }
 
-    fn cancel_mime_tasks(&mut self) {
-        self.mime_generation = self.mime_generation.wrapping_add(1);
-        self.mime_task = None;
-        self.mime_associations_loading = false;
-        self.close_mime_picker_internal();
-    }
-
     fn close_mime_picker_internal(&mut self) {
         self.mime_picker_generation = self.mime_picker_generation.wrapping_add(1);
         self.mime_picker = None;
@@ -1334,8 +1261,10 @@ impl SettingsView {
                         view.schedule_app_icons(refs, cx);
                         let msg = format!("Padrão de {mime} definido como {display_name}.");
                         view.mime_associations_notice = Some(msg.clone());
-                        view.app_state
-                            .update(cx, |state, _| state.set_completion_status(msg));
+                        view.app_state.update(cx, |state, cx| {
+                            state.set_completion_status(msg);
+                            cx.notify();
+                        });
                     }
                     Err(err) => {
                         let msg = format!("Não foi possível alterar o padrão de {mime}: {err}");
@@ -1345,7 +1274,10 @@ impl SettingsView {
                             }
                         }
                         view.mime_associations_error = Some(msg.clone());
-                        view.app_state.update(cx, |state, _| state.set_error(msg));
+                        view.app_state.update(cx, |state, cx| {
+                            state.set_error(msg);
+                            cx.notify();
+                        });
                     }
                 }
                 cx.notify();
@@ -1385,13 +1317,18 @@ impl SettingsView {
                         }
                         let msg = format!("Associação padrão removida para {mime}.");
                         view.mime_associations_notice = Some(msg.clone());
-                        view.app_state
-                            .update(cx, |state, _| state.set_completion_status(msg));
+                        view.app_state.update(cx, |state, cx| {
+                            state.set_completion_status(msg);
+                            cx.notify();
+                        });
                     }
                     Err(err) => {
                         let msg = format!("Não foi possível remover o padrão de {mime}: {err}");
                         view.mime_associations_error = Some(msg.clone());
-                        view.app_state.update(cx, |state, _| state.set_error(msg));
+                        view.app_state.update(cx, |state, cx| {
+                            state.set_error(msg);
+                            cx.notify();
+                        });
                     }
                 }
                 cx.notify();
@@ -1858,7 +1795,7 @@ impl SettingsView {
                 {
                     self.close_mime_picker(cx);
                 } else {
-                    self.close(cx);
+                    window.remove_window();
                 }
             }
             key @ ("up" | "down") => {
@@ -4540,24 +4477,11 @@ fn source_summary(source: Option<&IconSource>) -> String {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.is_open(cx) {
-            return div().into_any_element();
-        }
-
         let now = Instant::now();
         let theme = Theme::get(cx);
+        let fonts = Fonts::get(cx);
         let reduced = is_reduced_motion(self.app_state.read(cx).settings.motion_preference);
 
-        let open_t = self.motion.step_scalar(
-            SettingsMotionKey::ModalOpen,
-            0.0,
-            1.0,
-            SETTLE,
-            Curve::Linear,
-            MotionKind::OpacityOrColor,
-            now,
-            reduced,
-        );
         let icon_motion = self
             .motion
             .pulse_progress(&SettingsMotionKey::HeaderSettingsIcon, now, reduced)
@@ -4568,10 +4492,7 @@ impl Render for SettingsView {
         self.register_focus(&header_close_handle);
         let header_close_focused = header_close_handle.is_focused(window);
 
-        let viewport = window.viewport_size();
-        let card_w = (viewport.width - px(32.)).min(px(760.)).max(px(460.));
-        let card_h = (viewport.height - px(32.)).min(px(560.)).max(px(300.));
-        let sidebar_w = if viewport.width < px(640.) {
+        let sidebar_w = if window.viewport_size().width < px(640.) {
             px(172.)
         } else {
             px(200.)
@@ -4592,12 +4513,22 @@ impl Render for SettingsView {
         self.register_focus(&footer_close_handle);
         let footer_close_focused = footer_close_handle.is_focused(window);
 
-        let entity = cx.entity();
-        let entity_reset = entity.clone();
-        let entity_close = entity.clone();
+        let entity_reset = cx.entity();
 
-        let card = modal_card_shell("settings-modal-card", card_w, theme.border, &theme)
-            .h(card_h)
+        request_frame_if_active(self.motion.has_active(now, reduced), window);
+
+        div()
+            .id("settings-window")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.surface)
+            .font_family(fonts.sans)
+            .text_body()
+            .text_color(theme.text)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::on_report_problem))
             // Header
             .child(
                 div()
@@ -4621,17 +4552,18 @@ impl Render for SettingsView {
                                     .child("Configurações"),
                             ),
                     )
-                    .child(ui_icon_button(
-                        "settings-header-close",
-                        IconName::Close,
-                        theme.text_muted,
-                        &header_close_handle,
-                        header_close_focused,
-                        &theme,
-                        move |_, cx| {
-                            entity.update(cx, |this, cx| this.close(cx));
-                        },
-                    )),
+                    .child(
+                        ui_icon_button(
+                            "settings-header-close",
+                            IconName::Close,
+                            theme.text_muted,
+                            &header_close_handle,
+                            header_close_focused,
+                            &theme,
+                            |window, _| window.remove_window(),
+                        )
+                        .debug_selector(|| "settings-header-close".into()),
+                    ),
             )
             // Sidebar + active section content + scrollbar
             .child(
@@ -4713,34 +4645,18 @@ impl Render for SettingsView {
                                 .debug_selector(|| "settings-report-problem".into()),
                             ),
                     )
-                    .child(ui_button(
-                        "settings-close",
-                        "Fechar",
-                        UiButtonTone::Primary,
-                        &footer_close_handle,
-                        footer_close_focused,
-                        &theme,
-                        move |_, cx| {
-                            entity_close.update(cx, |this, cx| this.close(cx));
-                        },
-                    )),
+                    .child(
+                        ui_button(
+                            "settings-close",
+                            "Fechar",
+                            UiButtonTone::Primary,
+                            &footer_close_handle,
+                            footer_close_focused,
+                            &theme,
+                            |window, _| window.remove_window(),
+                        )
+                        .debug_selector(|| "settings-close".into()),
+                    ),
             )
-            .into_any_element();
-
-        request_frame_if_active(self.motion.has_active(now, reduced), window);
-
-        div()
-            .id("settings-modal-scrim")
-            .absolute()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(modal_scrim_color(&theme, open_t))
-            .occlude()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(wrap_modal_card_entrance(card, card_w, open_t, reduced))
-            .into_any_element()
     }
 }

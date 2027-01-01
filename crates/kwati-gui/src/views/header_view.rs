@@ -30,6 +30,7 @@ use crate::tokens::{radius, size, space, Fonts, TextRole};
 use crate::views::path_bar::{path_segments, PathBar, PathSegment};
 use crate::views::search_view::ToggleSearch;
 use crate::views::sidebar_view::system_home_dir;
+use crate::windows::WindowRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HeaderControl {
@@ -194,6 +195,8 @@ impl HeaderView {
             cx.notify();
         })
         .detach();
+        cx.observe_global::<WindowRegistry>(|_, cx| cx.notify())
+            .detach();
         let home = system_home_dir();
         let path_bar = PathBar::new(path_segments(
             &shown_location,
@@ -627,12 +630,12 @@ impl Render for HeaderView {
         // Read from the focus, not from a blur listener: gpui also reports a blur when the window
         // loses activation, which must not drop a path being typed.
         let editing_address = self.address_input.read(cx).focus_handle.is_focused(window);
+        let settings_open = WindowRegistry::settings(cx).is_some();
         let (
             can_go_back,
             can_go_forward,
             sidebar_open,
             preview_open,
-            settings_open,
             view_mode,
             group_items,
             remote_info,
@@ -653,7 +656,6 @@ impl Render for HeaderView {
                 !state.trash_active && state.history.can_go_forward(),
                 state.panels.sidebar_open,
                 state.panels.preview_open,
-                state.settings_open,
                 folder_settings.view_mode,
                 folder_settings.group_items,
                 if state.trash_active {

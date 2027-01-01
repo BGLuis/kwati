@@ -54,7 +54,6 @@ fn settings_motion_preference_persists_and_invalid_numeric_errors(cx: &mut TestA
     let view = cx.new(|cx| SettingsView::new(state.clone(), cx));
 
     view.update(cx, |v, cx| {
-        v.open(cx);
         v.set_motion_preference(MotionPreference::Reduced, cx)
             .unwrap();
         let err = v.set_numeric_input(SettingKey::ListTimeoutSecs, "0", cx);
@@ -218,10 +217,11 @@ fn main_window_and_context_menu_render_under_full_and_reduced_motion(cx: &mut Te
     cx.run_until_parked();
 
     main.update(cx, |m, cx| {
-        m.settings.update(cx, |s, cx| {
-            s.set_motion_preference(MotionPreference::Reduced, cx)
-                .unwrap();
-        });
+        cx.new(|cx| SettingsView::new(m.app_state.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_motion_preference(MotionPreference::Reduced, cx)
+                    .unwrap();
+            });
     });
     cx.run_until_parked();
 }

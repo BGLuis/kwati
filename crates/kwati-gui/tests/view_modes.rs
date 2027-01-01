@@ -1045,7 +1045,7 @@ fn comfortable_density_keeps_the_scrolled_row_and_its_targets(cx: &mut TestAppCo
     let row = token_size::ROW_COMFORTABLE;
     let set_density = |cx: &mut VisualTestContext, density| {
         main.update(cx, |main, cx| {
-            main.settings
+            cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
                 .update(cx, |view, cx| view.set_list_density(density, cx))
                 .unwrap()
         });
@@ -1126,7 +1126,7 @@ fn comfortable_density_leaves_compact_list_and_grid_unchanged(cx: &mut TestAppCo
     let dir = fixture("density_modes", 5);
     let (main, cx) = open_window(cx, &dir);
     main.update(cx, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })

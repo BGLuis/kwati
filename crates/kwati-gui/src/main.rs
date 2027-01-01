@@ -10,6 +10,7 @@ use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
 use kwati_gui::tokens::Fonts;
 use kwati_gui::views::MainView;
+use kwati_gui::windows::APP_ID;
 use kwati_gui::{diagnostics, hang, logging};
 
 actions!(app, [Quit]);
@@ -48,6 +49,7 @@ fn main() {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)),
+                        app_id: Some(APP_ID.into()),
                         ..Default::default()
                     },
                     |window, cx| {

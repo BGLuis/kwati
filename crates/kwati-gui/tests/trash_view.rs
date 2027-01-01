@@ -17,6 +17,7 @@ use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::motion::INSTANT;
 use kwati_gui::state::{AppState, TrashSortColumn};
 use kwati_gui::views::dialogs::confirm_empty_trash_message;
+use kwati_gui::views::settings_view::SettingsView;
 use kwati_gui::views::trash_view::deleted_text;
 use kwati_gui::views::{DialogKind, MainView};
 
@@ -635,7 +636,7 @@ fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppConte
     cx.run_until_parked();
 
     main.update(cx, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })

@@ -2,11 +2,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Modifiers, TestAppContext};
+use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use kwati_core::Location;
+use kwati_gui::actions::OpenSettings;
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
 use kwati_gui::views::{DialogKind, DialogsView, MainView};
+use kwati_gui::windows::WindowRegistry;
 
 #[gpui::test]
 fn report_is_saved_beside_the_log_for_the_user_to_review(cx: &mut TestAppContext) {
@@ -69,20 +71,20 @@ fn settings_window_leads_to_the_report(cx: &mut TestAppContext) {
     let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
     cx.update(|cx| cx.set_global(Theme::light()));
     let (main, cx) = cx.add_window_view(|window, cx| MainView::new(state, window, cx));
-    main.update_in(cx, |main, window, cx| {
-        main.settings.update(cx, |settings, cx| {
-            settings.open(cx);
-            settings.focus(window, cx);
-        });
-    });
+    let explorer = cx.update(|window, _| window.window_handle());
+    cx.dispatch_action(OpenSettings);
     cx.run_until_parked();
 
-    let button = cx.debug_bounds("settings-report-problem").unwrap();
-    cx.simulate_click(button.center(), Modifiers::default());
+    let settings = cx.update(|_, cx| WindowRegistry::settings(cx)).unwrap();
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    let button = settings_cx.debug_bounds("settings-report-problem").unwrap();
+    settings_cx.simulate_mouse_down(button.center(), MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
 
+    // The dialog is in the explorer, which comes to the front without Settings over it.
+    assert!(cx.windows() == [explorer]);
+    assert!(cx.update(|_, cx| cx.active_window()) == Some(explorer));
     main.read_with(cx, |main, cx| {
-        assert!(!main.settings.read(cx).is_open(cx));
         let dialog = &main.dialogs.read(cx).current_dialog;
         assert!(
             matches!(dialog, DialogKind::ReportProblem { report: Some(report), .. }

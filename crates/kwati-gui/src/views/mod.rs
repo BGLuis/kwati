@@ -78,6 +78,7 @@ use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 use crate::views::network_view::ROW_HEIGHT;
 use crate::views::search_view::ToggleSearch;
+use crate::windows::WindowRegistry;
 
 #[derive(Clone, PartialEq, Eq)]
 struct StatusSummaryKey {
@@ -112,7 +113,6 @@ pub struct MainView {
     pub dialogs: Entity<DialogsView>,
     pub properties: Entity<PropertiesView>,
     pub remote_dialogs: Entity<RemoteDialogsView>,
-    pub settings: Entity<SettingsView>,
     pub context_menu: Entity<ContextMenuView>,
     pub remote_sync: Entity<RemotePollerHost>,
     panel_initialized: bool,
@@ -146,7 +146,6 @@ impl MainView {
         let dialogs = cx.new(|cx| DialogsView::new(app_state.clone(), cx));
         let properties = cx.new(|cx| PropertiesView::new(app_state.clone(), cx));
         let remote_dialogs = cx.new(|cx| RemoteDialogsView::new(app_state.clone(), cx));
-        let settings = cx.new(|cx| SettingsView::new(app_state.clone(), cx));
         let context_menu = cx.new(|cx| ContextMenuView::new(app_state.clone(), cx));
         let remote_sync = cx.new(|cx| RemotePollerHost::new(app_state.clone(), cx));
 
@@ -222,17 +221,6 @@ impl MainView {
                 this.focus_active_content(window, cx);
             }
             remote_was_open = now_open;
-            cx.notify();
-        })
-        .detach();
-
-        let mut settings_was_open = false;
-        cx.observe_in(&settings, window, move |this, settings, window, cx| {
-            let now_open = settings.read(cx).is_open(cx);
-            if settings_was_open && !now_open && !this.any_modal_or_search_open(cx) {
-                this.focus_active_content(window, cx);
-            }
-            settings_was_open = now_open;
             cx.notify();
         })
         .detach();
@@ -515,7 +503,6 @@ impl MainView {
             dialogs,
             properties,
             remote_dialogs,
-            settings,
             context_menu,
             remote_sync,
             panel_initialized: false,
@@ -556,7 +543,6 @@ impl MainView {
         self.dialogs.read(cx).current_dialog != DialogKind::None
             || self.properties.read(cx).is_open()
             || self.remote_dialogs.read(cx).is_open(cx)
-            || self.settings.read(cx).is_open(cx)
     }
 
     fn any_modal_or_search_open(&self, cx: &App) -> bool {
@@ -1427,25 +1413,18 @@ impl MainView {
         .detach();
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let is_open = self.settings.read(cx).is_open(cx);
-        self.settings.update(cx, |settings, cx| {
-            if is_open {
-                settings.close(cx);
-            } else {
-                settings.open(cx);
-                settings.focus(window, cx);
-            }
-        });
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = WindowRegistry::open_settings(self.app_state.clone(), cx) {
+            self.set_error(err, cx);
+        }
     }
 
-    fn on_report_problem(
+    pub(crate) fn on_report_problem(
         &mut self,
         _: &ReportProblem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.update(cx, |settings, cx| settings.close(cx));
         self.open_dialog(window, cx, |dialogs, cx| {
             dialogs.open_report_problem(logging::default_path(), cx)
         });
@@ -2186,7 +2165,6 @@ impl Render for MainView {
             .child(self.properties.clone())
             .child(self.dialogs.clone())
             .child(self.remote_dialogs.clone())
-            .child(self.settings.clone())
             .child(self.context_menu.clone())
     }
 }

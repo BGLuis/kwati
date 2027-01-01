@@ -859,6 +859,7 @@ fn test_main_view_wires_modals_search_actions_and_focus_restoration(cx: &mut gpu
     use kwati_gui::components::register_text_input_keybindings;
     use kwati_gui::views::search_view::ToggleSearch;
     use kwati_gui::views::MainView;
+    use kwati_gui::windows::WindowRegistry;
 
     let dir = std::env::temp_dir().join(format!("kwati_main_wiring_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -886,14 +887,13 @@ fn test_main_view_wires_modals_search_actions_and_focus_restoration(cx: &mut gpu
     };
     assert!(list_focused(vcx));
 
-    // OpenSettings action opens SettingsView; closing restores list focus
+    // OpenSettings action opens a window of its own, which never takes the focus from the list
     vcx.dispatch_action(OpenSettings);
     vcx.run_until_parked();
-    main.read_with(vcx, |m, cx| assert!(m.settings.read(cx).is_open(cx)));
-    let settings = main.read_with(vcx, |m, _| m.settings.clone());
-    settings.update(vcx, |s, cx| s.close(cx));
-    vcx.run_until_parked();
-    main.read_with(vcx, |m, cx| assert!(!m.settings.read(cx).is_open(cx)));
+    let settings = vcx.update(|_, cx| WindowRegistry::settings(cx)).unwrap();
+    assert!(list_focused(vcx));
+    gpui::VisualTestContext::from_window(settings.into(), vcx).simulate_keystrokes("escape");
+    vcx.update(|_, cx| assert!(WindowRegistry::settings(cx).is_none()));
     assert!(list_focused(vcx));
 
     // ManageServers action opens RemoteDialogsView profile manager; closing restores list focus
