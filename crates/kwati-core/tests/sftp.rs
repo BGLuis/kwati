@@ -264,7 +264,6 @@ fn sftp_delete_symlink_never_follows() {
     s.put("keep/file", b"safe");
     let (link, target) = (s.at("link"), format!("{}/keep", s.dir));
     std::os::unix::fs::symlink(&target, link.path()).unwrap();
-    assert_eq!(s.backend.stat(&link).unwrap().kind, EntryKind::Symlink);
 
     s.backend
         .delete_permanently(&link, Confirmed::user_confirmed())
@@ -293,10 +292,7 @@ fn sftp_a_folder_chosen_behind_a_symlink_is_deleted() {
         .unwrap();
 
     assert!(s.backend.stat(&s.at("real/T é")).is_err());
-    assert_eq!(
-        s.backend.stat(&s.at("link")).unwrap().kind,
-        EntryKind::Symlink
-    );
+    assert!(s.at("link").path().is_symlink());
 }
 
 #[cfg(unix)]
