@@ -1,6 +1,7 @@
 //! Transfers within a server whose tree has symlinks that lead into the source.
 #![cfg(unix)]
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -212,6 +213,22 @@ impl Backend for Server {
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         Ok(fs::create_dir(self.path(location))?)
+    }
+
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        let mut removed = Vec::new();
+        for name in names {
+            let path = self.path(folder).join(name);
+            if path.is_symlink() {
+                fs::remove_file(path)?;
+                removed.push(name.clone());
+            }
+        }
+        Ok(removed)
     }
 
     fn delete_permanently(&self, location: &Location, _: Confirmed) -> Result<(), BackendError> {
@@ -462,6 +479,43 @@ fn a_move_keeps_what_appears_in_the_source_meanwhile() {
         ];
         let expected = expected.map(|(path, content)| (PathBuf::from(path), content.to_owned()));
         assert_eq!(server.tree(), expected, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_move_keeps_what_the_symlinks_in_the_source_lead_to() {
+    let nodes = [
+        ("keep", None),
+        ("keep/f", Some("f")),
+        ("keep/sub", None),
+        ("keep/sub/g", Some("g")),
+        ("a", None),
+        ("a/x", None),
+        ("a/x/h", Some("h")),
+        ("a/x/sub", None),
+        ("a/x/link", Some("-> keep")),
+        ("a/x/sub/link", Some("-> keep/sub")),
+        ("b", None),
+    ];
+    for kind in KINDS {
+        for from in ["a/x", "a/x/link"] {
+            let server = Server::new(kind, &nodes);
+            let is_kept = |(path, _): &(PathBuf, String)| path.starts_with("keep");
+            let mut before = server.tree();
+            before.retain(is_kept);
+
+            let skip = ConflictPolicy::Skip;
+            let moved = server.transfer(true, &format!("/{from}"), "/b", skip);
+
+            let mut after = server.tree();
+            after.retain(is_kept);
+            assert_eq!(after, before, "{kind:?} {from} {moved:?}");
+            if kind != Kind::Sftp {
+                moved.unwrap();
+                assert!(!server.root.join(from).is_symlink());
+                assert!(!server.root.join(from).exists());
+            }
+        }
     }
 }
 

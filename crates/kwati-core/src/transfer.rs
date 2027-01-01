@@ -59,7 +59,15 @@ pub fn move_between(
     let (outcome, done) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
     if outcome == CopyOutcome::Completed && done.moved.contains(from) {
         refuse_removing_written(src, from, dst, dest_dir, &done)?;
-        remove_moved(src, from, &done.moved)?;
+        let is_link = match (from.parent(), from.file_name()) {
+            (Some(dir), Some(name)) if !done.folders.is_empty() => {
+                !src.remove_links(&dir, &[name.to_owned()])?.is_empty()
+            }
+            _ => false,
+        };
+        if !is_link {
+            remove_moved(src, from, &done.moved)?;
+        }
     }
     Ok(outcome)
 }
@@ -275,7 +283,8 @@ fn refuse_removing_written(
 }
 
 /// Removes only what is in `moved`: a symlink that led nowhere before the move may now show what
-/// has just arrived, and others may add to the source. Returns whether `location` was removed.
+/// has just arrived, and others may add to the source. `location` is no link to a folder unless the
+/// server tells so. Returns whether it was removed.
 fn remove_moved(
     src: &dyn Backend,
     location: &Location,
@@ -289,8 +298,15 @@ fn remove_moved(
         src.delete_permanently(location, Confirmed::user_confirmed())?;
         return Ok(true);
     }
+    let entries = list_all(src, location)?;
+    let folders: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
+        .map(|entry| entry.name.clone())
+        .collect();
+    let links = src.remove_links(location, &folders)?;
     let mut emptied = true;
-    for entry in list_all(src, location)?.iter() {
+    for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
         let child = location.join(entry.name());
         if entry.is_dir() {
             emptied &= remove_moved(src, &child, moved)?;

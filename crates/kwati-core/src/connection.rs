@@ -1,6 +1,7 @@
 use crate::{
     Backend, BackendError, Confirmed, EntryMeta, FolderId, Listing, Location, RangeSource, ReadSeek,
 };
+use std::ffi::OsString;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -209,6 +210,14 @@ impl Backend for ReconnectingBackend {
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.write(|b| b.remove_dir(location))
+    }
+
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        self.write(|b| b.remove_links(folder, names))
     }
 
     fn delete_permanently(
