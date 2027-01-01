@@ -386,6 +386,65 @@ fn empty_trash_requires_confirmation_and_cancel_keeps_items(cx: &mut TestAppCont
         .all(|ours| !remaining.iter().any(|item| item.id == ours.id)));
 }
 
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+#[gpui::test]
+fn emptying_the_trash_reports_its_result_after_its_dialog_is_closed(cx: &mut TestAppContext) {
+    use kwati_gui::views::dialogs::DialogsView;
+
+    let root = std::env::temp_dir().join(format!("kwati_gui_closed_empty_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    // An item is purged beside its `.trashinfo`, so this folder stands for the system trash.
+    let (info, files) = (root.join("Trash/info"), root.join("Trash/files"));
+    fs::create_dir_all(&info).unwrap();
+    fs::create_dir_all(&files).unwrap();
+    let item = |name: &str| TrashItem {
+        id: info.join(format!("{name}.trashinfo")).into(),
+        name: name.into(),
+        original_parent: root.clone(),
+        time_deleted: 100,
+    };
+    let (removable, missing) = (item("removable.txt"), item("missing.txt"));
+    let trashed = files.join("removable.txt");
+    fs::write(&trashed, "vanish").unwrap();
+    fs::write(&removable.id, "[Trash Info]\n").unwrap();
+
+    let items = vec![removable, missing.clone()];
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_trash_items(items.clone());
+        state
+    });
+    let dialogs = cx.new(|cx| DialogsView::new(state.clone(), cx));
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_empty_trash(items, cx);
+        dialogs.confirm_empty_trash(cx);
+        dialogs.close(cx);
+        dialogs.open_new_folder(root.clone(), cx);
+    });
+    assert!(trashed.exists(), "the trash was emptied before the close");
+    cx.run_until_parked();
+
+    assert!(!trashed.exists());
+    state.read_with(cx, |state, _| {
+        assert_eq!(*state.trash_items, vec![missing]);
+        let status = state.status_message.as_deref().unwrap_or_default();
+        assert!(
+            status.contains("Deleted 1 item(s) from trash") && status.contains("missing.txt"),
+            "{status:?}"
+        );
+    });
+    assert!(matches!(
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+        DialogKind::NewFolder { error: None, .. }
+    ));
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn trash_sorting_and_selection_work_in_app_state() {
     let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
