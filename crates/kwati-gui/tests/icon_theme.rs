@@ -19,6 +19,7 @@ use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
 use kwati_gui::views::settings_view::SettingsSectionId;
 use kwati_gui::views::{MainView, SettingsView};
+use kwati_gui::windows::WindowRegistry;
 
 struct TempDir {
     path: PathBuf,
@@ -449,7 +450,6 @@ fn the_settings_warn_about_a_chosen_theme_that_gives_no_icon(cx: &mut TestAppCon
     cx.update(|cx| cx.set_global(Theme::light()));
     let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state, cx));
     view.update(cx, |view, cx| {
-        view.open(cx);
         view.select_section(SettingsSectionId::Icons, cx);
     });
     cx.run_until_parked();
@@ -479,6 +479,20 @@ fn the_settings_warn_about_a_chosen_theme_that_gives_no_icon(cx: &mut TestAppCon
 
 #[gpui::test]
 fn a_chosen_theme_installed_later_is_drawn_once_the_settings_open(cx: &mut TestAppContext) {
+    assert_opening_settings_draws_a_theme_installed_later(false, cx);
+}
+
+#[gpui::test]
+fn a_chosen_theme_installed_later_is_drawn_when_the_settings_close_at_once(
+    cx: &mut TestAppContext,
+) {
+    assert_opening_settings_draws_a_theme_installed_later(true, cx);
+}
+
+fn assert_opening_settings_draws_a_theme_installed_later(
+    close_at_once: bool,
+    cx: &mut TestAppContext,
+) {
     let dir = TempDir::new("chosen_first");
     let (folder, themes_root) = (dir.path.join("workspace"), dir.path.join("icons"));
     fs::create_dir_all(folder.join("sub")).unwrap();
@@ -505,10 +519,17 @@ fn a_chosen_theme_installed_later_is_drawn_once_the_settings_open(cx: &mut TestA
     assert_eq!(pictures(cx), 0);
 
     write_breeze(&themes_root);
-    let settings = main.read_with(cx, |main, _| main.settings.clone());
-    settings.update(cx, |settings, cx| settings.open(cx));
-    cx.run_until_parked();
-    settings.update(cx, |settings, cx| settings.close(cx));
+    let app_state = main.read_with(cx, |main, _| main.app_state.clone());
+    let settings = cx.update(|_, cx| {
+        WindowRegistry::open_settings(app_state, cx).unwrap();
+        WindowRegistry::settings(cx).unwrap()
+    });
+    if !close_at_once {
+        cx.run_until_parked();
+    }
+    settings
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
     cx.run_until_parked();
     let with_sidebar = pictures(cx);
     main.update(cx, |main, cx| {

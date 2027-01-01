@@ -26,6 +26,7 @@ use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
 use kwati_gui::views::{
     menu_action_icon, ContextMenuAction, ContextMenuEntry, ContextMenuEvent, DialogKind, MainView,
+    SettingsView,
 };
 
 fn clipboard() -> MutexGuard<'static, ()> {
@@ -1468,10 +1469,11 @@ fn settings_scope_all_folders_applies_context_menu_changes_globally(cx: &mut Tes
         main.app_state.update(cx, |state, _| {
             state.set_settings_path(Some(settings_file.clone()));
         });
-        main.settings.update(cx, |sv, cx| {
-            sv.set_folder_settings_scope(FolderSettingsScope::AllFolders, cx)
-                .unwrap();
-        });
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
+            .update(cx, |sv, cx| {
+                sv.set_folder_settings_scope(FolderSettingsScope::AllFolders, cx)
+                    .unwrap();
+            });
     });
 
     let empty = point(px(500.), px(400.));

@@ -20,7 +20,7 @@ use kwati_gui::layout::WINDOW_MIN_WIDTH;
 use kwati_gui::state::AppState;
 use kwati_gui::tokens::Fonts;
 use kwati_gui::views::list_view::{GRID_GAP, GRID_PAD_X, GRID_TILE_HEIGHT, GRID_TILE_WIDTH};
-use kwati_gui::views::{format_selection_summary, DialogKind, MainView};
+use kwati_gui::views::{format_selection_summary, DialogKind, MainView, SettingsView};
 
 /// How long gpui waits before it shows a tooltip (`TOOLTIP_SHOW_DELAY`).
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -938,7 +938,7 @@ fn rubber_band_drag_selects_exact_touched_rows_in_comfortable_density(cx: &mut T
     let root = fixture("rubber_band_comfortable");
     let (main, cx) = open_window(cx, &root);
     main.update(cx, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })

@@ -335,6 +335,17 @@ impl WaylandClientStatePtr {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
     }
 
+    /// The surface with the keyboard focus, and the serial of the latest press.
+    pub fn activation_source(&self) -> (Option<wl_surface::WlSurface>, u32) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let focused = state.keyboard_focused_window.as_ref();
+        (
+            focused.map(|window| window.surface()),
+            state.serial_tracker.latest_press(),
+        )
+    }
+
     pub fn set_pending_activation(&self, window: ObjectId) {
         self.0.upgrade().unwrap().borrow_mut().pending_activation =
             Some(PendingActivation::Window(window));

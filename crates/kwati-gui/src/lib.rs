@@ -12,6 +12,7 @@ pub mod tokens;
 pub mod views;
 pub mod volume;
 pub mod watch;
+pub mod windows;
 
 pub use actions::*;
 pub use components::*;
