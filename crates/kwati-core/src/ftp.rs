@@ -242,17 +242,23 @@ struct Remote {
 /// each line is tried as Unix style, then as DOS style; lines in neither (a `total` line, a
 /// server's banner) and the `.` and `..` entries are dropped.
 fn parse_listing(lines: &[String], mlsd: bool) -> Vec<Remote> {
-    lines
-        .iter()
-        .filter_map(|line| {
-            let parsed = if mlsd {
-                ListParser::parse_mlsd(line)
-            } else {
-                ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line))
-            };
-            parsed.ok().and_then(remote_entry)
-        })
-        .collect()
+    if mlsd {
+        let files = lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok());
+        return files.filter_map(remote_entry).collect();
+    }
+    let raw: Vec<_> = lines.iter().map(|line| listed_kind(line)).collect();
+    // The parser strips the spaces, and would give a file called ` a` for the one called `a`. Some
+    // servers may put more than one before every name.
+    let pads = raw.iter().flatten().all(|(name, _)| name.starts_with(' '));
+    let entry = |(line, raw): (&String, Option<(String, EntryKind)>)| {
+        let parsed = ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line));
+        let mut entry = parsed.ok().and_then(remote_entry)?;
+        if let Some((name, _)) = raw.filter(|(name, _)| !pads && name.trim_start() == entry.name) {
+            entry.name = name;
+        }
+        Some(entry)
+    };
+    lines.iter().zip(raw).filter_map(entry).collect()
 }
 
 fn remote_entry(file: File) -> Option<Remote> {
@@ -1522,6 +1528,19 @@ mod tests {
         for line in ["total 4", "", "d", "drwxr-xr-x 2 me users 4096 what ever"] {
             assert_eq!(listed_kind(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn a_list_line_keeps_the_space_that_a_name_starts_with() {
+        let names = |lines: &[&str]| {
+            let entries = parse_listing(&self::lines(lines), false);
+            entries.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        let link = "lrwxrwxrwx 1 1000 1000 4 Jan 01 10:00  a -> /keep";
+        let file = "-rw-r--r-- 1 1000 1000 4 Jan 01 10:00 a";
+        assert_eq!(names(&[link, file]), [" a", "a"]);
+        // Nothing tells this from a server that puts two spaces before each name.
+        assert_eq!(names(&[link]), ["a"]);
     }
 
     #[test]
