@@ -16,7 +16,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 
 use crate::chunking::split_range;
-use crate::same_dir::FILES_PER_CHECK;
+use crate::same_dir::{link_unknown, FILES_PER_CHECK};
 use crate::{
     AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry,
     EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
@@ -383,15 +383,19 @@ impl SftpBackend {
     fn delete_tree(&self, path: &str, parent: Option<&str>) -> Result<(), BackendError> {
         let entries = self.block(self.sftp.read_dir(path))?;
         let real = self.real_folder(path)?;
-        // The server may write the last name in another way than it lists it.
-        let holder = real.as_deref().and_then(|real| real.rsplit_once('/'));
-        if let (Some((holder, _)), Some(parent)) = (holder, parent) {
+        if let Some(parent) = parent {
+            // The server may write the last name in another way than it lists it.
+            let holder = real.as_deref().and_then(|real| real.rsplit_once('/'));
+            let (holder, _) = holder.ok_or_else(|| link_unknown(Path::new(path)))?;
             if holder != parent.trim_end_matches('/') {
                 return Err(replaced(path));
             }
         }
         for (n, entry) in entries.enumerate() {
-            if n > 0 && n % FILES_PER_CHECK == 0 && self.real_folder(path)? != real {
+            let is_dir = entry.file_type() == FileType::Dir;
+            // Without real paths, a folder of this name would pass where a link leads.
+            let is_due = n > 0 && n % FILES_PER_CHECK == 0 || is_dir && real.is_none();
+            if is_due && self.real_folder(path)? != real {
                 return Err(replaced(path));
             }
             let name = entry.file_name();
@@ -399,7 +403,7 @@ impl SftpBackend {
                 continue;
             }
             let child = format!("{}/{name}", path.trim_end_matches('/'));
-            if entry.file_type() == FileType::Dir {
+            if is_dir {
                 self.delete_tree(&child, real.as_deref())?;
             } else {
                 self.block(self.sftp.remove_file(child))?;
@@ -414,8 +418,19 @@ impl SftpBackend {
         if self.exists(path)? != Some(FileType::Dir) {
             return Err(replaced(path));
         }
-        let real = self.block(self.sftp.canonicalize(path)).ok();
-        Ok(real.filter(|real| real.starts_with('/')))
+        match self.block(self.sftp.canonicalize(path)) {
+            Ok(real) => Ok(Some(real).filter(|real| real.starts_with('/'))),
+            // The server does not tell it.
+            Err(BackendError::Io(err))
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn exists(&self, path: &str) -> Result<Option<FileType>, BackendError> {
