@@ -70,6 +70,14 @@ impl VolumeQueries {
         }
     }
 
+    /// What `check` finds at `path`. Blocks until its volume answers, also when a test stands for it.
+    pub(crate) fn check<T>(&self, path: &Path, check: impl FnOnce(&Path) -> T) -> T {
+        if let Some(query) = &self.kind_override {
+            query(path);
+        }
+        check(path)
+    }
+
     /// Runs `question`, which reads something at `path`, and waits for its answer without
     /// holding a thread. Dropping the future gives up on the answer. Fails when too many questions
     /// given up on stay unanswered.

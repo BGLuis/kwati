@@ -17,6 +17,7 @@ use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::motion::INSTANT;
 use kwati_gui::state::{AppState, TrashSortColumn};
 use kwati_gui::views::dialogs::confirm_empty_trash_message;
+use kwati_gui::views::settings_view::SettingsView;
 use kwati_gui::views::trash_view::deleted_text;
 use kwati_gui::views::{DialogKind, MainView};
 
@@ -386,6 +387,65 @@ fn empty_trash_requires_confirmation_and_cancel_keeps_items(cx: &mut TestAppCont
         .all(|ours| !remaining.iter().any(|item| item.id == ours.id)));
 }
 
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+#[gpui::test]
+fn emptying_the_trash_reports_its_result_after_its_dialog_is_closed(cx: &mut TestAppContext) {
+    use kwati_gui::views::dialogs::DialogsView;
+
+    let root = std::env::temp_dir().join(format!("kwati_gui_closed_empty_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    // An item is purged beside its `.trashinfo`, so this folder stands for the system trash.
+    let (info, files) = (root.join("Trash/info"), root.join("Trash/files"));
+    fs::create_dir_all(&info).unwrap();
+    fs::create_dir_all(&files).unwrap();
+    let item = |name: &str| TrashItem {
+        id: info.join(format!("{name}.trashinfo")).into(),
+        name: name.into(),
+        original_parent: root.clone(),
+        time_deleted: 100,
+    };
+    let (removable, missing) = (item("removable.txt"), item("missing.txt"));
+    let trashed = files.join("removable.txt");
+    fs::write(&trashed, "vanish").unwrap();
+    fs::write(&removable.id, "[Trash Info]\n").unwrap();
+
+    let items = vec![removable, missing.clone()];
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(root.clone()));
+        state.set_trash_items(items.clone());
+        state
+    });
+    let dialogs = cx.new(|cx| DialogsView::new(state.clone(), cx));
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_empty_trash(items, cx);
+        dialogs.confirm_empty_trash(cx);
+        dialogs.close(cx);
+        dialogs.open_new_folder(root.clone(), cx);
+    });
+    assert!(trashed.exists(), "the trash was emptied before the close");
+    cx.run_until_parked();
+
+    assert!(!trashed.exists());
+    state.read_with(cx, |state, _| {
+        assert_eq!(*state.trash_items, vec![missing]);
+        let status = state.status_message.as_deref().unwrap_or_default();
+        assert!(
+            status.contains("Deleted 1 item(s) from trash") && status.contains("missing.txt"),
+            "{status:?}"
+        );
+    });
+    assert!(matches!(
+        dialogs.read_with(cx, |dialogs, _| dialogs.current_dialog.clone()),
+        DialogKind::NewFolder { error: None, .. }
+    ));
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn trash_sorting_and_selection_work_in_app_state() {
     let mut state = AppState::new(Location::Local(PathBuf::from("/tmp")));
@@ -605,6 +665,173 @@ fn the_whole_width_of_a_trash_row_selects_it_when_trash_scrolls(cx: &mut TestApp
     );
 }
 
+/// Opens the trash with `item-00` to `item-59`, which the real trash has no part in.
+fn show_trash_rows(main: &Entity<MainView>, cx: &mut VisualTestContext) {
+    main.update_in(cx, |main, window, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.trash_active = true;
+            state.clear_trash_selection();
+            state.set_trash_items(
+                (0..60)
+                    .map(|ix| TrashItem {
+                        id: format!("item-{ix:02}").into(),
+                        name: format!("trashed_{ix:02}.txt").into(),
+                        original_parent: PathBuf::from("/a"),
+                        time_deleted: ix,
+                    })
+                    .collect(),
+            );
+            cx.notify();
+        });
+        main.trash.read(cx).focus_handle.focus(window);
+    });
+    cx.run_until_parked();
+}
+
+fn change_trash(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    change: impl FnOnce(&mut AppState),
+) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            change(state);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn trash_rows_after(main: &Entity<MainView>, cx: &mut VisualTestContext, keys: &str) -> Vec<usize> {
+    cx.simulate_keystrokes(keys);
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        (0..state.trash_items.len())
+            .filter(|&ix| state.trash_selection.contains(&state.trash_items[ix].id))
+            .collect()
+    })
+}
+
+fn rows(range: std::ops::RangeInclusive<usize>) -> Vec<usize> {
+    range.collect()
+}
+
+#[gpui::test]
+fn shift_extends_the_trash_selection_with_the_keys(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("shift_keys");
+    let (main, cx) = open_window(cx, &fixture.root);
+    show_trash_rows(&main, cx);
+
+    change_trash(&main, cx, |state| state.select_trash_index(30));
+    for (key, expected) in [
+        ("shift-down", rows(30..=31)),
+        ("shift-down", rows(30..=32)),
+        ("shift-up", rows(30..=31)),
+        ("shift-pagedown", rows(30..=51)),
+        ("shift-end", rows(30..=59)),
+        ("shift-home", rows(0..=30)),
+        ("shift-pagedown", rows(20..=30)),
+        ("shift-pageup", rows(0..=30)),
+        ("end", vec![59]),
+        ("shift-up", rows(58..=59)),
+    ] {
+        assert_eq!(trash_rows_after(&main, cx, key), expected, "{key}");
+    }
+
+    let offset = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |main, cx| {
+            let scroll = main.trash.read(cx).scroll_handle.0.borrow();
+            scroll.base_handle.offset().y
+        })
+    };
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(offset(cx), px(0.));
+    cx.simulate_keystrokes("shift-end");
+    cx.run_until_parked();
+    assert!(offset(cx) < px(0.), "the last row must come into view");
+
+    change_trash(&main, cx, |state| state.set_trash_items(Vec::new()));
+    for key in ["shift-down", "shift-up", "shift-end", "shift-pagedown"] {
+        assert!(trash_rows_after(&main, cx, key).is_empty(), "{key}");
+    }
+}
+
+// The same anchor as in a folder.
+#[gpui::test]
+fn the_trash_extends_from_the_item_last_picked(cx: &mut TestAppContext) {
+    let fixture = TrashFixture::new("shift_anchor");
+    let (main, cx) = open_window(cx, &fixture.root);
+
+    show_trash_rows(&main, cx);
+    change_trash(&main, cx, |state| {
+        state.toggle_trash_item("item-02".into());
+        state.toggle_trash_item("item-08".into());
+    });
+    assert_eq!(trash_rows_after(&main, cx, "shift-down"), rows(8..=9));
+
+    show_trash_rows(&main, cx);
+    change_trash(&main, cx, |state| {
+        state.toggle_trash_item("item-02".into());
+        state.toggle_trash_item("item-08".into());
+        state.toggle_trash_item("item-08".into());
+    });
+    assert_eq!(trash_rows_after(&main, cx, "shift-pagedown"), rows(8..=28));
+
+    assert_eq!(
+        trash_rows_after(&main, cx, "ctrl-a shift-end"),
+        rows(8..=59)
+    );
+
+    // With the mouse: a click on the only item still selected picks it again, and Escape leaves
+    // nothing to extend from.
+    show_trash_rows(&main, cx);
+    let origin = main.read_with(cx, |main, cx| {
+        let scroll = main.trash.read(cx).scroll_handle.0.borrow();
+        scroll.base_handle.bounds().origin
+    });
+    let click = |cx: &mut VisualTestContext, ix: usize, modifiers: Modifiers| {
+        let position = origin + point(px(80.), px(24.) * ix as f32 + px(12.));
+        cx.simulate_mouse_move(position, None, modifiers);
+        cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+    };
+    let toggle_5_and_twice_8 = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("home escape");
+        cx.run_until_parked();
+        for ix in [5, 8, 8] {
+            click(cx, ix, Modifiers::secondary_key());
+        }
+    };
+    toggle_5_and_twice_8(cx);
+    click(cx, 5, Modifiers::none());
+    assert_eq!(trash_rows_after(&main, cx, "shift-down"), rows(5..=6));
+    toggle_5_and_twice_8(cx);
+    click(cx, 5, Modifiers::secondary_key());
+    assert_eq!(trash_rows_after(&main, cx, "escape shift-down"), [0]);
+
+    for (first, last, gone, key, expected) in [
+        (10, 15, 10, "shift-down", rows(10..=15)),
+        (15, 10, 15, "shift-up", rows(9..=14)),
+        (10, 15, 15, "shift-down", rows(10..=15)),
+    ] {
+        show_trash_rows(&main, cx);
+        change_trash(&main, cx, |state| {
+            state.select_trash_index(first);
+            state.select_trash_range_to(last, false);
+            let mut items = state.trash_items.to_vec();
+            items.remove(gone);
+            state.set_trash_items(items);
+        });
+        assert_eq!(
+            trash_rows_after(&main, cx, key),
+            expected,
+            "{first} to {last} without {gone}"
+        );
+    }
+}
+
 #[gpui::test]
 fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppContext) {
     let fixture = TrashFixture::new("density");
@@ -635,7 +862,7 @@ fn comfortable_density_applies_to_trash_rows_and_scrollbar(cx: &mut TestAppConte
     cx.run_until_parked();
 
     main.update(cx, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })

@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    point, px, size, AppContext as _, Modifiers, Pixels, Point, TestAppContext, VisualTestContext,
+    point, px, size, AppContext as _, Entity, Modifiers, Pixels, Point, TestAppContext,
+    VisualTestContext,
 };
-use kwati_core::{Location, MotionPreference, Settings};
+use kwati_core::{
+    Location, MotionPreference, Settings, SortColumn, SortDirection, ThemePreference, ViewMode,
+};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::interactive::checkbox_check_motion;
 use kwati_gui::components::{register_text_input_keybindings, IconMotion, TextInput};
@@ -54,7 +57,6 @@ fn settings_motion_preference_persists_and_invalid_numeric_errors(cx: &mut TestA
     let view = cx.new(|cx| SettingsView::new(state.clone(), cx));
 
     view.update(cx, |v, cx| {
-        v.open(cx);
         v.set_motion_preference(MotionPreference::Reduced, cx)
             .unwrap();
         let err = v.set_numeric_input(SettingKey::ListTimeoutSecs, "0", cx);
@@ -218,10 +220,11 @@ fn main_window_and_context_menu_render_under_full_and_reduced_motion(cx: &mut Te
     cx.run_until_parked();
 
     main.update(cx, |m, cx| {
-        m.settings.update(cx, |s, cx| {
-            s.set_motion_preference(MotionPreference::Reduced, cx)
-                .unwrap();
-        });
+        cx.new(|cx| SettingsView::new(m.app_state.clone(), cx))
+            .update(cx, |s, cx| {
+                s.set_motion_preference(MotionPreference::Reduced, cx)
+                    .unwrap();
+            });
     });
     cx.run_until_parked();
 }
@@ -269,6 +272,23 @@ fn tweens_between(from: Instant, low: f32, high: f32, value_at: impl Fn(Instant)
         let value = value_at(from + INSTANT * 2 * i / 64);
         value > low && value < high
     })
+}
+
+/// When the transition read by `value_at` started, to the millisecond: the last instant since
+/// `before` at which it still had its first value. Reading the clock after the frame that starts
+/// it would add the time a slow runner takes to draw that frame.
+fn started_since(before: Instant, value_at: impl Fn(Instant) -> f32) -> Instant {
+    let first = value_at(before);
+    let (mut waiting, mut moving) = (before, Instant::now());
+    while moving - waiting > Duration::from_millis(1) {
+        let middle = waiting + (moving - waiting) / 2;
+        if value_at(middle) == first {
+            waiting = middle;
+        } else {
+            moving = middle;
+        }
+    }
+    waiting
 }
 
 fn pump_next_dialogs_frame(view: &gpui::Entity<RemoteDialogsView>, cx: &mut VisualTestContext) {
@@ -437,13 +457,16 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     let (view, vcx) = cx.add_window_view(|_, cx| RemoteDialogsView::new(state_for_view, cx));
     vcx.run_until_parked();
 
+    let before_toggle = Instant::now();
     view.update(vcx, |v, cx| {
         v.toggle_remember_password();
         cx.notify();
     });
     vcx.run_until_parked();
 
-    let t_toggle = Instant::now();
+    let t_toggle = view.read_with(vcx, |v, _| {
+        started_since(before_toggle, |at| v.remember_checkbox_motion(at, true).0)
+    });
     let (mid_val, mid_active) = view.read_with(vcx, |v, _| {
         v.remember_checkbox_motion(t_toggle + Duration::from_millis(80), true)
     });
@@ -468,10 +491,13 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     });
     vcx.run_until_parked();
 
+    let before_ftp = Instant::now();
     view.update(vcx, |v, cx| v.toggle_form_allow_insecure(cx));
     vcx.run_until_parked();
 
-    let t_ftp = Instant::now();
+    let t_ftp = view.read_with(vcx, |v, _| {
+        started_since(before_ftp, |at| v.insecure_ftp_checkbox_motion(at, true).0)
+    });
     let (ftp_mid_val, ftp_mid_active) = view.read_with(vcx, |v, _| {
         v.insecure_ftp_checkbox_motion(t_ftp + Duration::from_millis(80), true)
     });
@@ -493,10 +519,15 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     });
     vcx.run_until_parked();
 
+    let before_full = Instant::now();
     view.update(vcx, |v, cx| v.toggle_form_allow_insecure(cx));
     vcx.run_until_parked();
 
-    let t_full = Instant::now();
+    let t_full = view.read_with(vcx, |v, _| {
+        started_since(before_full, |at| {
+            v.insecure_ftp_checkbox_motion(at, false).0
+        })
+    });
     let (full_early_val, full_early_active) = view.read_with(vcx, |v, _| {
         v.insecure_ftp_checkbox_motion(t_full + Duration::from_millis(60), false)
     });
@@ -524,9 +555,12 @@ fn remote_dialog_checkboxes_keep_instant_fade_under_reduced_motion(cx: &mut Test
     );
 }
 
-#[gpui::test]
-fn a_running_job_does_not_draw_the_list_every_frame(cx: &mut TestAppContext) {
-    let dir = temp_dir("job_frames");
+/// A window on a folder with one file, and a job that runs.
+fn open_window_with_a_job<'a>(
+    name: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<MainView>, PathBuf, &'a mut VisualTestContext) {
+    let dir = temp_dir(name);
     fs::write(dir.join("a.txt"), "a").unwrap();
     let state = cx.new(|cx| {
         let mut state = AppState::new(Location::Local(dir.clone()));
@@ -545,16 +579,31 @@ fn a_running_job_does_not_draw_the_list_every_frame(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+    (main, dir, cx)
+}
 
+/// How many times the list, the sidebar, the header and the preview were drawn.
+fn draws(main: &Entity<MainView>, cx: &mut VisualTestContext) -> [usize; 4] {
+    main.read_with(cx, |main, cx| {
+        [
+            main.list.read(cx).render_count,
+            main.sidebar.read(cx).render_count,
+            main.header.read(cx).render_count,
+            main.preview.read(cx).render_count,
+        ]
+    })
+}
+
+#[gpui::test]
+fn a_running_job_does_not_draw_the_list_every_frame(cx: &mut TestAppContext) {
+    let (main, dir, cx) = open_window_with_a_job("job_frames", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
     let jobs = main.read_with(cx, |main, _| main.jobs.clone());
-    let list_draws =
-        |cx: &mut VisualTestContext| main.read_with(cx, |main, cx| main.list.read(cx).render_count);
-    let before = list_draws(cx);
+    let before = draws(&main, cx);
     let mut bar_moved_between_ticks = false;
     for tick in 1..=10 {
         state.update(cx, |state, cx| {
-            state.active_jobs[0].update_progress(tick * 10);
-            cx.notify();
+            state.update_job_progress(|jobs| jobs[0].update_progress(tick * 10), cx);
         });
         cx.run_until_parked();
         // The test window runs no animation frames; each of these stands for one.
@@ -567,9 +616,51 @@ fn a_running_job_does_not_draw_the_list_every_frame(cx: &mut TestAppContext) {
         }
         bar_moved_between_ticks |= widths.first() != widths.last();
     }
-    let drawn = list_draws(cx) - before;
-    assert!(drawn <= 12, "the list was drawn {drawn} times in ten ticks");
+    let after = draws(&main, cx);
+    for (ix, pane) in ["list", "sidebar", "header", "preview"].iter().enumerate() {
+        let drawn = after[ix] - before[ix];
+        assert!(
+            drawn <= 1,
+            "the {pane} was drawn {drawn} times in ten ticks"
+        );
+    }
     assert!(bar_moved_between_ticks);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn the_list_follows_what_changes_while_a_job_runs(cx: &mut TestAppContext) {
+    type Change = fn(&mut AppState);
+    let changes: [(&str, Change); 6] = [
+        ("listing", |state| {
+            fs::write(state.current_location().path().join("b.txt"), "b").unwrap();
+            state.reload_entries();
+        }),
+        ("selection", |state| state.select_indices(0..=0, None)),
+        ("order", |state| {
+            state.set_sort(SortColumn::Name, SortDirection::Descending)
+        }),
+        ("view mode", |state| state.set_view_mode(ViewMode::Grid)),
+        ("zoom", |state| state.settings.grid_icon_size *= 2),
+        ("theme", |state| {
+            state.settings.theme = ThemePreference::Dark
+        }),
+    ];
+    let (main, dir, cx) = open_window_with_a_job("job_changes", cx);
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+
+    for (what, change) in changes {
+        let [before, ..] = draws(&main, cx);
+        state.update(cx, |state, cx| {
+            change(state);
+            cx.notify();
+            state.update_job_progress(|jobs| jobs[0].update_progress(50), cx);
+        });
+        cx.run_until_parked();
+        let [after, ..] = draws(&main, cx);
+        assert!(after > before, "the list does not show the new {what}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

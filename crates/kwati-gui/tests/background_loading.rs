@@ -1597,6 +1597,204 @@ fn a_question_given_up_on_at_any_moment_does_not_refuse_the_next(cx: &mut TestAp
     }
 }
 
+/// State started on `given`, whose volume is silent, before the disk said which folder that is.
+fn state_started_on(cx: &mut TestAppContext, given: &Path) -> (Entity<AppState>, SilentVolume) {
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        given.to_path_buf(),
+        given.to_path_buf(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    state.update(cx, |state, _| state.open_initial_folder());
+    cx.run_until_parked();
+    (state, silent)
+}
+
+#[gpui::test]
+fn the_folder_given_at_startup_is_shown_before_its_disk_answers(cx: &mut TestAppContext) {
+    let root = fixture("startup_folder");
+    let given = root.join("second");
+    let (state, silent) = state_started_on(cx, &given);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, given.clone().into());
+        assert!(state.entries.is_empty());
+    });
+
+    drop(silent);
+    wait_until(&state, cx, "the first listing", |state| {
+        !state.entries.is_empty()
+    });
+    assert_eq!(names(&state, cx), ["inside.txt"]);
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, given.clone().into());
+        assert_eq!(state.history.entries(), [given.clone().into()]);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_path_given_at_startup_opens_the_folder_the_disk_resolves_it_to(cx: &mut TestAppContext) {
+    let root = fixture("startup_resolved").canonicalize().unwrap();
+    let second = root.join("second");
+    std::os::unix::fs::symlink(&second, root.join("first/link")).unwrap();
+    for (given, opened) in [
+        (root.join("first/link/.."), &root),
+        (second.join("inside.txt"), &second),
+    ] {
+        let (state, silent) = state_started_on(cx, &given);
+        // A refresh meanwhile must not read the path as it was given.
+        state.update(cx, |state, _| state.reload_entries());
+        drop(silent);
+        wait_until(&state, cx, "the first listing", |state| {
+            !state.entries.is_empty()
+        });
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.current_location, opened.clone().into());
+            assert_eq!(state.history.entries(), [opened.clone().into()]);
+            assert_eq!(state.status_message, None);
+        });
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_startup_path_on_a_silent_disk_is_resolved_when_read_again(cx: &mut TestAppContext) {
+    let root = fixture("startup_silent");
+    let second = root.join("second");
+    let (state, silent) = state_started_on(cx, &second.join("inside.txt"));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+    });
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::TimedOut);
+    });
+
+    drop(silent);
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the listing", |state| !state.entries.is_empty());
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, second.clone().into());
+        assert_eq!(state.status_message, None);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn another_folder_opens_while_the_startup_one_does_not_answer(cx: &mut TestAppContext) {
+    let root = fixture("startup_left");
+    let (given, other) = (root.join("first"), root.join("second"));
+    let (state, silent) = state_started_on(cx, &given);
+    state.update(cx, |state, _| state.navigate_to(other.clone().into()));
+    wait_until(&state, cx, "the other folder", |state| {
+        state.current_location == other.clone().into()
+    });
+
+    silent.answer(cx);
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, other.clone().into());
+        assert_eq!(state.status_message, None);
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn cancelling_the_wait_for_the_startup_folder_ends_it(cx: &mut TestAppContext) {
+    let root = fixture("startup_cancelled");
+    let (state, silent) = state_started_on(cx, &root.join("second"));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    state.update(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Connecting);
+        state.cancel_load();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert_eq!(state.status_message, None);
+    });
+
+    drop(silent);
+    state.update(cx, |state, _| state.reload_entries());
+    wait_until(&state, cx, "the listing asked for again", |state| {
+        !state.entries.is_empty()
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_missing_typed_folder_does_not_lose_the_startup_one(cx: &mut TestAppContext) {
+    let root = fixture("startup_typed");
+    let second = root.join("second");
+    let (state, silent) = state_started_on(cx, &second.join("inside.txt"));
+    let _is_folder = state.update(cx, |state, _| state.open_typed_folder(root.join("missing")));
+    drop(silent);
+    wait_until(&state, cx, "the first listing", |state| {
+        !state.entries.is_empty()
+    });
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, second.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_remote_folder_opened_before_the_startup_one_answers_is_not_read_as_local(
+    cx: &mut TestAppContext,
+) {
+    let root = fixture("startup_remote");
+    let (state, _silent) = state_started_on(cx, &root.join("first"));
+    let backend = Arc::new(RecordingBackend::default());
+    backend.set_folder("/target", &["inside.txt"]);
+    state.update(cx, |state, _| {
+        connect(state, &backend);
+        state.navigate_to(remote("/target"));
+    });
+    cx.run_until_parked();
+    backend.take_reads();
+
+    state.update(cx, |state, _| state.reload_entries());
+    cx.run_until_parked();
+    assert!(backend.was_read("/target"));
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.current_location, remote("/target"));
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn opening_the_trash_drops_the_check_of_a_typed_folder(cx: &mut TestAppContext) {
+    let root = fixture("typed_then_trash");
+    let typed = root.join("second");
+    let (state, silent) = state_with_silent_volume(
+        cx,
+        root.clone(),
+        typed.clone(),
+        VolumeKind::Local,
+        VolumeKind::Local,
+    );
+    let mut is_folder = state.update(cx, |state, _| state.open_typed_folder(typed));
+    cx.run_until_parked();
+    state.update(cx, |state, _| state.open_trash());
+
+    silent.answer(cx);
+    assert!(is_folder.try_recv().is_err());
+    state.read_with(cx, |state, _| {
+        assert!(state.trash_active);
+        assert_eq!(state.current_location, root.clone().into());
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What the banner says from here on: the status, and whether it is about the network.
 fn record_banner(
     state: &Entity<AppState>,

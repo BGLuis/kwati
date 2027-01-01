@@ -3,13 +3,14 @@ use std::{env, thread};
 
 use gpui::{actions, prelude::*, px, size, App, Application, Bounds, WindowBounds, WindowOptions};
 use kwati_core::Location;
-use kwati_gui::actions::{register_keybindings, resolve_initial_path};
+use kwati_gui::actions::{initial_path, register_keybindings};
 use kwati_gui::components::{register_text_input_keybindings, Assets};
 use kwati_gui::layout::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
 use kwati_gui::tokens::Fonts;
 use kwati_gui::views::MainView;
+use kwati_gui::windows::APP_ID;
 use kwati_gui::{diagnostics, hang, logging};
 
 actions!(app, [Quit]);
@@ -28,7 +29,7 @@ fn main() {
     log::info!("Kwatí {} started", diagnostics::version());
     thread::spawn(|| log::info!("{}", diagnostics::system_info().replace('\n', "; ")));
 
-    let initial_location = Location::Local(resolve_initial_path(path_arg.as_deref()));
+    let initial_location = Location::Local(initial_path(path_arg.as_deref()));
 
     // Asks fontconfig while gpui starts, which takes longer.
     let fonts = thread::spawn(Fonts::system);
@@ -48,6 +49,7 @@ fn main() {
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         window_min_size: Some(size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)),
+                        app_id: Some(APP_ID.into()),
                         ..Default::default()
                     },
                     |window, cx| {
@@ -55,7 +57,7 @@ fn main() {
                         let app_state = cx.new(|cx| {
                             let mut state = AppState::load_native(initial_location.clone());
                             state.attach(cx);
-                            state.reload_entries();
+                            state.open_initial_folder();
                             state
                         });
                         let preference = app_state.read(cx).settings.theme;

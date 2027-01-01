@@ -14,6 +14,7 @@ mod format;
 mod ftp;
 pub mod grouping;
 pub mod icons;
+mod memory;
 mod move_entry;
 pub mod open_with;
 pub mod places;
@@ -79,6 +80,7 @@ pub use icons::{
     IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, IconTypeSpec,
     ResolvedIcon, ICON_TYPE_SPECS,
 };
+pub use memory::release_freed_memory;
 pub use move_entry::{move_entry, move_entry_with};
 pub use open_with::{
     add_association, all_applications, applications_for, applications_for_mime,

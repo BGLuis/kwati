@@ -714,8 +714,8 @@ pub fn start_transfer(state: &mut AppState, mut transfer: Transfer) {
     let tick = {
         let bytes_done = bytes_done.clone();
         let bytes_total = bytes_total.clone();
-        move |state: &mut AppState| {
-            if let Some(job) = state.active_jobs.iter_mut().find(|j| j.id == job_id) {
+        move |jobs: &mut [JobStatus]| {
+            if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
                 let total = bytes_total.load(Ordering::Relaxed);
                 if total > 0 {
                     job.bytes_total = total;

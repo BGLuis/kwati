@@ -931,6 +931,173 @@ fn grid_two_line_labels_fit_within_tile_width_and_ellipsize_on_overflow(cx: &mut
 }
 
 #[gpui::test]
+fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppContext) {
+    let dir = fixture("grid_label_breaks", 0);
+    let (_main, cx) = open_window(cx, &dir);
+
+    cx.update(|window, cx| {
+        let font = gpui::font(Fonts::get(cx).sans);
+        let width_of = |text: &str| -> Pixels {
+            let mut wrapper = window.text_system().line_wrapper(font.clone(), BODY_SIZE);
+            // A line is as wide as the narrowest space that it is not cut in.
+            (1..4000)
+                .map(|quarters| px(quarters as f32 / 4.))
+                .find(|width| {
+                    let fragments = [gpui::LineFragment::text(text)];
+                    let is_cut = wrapper.wrap_line(&fragments, *width).next().is_some();
+                    !is_cut
+                })
+                .unwrap()
+        };
+        let label = |name: &str, width: Pixels| {
+            fit_two_line_label(name, width, font.clone(), BODY_SIZE, window)
+        };
+
+        for (name, line1, line2) in [
+            ("Foto da praia (2).jpg", "Foto da praia", "(2).jpg"),
+            ("IMG_20261230(1).jpg", "IMG_20261230", "(1).jpg"),
+            ("Feliz ano novo!.png", "Feliz ano", "novo!.png"),
+            ("fotografias).zip", "fotografia", "s).zip"),
+            ("relatorio ((x)).zip", "relatorio", "((x)).zip"),
+            ("fotografe\u{301}).zip", "fotograf", "e\u{301}).zip"),
+        ] {
+            let mark = name.rfind([')', '!']).unwrap();
+            // The line has no room for the mark, or none for what follows it.
+            for end in [mark, mark + 1] {
+                let width = width_of(&name[..end]) + px(2.);
+                let (l1, l2) = label(name, width);
+                assert_eq!((l1.as_str(), l2.as_deref()), (line1, Some(line2)), "{name}");
+            }
+        }
+
+        // A mark that does not fit takes the character before it along.
+        let (l1, l2) = label("你好世界！你好", width_of("你好世界") + px(2.));
+        assert_eq!((l1.as_str(), l2.as_deref()), ("你好世", Some("界！你好")));
+
+        // A better place that would cut off the end of the name is not taken.
+        for (name, line1, line2) in [
+            (
+                "CV (Joao_da_Silva_2026).docx",
+                "CV (Joao_da_Silva_202",
+                "6).docx",
+            ),
+            (
+                "a(relatorio_final_2026).pdf",
+                "a(relatorio_final_202",
+                "6).pdf",
+            ),
+            (" (123456789012345).jpg", " (12345678901234", "5).jpg"),
+            ("foto!2026_12_30.jpg", "foto", "!2026_12_30.jpg"),
+        ] {
+            let mark = name.find([')', '!']).unwrap();
+            let (l1, l2) = label(
+                name,
+                width_of(&name[..mark + 1]).max(width_of(line2)) + px(2.),
+            );
+            let (l1_tight, l2_tight) =
+                label(name, width_of(&name[..mark]).max(width_of(line2)) + px(2.));
+            assert_eq!((l1.as_str(), l2.as_deref()), (line1, Some(line2)), "{name}");
+            assert_eq!((l1_tight, l2_tight), (l1, l2), "{name}");
+        }
+
+        // A name that is cut off anyway is not split inside a word.
+        let (l1, l2) = label(
+            "Feliz ano novo! Mensagem para todos.txt",
+            width_of("Feliz ano novo") + px(2.),
+        );
+        let l2 = l2.unwrap();
+        assert_eq!(l1, "Feliz ano");
+        assert!(l2.starts_with("novo! ") && l2.ends_with('…'), "{l2}");
+
+        for name in ["Meu relatorio.pdf", "relatorio_anual_2026.pdf"] {
+            for quarters in 80..800 {
+                let width = px(quarters as f32 / 4.);
+                let (l1, l2) = label(name, width);
+                for line in [Some(l1), l2].into_iter().flatten() {
+                    assert_ne!(line, "…", "{name} in {width}");
+                    assert!(width_of(&line) <= width + px(0.25), "{line} in {width}");
+                }
+            }
+        }
+    });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Compares every label with the one that the line wrapper alone would give.
+#[gpui::test]
+fn labels_hide_no_more_than_the_line_wrapper_does(cx: &mut TestAppContext) {
+    let dir = fixture("grid_label_sweep", 0);
+    let (_main, cx) = open_window(cx, &dir);
+    let closing = [')', ']', '}', '!', '?', ';', '”', '！', '）', '。'];
+    let opening = ['(', '[', '{', '“', '（'];
+    let visible = |text: &str| -> String { text.split_whitespace().collect() };
+    let mut leading_marks = 0;
+
+    cx.update(|window, cx| {
+        let font = gpui::font(Fonts::get(cx).sans);
+        let mut wrapper = window.text_system().line_wrapper(font.clone(), BODY_SIZE);
+        for name in [
+            "Foto da praia (2).jpg",
+            "CV (Joao_da_Silva_2026).docx",
+            "a(relatorio_final_2026).pdf",
+            " (123456789012345).jpg",
+            " relatorio_final_2026!.pdf",
+            "  a).relatorio_final.pdf",
+            "(abc).relatorio_final_2026.pdf",
+            "foto ((2)).relatorio_final.pdf",
+            "foto!2026_12_30.jpg",
+            "Feliz ano novo!!! [2026].png",
+            "fotografe\u{301}).zip",
+            "你好世界！你好（二）。你好世界",
+            "“Ata” da reuniao; versao {final}?.odt",
+            "relatorio_financeiro_anual_2026_final.pdf",
+        ] {
+            for half_pixels in 80..520 {
+                let width = px(half_pixels as f32 / 2.);
+                let inner = width - px(1.);
+                let mut fits = |text: &str| {
+                    let text = gpui::SharedString::from(text.trim_start().to_owned());
+                    wrapper.truncate_line(text.clone(), inner, "…", &mut Vec::new()) == text
+                };
+                let (l1, l2) = fit_two_line_label(name, width, font.clone(), BODY_SIZE, window);
+                let shown = format!("{l1}{}", l2.as_deref().unwrap_or_default());
+                let case = format!("{name:?} in {width}: {l1:?} / {l2:?}");
+                assert!(fits(&l1) && l2.as_deref().is_none_or(&mut fits), "{case}");
+                assert_ne!(l2.as_deref(), Some("…"), "{case}");
+
+                let fragments = [gpui::LineFragment::text(name)];
+                let cut = window
+                    .text_system()
+                    .line_wrapper(font.clone(), BODY_SIZE)
+                    .wrap_line(&fragments, inner)
+                    .next()
+                    .map(|boundary| boundary.ix);
+                let is_whole = cut.is_none_or(|ix| fits(&name[ix..]));
+                if is_whole {
+                    assert_eq!(visible(&shown), visible(name), "{case}");
+                }
+                if l2.is_some_and(|line| line.starts_with(closing)) {
+                    leading_marks += 1;
+                    let is_avoidable = name[..cut.unwrap()].char_indices().any(|(ix, c)| {
+                        let before = &name[..ix];
+                        !before.trim().is_empty()
+                            && !before.ends_with(opening)
+                            && !c.is_whitespace()
+                            && !closing.contains(&c)
+                            && (!is_whole || fits(&name[ix..]))
+                    });
+                    assert!(!is_avoidable, "{case}");
+                }
+            }
+        }
+    });
+    assert!(leading_marks > 0, "no name had to start a line with a mark");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn scrollbar_follows_scroll_and_supports_track_click_and_drag(cx: &mut TestAppContext) {
     let dir = fixture("scrollbar_sync", 120);
     let (main, cx) = open_window(cx, &dir);
@@ -1045,7 +1212,7 @@ fn comfortable_density_keeps_the_scrolled_row_and_its_targets(cx: &mut TestAppCo
     let row = token_size::ROW_COMFORTABLE;
     let set_density = |cx: &mut VisualTestContext, density| {
         main.update(cx, |main, cx| {
-            main.settings
+            cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
                 .update(cx, |view, cx| view.set_list_density(density, cx))
                 .unwrap()
         });
@@ -1126,7 +1293,7 @@ fn comfortable_density_leaves_compact_list_and_grid_unchanged(cx: &mut TestAppCo
     let dir = fixture("density_modes", 5);
     let (main, cx) = open_window(cx, &dir);
     main.update(cx, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })
@@ -1158,8 +1325,9 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
     let dir = fixture("grouped_grid", 0);
     let (main, cx) = open_window(cx, &dir);
 
-    let now = SystemTime::now();
-    let day = Duration::from_secs(86_400);
+    let today = local_today();
+    show_on(&main, today, cx);
+    let ten_days_ago = noon(days_before(today, 10));
     let entries = vec![
         // Today (2 items)
         Entry::new(
@@ -1168,35 +1336,35 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
             false,
         )
         .with_size(120)
-        .with_modified(now),
+        .with_modified(noon(today)),
         Entry::new(
             OsString::from("today_b.zip"),
             dir.join("today_b.zip"),
             false,
         )
         .with_size(240)
-        .with_modified(now - Duration::from_secs(60)),
+        .with_modified(noon(today) - Duration::from_secs(60)),
         // Yesterday (1 file)
         Entry::new(OsString::from("yest.pdf"), dir.join("yest.pdf"), false)
             .with_size(500)
-            .with_modified(now - day),
+            .with_modified(noon(days_before(today, 1))),
         // 10 days ago ("Uma semana atrás"): 1 folder + 2 files -> folder must stay inside this group
         Entry::new(OsString::from("week1_dir"), dir.join("week1_dir"), true)
-            .with_modified(now - day * 10 - Duration::from_secs(120)),
+            .with_modified(ten_days_ago - Duration::from_secs(120)),
         Entry::new(
             OsString::from("week1_a.pdf"),
             dir.join("week1_a.pdf"),
             false,
         )
         .with_size(900)
-        .with_modified(now - day * 10),
+        .with_modified(ten_days_ago),
         Entry::new(
             OsString::from("week1_b.pdf"),
             dir.join("week1_b.pdf"),
             false,
         )
         .with_size(900)
-        .with_modified(now - day * 10 - Duration::from_secs(30)),
+        .with_modified(ten_days_ago - Duration::from_secs(30)),
     ];
 
     main.update(cx, |main, cx| {

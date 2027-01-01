@@ -940,11 +940,12 @@ impl PlatformWindow for WaylandWindow {
         {
             state.client.set_pending_activation(state.surface.id());
             let token = activation.get_activation_token(&state.globals.qh, ());
-            // The serial isn't exactly important here, since the activation is probably going to be rejected anyway.
-            let serial = state.client.get_serial(SerialKind::MousePress);
+            // Compositors reject a token unless it names the surface that has the input and the
+            // press that led to the request, and that is another window than the one to raise.
+            let (requester, serial) = state.client.activation_source();
             token.set_app_id(app_id);
             token.set_serial(serial, &state.globals.seat);
-            token.set_surface(&state.surface);
+            token.set_surface(requester.as_ref().unwrap_or(&state.surface));
             token.commit();
         }
     }
