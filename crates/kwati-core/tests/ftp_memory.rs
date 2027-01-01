@@ -1,9 +1,9 @@
-//! Transfers within an FTP server kept in memory, through the real [`FtpBackend`]: what it can tell
-//! about a folder depends on the replies of the server.
+//! Transfers and deletions within an FTP server kept in memory, through the real [`FtpBackend`]:
+//! what it can tell about a folder depends on the replies of the server.
 
 use kwati_core::{
-    copy_between, move_between, AuthMethod, Backend, ConflictPolicy, ConnectionProfile,
-    CopyOptions, FtpBackend, Location, Protocol, Secrets, SecretsError,
+    copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
+    ConnectionProfile, CopyOptions, FtpBackend, Location, Protocol, Secrets, SecretsError,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,9 +14,25 @@ use std::sync::{Arc, Mutex};
 /// `None` is a folder, `Some(bytes)` a file.
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
+/// What the server does with its symlinks. It always shows them as folders in MLSD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Links {
+    /// LIST tells them, and they can be deleted.
+    Told,
+    /// LIST tells them, and they cannot be deleted.
+    Stuck,
+    /// LIST is refused, and they cannot be deleted.
+    Untold,
+    /// As [`Links::Told`], without MLSD.
+    ListOnly,
+}
+
 #[derive(Clone)]
 struct Server {
     tree: Arc<Mutex<Tree>>,
+    /// Where each symlink leads to.
+    links: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
+    kind: Links,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -35,9 +51,33 @@ impl Server {
         let tree = std::iter::once(("/".into(), None)).chain(nodes.iter().map(node));
         Self {
             tree: Arc::new(Mutex::new(tree.collect())),
+            links: Arc::default(),
+            kind: Links::Told,
             resolve,
             pwd,
         }
+    }
+
+    fn with_links(kind: Links, nodes: &[(&str, Option<&str>)], links: &[(&str, &str)]) -> Self {
+        let mut server = Self::new(nodes, str::to_owned, |folder| format!("\"{folder}\""));
+        let links = links.iter().map(|(at, to)| (at.into(), to.into()));
+        server.links = Arc::new(Mutex::new(links.collect()));
+        server.kind = kind;
+        server
+    }
+
+    /// The path without the symlinks in it.
+    fn followed(&self, path: &Path) -> PathBuf {
+        let links = self.links.lock().unwrap();
+        path.iter().fold(PathBuf::new(), |dir, name| {
+            let path = dir.join(name);
+            links.get(&path).cloned().unwrap_or(path)
+        })
+    }
+
+    fn links(&self) -> Vec<String> {
+        let links = self.links.lock().unwrap();
+        links.keys().map(|at| at.display().to_string()).collect()
     }
 
     fn nodes(&self) -> Tree {
@@ -76,12 +116,35 @@ impl Server {
         let _ = say("220 ready");
         while let Some(Ok(line)) = lines.next() {
             let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
-            let path = PathBuf::from((self.resolve)(argument));
+            let typed = PathBuf::from((self.resolve)(argument));
+            let path = self.followed(&typed);
             let node = self.tree.lock().unwrap().get(&path).cloned();
             let replied = match (command, node) {
                 ("USER", _) => say("331 password"),
                 ("PASS", _) => say("230 welcome"),
                 ("TYPE", _) => say("200 ok"),
+                ("DELE" | "RMD", _) if self.links().iter().any(|at| Path::new(at) == typed) => {
+                    if command == "DELE" && matches!(self.kind, Links::Told | Links::ListOnly) {
+                        self.links.lock().unwrap().remove(&typed);
+                        say("250 done")
+                    } else {
+                        say("550 no")
+                    }
+                }
+                ("LIST", _) if self.kind != Links::Untold => {
+                    let all = argument.starts_with("-a");
+                    let dir = argument.trim_start_matches("-a").trim();
+                    let listed = match dir {
+                        "" => self.list(Path::new(&folder), all),
+                        // Taken for a pattern, which nothing matches.
+                        _ if dir.contains('[') => String::new(),
+                        _ => self.list(Path::new(dir), all),
+                    };
+                    let _ = say("150 data");
+                    let _ = accept(&mut data).write_all(listed.as_bytes());
+                    say("226 done")
+                }
+                ("FEAT", _) if self.kind == Links::ListOnly => say("211-Features:\r\n211 End"),
                 ("FEAT", _) => say("211-Features:\r\n MLST size*;type*;\r\n211 End"),
                 ("PASV", _) => {
                     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -120,7 +183,7 @@ impl Server {
                     self.tree.lock().unwrap().remove(&path);
                     say("250 done")
                 }
-                ("RMD", Some(None)) if self.mlsd(&path).is_empty() => {
+                ("RMD", Some(None)) if self.list(&path, true).is_empty() => {
                     self.tree.lock().unwrap().remove(&path);
                     say("250 done")
                 }
@@ -142,10 +205,36 @@ impl Server {
         }
     }
 
+    /// Leaves out the names that start with a dot unless asked for `all`.
+    fn list(&self, dir: &Path, all: bool) -> String {
+        let dir = self.followed(dir);
+        let tree = self.nodes();
+        let links = self.links.lock().unwrap();
+        let nodes = tree.iter().map(|(path, node)| match node {
+            None => (path, "drwxr-xr-x", String::new()),
+            Some(_) => (path, "-rw-r--r--", String::new()),
+        });
+        let links = links
+            .iter()
+            .map(|(at, to)| (at, "lrwxrwxrwx", format!(" -> {}", to.display())));
+        let entries = nodes.chain(links).filter_map(|(path, mode, target)| {
+            let name = path.file_name()?.to_str()?;
+            let is_shown = path.parent() == Some(&dir) && (all || !name.starts_with('.'));
+            is_shown.then(|| format!("{mode} 1 u g 1 Jan 01 10:00 {name}{target}\r\n"))
+        });
+        entries.collect()
+    }
+
     fn mlsd(&self, dir: &Path) -> String {
         let tree = self.tree.lock().unwrap();
-        let entries = tree.iter().filter(|(path, _)| path.parent() == Some(dir));
+        let links = self.links.lock().unwrap();
+        // Those that lead nowhere are left out.
+        let links = links
+            .iter()
+            .filter_map(|(at, to)| Some((at, tree.get(to)?)));
+        let entries = tree.iter().chain(links);
         entries
+            .filter(|(path, _)| path.parent() == Some(dir))
             .map(|(path, node)| {
                 let kind = if node.is_some() { "file" } else { "dir" };
                 let size = node.as_ref().map_or(0, Vec::len);
@@ -266,5 +355,117 @@ fn nothing_is_replaced_when_the_server_tells_only_one_real_path() {
         assert!(!transfer(&server, moves, "/link/d\"q", "/"));
 
         assert_eq!(server.nodes(), before);
+    }
+}
+
+const LINKED: [(&str, Option<&str>); 8] = [
+    ("/keep", None),
+    ("/keep/k", Some("k")),
+    ("/keep/sub", None),
+    ("/dest", None),
+    ("/t", None),
+    ("/t/f", Some("f")),
+    ("/t/a [1]", None),
+    ("/t/a [1]/.g", None),
+];
+
+/// Without what LIST does not show by itself when there is nothing else to ask.
+fn nodes(kind: Links) -> &'static [(&'static str, Option<&'static str>)] {
+    match kind {
+        Links::ListOnly => &LINKED[..6],
+        _ => &LINKED,
+    }
+}
+
+fn delete(server: &Server, path: &str) -> Result<(), BackendError> {
+    let backend = server.connect();
+    backend.delete_permanently(&remote(path), Confirmed::user_confirmed())
+}
+
+/// What of `/keep` is still there.
+fn kept(server: &Server) -> usize {
+    let nodes = server.nodes();
+    nodes
+        .keys()
+        .filter(|path| path.starts_with("/keep"))
+        .count()
+}
+
+#[test]
+fn a_link_in_a_deleted_folder_is_removed_and_not_followed() {
+    for kind in [Links::Told, Links::ListOnly] {
+        for (link, target) in [
+            ("/t/link", "/keep"),
+            ("/t/a [1]/link", "/keep"),
+            ("/t/loop", "/t"),
+            ("/t/file", "/keep/k"),
+        ] {
+            if kind == Links::ListOnly && link.contains('[') {
+                continue; // LIST alone never shows what is in there.
+            }
+            let server = Server::with_links(kind, nodes(kind), &[(link, target)]);
+
+            delete(&server, "/t").unwrap();
+
+            assert_eq!(kept(&server), 3, "{kind:?} {link}");
+            assert!(!server.nodes().contains_key(Path::new("/t")));
+            assert!(server.links().is_empty(), "{kind:?} {link}");
+        }
+    }
+}
+
+#[test]
+fn a_link_that_mlsd_leaves_out_goes_with_its_folder() {
+    let links = [("/t/a [1]/.broken", "/nowhere"), ("/t/broken", "/nowhere")];
+    let server = Server::with_links(Links::Told, &LINKED, &links);
+
+    delete(&server, "/t").unwrap();
+
+    assert!(server.links().is_empty());
+}
+
+#[test]
+fn a_delete_stops_at_a_link_that_it_cannot_remove_or_tell() {
+    for (kind, said) in [
+        (Links::Stuck, "/t/link is a link"),
+        (Links::Untold, "does not tell whether /t/"),
+    ] {
+        for path in ["/t", "/t/link"] {
+            let server = Server::with_links(kind, &LINKED, &[("/t/link", "/keep")]);
+
+            let err = delete(&server, path).unwrap_err().to_string();
+
+            assert!(err.contains(said) || path == "/t", "{kind:?}: {err}");
+            assert!(err.contains("/t"), "{err}");
+            assert_eq!(kept(&server), 3, "{kind:?} {path}");
+            assert_eq!(server.links(), ["/t/link"]);
+        }
+    }
+}
+
+#[test]
+fn what_was_chosen_behind_a_link_is_deleted() {
+    let server = Server::with_links(Links::Told, &LINKED, &[("/t/link", "/keep")]);
+
+    delete(&server, "/t/link/k").unwrap();
+    delete(&server, "/t/link/sub").unwrap();
+
+    assert_eq!(kept(&server), 1);
+    assert_eq!(server.links(), ["/t/link"]);
+}
+
+#[test]
+fn a_moved_folder_or_link_does_not_empty_what_a_link_leads_to() {
+    for kind in [Links::Told, Links::Stuck, Links::Untold, Links::ListOnly] {
+        for from in ["/t", "/t/link"] {
+            let server = Server::with_links(kind, nodes(kind), &[("/t/link", "/keep")]);
+
+            let moved = transfer(&server, true, from, "/dest");
+
+            let removes = matches!(kind, Links::Told | Links::ListOnly);
+            assert_eq!(moved, removes, "{kind:?} {from}");
+            assert_eq!(kept(&server), 3, "{kind:?} {from}");
+            assert_eq!(server.links().is_empty(), removes, "{kind:?} {from}");
+        }
     }
 }

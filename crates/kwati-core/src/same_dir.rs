@@ -80,6 +80,20 @@ pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// For a link that could not be removed, which leaves what it leads to alone.
+pub(crate) fn link_kept(path: &Path, reason: io::Error) -> io::Error {
+    let path = path.display();
+    let message = format!("{path} is a link that the server does not remove: {reason}");
+    io::Error::new(reason.kind(), message)
+}
+
+pub(crate) fn link_unknown(path: &Path) -> io::Error {
+    invalid(&format!(
+        "the server does not tell whether {} is a folder or a link to one, so it was kept",
+        path.display()
+    ))
+}
+
 pub(crate) fn on_one_server(a: &Location, b: &Location) -> bool {
     matches!(
         (a, b),
@@ -95,7 +109,7 @@ fn real_path(location: &Location, backend: &dyn Backend) -> Result<Option<Locati
     }
 }
 
-fn is_unsupported(err: &BackendError) -> bool {
+pub(crate) fn is_unsupported(err: &BackendError) -> bool {
     match err {
         BackendError::Unsupported => true,
         BackendError::Io(err) => err.kind() == io::ErrorKind::Unsupported,

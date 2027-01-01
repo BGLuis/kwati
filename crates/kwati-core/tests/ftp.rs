@@ -17,6 +17,10 @@
 //!   server sees it). The tests create and delete their own sub-folder there.
 //! - `_BADCERT_PORT`: FTPS whose certificate is not signed by that CA.
 //! - `_PLAIN_PORT`: a server that refuses `AUTH TLS`.
+//!
+//! Set `KWATI_FTP_TEST_SHELL` to a command that runs its last argument in a shell on the
+//! `_PLAIN_PORT` server, such as `sh -c`, and `KWATI_FTP_TEST_SHELL_ROOT` to the path that `_ROOT`
+//! has there, to also run the tests with symlinks.
 
 use kwati_core::{
     copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
@@ -420,4 +424,162 @@ fn ftp_remove_dir_refuses_a_folder_that_holds_something() {
         .unwrap();
     s.backend.remove_dir(&s.at("d")).unwrap();
     assert!(s.backend.stat(&s.at("d")).is_err());
+}
+
+const LINKS: [(&str, &str); 10] = [
+    ("t/out", "../keep"),
+    ("t/real/out", "../../keep"),
+    ("t/a [1]/.hidden", "../../keep"),
+    ("t/file", "../keep/k.txt"),
+    ("t/up", ".."),
+    ("t/self", "."),
+    ("t/sibling", "real"),
+    ("t/broken", "nowhere"),
+    ("t/real/.broken", "nowhere"),
+    ("t/real/outside", "/usr/share"),
+];
+
+/// A folder with what links lead to beside `t`, which is to be deleted or moved.
+struct Linked {
+    backend: FtpBackend,
+    dir: String,
+}
+
+impl Linked {
+    fn new(link: (&str, &str)) -> Option<Self> {
+        if std::env::var("KWATI_FTP_TEST_SHELL").is_err() {
+            eprintln!("KWATI_FTP_TEST_SHELL is not set; skipping");
+            return None;
+        }
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let linked = Self {
+            backend: connect("KWATI_FTP_TEST_PLAIN_PORT", true).unwrap(),
+            dir: format!("kwati-links-{}-{n}", std::process::id()),
+        };
+        linked.backend.create_dir(&linked.at("")).unwrap();
+        linked.shell(&format!(
+            "mkdir -p t/real t/a\\ \\[1\\] keep/sub dest && \
+             for f in t/f.txt t/real/r.txt keep/k.txt keep/sub/s.txt; do echo $f > $f; done && \
+             ln -s '{}' '{}' && chown -hR $(stat -c %u:%g .) .",
+            link.1, link.0
+        ));
+        Some(linked)
+    }
+
+    fn at(&self, path: &str) -> Location {
+        remote(&format!(
+            "{}/{}/{path}",
+            root().trim_end_matches('/'),
+            self.dir
+        ))
+    }
+
+    fn shell(&self, script: &str) -> String {
+        let shell = env("KWATI_FTP_TEST_SHELL");
+        let mut shell = shell.split_whitespace();
+        let output = std::process::Command::new(shell.next().unwrap())
+            .args(shell)
+            .arg(format!(
+                "cd {}/{} && {script}",
+                env("KWATI_FTP_TEST_SHELL_ROOT"),
+                self.dir
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn entries(&self, dir: &str) -> String {
+        self.shell(&format!("find {dir} 2>/dev/null | sort"))
+    }
+
+    fn assert_targets_kept(&self, link: (&str, &str)) {
+        let keep = "keep\nkeep/k.txt\nkeep/sub\nkeep/sub/s.txt\n";
+        assert_eq!(self.entries("keep"), keep, "{link:?}");
+    }
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        self.shell(&format!("cd .. && rm -rf '{}'", self.dir));
+    }
+}
+
+/// Servers differ in which links they list and remove.
+#[test]
+fn ftp_deleting_a_folder_keeps_what_its_links_lead_to() {
+    for link in LINKS {
+        for path in ["t", link.0] {
+            let Some(linked) = Linked::new(link) else {
+                return;
+            };
+            let before = linked.entries("t");
+
+            let deleted = linked
+                .backend
+                .delete_permanently(&linked.at(path), Confirmed::user_confirmed());
+
+            linked.assert_targets_kept(link);
+            let left = linked.entries("t");
+            match deleted {
+                Ok(()) if path == "t" => assert_eq!(left, "", "{link:?}"),
+                Ok(()) => assert_eq!(left, before.replace(&format!("{path}\n"), "")),
+                Err(err) => {
+                    let err = err.to_string();
+                    println!("{link:?} {path}: {err}");
+                    assert!(err.contains(&linked.dir), "{err}");
+                    assert!(left.contains(link.0), "{link:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ftp_moving_a_folder_keeps_what_its_links_lead_to() {
+    for link in LINKS {
+        if [".", "..", "/usr/share"].contains(&link.1) {
+            continue; // A copy follows these as far as the server does.
+        }
+        for path in ["t", link.0] {
+            let Some(linked) = Linked::new(link) else {
+                return;
+            };
+
+            let moved = move_between(
+                &linked.backend,
+                &linked.at(path),
+                &connect("KWATI_FTP_TEST_PLAIN_PORT", true).unwrap(),
+                &linked.at("dest"),
+                &CopyOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(false))),
+                &mut |_| {},
+            );
+
+            println!("{link:?} {path} moved: {moved:?}");
+            linked.assert_targets_kept(link);
+            if path == "t" {
+                for file in ["f.txt", "real/r.txt"] {
+                    let arrived = linked.entries(&format!("dest/t/{file}"));
+                    let stayed = linked.entries(&format!("t/{file}"));
+                    assert!(!(arrived + &stayed).is_empty(), "{link:?} {file}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ftp_deletes_what_was_chosen_behind_a_link() {
+    let Some(linked) = Linked::new(LINKS[0]) else {
+        return;
+    };
+    for path in ["t/out/k.txt", "t/out/sub"] {
+        let deleted = linked
+            .backend
+            .delete_permanently(&linked.at(path), Confirmed::user_confirmed());
+        deleted.unwrap();
+    }
+    assert_eq!(linked.entries("keep"), "keep\n");
 }

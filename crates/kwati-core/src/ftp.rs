@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -16,6 +18,7 @@ use suppaftp::{
     TransferStream,
 };
 
+use crate::same_dir::{link_kept, link_unknown};
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
     EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
@@ -361,6 +364,18 @@ impl Session {
         session!(self, s => s.list(Some(path)))
     }
 
+    /// As [`Session::list`], without sending the path along with the command.
+    fn list_from(&mut self, dir: &str, flags: &str) -> FtpResult<Vec<String>> {
+        let flags = (!flags.is_empty()).then_some(flags);
+        session!(self, s => {
+            s.cwd(dir)?;
+            let lines = s.list(flags);
+            // Some servers do not remove the folder that they are in.
+            let _ = s.cwd("/");
+            lines
+        })
+    }
+
     /// The text that the server quotes for the folder `path`, or `None` when it quotes nothing.
     fn pwd_of(&mut self, path: &str) -> io::Result<Option<String>> {
         let reply = session!(self, s => s.cwd(path).and_then(|()| s.pwd()));
@@ -480,17 +495,99 @@ impl Inner {
     }
 
     fn delete_tree(&mut self, path: &str) -> io::Result<()> {
-        for entry in self.read_dir(path)? {
+        let entries = self.read_dir(path)?;
+        let (folders, others): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| entry.kind == EntryKind::Dir);
+        for entry in others {
             let path = child(path, &entry.name);
-            match entry.kind {
-                EntryKind::Dir => self.delete_tree(&path)?,
-                EntryKind::File | EntryKind::Symlink => {
-                    self.session.rm(&path).map_err(ftp_error)?
-                }
+            self.session.rm(&path).map_err(ftp_error)?;
+        }
+        let mut folders: Vec<_> = folders.into_iter().map(|entry| entry.name).collect();
+        let links = self.remove_links(path, &folders)?;
+        folders.retain(|name| !links.contains(name));
+        for name in folders {
+            self.delete_tree(&child(path, &name))?;
+        }
+        let mut removed = self.session.rmdir(path);
+        if self.mlsd
+            && removed.as_ref().is_err_and(is_refusal)
+            && self.remove_unlisted_links(path)?
+        {
+            removed = self.session.rmdir(path);
+        }
+        removed.map_err(|err| {
+            let err = ftp_error(err);
+            io::Error::new(err.kind(), format!("{path} was not deleted: {err}"))
+        })
+    }
+
+    /// Removes those of `names`, listed as folders in `dir`, that are links, and returns them. To
+    /// delete a name is refused for a folder but not for a link to one. Since a server may refuse
+    /// the link too, what `MLSD` calls a folder has to be one in `LIST`, which does not follow it.
+    fn remove_links(&mut self, dir: &str, names: &[String]) -> io::Result<Vec<String>> {
+        let mut removed = Vec::new();
+        let mut refused = Vec::new();
+        for name in names {
+            match self.session.rm(&child(dir, name)) {
+                Ok(()) => removed.push(name.clone()),
+                Err(err) if is_refusal(&err) => refused.push((name, err)),
+                Err(err) => return Err(ftp_error(err)),
             }
         }
-        self.session.rmdir(path).map_err(ftp_error)
+        if !self.mlsd || refused.is_empty() {
+            return Ok(removed);
+        }
+        let mut kinds = self.kinds(dir, "")?;
+        if refused.iter().any(|(name, _)| !kinds.contains_key(*name)) {
+            kinds.extend(self.kinds(dir, "-a ")?);
+        }
+        for (name, err) in refused {
+            let path = child(dir, name);
+            match kinds.get(name) {
+                Some(EntryKind::Dir) => {}
+                Some(_) => return Err(link_kept(Path::new(&path), ftp_error(err))),
+                None => return Err(link_unknown(Path::new(&path))),
+            }
+        }
+        Ok(removed)
     }
+
+    /// Removes the links in `dir` that `MLSD` left out. Returns whether there were any.
+    fn remove_unlisted_links(&mut self, dir: &str) -> io::Result<bool> {
+        let mut kinds = self.kinds(dir, "")?;
+        kinds.extend(self.kinds(dir, "-a ")?);
+        kinds.retain(|_, kind| *kind == EntryKind::Symlink);
+        for name in kinds.keys() {
+            let path = child(dir, name);
+            self.session
+                .rm(&path)
+                .map_err(|err| link_kept(Path::new(&path), ftp_error(err)))?;
+        }
+        Ok(!kinds.is_empty())
+    }
+
+    /// What `LIST` tells about the entries of `dir`, which is nothing when the server refuses it.
+    fn kinds(&mut self, dir: &str, flags: &str) -> io::Result<HashMap<String, EntryKind>> {
+        // Servers take these for a pattern, and then list something else.
+        let is_pattern = dir.contains(['*', '?', '[', '{', '\\']);
+        let lines = if is_pattern {
+            self.session.list_from(dir, flags.trim_end())
+        } else {
+            self.session.list(&format!("{flags}{dir}"))
+        };
+        let lines = match lines {
+            Err(err) if is_refusal(&err) => Vec::new(),
+            lines => lines.map_err(ftp_error)?,
+        };
+        let entries = parse_listing(&lines, false).into_iter();
+        Ok(entries.map(|entry| (entry.name, entry.kind)).collect())
+    }
+}
+
+/// Whether the server answered that it does not do it, and goes on.
+fn is_refusal(err: &FtpError) -> bool {
+    matches!(err, FtpError::UnexpectedResponse(reply) if reply.status.code() != 421)
 }
 
 /// An FTP or FTPS server, browsed and changed through the [`Backend`] trait.
@@ -959,14 +1056,34 @@ impl Backend for FtpBackend {
         })
     }
 
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        let removed = self.with(folder, |inner, dir| inner.remove_links(dir, &names))?;
+        Ok(removed.into_iter().map(OsString::from).collect())
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,
         _confirmed: Confirmed,
     ) -> Result<(), BackendError> {
-        self.with(location, |inner, path| match inner.stat(path)?.kind {
-            EntryKind::Dir => inner.delete_tree(path),
-            EntryKind::File | EntryKind::Symlink => inner.session.rm(path).map_err(ftp_error),
+        self.with(location, |inner, path| {
+            if inner.stat(path)?.kind != EntryKind::Dir {
+                return inner.session.rm(path).map_err(ftp_error);
+            }
+            if let Some((dir, name)) = split_parent(path) {
+                if !inner.remove_links(dir, &[name.to_owned()])?.is_empty() {
+                    return Ok(());
+                }
+            }
+            inner.delete_tree(path)
         })
     }
 }
