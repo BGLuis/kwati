@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+use gpui::{point, px, AppContext as _, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use kwati_core::Location;
 use kwati_gui::actions::OpenSettings;
 use kwati_gui::state::AppState;
@@ -111,6 +111,11 @@ fn settings_window_leads_to_the_report(cx: &mut TestAppContext) {
     let (main, cx) = cx.add_window_view(|window, cx| MainView::new(state, window, cx));
     let explorer = cx.update(|window, _| window.window_handle());
     cx.dispatch_action(OpenSettings);
+    main.update_in(cx, |main, window, cx| {
+        main.context_menu.update(cx, |menu, cx| {
+            menu.open_at(point(px(300.), px(300.)), window, cx)
+        });
+    });
     cx.run_until_parked();
 
     let settings = cx.update(|_, cx| WindowRegistry::settings(cx)).unwrap();
@@ -129,6 +134,15 @@ fn settings_window_leads_to_the_report(cx: &mut TestAppContext) {
                 if report.path.starts_with(&dir)),
             "{dialog:?}"
         );
+        assert!(
+            !main.context_menu.read(cx).is_open(),
+            "the menu would lie over the report"
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    main.read_with(cx, |main, cx| {
+        let dialog = &main.dialogs.read(cx).current_dialog;
+        assert_eq!(*dialog, DialogKind::None, "the report has the keyboard");
     });
     fs::remove_dir_all(&dir).unwrap();
 }

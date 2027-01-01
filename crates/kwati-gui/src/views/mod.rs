@@ -1451,6 +1451,8 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Drawn above the dialogs.
+        self.context_menu.update(cx, |menu, cx| menu.close(cx));
         self.open_dialog(window, cx, |dialogs, cx| {
             dialogs.open_report_problem(logging::default_path(), cx)
         });
