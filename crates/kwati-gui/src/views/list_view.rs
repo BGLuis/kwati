@@ -36,6 +36,7 @@ use kwati_core::{
     LIST_ICON_SIZE_STEP, MAX_GRID_ICON_SIZE, MAX_LIST_ICON_SIZE, MIN_GRID_ICON_SIZE,
     MIN_LIST_ICON_SIZE,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::actions::navigation::{
     open_with_system, ClearSelection, GoBack, GoForward, GoUp, OpenContextMenu, OpenSelected,
@@ -60,7 +61,7 @@ use crate::components::{
     animated_icon_sized, fast_icon_for_entry, probe_entry_icon, render_resolved_icon,
     rescale_scroll_y, resolve_icon_color, scroll_list_to_px, uniform_list_scroll_metrics,
     uniform_list_scrollbar, variable_list_scroll_metrics, variable_list_scrollbar, Ellipsize,
-    IconMotion, IconName, ScrollbarDrag, ScrollbarState, SpecialFolders,
+    IconMotion, IconName, ScrollbarDrag, ScrollbarState, SpecialFolders, UniformListScrollMetrics,
 };
 use crate::layout::SHEET_BORDER;
 use crate::motion::{
@@ -394,6 +395,19 @@ impl GroupedGridLayout {
         }
     }
 
+    /// Where the row of the entry at `ix` starts.
+    fn entry_top(&self, ix: usize) -> Option<Pixels> {
+        let &(row_ix, _) = self.entry_pos.get(ix)?;
+        self.row_tops.get(row_ix).copied().map(px)
+    }
+
+    fn first_entry_from(&self, row_ix: usize) -> Option<usize> {
+        self.rows.get(row_ix..)?.iter().find_map(|row| match row {
+            GroupedGridRow::Tiles { start, .. } => Some(*start),
+            GroupedGridRow::Header { .. } => None,
+        })
+    }
+
     fn row_at_y(&self, y: f32) -> Option<usize> {
         let count = self.rows.len();
         if count == 0 || y < 0.0 || y >= *self.row_tops.last().unwrap_or(&0.0) {
@@ -517,6 +531,9 @@ pub struct ListView {
     pub scroll_handle: UniformListScrollHandle,
     pub grouped_list_state: ListState,
     grouped_layout: GroupedGridLayout,
+    /// The rows of `drawn_listing` and how far they were scrolled, once those of a new listing
+    /// replaced them.
+    replaced_grouped_layout: Option<(GroupedGridLayout, Pixels)>,
     followed_file: Option<FollowedFile>,
     pub scrollbar_state: ScrollbarState,
     pub scrollbar_drag: Rc<RefCell<ScrollbarDrag>>,
@@ -626,6 +643,7 @@ impl ListView {
             scroll_handle: UniformListScrollHandle::new(),
             grouped_list_state: ListState::new(0, ListAlignment::Top, px(320.)),
             grouped_layout: GroupedGridLayout::default(),
+            replaced_grouped_layout: None,
             followed_file: None,
             scrollbar_state: ScrollbarState::default(),
             scrollbar_drag: Rc::new(RefCell::new(ScrollbarDrag::default())),
@@ -991,10 +1009,7 @@ impl ListView {
             // Rows of a listing that was itself replaced before it was drawn.
             return Some((scroll, None));
         }
-        let first = old.rows.get(top_row..)?.iter().find_map(|row| match row {
-            GroupedGridRow::Tiles { start, .. } => Some(*start),
-            GroupedGridRow::Header { .. } => None,
-        })?;
+        let first = old.first_entry_from(top_row)?;
         let old_top = |ix: usize| px(old.row_tops[old.entry_pos[ix].0]);
         let screen_end = scroll + self.grouped_list_state.viewport_bounds().size.height;
         let on_screen = (first..old.entry_pos.len()).take_while(|ix| old_top(*ix) < screen_end);
@@ -1021,9 +1036,7 @@ impl ListView {
     /// Where the row of the entry at `ix` starts in the grouped grid, measured down from the top
     /// of the visible area; negative when the row starts above it.
     pub fn grouped_row_y(&self, ix: usize) -> Option<Pixels> {
-        let layout = &self.grouped_layout;
-        let &(row_ix, _) = layout.entry_pos.get(ix)?;
-        Some(px(*layout.row_tops.get(row_ix)?) - self.grouped_scroll_px())
+        Some(self.grouped_layout.entry_top(ix)? - self.grouped_scroll_px())
     }
 
     fn grouped_scroll_px(&self) -> Pixels {
@@ -1076,10 +1089,14 @@ impl ListView {
             self.grouped_list_state
                 .reset(self.grouped_layout.rows.len());
             // A list at its start stays there.
-            if !is_new_listing || scroll <= px(0.) {
-                return;
+            let kept = if is_new_listing && scroll > px(0.) {
+                self.kept_grouped_scroll(&old, top_row, scroll, followed, state)
+            } else {
+                None
+            };
+            if !force_reset && old.revision == self.last_listing_revision {
+                self.replaced_grouped_layout = Some((old, scroll));
             }
-            let kept = self.kept_grouped_scroll(&old, top_row, scroll, followed, state);
             if let Some((target, followed)) = kept {
                 let row_tops = &self.grouped_layout.row_tops;
                 scroll_list_to_px(&self.grouped_list_state, row_tops, target);
@@ -2814,7 +2831,9 @@ pub fn fit_two_line_label(
         return (clean.into_owned(), None);
     };
 
-    let split_ix = boundary.ix;
+    let split_ix = readable_split(&clean, boundary.ix, |rest| {
+        truncate_line_with_wrapper(&mut wrapper, rest, safe_width) == rest
+    });
     if split_ix == 0 || split_ix >= clean.len() {
         return (
             truncate_line_with_wrapper(&mut wrapper, &clean, safe_width),
@@ -2852,17 +2871,55 @@ pub fn fit_two_line_label(
 
 fn truncate_line_with_wrapper(wrapper: &mut LineWrapper, text: &str, max_width: Pixels) -> String {
     let mut runs = Vec::new();
-    let truncated = wrapper.truncate_line(
-        SharedString::from(text.to_owned()),
-        max_width,
-        "…",
-        &mut runs,
-    );
-    if truncated.ends_with('…') {
-        truncated.to_string()
-    } else {
-        "…".to_string()
+    // Returns `text` whole when it is wider than `max_width` by less than 1 px, which is the margin
+    // that `fit_two_line_label` leaves.
+    wrapper
+        .truncate_line(
+            SharedString::from(text.to_owned()),
+            max_width,
+            "…",
+            &mut runs,
+        )
+        .to_string()
+}
+
+/// Moves `split_ix`, where the line wrapper cuts `text`, back to where no closing mark starts the
+/// second line: the wrapper cuts before any character that is not part of a word. That is the
+/// nearest space or opening bracket, or else the character before the marks. Neither may cut off
+/// the end of a second line that `fits` as the wrapper cut it.
+fn readable_split(text: &str, split_ix: usize, mut fits: impl FnMut(&str) -> bool) -> usize {
+    let is_closing = |c| ")]}!?;’”»…、。，．）］｝」』】》〉！？：；".contains::<char>(c);
+    let is_opening = |c| "([{‘“«（［｛「『【《〈".contains::<char>(c);
+    if !text[split_ix..].trim_start().starts_with(is_closing) {
+        return split_ix;
     }
+    let mut between_words = None;
+    let mut before_marks = None;
+    let mut characters = text[..split_ix].grapheme_indices(true).rev().peekable();
+    while let Some((ix, character)) = characters.next() {
+        let Some(&(_, previous)) = characters.peek() else {
+            break;
+        };
+        if character.starts_with(is_closing)
+            || character.starts_with(char::is_whitespace)
+            || previous.starts_with(is_opening)
+        {
+            continue;
+        }
+        if character.starts_with(is_opening) || previous.starts_with(char::is_whitespace) {
+            between_words = Some(ix).filter(|ix| !text[..*ix].trim().is_empty());
+            break;
+        }
+        before_marks.get_or_insert(ix);
+    }
+    let mut fits_from = |ix: &usize| fits(text[*ix..].trim_start());
+    between_words
+        .filter(&mut fits_from)
+        .or_else(|| before_marks.filter(&mut fits_from))
+        .or_else(|| Some(split_ix).filter(&mut fits_from))
+        .or(between_words)
+        .or(before_marks)
+        .unwrap_or(split_ix)
 }
 
 /// Computes how many `104 px` tiles fit horizontally inside `width` with `12 px` outer
@@ -5227,11 +5284,12 @@ impl ListView {
         state: &AppState,
         view_mode: ViewMode,
         cols: usize,
-        scroll_top: usize,
+        scroll: &UniformListScrollMetrics,
         row_h_px: f32,
         now: Instant,
         reduced: bool,
     ) -> Option<PreparedListing> {
+        let replaced_layout = self.replaced_grouped_layout.take();
         if state.listing_revision == self.last_listing_revision
             && self.last_location.as_ref() == Some(&state.current_location)
         {
@@ -5239,6 +5297,7 @@ impl ListView {
         }
 
         let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
+        let has_arrived = state.arrival_revision > self.last_listing_revision;
         self.last_listing_revision = state.listing_revision;
         self.last_location = Some(state.current_location.clone());
         if let Some(rubber_band) = &mut self.rubber_band {
@@ -5266,14 +5325,7 @@ impl ListView {
 
         let previous = std::mem::replace(&mut self.drawn_listing, state.listing());
 
-        if dir_changed
-            || matches!(
-                state.last_arrival,
-                NavigationDirection::Visit
-                    | NavigationDirection::Back
-                    | NavigationDirection::Forward
-            )
-        {
+        if dir_changed || has_arrived {
             self.hovered_location = None;
             self.pressed_location = None;
             self.reorder_offsets.clear();
@@ -5295,7 +5347,15 @@ impl ListView {
 
         // Same directory update (sort, filter, insert, or delete).
         if !reduced {
-            let entry_scroll_top = if view_mode == ViewMode::Grid {
+            let scroll_top = scroll.current_top;
+            let is_grouped = state.is_grouped_grid();
+            let entry_scroll_top = if is_grouped {
+                let layout = &self.grouped_layout;
+                layout
+                    .row_at_y(scroll.scroll_px / px(1.))
+                    .and_then(|row_ix| layout.first_entry_from(row_ix))
+                    .unwrap_or(0)
+            } else if view_mode == ViewMode::Grid {
                 scroll_top * cols
             } else {
                 scroll_top
@@ -5361,21 +5421,29 @@ impl ListView {
             {
                 let loc = entry_location(&state.current_location, entry);
                 if let Some(&old_ix) = previous.index.get(&entry.path) {
-                    if old_ix != new_ix {
+                    let grouped_delta = replaced_layout.as_ref().filter(|_| is_grouped).and_then(
+                        |(old, old_scroll)| {
+                            let old_y = old.entry_top(old_ix)? - *old_scroll;
+                            let new_y = self.grouped_layout.entry_top(new_ix)? - scroll.scroll_px;
+                            Some((old_y - new_y) / px(1.))
+                        },
+                    );
+                    let from_delta_px = grouped_delta.unwrap_or_else(|| {
                         let delta_rows = if view_mode == ViewMode::Grid {
                             (old_ix / cols) as isize - (new_ix / cols) as isize
                         } else {
                             old_ix as isize - new_ix as isize
                         };
-                        if delta_rows != 0 {
-                            self.reorder_offsets.insert(
-                                loc,
-                                ReorderOffset {
-                                    from_delta_px: delta_rows as f32 * row_h_px,
-                                    started_at: now,
-                                },
-                            );
-                        }
+                        delta_rows as f32 * row_h_px
+                    });
+                    if from_delta_px.abs() >= 0.5 {
+                        self.reorder_offsets.insert(
+                            loc,
+                            ReorderOffset {
+                                from_delta_px,
+                                started_at: now,
+                            },
+                        );
                     }
                 } else if state.highlighted_inserts.contains_key(&loc)
                     || state.last_change_origin == EntryChangeOrigin::UserAction
@@ -5474,7 +5542,6 @@ impl Render for ListView {
             self.last_view_mode = view_mode;
             self.last_grouped_grid = is_grouped_grid;
             self.exiting_rows.clear();
-            self.reorder_offsets.clear();
             self.hovered_location = None;
             self.pressed_location = None;
             if view_mode != ViewMode::Grid {
@@ -5533,15 +5600,20 @@ impl Render for ListView {
                     fallback_visible,
                 )
             };
+            let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
             let replaced_listing = self.sync_listing_transitions(
                 state,
                 view_mode,
                 cols,
-                scroll_metrics.current_top,
+                &scroll_metrics,
                 row_h_px,
                 now,
                 r,
             );
+            if mode_changed {
+                // The rows of the previous view had other heights.
+                self.reorder_offsets.clear();
+            }
             if state.icon_config.active != self.cached_icon_prefs {
                 self.cached_icon_prefs = state.icon_config.active.clone();
                 self.resolved_icon_cache.clear();
@@ -5554,7 +5626,6 @@ impl Render for ListView {
             }
             let desired_bucket = thumbnail_bucket_px(grid_icon_px);
             let desired_folder_bucket = folder_preview_bucket_px(grid_icon_px);
-            let dir_changed = self.last_location.as_ref() != Some(&state.current_location);
             if mode_changed || dir_changed || view_mode != ViewMode::Grid {
                 self.thumbnail_bucket_px = desired_bucket;
                 self.folder_preview_bucket = desired_folder_bucket;
@@ -5859,14 +5930,7 @@ impl Render for ListView {
         let app_state_list_ext_drag = self.app_state.clone();
         let scroll_top_entry = if is_grouped_grid {
             self.grouped_layout
-                .rows
-                .get(current_top..)
-                .and_then(|tail| {
-                    tail.iter().find_map(|r| match r {
-                        GroupedGridRow::Tiles { start, .. } => Some(*start),
-                        GroupedGridRow::Header { .. } => None,
-                    })
-                })
+                .first_entry_from(current_top)
                 .unwrap_or(0)
         } else if view_mode == ViewMode::Grid {
             current_top * cols
@@ -7197,6 +7261,255 @@ mod tests {
                     "{column:?}"
                 );
             }
+        }
+    }
+
+    /// Shows a list on its own, in a window of 1000 x 700 px and with full motion.
+    fn show_list(
+        cx: &mut TestAppContext,
+        set_up: impl FnOnce(&mut AppState),
+    ) -> (Entity<ListView>, &mut gpui::VisualTestContext) {
+        let (list, cx) = cx.add_window_view(|_, cx| {
+            let state = cx.new(|_| {
+                let mut state = AppState::new(Location::Local("/nowhere".into()));
+                state.settings.motion_preference = kwati_core::MotionPreference::Full;
+                set_up(&mut state);
+                state
+            });
+            ListView::new(state, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        cx.run_until_parked();
+        // The columns of a grid follow the width of the frame before.
+        list.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        (list, cx)
+    }
+
+    fn change(
+        list: &Entity<ListView>,
+        cx: &mut gpui::VisualTestContext,
+        change: impl FnOnce(&mut AppState),
+    ) {
+        list.update(cx, |list, cx| {
+            list.app_state.update(cx, |state, cx| {
+                change(state);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    /// Pictures of a large zoom take more memory, so a folder opened after zooming out again must
+    /// not ask for them.
+    #[gpui::test]
+    fn a_folder_opened_after_zooming_out_gets_small_pictures(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("kwati_zoomed_out_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("folder")).unwrap();
+        let (list, cx) = show_list(cx, |state| {
+            state.settings.view_mode = ViewMode::Grid;
+            state.settings.grid_icon_size = 48;
+            state.navigate_to(Location::Local(root.clone()));
+        });
+        let sizes = |cx: &mut gpui::VisualTestContext| {
+            list.read_with(cx, |list, _| {
+                (list.thumbnails.max_px(), list.folder_previews.width_px())
+            })
+        };
+        let small = sizes(cx);
+        change(&list, cx, |state| state.settings.grid_icon_size = 128);
+        let large = sizes(cx);
+        assert!(large.0 > small.0 && large.1 > small.1);
+        change(&list, cx, |state| state.settings.grid_icon_size = 48);
+        assert_eq!(sizes(cx), large, "the pictures on screen stay as they are");
+
+        change(&list, cx, |state| {
+            state.navigate_to(Location::Local(root.join("folder")));
+        });
+        assert_eq!(sizes(cx), small);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn sorting_does_not_play_the_entrance_of_a_folder_again(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!("kwati_sort_entrance_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("folder")).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(root.join("folder").join(name), "").unwrap();
+        }
+        let folder = Location::Local(root.join("folder"));
+        for reduced in [false, true] {
+            let (list, cx) = show_list(cx, |state| {
+                if reduced {
+                    state.settings.motion_preference = kwati_core::MotionPreference::Reduced;
+                }
+                state.navigate_to(Location::Local(root.clone()));
+            });
+            let entrance = |cx: &mut gpui::VisualTestContext| {
+                list.read_with(cx, |list, _| list.nav_anim.map(|(start, _)| start))
+            };
+            let sliding = |cx: &mut gpui::VisualTestContext| {
+                list.read_with(cx, |list, _| list.reorder_offsets.len())
+            };
+            change(&list, cx, |state| state.navigate_to(folder.clone()));
+            let opened = entrance(cx);
+            assert_eq!(opened.is_some(), !reduced);
+
+            change(&list, cx, |state| {
+                state.set_current_sort(SortColumn::Name, SortDirection::Descending)
+            });
+            assert!(entrance(cx).is_none_or(|start| Some(start) == opened));
+            assert_eq!(sliding(cx), if reduced { 0 } else { 2 });
+
+            // Opening the folder that is already shown is an entrance of its own.
+            change(&list, cx, |state| state.navigate_to(folder.clone()));
+            assert_eq!(entrance(cx).is_some(), !reduced);
+            assert!(reduced || entrance(cx) != opened);
+            assert_eq!(sliding(cx), 0);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The rows of the previous view had other heights, so no tile has a place to slide from.
+    #[gpui::test]
+    fn nothing_slides_when_the_view_changes(cx: &mut TestAppContext) {
+        let list_as = |view_mode, is_grouped| {
+            move |state: &mut AppState| {
+                state.set_group_items(is_grouped);
+                state.set_view_mode(view_mode);
+            }
+        };
+        let grid = list_as(ViewMode::Grid, false);
+        let grouped_grid = list_as(ViewMode::Grid, true);
+        let details = list_as(ViewMode::Details, true);
+        for (case, before, after) in [
+            ("grouped", grid, grouped_grid),
+            ("ungrouped", grouped_grid, grid),
+            ("from details", details, grouped_grid),
+            ("to details", grouped_grid, details),
+        ] {
+            // A folder comes first, or under its letter in a grouped grid, so the order changes.
+            let (list, cx) = show_list(cx, |state| {
+                let file = |name: String| {
+                    let path = Path::new("/nowhere").join(&name);
+                    Entry::new(name.into(), path, false)
+                };
+                let folder = Entry::new("z".into(), "/nowhere/z".into(), true);
+                let files = ('a'..='y').map(|letter| file(format!("{letter}.txt")));
+                state.set_entries(std::iter::once(folder).chain(files).collect());
+                before(state);
+            });
+            let first = |cx: &mut gpui::VisualTestContext| {
+                list.read_with(cx, |list, _| list.drawn_listing.entries[0].display_name())
+            };
+            let first_before = first(cx);
+            change(&list, cx, after);
+            assert_ne!(first(cx), first_before, "{case}");
+            list.read_with(cx, |list, _| {
+                assert!(list.reorder_offsets.is_empty(), "{case}");
+            });
+        }
+    }
+
+    /// The screen starts in the middle of the list, where as many rows are titles as are tiles.
+    #[gpui::test]
+    fn tiles_of_a_grouped_grid_slide_from_where_they_were(cx: &mut TestAppContext) {
+        let files = |names: &[String]| -> Vec<Entry> {
+            let mut names = names.to_vec();
+            names.sort();
+            names
+                .iter()
+                .map(|name| Entry::new(name.into(), Path::new("/nowhere").join(name), false))
+                .collect()
+        };
+        let letters: Vec<_> = ('a'..='z').map(|letter| format!("{letter}.txt")).collect();
+        let without_o: Vec<_> = letters.iter().filter(|n| *n != "o.txt").cloned().collect();
+        let more = |letter: char| {
+            let new = (0..30).map(|i| format!("{letter}{i:02}.txt"));
+            letters.iter().cloned().chain(new).collect::<Vec<_>>()
+        };
+        let until_n = letters[..14].to_vec();
+
+        type Change = Box<dyn FnOnce(&mut AppState)>;
+        let list_them = |names: &[String]| -> Change {
+            let entries = files(names);
+            Box::new(move |state| state.set_entries(entries))
+        };
+        let reverse: Change =
+            Box::new(|state| state.set_current_sort(SortColumn::Name, SortDirection::Descending));
+        let cases = [
+            ("a file on screen leaves", list_them(&without_o), true),
+            ("files arrive on screen", list_them(&more('o')), true),
+            (
+                "files arrive above the screen",
+                list_them(&more('b')),
+                false,
+            ),
+            (
+                "the end of the list comes closer",
+                list_them(&until_n),
+                true,
+            ),
+            ("the order is reversed", reverse, true),
+        ];
+        for (case, new_listing, moves_tiles) in cases {
+            let (list, cx) = show_list(cx, |state| {
+                state.settings.group_items = true;
+                state.settings.view_mode = ViewMode::Grid;
+                state.group_items = true;
+                state.view_mode = ViewMode::Grid;
+                state.set_entries(files(&letters));
+            });
+            let heights = |cx: &mut gpui::VisualTestContext| -> HashMap<Location, f32> {
+                list.read_with(cx, |list, cx| {
+                    let entries = list.app_state.read(cx).entries.iter().enumerate();
+                    entries
+                        .map(|(ix, e)| (e.into(), list.grouped_row_y(ix).unwrap() / px(1.)))
+                        .collect()
+                })
+            };
+            list.update(cx, |list, cx| {
+                list.grouped_list_state.scroll_to(ListOffset {
+                    item_ix: 26,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let before = heights(cx);
+            let n = Location::Local("/nowhere/n.txt".into());
+            assert!((0. ..200.).contains(&before[&n]), "{}", before[&n]);
+
+            change(&list, cx, new_listing);
+
+            let after = heights(cx);
+            let (slides, screen) = list.read_with(cx, |list, _| {
+                let slides: HashMap<_, _> = list
+                    .reorder_offsets
+                    .iter()
+                    .map(|(location, slide)| (location.clone(), slide.from_delta_px))
+                    .collect();
+                let screen = list.grouped_list_state.viewport_bounds().size.height;
+                (slides, screen / px(1.))
+            });
+            let on_screen = after.iter().filter(|(location, y)| {
+                before.contains_key(location) && (0. ..screen).contains(*y)
+            });
+            let mut moved = 0;
+            for (location, y) in on_screen {
+                let expected = before[location] - y;
+                let slide = slides.get(location).copied().unwrap_or(0.);
+                assert!(
+                    (slide - expected).abs() < 1.,
+                    "{case}: {location:?} slides {slide} px instead of {expected} px"
+                );
+                moved += usize::from(expected.abs() >= 1.);
+            }
+            assert_eq!(moved > 0, moves_tiles, "{case}: {moved} tiles moved");
         }
     }
 }
