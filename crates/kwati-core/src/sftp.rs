@@ -378,28 +378,44 @@ impl SftpBackend {
         Ok(self.rt.block_on(op).map_err(sftp_error)?)
     }
 
-    fn delete_tree(&self, path: &str) -> Result<(), BackendError> {
+    /// `parent` is the real path of the folder that holds `path`, when the server told it. Someone
+    /// may put a link in the place of any folder on the way, and everything goes by path.
+    fn delete_tree(&self, path: &str, parent: Option<&str>) -> Result<(), BackendError> {
         let entries = self.block(self.sftp.read_dir(path))?;
+        let real = self.real_folder(path)?;
+        // The server may write the last name in another way than it lists it.
+        let holder = real.as_deref().and_then(|real| real.rsplit_once('/'));
+        if let (Some((holder, _)), Some(parent)) = (holder, parent) {
+            if holder != parent.trim_end_matches('/') {
+                return Err(replaced(path));
+            }
+        }
         for (n, entry) in entries.enumerate() {
-            let is_dir = entry.file_type() == FileType::Dir;
-            // Where a link leads, a folder of this name would pass its own check.
-            let is_due = is_dir || n % FILES_PER_CHECK == 0;
-            if is_due && self.exists(path)? != Some(FileType::Dir) {
-                let message = format!("{path} was replaced meanwhile, so what is there was kept");
-                return Err(io::Error::other(message).into());
+            if n > 0 && n % FILES_PER_CHECK == 0 && self.real_folder(path)? != real {
+                return Err(replaced(path));
             }
             let name = entry.file_name();
             if name == "." || name == ".." {
                 continue;
             }
             let child = format!("{}/{name}", path.trim_end_matches('/'));
-            if is_dir {
-                self.delete_tree(&child)?;
+            if entry.file_type() == FileType::Dir {
+                self.delete_tree(&child, real.as_deref())?;
             } else {
                 self.block(self.sftp.remove_file(child))?;
             }
         }
         self.block(self.sftp.remove_dir(path))
+    }
+
+    /// The real path of the folder `path`, if the server tells it. Fails when there is a link now,
+    /// which the path alone would not show on a server that does not follow it.
+    fn real_folder(&self, path: &str) -> Result<Option<String>, BackendError> {
+        if self.exists(path)? != Some(FileType::Dir) {
+            return Err(replaced(path));
+        }
+        let real = self.block(self.sftp.canonicalize(path)).ok();
+        Ok(real.filter(|real| real.starts_with('/')))
     }
 
     fn exists(&self, path: &str) -> Result<Option<FileType>, BackendError> {
@@ -409,6 +425,11 @@ impl SftpBackend {
             Err(err) => Err(err),
         }
     }
+}
+
+fn replaced(path: &str) -> BackendError {
+    let message = format!("{path} was replaced meanwhile, so what is there was kept");
+    io::Error::other(message).into()
 }
 
 enum Credential {
@@ -613,7 +634,7 @@ impl Backend for SftpBackend {
     ) -> Result<(), BackendError> {
         let path = self.path(location)?;
         match self.exists(&path)? {
-            Some(FileType::Dir) => self.delete_tree(&path),
+            Some(FileType::Dir) => self.delete_tree(&path, None),
             _ => self.block(self.sftp.remove_file(path)),
         }
     }

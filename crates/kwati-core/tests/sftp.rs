@@ -273,6 +273,32 @@ fn sftp_delete_symlink_never_follows() {
     assert_eq!(s.get("keep/file"), b"safe");
 }
 
+/// Its real path is not the one that was typed.
+#[cfg(unix)]
+#[test]
+fn sftp_a_folder_chosen_behind_a_symlink_is_deleted() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    for dir in ["real", "real/T é", "real/T é/inner"] {
+        s.backend.create_dir(&s.at(dir)).unwrap();
+    }
+    s.put("real/T é/inner/f", b"1");
+    std::os::unix::fs::symlink("real", s.at("link").path()).unwrap();
+
+    s.backend
+        .delete_permanently(&s.at("link/T é"), Confirmed::user_confirmed())
+        .unwrap();
+
+    assert!(s.backend.stat(&s.at("real/T é")).is_err());
+    assert_eq!(
+        s.backend.stat(&s.at("link")).unwrap().kind,
+        EntryKind::Symlink
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn sftp_deleting_or_moving_a_folder_keeps_what_its_links_lead_to() {
@@ -319,7 +345,7 @@ fn sftp_deleting_or_moving_a_folder_keeps_what_its_links_lead_to() {
 #[test]
 fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
     const ENTRIES: usize = 1000;
-    for (has_folders, lost) in [(false, 50), (true, 1)] {
+    for (inner, has_folders, lost) in [("", false, 50), ("", true, 1), ("sub", false, 50)] {
         let s = Server::new();
         if !std::path::Path::new(&s.dir).is_dir() {
             eprintln!(
@@ -329,7 +355,8 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
         }
         let [folder, keep, gone] = ["t", "keep", "gone"].map(|dir| s.at(dir).path().to_owned());
         for dir in [&folder, &keep] {
-            fs::create_dir(dir).unwrap();
+            let dir = dir.join(inner);
+            fs::create_dir_all(&dir).unwrap();
             for n in 0..ENTRIES {
                 let entry = dir.join(n.to_string());
                 if has_folders {
@@ -339,7 +366,7 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
                 }
             }
         }
-        let count = |dir: &std::path::Path| fs::read_dir(dir).unwrap().count();
+        let count = |dir: &std::path::Path| fs::read_dir(dir.join(inner)).unwrap().count();
 
         let deleted = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -353,9 +380,13 @@ fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
 
         assert!(count(&gone) > 0, "replaced too late");
         let kept = count(&keep);
-        assert!(kept >= ENTRIES - lost, "{has_folders} {kept} {deleted:?}");
+        assert!(
+            kept >= ENTRIES - lost,
+            "{inner} {has_folders} {kept} {deleted:?}"
+        );
         let err = deleted.unwrap_err().to_string();
-        assert!(err.contains("/t was replaced"), "{has_folders} {err}");
+        let path = s.at("t").path().display().to_string();
+        assert!(err.contains(&path) && err.contains("was replaced"), "{err}");
     }
 }
 
