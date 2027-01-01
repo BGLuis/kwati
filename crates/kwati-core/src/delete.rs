@@ -27,14 +27,29 @@ impl Confirmed {
 /// ```
 pub fn delete_permanently(paths: &[PathBuf], _confirmed: Confirmed) -> io::Result<()> {
     for path in paths {
-        let is_real_dir = fs::symlink_metadata(path)?.is_dir();
-        if is_real_dir {
+        let file_type = fs::symlink_metadata(path)?.file_type();
+        if file_type.is_dir() {
             fs::remove_dir_all(path)?;
+        } else if is_dir_link(file_type) {
+            fs::remove_dir(path)?;
         } else {
             fs::remove_file(path)?;
         }
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn is_dir_link(_file_type: fs::FileType) -> bool {
+    false
+}
+
+/// Windows removes a symlink to a folder, and a junction, only as a folder.
+#[cfg(windows)]
+fn is_dir_link(file_type: fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    file_type.is_symlink_dir()
 }
 
 #[cfg(not(windows))]

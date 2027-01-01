@@ -1238,3 +1238,38 @@ fn a_read_only_folder_that_holds_something_stays_as_it_was() {
     assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "a");
     assert!(fs::metadata(&folder).unwrap().permissions().readonly());
 }
+
+#[cfg(windows)]
+#[test]
+fn a_local_folder_that_holds_links_to_folders_is_moved_to_a_server() {
+    let dir = TestDir::new("move_dir_links");
+    let target = dir.path.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep.txt"), "keep").unwrap();
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    std::os::windows::fs::symlink_dir(&target, src.join("symlink")).unwrap();
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(src.join("junction"))
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(junction.success());
+    let server = MemBackend::with(&[("/dest", None)]);
+
+    move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
+    assert!(!src.exists());
+    assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+}
