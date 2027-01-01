@@ -1,23 +1,24 @@
 //! The windows beside the explorer, each of which is open at most once.
 
 use gpui::{
-    prelude::*, px, size, App, Bounds, Entity, Global, Pixels, Size, Subscription, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions,
+    prelude::*, px, size, App, Bounds, Entity, Global, Pixels, Size, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions,
 };
 
 use crate::state::AppState;
 use crate::views::{MainView, SettingsView};
 
-/// Ties every window to the `kwati.desktop` entry. Wayland activates no window without it.
+/// The app id of every window, by which desktops group them. gpui does not ask Wayland to
+/// activate a window that has none.
 pub const APP_ID: &str = "kwati";
 
 const SETTINGS_SIZE: Size<Pixels> = size(px(760.), px(660.));
 const SETTINGS_MIN_SIZE: Size<Pixels> = size(px(520.), px(420.));
 
 /// Observe it as a global to learn when one of its windows opens or closes.
+#[derive(Default)]
 pub struct WindowRegistry {
     settings: Option<WindowHandle<SettingsView>>,
-    _window_closed: Subscription,
 }
 
 impl Global for WindowRegistry {}
@@ -62,12 +63,12 @@ impl WindowRegistry {
             )
             .map_err(|err| format!("Não foi possível abrir as configurações: {err}"))?;
 
-        // A window being updated cannot be closed, and the Settings window may be the one.
-        let window_closed = cx.on_window_closed(|cx| cx.defer(Self::on_window_closed));
-        cx.set_global(Self {
-            settings: Some(settings),
-            _window_closed: window_closed,
-        });
+        if !cx.has_global::<Self>() {
+            // A window being updated cannot be closed, and the Settings window may be the one.
+            cx.on_window_closed(|cx| cx.defer(Self::on_window_closed))
+                .detach();
+        }
+        cx.default_global::<Self>().settings = Some(settings);
         Ok(())
     }
 
