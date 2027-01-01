@@ -403,7 +403,8 @@ impl SmbBackend {
     }
 
     /// Fails when `location` is no longer the folder that was surveyed. Someone may have put a link
-    /// in its place, and not every server tells where an entry behind one really is.
+    /// in its place, and not every server tells where an entry behind one really is. It may also be
+    /// the next of two that Samba lists under one name.
     fn refuse_replaced(&self, location: &Location, tree: &Tree) -> Result<(), BackendError> {
         let now = self
             .open_itself(location)
@@ -416,7 +417,7 @@ impl SmbBackend {
         if is_same {
             return Ok(());
         }
-        let replaced = io::Error::other("it was replaced by something else");
+        let replaced = io::Error::other("something else has this name now");
         Err(stopped(location, replaced.into()))
     }
 
