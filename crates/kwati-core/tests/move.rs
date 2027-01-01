@@ -743,6 +743,21 @@ fn a_target_that_appears_while_its_file_is_copied_is_not_replaced() {
 }
 
 #[test]
+fn a_free_name_taken_late_gives_the_next_number() {
+    let t = TestDir::new("late_free_name");
+    let (src, dest) = (t.path().join("f.txt"), t.path().join("dest"));
+    fs::create_dir(&dest).unwrap();
+    fs::write(&src, "mine").unwrap();
+    fs::write(dest.join("f.txt"), "old").unwrap();
+    let mut take_name = when_all_is_copied(|| fs::write(dest.join("f (1).txt"), "theirs").unwrap());
+
+    copy_entry(&src, &dest, &options(), &mut take_name).unwrap();
+
+    assert_eq!(fs::read_to_string(dest.join("f (2).txt")).unwrap(), "mine");
+    assert_eq!(contents(&dest), ["mine", "old", "theirs"]);
+}
+
+#[test]
 fn a_late_target_survives_a_cancelled_copy() {
     let t = TestDir::new("late_target_cancelled");
     let (src, dest) = tree(t.path());

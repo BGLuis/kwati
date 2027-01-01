@@ -450,6 +450,8 @@ impl Folder {
 
 struct Target {
     path: PathBuf,
+    /// The path that `path` is a free name for, or `path` itself.
+    wanted: PathBuf,
     /// Whether something was there, which the job merges into or takes the place of.
     existed: bool,
     /// Whether the policy decided to replace the file that is there.
@@ -457,9 +459,10 @@ struct Target {
 }
 
 impl Target {
-    fn free(path: PathBuf) -> Self {
+    fn at(wanted: &Path) -> Self {
         Self {
-            path,
+            path: wanted.to_path_buf(),
+            wanted: wanted.to_path_buf(),
             existed: false,
             replaces: false,
         }
@@ -646,14 +649,12 @@ impl Job<'_> {
     ) -> io::Result<Option<Target>> {
         let existing = match fs::symlink_metadata(dst) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(Some(Target::free(dst.to_path_buf())))
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Some(Target::at(dst))),
             Err(err) => return Err(err),
         };
         let existed = Target {
             existed: true,
-            ..Target::free(dst.to_path_buf())
+            ..Target::at(dst)
         };
         let name = dst.file_name().unwrap_or_default();
         let mut policy = self.options.policy;
@@ -686,7 +687,10 @@ impl Job<'_> {
                 }
                 Ok(Some(existed))
             }
-            ConflictPolicy::KeepBoth => Ok(Some(Target::free(unique_name(dst)))),
+            ConflictPolicy::KeepBoth => Ok(Some(Target {
+                path: unique_name(dst),
+                ..Target::at(dst)
+            })),
         }
     }
 
@@ -770,7 +774,7 @@ impl Job<'_> {
             if self.options.policy == ConflictPolicy::Skip {
                 return Ok(None);
             }
-            let free = unique_name(&target.path);
+            let free = unique_name(&target.wanted);
             if free == dst {
                 return Err(err);
             }
