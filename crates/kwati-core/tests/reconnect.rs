@@ -57,6 +57,11 @@ impl Backend for FlakyBackend {
         self.fail()
     }
 
+    fn remove_dir(&self, _: &Location) -> Result<(), BackendError> {
+        self.counters.writes.fetch_add(1, Ordering::SeqCst);
+        self.fail()
+    }
+
     fn delete_permanently(&self, _: &Location, _: Confirmed) -> Result<(), BackendError> {
         self.counters.writes.fetch_add(1, Ordering::SeqCst);
         self.fail()
@@ -128,6 +133,20 @@ fn reconnect_never_retries_writes() {
     assert!(backend
         .delete_permanently(&root(), Confirmed::user_confirmed())
         .is_err());
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+}
+
+/// A move between servers ends with it, and every server is reached through this wrapper.
+#[test]
+fn reconnect_removes_an_empty_folder_without_retrying() {
+    let (backend, counters) = setup(0, Failure::Dropped, 5);
+    backend.remove_dir(&root()).unwrap();
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+
+    let (backend, counters) = setup(1, Failure::Dropped, 5);
+    assert!(is_dropped_connection(
+        &backend.remove_dir(&root()).unwrap_err()
+    ));
     assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
 }
 

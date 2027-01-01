@@ -1206,7 +1206,7 @@ impl Backend for LocalBackend {
     }
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
-        Ok(std::fs::remove_dir(local_path(location)?)?)
+        Ok(delete::remove_dir(local_path(location)?)?)
     }
 
     fn delete_permanently(

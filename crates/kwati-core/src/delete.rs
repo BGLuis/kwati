@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Proof that the user was asked and agreed to a permanent delete.
 ///
@@ -35,6 +35,35 @@ pub fn delete_permanently(paths: &[PathBuf], _confirmed: Confirmed) -> io::Resul
         }
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn remove_dir(path: &Path) -> io::Result<()> {
+    fs::remove_dir(path)
+}
+
+/// Windows refuses to remove a folder with the read-only attribute, which Explorer sets on those
+/// with an icon of their own. Unlike `fs::remove_dir_all`, `fs::remove_dir` does not ignore it.
+#[cfg(windows)]
+pub(crate) fn remove_dir(path: &Path) -> io::Result<()> {
+    use crate::apply_windows_readonly;
+
+    let Err(err) = fs::remove_dir(path) else {
+        return Ok(());
+    };
+    let is_read_only_dir =
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && meta.permissions().readonly());
+    if err.kind() != io::ErrorKind::PermissionDenied
+        || !is_read_only_dir
+        || apply_windows_readonly(path, false).is_err()
+    {
+        return Err(err);
+    }
+    let removed = fs::remove_dir(path);
+    if removed.is_err() {
+        let _ = apply_windows_readonly(path, true);
+    }
+    removed
 }
 
 /// ```compile_fail,E0061

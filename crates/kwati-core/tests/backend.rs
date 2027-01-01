@@ -1115,3 +1115,44 @@ fn folders_that_differ_only_in_case_are_told_apart() {
     assert_eq!(server.get("/a/App"), Some(None));
     assert_eq!(server.get("/a/App/app"), None);
 }
+
+/// Explorer sets the attribute on every folder with an icon of its own.
+#[cfg(windows)]
+#[test]
+fn a_read_only_local_folder_is_moved_to_a_server() {
+    let dir = TestDir::new("move_read_only");
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    kwati_core::apply_windows_readonly(&src, true).unwrap();
+    let server = MemBackend::with(&[("/dest", None)]);
+
+    move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
+    assert!(!src.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_only_folder_that_holds_something_stays_as_it_was() {
+    let dir = TestDir::new("remove_read_only");
+    let folder = dir.path.join("docs");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.txt"), "a").unwrap();
+    kwati_core::apply_windows_readonly(&folder, true).unwrap();
+
+    let removed = LocalBackend::new().remove_dir(&Location::Local(folder.clone()));
+
+    assert!(removed.is_err());
+    assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "a");
+    assert!(fs::metadata(&folder).unwrap().permissions().readonly());
+}
