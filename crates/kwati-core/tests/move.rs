@@ -651,6 +651,63 @@ fn a_file_that_the_move_itself_wrote_is_not_replaced() {
     }
 }
 
+/// On FAT the times are two seconds apart, and some mounts have none, so an old file may have the
+/// length and the time of one that the move has just written.
+#[test]
+fn an_old_target_with_the_time_of_a_new_file_is_still_replaced_or_skipped() {
+    for policy in [ConflictPolicy::Replace, ConflictPolicy::Skip] {
+        for transfer in [Transfer::Move, Transfer::Copy] {
+            let case = format!("{policy:?} {transfer:?}");
+            let t = TestDir::new("same_time");
+            let (src, dest) = (t.path().join("src"), t.path().join("dest"));
+            let arrived = dest.join("src");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir_all(&arrived).unwrap();
+            let names = ["a", "b", "c", "d", "e", "f"];
+            for name in names {
+                fs::write(src.join(name), format!("new {name}")).unwrap();
+            }
+            let in_target = match policy {
+                ConflictPolicy::Skip => &names[..3],
+                _ => &names,
+            };
+            for name in in_target {
+                fs::write(arrived.join(name), format!("old {name}")).unwrap();
+            }
+            let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+            let read = |name: &str| fs::read_to_string(arrived.join(name)).unwrap_or_default();
+
+            let outcome = transfer.run(&src, &dest, &opts, &mut |_| {
+                let is_new = |name: &&&str| read(name).starts_with("new");
+                let Some(new) = names.iter().find(is_new) else {
+                    return;
+                };
+                let meta = fs::metadata(arrived.join(new)).unwrap();
+                for old in names.iter().filter(|name| read(name).starts_with("old")) {
+                    let file = fs::File::options().write(true).open(arrived.join(old));
+                    file.unwrap()
+                        .set_modified(meta.modified().unwrap())
+                        .unwrap();
+                }
+            });
+
+            assert_eq!(outcome.unwrap(), CopyOutcome::Completed, "{case}");
+            assert_eq!(
+                fs::read_dir(&arrived).unwrap().count(),
+                names.len(),
+                "{case}"
+            );
+            for name in names {
+                let skips = policy == ConflictPolicy::Skip && in_target.contains(&name);
+                let age = if skips { "old" } else { "new" };
+                assert_eq!(read(name), format!("{age} {name}"), "{case}");
+                let stays = skips || transfer == Transfer::Copy;
+                assert_eq!(src.join(name).exists(), stays, "{case}: {name}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_target_that_appears_while_its_file_is_copied_is_not_replaced() {
     for policy in [
