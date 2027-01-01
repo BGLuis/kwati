@@ -1577,14 +1577,15 @@ impl DialogsView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.op_generation != gen {
-                    return;
-                }
-                this.pending_op = false;
+                // The deletion goes on even if the dialog was closed meanwhile.
                 this.app_state.update(cx, |state, cx| {
                     let _ = apply_delete_report(state, report);
                     cx.notify();
                 });
+                if this.op_generation != gen {
+                    return;
+                }
+                this.pending_op = false;
                 this.close(cx);
             });
         })
@@ -1620,14 +1621,15 @@ impl DialogsView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.op_generation != gen {
-                    return;
-                }
-                this.pending_op = false;
+                // The deletion goes on even if the dialog was closed meanwhile.
                 this.app_state.update(cx, |state, cx| {
                     let _ = apply_empty_trash_result(state, report);
                     cx.notify();
                 });
+                if this.op_generation != gen {
+                    return;
+                }
+                this.pending_op = false;
                 this.close(cx);
             });
         })
