@@ -381,7 +381,10 @@ impl SftpBackend {
     fn delete_tree(&self, path: &str) -> Result<(), BackendError> {
         let entries = self.block(self.sftp.read_dir(path))?;
         for (n, entry) in entries.enumerate() {
-            if n % FILES_PER_CHECK == 0 && self.exists(path)? != Some(FileType::Dir) {
+            let is_dir = entry.file_type() == FileType::Dir;
+            // Where a link leads, a folder of this name would pass its own check.
+            let is_due = is_dir || n % FILES_PER_CHECK == 0;
+            if is_due && self.exists(path)? != Some(FileType::Dir) {
                 let message = format!("{path} was replaced meanwhile, so what is there was kept");
                 return Err(io::Error::other(message).into());
             }
@@ -390,7 +393,7 @@ impl SftpBackend {
                 continue;
             }
             let child = format!("{}/{name}", path.trim_end_matches('/'));
-            if entry.file_type() == FileType::Dir {
+            if is_dir {
                 self.delete_tree(&child)?;
             } else {
                 self.block(self.sftp.remove_file(child))?;

@@ -521,6 +521,10 @@ impl Inner {
         let links = self.remove_links(path, &folders)?;
         folders.retain(|name| !links.contains(name));
         for name in folders {
+            // Where a link leads, a folder of this name would pass its own check.
+            if self.remove_new_link(path)? {
+                return Ok(());
+            }
             let path = child(path, &name);
             if !self.remove_new_link(&path)? {
                 self.delete_tree(&path)?;

@@ -543,6 +543,32 @@ fn a_folder_replaced_with_a_link_while_others_are_emptied_is_not_entered() {
     }
 }
 
+/// What the link leads to has real folders of the same names.
+#[test]
+fn a_folder_replaced_with_a_link_while_its_folders_are_emptied_is_left() {
+    let nodes = [
+        ("/keep", None),
+        ("/keep/b", None),
+        ("/keep/b/f", Some("k")),
+        ("/t", None),
+        ("/t/a", None),
+        ("/t/b", None),
+        ("/t/b/f", Some("f")),
+    ];
+    let server = Server::with_links(Links::Told, &nodes, &[]);
+    *server.swap.lock().unwrap() = Some(Swap {
+        after: "/t/a",
+        folder: "/t",
+        target: "/keep",
+    });
+
+    let deleted = delete(&server, "/t");
+
+    assert_eq!(kept(&server), 3);
+    deleted.unwrap();
+    assert!(server.links().is_empty());
+}
+
 /// By then the server has listed `/t` itself, without more spaces than one before it.
 #[test]
 fn a_name_that_starts_with_a_space_is_known_without_others_beside_it() {
