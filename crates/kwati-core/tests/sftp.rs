@@ -275,6 +275,48 @@ fn sftp_delete_symlink_never_follows() {
 
 #[cfg(unix)]
 #[test]
+fn sftp_deleting_or_moving_a_folder_keeps_what_its_links_lead_to() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    for dir in ["keep", "keep/sub", "dest"] {
+        s.backend.create_dir(&s.at(dir)).unwrap();
+    }
+    s.put("keep/sub/file", b"safe");
+    for moves in [false, true] {
+        for dir in ["t", "t/sub"] {
+            s.backend.create_dir(&s.at(dir)).unwrap();
+        }
+        for (link, target) in [
+            ("t/out", "../keep"),
+            ("t/sub/out", "../../keep"),
+            ("t/file", "../keep/sub/file"),
+            ("t/up", ".."),
+            ("t/twin", "sub"),
+            ("t/broken", "nowhere"),
+        ] {
+            std::os::unix::fs::symlink(target, s.at(link).path()).unwrap();
+        }
+
+        if moves {
+            let options = CopyOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(false)));
+            let (from, dest) = (s.at("t"), s.at("dest"));
+            let _ = move_between(&s.backend, &from, &s.backend, &dest, &options, &mut |_| {});
+        } else {
+            s.backend
+                .delete_permanently(&s.at("t"), Confirmed::user_confirmed())
+                .unwrap();
+            assert!(s.backend.stat(&s.at("t")).is_err());
+        }
+
+        assert_eq!(s.get("keep/sub/file"), b"safe", "{moves}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sftp_move_recognises_a_folder_reached_through_a_symlink() {
     let s = Server::new();
     if !std::path::Path::new(&s.dir).is_dir() {
