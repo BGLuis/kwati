@@ -103,6 +103,9 @@ pub fn is_likely_hidden_handler(app: &AppInfo) -> bool {
 /// Lists applications registered to open local `path` (including directories as `inode/directory`
 /// on Linux), ordered by match strength: `Default > Added > Exact > Alias > Subclass > Other`.
 ///
+/// On Linux, `OnlyShowIn`/`NotShowIn` leave out the applications of other desktops, except those
+/// that `mimeapps.list` names as the default or as an added association.
+///
 /// Returns an empty list when no registered application matches.
 pub fn applications_for(path: &Path) -> Vec<AppInfo> {
     if path.as_os_str().is_empty() {
@@ -628,6 +631,7 @@ mod linux {
         mimes: Vec<String>,
         no_display: bool,
         terminal: bool,
+        shown_in_desktop: bool,
     }
 
     fn exec_basename_for_icon(exec: &str) -> Option<String> {
@@ -717,6 +721,9 @@ mod linux {
                 let Some(Some(entry)) = parse_desktop_file(id.to_string(), &content) else {
                     continue;
                 };
+                if !entry.shown_in_desktop {
+                    continue;
+                }
                 let Some(icon) = entry.icon.filter(|s| !s.trim().is_empty()) else {
                     continue;
                 };
@@ -1460,11 +1467,31 @@ mod linux {
             .collect()
     }
 
+    /// Whether `OnlyShowIn`/`NotShowIn` let an entry be listed in `desktops`, where the first
+    /// desktop named by either key decides.
+    fn is_shown_in(
+        desktops: &[String],
+        only_show_in: Option<&[String]>,
+        not_show_in: &[String],
+    ) -> bool {
+        for desktop in desktops {
+            if only_show_in.is_some_and(|only| only.contains(desktop)) {
+                return true;
+            }
+            if not_show_in.contains(desktop) {
+                return false;
+            }
+        }
+        only_show_in.is_none()
+    }
+
     /// Parses a `.desktop` file `[Desktop Entry]` section.
     ///
     /// Returns `Some(None)` if `Hidden=true` (so the caller masks lower-precedence entries with the
-    /// same desktop ID), `None` if invalid, filtered by `OnlyShowIn`/`NotShowIn`, or `TryExec` is
-    /// missing, or `Some(Some(entry))`.
+    /// same desktop ID), `None` if invalid or `TryExec` is missing, or `Some(Some(entry))`.
+    ///
+    /// `OnlyShowIn`/`NotShowIn` only say where an entry is listed, so they are left in
+    /// `shown_in_desktop` for the caller: an application the user chose still opens its files.
     fn parse_desktop_file(id: String, content: &str) -> Option<Option<DesktopEntry>> {
         let locale = current_locale();
         let desktops = current_desktops();
@@ -1486,7 +1513,7 @@ mod linux {
         let mut try_exec: Option<String> = None;
         let mut icon: Option<String> = None;
         let mut mimes = Vec::new();
-        let mut only_show_in: Vec<String> = Vec::new();
+        let mut only_show_in: Option<Vec<String>> = None;
         let mut not_show_in: Vec<String> = Vec::new();
         let mut hidden = false;
         let mut no_display = false;
@@ -1528,7 +1555,7 @@ mod linux {
                 "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
                 "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
                 "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
-                "OnlyShowIn" => only_show_in = parse_desktop_list(val),
+                "OnlyShowIn" => only_show_in = Some(parse_desktop_list(val)),
                 "NotShowIn" => not_show_in = parse_desktop_list(val),
                 "MimeType" => {
                     for m in val.split(';') {
@@ -1546,12 +1573,6 @@ mod linux {
             return Some(None);
         }
         if entry_type.as_deref() != Some("Application") {
-            return None;
-        }
-        if !only_show_in.is_empty() && !desktops.iter().any(|d| only_show_in.contains(d)) {
-            return None;
-        }
-        if !not_show_in.is_empty() && desktops.iter().any(|d| not_show_in.contains(d)) {
             return None;
         }
         if let Some(ref te) = try_exec {
@@ -1572,6 +1593,7 @@ mod linux {
             mimes,
             no_display,
             terminal,
+            shown_in_desktop: is_shown_in(desktops, only_show_in.as_deref(), &not_show_in),
         }))
     }
 
@@ -1878,6 +1900,11 @@ mod linux {
                     return None;
                 }
                 let entry = entries.get(&id)?.clone();
+                let is_listed_in_mimeapps =
+                    matches!(kind, AppMatchKind::Default | AppMatchKind::Added);
+                if !entry.shown_in_desktop && !is_listed_in_mimeapps {
+                    return None;
+                }
                 let is_default = active_default.as_deref() == Some(id.as_str());
                 Some(entry.into_app_info(is_default, kind))
             })
@@ -2011,7 +2038,7 @@ mod linux {
         }
         let mut apps: Vec<AppInfo> = entries
             .into_values()
-            .filter(|e| include_hidden || !e.no_display)
+            .filter(|e| e.shown_in_desktop && (include_hidden || !e.no_display))
             .map(|e| e.into_app_info(false, AppMatchKind::Other))
             .collect();
         apps.sort_by(|a, b| {
@@ -3014,46 +3041,32 @@ Exec=/bin/sh %f
         }
 
         #[test]
-        fn filters_only_show_in_and_not_show_in() {
-            let only_gnome = "\
-[Desktop Entry]
-Type=Application
-Name=GNOME Tool
-OnlyShowIn=GNOME;
-Exec=/bin/sh %f
-";
-            assert!(
-                parse_desktop_file_with_env("g.desktop".into(), only_gnome, None, &[]).is_none()
-            );
-            assert!(parse_desktop_file_with_env(
-                "g.desktop".into(),
-                only_gnome,
-                None,
-                &["gnome".into()]
-            )
-            .is_some());
+        fn only_show_in_and_not_show_in_follow_the_order_of_the_current_desktops() {
+            let shown = |keys: &str, desktops: &[&str]| {
+                let content =
+                    format!("[Desktop Entry]\nType=Application\nName=Tool\nExec=tool\n{keys}\n");
+                let desktops: Vec<String> = desktops.iter().map(|d| d.to_string()).collect();
+                parse_desktop_file_with_env("tool.desktop".into(), &content, None, &desktops)
+                    .unwrap()
+                    .unwrap()
+                    .shown_in_desktop
+            };
 
-            let not_kde = "\
-[Desktop Entry]
-Type=Application
-Name=Non-KDE Tool
-NotShowIn=KDE;
-Exec=/bin/sh %f
-";
-            assert!(parse_desktop_file_with_env(
-                "nk.desktop".into(),
-                not_kde,
-                None,
-                &["kde".into()]
-            )
-            .is_none());
-            assert!(parse_desktop_file_with_env(
-                "nk.desktop".into(),
-                not_kde,
-                None,
-                &["hyprland".into()]
-            )
-            .is_some());
+            assert!(shown("", &[]));
+            assert!(shown("", &["kde"]));
+
+            assert!(shown("OnlyShowIn=GNOME;", &["ubuntu", "gnome"]));
+            assert!(!shown("OnlyShowIn=GNOME;", &["kde"]));
+            assert!(!shown("OnlyShowIn=GNOME;", &[]));
+            assert!(!shown("OnlyShowIn=", &["kde"]));
+
+            assert!(!shown("NotShowIn=KDE;", &["kde"]));
+            assert!(shown("NotShowIn=KDE;", &["hyprland"]));
+            assert!(shown("NotShowIn=KDE;", &[]));
+
+            let both = "OnlyShowIn=GNOME;\nNotShowIn=Ubuntu;";
+            assert!(shown(both, &["gnome", "ubuntu"]));
+            assert!(!shown(both, &["ubuntu", "gnome"]));
         }
 
         #[test]

@@ -1045,6 +1045,10 @@ fn desktop_entry_without_icon_inherits_icon_by_exec_basename() {
         "[Desktop Entry]\nType=Application\nName=Example Editor\nExec=myeditor %F\nIcon=myeditor-icon\nMimeType=application/x-example;\n",
     );
     write_file(
+        &data_home.join("applications/kde-editor.desktop"),
+        "[Desktop Entry]\nType=Application\nName=KDE Editor\nExec=myeditor %F\nIcon=kde-icon\nOnlyShowIn=KDE;\n",
+    );
+    write_file(
         &data_home.join("applications/myeditor-2.desktop"),
         "[Desktop Entry]\nType=Application\nName=myeditor\nExec=myeditor\nMimeType=text/plain;\nNoDisplay=true\n",
     );
@@ -1186,4 +1190,120 @@ fn terminal_app_without_any_terminal_fails_instead_of_running_unseen() {
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!marker.exists(), "the application ran without a terminal");
+}
+
+#[cfg(target_os = "linux")]
+fn write_desktop_specific_apps(data_home: &Path) {
+    write_file(
+        &data_home.join("mime/globs2"),
+        "50:application/x-kwatidesk:*.kwatidesk\n",
+    );
+    for (id, show_in) in [
+        ("anywhere", ""),
+        ("kde-only", "OnlyShowIn=KDE;\n"),
+        ("not-hyprland", "NotShowIn=Hyprland;\n"),
+    ] {
+        write_file(
+            &data_home.join(format!("applications/{id}.desktop")),
+            &format!(
+                "[Desktop Entry]\nType=Application\nName={id}\nExec=/bin/true %f\n{show_in}MimeType=application/x-kwatidesk;\n"
+            ),
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn open_with_lists_only_apps_shown_in_the_current_desktop() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("show_in");
+    let data_home = root.path.join("data");
+    let mut env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &root.path.join("config")),
+        ("XDG_DATA_DIRS", &root.path.join("sys_data")),
+        ("XDG_CONFIG_DIRS", &root.path.join("sys_config")),
+    ]);
+    write_desktop_specific_apps(&data_home);
+    let file = root.path.join("a.kwatidesk");
+    write_file(&file, "abc");
+
+    for (desktop, expected) in [
+        ("Hyprland", vec!["anywhere.desktop"]),
+        (
+            "KDE",
+            vec![
+                "anywhere.desktop",
+                "kde-only.desktop",
+                "not-hyprland.desktop",
+            ],
+        ),
+        ("", vec!["anywhere.desktop", "not-hyprland.desktop"]),
+    ] {
+        env.set_str("XDG_CURRENT_DESKTOP", desktop);
+        let ids: Vec<String> = applications_for(&file).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, expected, "XDG_CURRENT_DESKTOP={desktop}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn app_chosen_by_the_user_is_kept_on_a_desktop_that_does_not_show_it() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("show_in_chosen");
+    let data_home = root.path.join("data");
+    let mut env = EnvGuard::set(&[
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CONFIG_HOME", &root.path.join("config")),
+        ("XDG_DATA_DIRS", &root.path.join("sys_data")),
+        ("XDG_CONFIG_DIRS", &root.path.join("sys_config")),
+    ]);
+    write_desktop_specific_apps(&data_home);
+    let file = root.path.join("a.kwatidesk");
+    write_file(&file, "abc");
+    env.set_str("XDG_CURRENT_DESKTOP", "Hyprland");
+
+    set_default_application("application/x-kwatidesk", "kde-only.desktop").expect("set default");
+    add_association("application/x-kwatidesk", "not-hyprland.desktop").expect("associate");
+
+    let apps = applications_for(&file);
+    let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "kde-only.desktop",
+            "not-hyprland.desktop",
+            "anywhere.desktop"
+        ]
+    );
+    assert!(apps[0].is_default);
+    let info = resolve_mime_info(&file).expect("mime info");
+    assert!(!info.configured_default_missing, "it is installed");
+    let defaults = list_default_associations();
+    assert_eq!(defaults.len(), 1);
+    assert!(!defaults[0].missing, "it is installed");
+    assert!(resolve_desktop_entry_by_id("kde-only.desktop").is_some());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn desktop_file_run_by_the_user_launches_on_a_desktop_that_does_not_show_it() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = TestDir::new("show_in_run");
+    let marker = root.path.join("app.argv");
+    let app_bin = root.path.join("gui_app");
+    write_argv_recorder(&app_bin, &marker);
+    let entry = root.path.join("kde-only.desktop");
+    write_file(
+        &entry,
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=KDE Only\nIcon=kde\nExec={}\nOnlyShowIn=KDE;\n",
+            app_bin.display()
+        ),
+    );
+    let mut env = EnvGuard::set(&[]);
+    env.set_str("XDG_CURRENT_DESKTOP", "Hyprland");
+
+    launch_executable(&entry, false).expect("run the desktop file");
+    assert_eq!(wait_for_marker(&marker).trim(), "gui_app");
 }
