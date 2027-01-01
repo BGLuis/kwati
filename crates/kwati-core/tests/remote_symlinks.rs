@@ -44,6 +44,8 @@ struct Server {
     marks: Marks,
     /// What someone else does when the first entry is deleted.
     late: Mutex<Option<Late>>,
+    /// What someone else does when the links among the folders of `/a/x` were removed.
+    after_links: Mutex<Option<Late>>,
 }
 
 impl Server {
@@ -69,6 +71,7 @@ impl Server {
             kind,
             marks: Marks::Normal,
             late: Mutex::new(None),
+            after_links: Mutex::new(None),
         }
     }
 
@@ -228,6 +231,11 @@ impl Backend for Server {
             if path.is_symlink() {
                 fs::remove_file(path)?;
                 removed.push(name.clone());
+            }
+        }
+        if folder.path() == Path::new("/a/x") {
+            if let Some(late) = self.after_links.lock().unwrap().take() {
+                late();
             }
         }
         Ok(removed)
@@ -560,10 +568,12 @@ fn a_move_keeps_what_a_folder_was_replaced_with_while_it_removes_the_source() {
         ("a/x", None),
         ("a/x/f", Some("f")),
         ("a/x/sub", None),
-        ("a/x/sub/g", Some("g")),
+        ("a/x/sub/deep", None),
+        ("a/x/sub/deep/g", Some("g")),
         ("b", None),
         ("keep", None),
-        ("keep/g", Some("other")),
+        ("keep/deep", None),
+        ("keep/deep/g", Some("other")),
     ];
     for kind in KINDS {
         let server = Server::new(kind, &nodes);
@@ -576,11 +586,56 @@ fn a_move_keeps_what_a_folder_was_replaced_with_while_it_removes_the_source() {
 
         let moved = server.transfer(true, "/a/x", "/b", ConflictPolicy::Skip);
 
-        for (file, content) in [("keep/g", "other"), ("gone/g", "g"), ("b/x/sub/g", "g")] {
+        for (file, content) in [
+            ("keep/deep/g", "other"),
+            ("gone/deep/g", "g"),
+            ("b/x/sub/deep/g", "g"),
+        ] {
             let kept = fs::read_to_string(server.root.join(file));
             let kept = kept.unwrap_or_default();
             assert_eq!(kept, content, "{kind:?} {file} {moved:?}");
         }
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x/sub was replaced"), "{kind:?} {err}");
+    }
+}
+
+/// What the folder is known by is from before it was copied.
+#[test]
+fn a_move_to_another_server_keeps_what_a_copied_folder_was_replaced_with() {
+    let nodes = [
+        ("a", None),
+        ("a/x", None),
+        ("a/x/sub", None),
+        ("a/x/sub/g", Some("g")),
+        ("keep", None),
+        ("keep/g", Some("other")),
+    ];
+    for kind in [Kind::Smb, Kind::Silent] {
+        let server = Server::new(kind, &nodes);
+        let other = Server::new(kind, &[("b", None)]);
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x/sub"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x/sub")).unwrap();
+        };
+        *server.after_links.lock().unwrap() = Some(Box::new(swap));
+        let dest = Location::Remote {
+            profile_id: "other".into(),
+            path: "/b".into(),
+        };
+
+        let moved = move_between(
+            &server,
+            &remote("/a/x"),
+            &other,
+            &dest,
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        );
+
+        let kept = fs::read_to_string(server.root.join("keep/g")).unwrap_or_default();
+        assert_eq!(kept, "other", "{kind:?} {moved:?}");
         let err = moved.unwrap_err().to_string();
         assert!(err.contains("/a/x/sub was replaced"), "{kind:?} {err}");
     }

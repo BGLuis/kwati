@@ -156,6 +156,7 @@ fn run(
         done: 0,
         total,
         ids: &known.ids,
+        removes_source: known.removes_source,
         root: from,
         scanned: folders.iter().cloned().collect(),
         folders,
@@ -323,7 +324,10 @@ impl MovedFolder {
             .collect();
         let links = match folders.as_slice() {
             [] => Vec::new(),
-            folders => src.remove_links(location, folders)?,
+            folders => {
+                refuse_replaced(src, location, ids)?;
+                src.remove_links(location, folders)?
+            }
         };
         let mut folder = Self {
             location: location.clone(),
@@ -342,18 +346,13 @@ impl MovedFolder {
                 folder.files.push(child);
             }
         }
-        if !folder.files.is_empty() {
-            ids.get(location)?;
-        }
         Ok(folder)
     }
 
     /// Returns whether the folder itself was removed too.
     fn remove(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
-        if !self.files.is_empty() && !self.is_still_there(src, ids)? {
-            let path = self.location.path().display();
-            let message = format!("{path} was replaced during the move, so what is there was kept");
-            return Err(io::Error::other(message).into());
+        if !self.files.is_empty() || !self.folders.is_empty() {
+            refuse_replaced(src, &self.location, ids)?;
         }
         for file in &self.files {
             src.delete_permanently(file, Confirmed::user_confirmed())?;
@@ -372,20 +371,29 @@ impl MovedFolder {
             Err(err) => Err(err),
         }
     }
+}
 
-    /// Whether no one has put a link in its place since.
-    fn is_still_there(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
-        if let Some(is_same) = ids.is_unchanged(&self.location)? {
-            return Ok(is_same);
-        }
-        if src.stat(&self.location)?.kind != EntryKind::Dir {
-            return Ok(false);
-        }
-        match (self.location.parent(), self.location.file_name()) {
-            (Some(dir), Some(name)) => Ok(src.remove_links(&dir, &[name.to_owned()])?.is_empty()),
-            _ => Ok(true),
-        }
+/// Fails when `folder`, which was copied, is another one now: someone may have put a link in its
+/// place. Where the server gives no ids, a link further up is not noticed.
+fn refuse_replaced(
+    src: &dyn Backend,
+    folder: &Location,
+    ids: &FolderIds,
+) -> Result<(), BackendError> {
+    let is_same = match ids.is_unchanged(folder)? {
+        Some(is_same) => is_same,
+        None if src.stat(folder)?.kind != EntryKind::Dir => false,
+        None => match (folder.parent(), folder.file_name()) {
+            (Some(dir), Some(name)) => src.remove_links(&dir, &[name.to_owned()])?.is_empty(),
+            _ => true,
+        },
+    };
+    if is_same {
+        return Ok(());
     }
+    let path = folder.path().display();
+    let message = format!("{path} was replaced during the move, so what is there was kept");
+    Err(io::Error::other(message).into())
 }
 
 fn is_denied(err: &BackendError) -> bool {
@@ -476,6 +484,7 @@ struct Job<'a> {
     done: u64,
     total: u64,
     ids: &'a FolderIds<'a>,
+    removes_source: bool,
     root: &'a Location,
     /// The folder `root` and those in it. Empty when it is a file.
     folders: Vec<Location>,
@@ -542,6 +551,10 @@ impl Job<'_> {
                 self.created.push(to.clone());
             } else {
                 self.merged.insert(to.clone(), false);
+            }
+            // Tells later whether the folder is still the one that was copied.
+            if self.removes_source {
+                self.ids.get(from)?;
             }
             for entry in list_all(self.src, from)?.iter() {
                 if !self.entry(&from.join(entry.name()), &to.join(entry.name()))? {
