@@ -10,6 +10,8 @@ use gpui::{
     div, px, rgb, size, App, AppContext as _, Asset, AssetSource, Context, Hsla, IntoElement,
     Render, TestAppContext, VisualTestContext, Window,
 };
+#[cfg(target_os = "linux")]
+use kwati_core::list_installed_themes;
 use kwati_core::{
     IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, Location,
     MotionPreference, PlaceEntry, ResolvedIcon,
@@ -119,6 +121,266 @@ fn icon_theme_inherits_from_parent_and_falls_back_to_spec_and_builtin() {
         resolver.resolve(&prefs, IconName::FileEbook.key_name(), 16),
         ResolvedIcon::BuiltIn
     );
+}
+
+/// A small copy of the layout of Breeze: `<context>/<size>` folders and names that are not those
+/// of the folders. Breeze Dark has no PDF icon, so that it must come from its parent.
+fn write_breeze(themes_root: &Path) {
+    for (folder, name, inherits, icons) in [
+        (
+            "breeze",
+            "Breeze",
+            "hicolor",
+            &[
+                "places/16/folder",
+                "mimetypes/16/text-x-generic",
+                "mimetypes/16/application-pdf",
+            ][..],
+        ),
+        (
+            "breeze-dark",
+            "Breeze Dark",
+            "breeze,hicolor",
+            &[
+                "places/16/folder",
+                "places/48/folder",
+                "mimetypes/16/text-x-generic",
+            ][..],
+        ),
+    ] {
+        let theme = themes_root.join(folder);
+        for icon in icons {
+            let path = theme.join(format!("{icon}.svg"));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, SAMPLE_SVG).unwrap();
+        }
+        let index = format!(
+            "[Icon Theme]\nName={name}\nName[pt_BR]=Brisa\nInherits={inherits}\n\
+             KDE-Extensions=.svg\n\n########## Directories\n\
+             Directories=mimetypes/16,places/16,places/48\n\
+             ScaledDirectories=mimetypes/16@2x,places/16@2x\n\n\
+             #16x16 - Fixed size - For small file type icons\n\
+             [mimetypes/16]\nSize=16\nContext=MimeTypes\nType=Fixed\n\n\
+             [mimetypes/16@2x]\nSize=16\nScale=2\nContext=MimeTypes\nType=Fixed\n\n\
+             [places/16]\nSize=16\nContext=Places\nType=Fixed\nMinSize=16\n\n\
+             [places/16@2x]\nSize=16\nScale=2\nContext=Places\nType=Fixed\nMinSize=16\n\n\
+             [places/48]\nSize=48\nContext=Places\nType=Fixed\n"
+        );
+        fs::write(theme.join("index.theme"), index).unwrap();
+    }
+}
+
+fn assert_breeze_dark_resolves(resolver: &IconResolver, themes_root: &Path) {
+    assert_resolves_as_breeze_dark("Breeze Dark", resolver, themes_root);
+}
+
+fn assert_resolves_as_breeze_dark(theme: &str, resolver: &IconResolver, themes_root: &Path) {
+    let prefs = IconPreferences {
+        base: IconSource::Theme(theme.into()),
+        ..IconPreferences::default()
+    };
+    for (icon, size, file) in [
+        (IconName::Folder, 16, "breeze-dark/places/16/folder.svg"),
+        (IconName::Folder, 48, "breeze-dark/places/48/folder.svg"),
+        (
+            IconName::FileText,
+            16,
+            "breeze-dark/mimetypes/16/text-x-generic.svg",
+        ),
+        (
+            IconName::FilePdf,
+            16,
+            "breeze/mimetypes/16/application-pdf.svg",
+        ),
+    ] {
+        assert_eq!(
+            resolver.resolve(&prefs, icon.key_name(), size),
+            ResolvedIcon::Image {
+                path: themes_root.join(file),
+                is_symbolic: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn breeze_dark_gives_its_own_icons_and_those_of_breeze() {
+    let dir = TempDir::new("breeze");
+    write_breeze(&dir.path);
+    assert_breeze_dark_resolves(
+        &IconResolver::with_base_paths(vec![dir.path.clone()]),
+        &dir.path,
+    );
+}
+
+#[test]
+fn a_folder_without_an_index_adds_icons_to_the_theme_of_its_name() {
+    let dir = TempDir::new("added_icons");
+    let (own, system) = (dir.path.join("own"), dir.path.join("system"));
+    write_breeze(&system);
+    let added = own.join("breeze-dark/mimetypes/16/application-pdf.svg");
+    fs::create_dir_all(added.parent().unwrap()).unwrap();
+    fs::write(&added, SAMPLE_SVG).unwrap();
+
+    let prefs = IconPreferences {
+        base: IconSource::Theme("breeze-dark".into()),
+        ..IconPreferences::default()
+    };
+    assert_eq!(
+        IconResolver::with_base_paths(vec![own, system]).resolve(&prefs, "file-pdf", 16),
+        ResolvedIcon::Image {
+            path: added,
+            is_symbolic: false,
+        }
+    );
+}
+
+/// The index of a cursor theme of KDE: a name, and nothing that leads to an icon.
+fn write_cursor_theme(theme_dir: &Path, name: &str) {
+    fs::create_dir_all(theme_dir.join("cursors")).unwrap();
+    let index = format!("[Icon Theme]\nName={name}\nComment={name} by the KDE VDG\n");
+    fs::write(theme_dir.join("index.theme"), index).unwrap();
+}
+
+#[test]
+fn an_exact_size_in_any_folder_beats_a_close_one_in_the_first() {
+    let dir = TempDir::new("exact_size");
+    let (own, system) = (dir.path.join("own"), dir.path.join("system"));
+    write_breeze(&system);
+    let own_large = own.join("breeze-dark/places/48/folder.svg");
+    fs::create_dir_all(own_large.parent().unwrap()).unwrap();
+    fs::write(&own_large, SAMPLE_SVG).unwrap();
+
+    let resolver = IconResolver::with_base_paths(vec![own, system.clone()]);
+    let prefs = IconPreferences {
+        base: IconSource::Theme("breeze-dark".into()),
+        ..IconPreferences::default()
+    };
+    for (size, path) in [
+        (16, system.join("breeze-dark/places/16/folder.svg")),
+        (48, own_large),
+    ] {
+        assert_eq!(
+            resolver.resolve(&prefs, "folder", size),
+            ResolvedIcon::Image {
+                path,
+                is_symbolic: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_cursor_theme_in_a_folder_of_the_same_name_does_not_hide_the_icons() {
+    let dir = TempDir::new("same_folder");
+    let (own, system) = (dir.path.join("own"), dir.path.join("system"));
+    write_cursor_theme(&own.join("breeze-dark"), "Breeze Dark");
+    write_breeze(&system);
+    assert_resolves_as_breeze_dark(
+        "breeze-dark",
+        &IconResolver::with_base_paths(vec![own, system.clone()]),
+        &system,
+    );
+}
+
+/// The test `name` again, in a process of its own: the folders of the system come from variables
+/// that all tests of a process share.
+#[cfg(target_os = "linux")]
+fn run_alone(name: &str, themes_root: &Path, variables: &[(&str, &Path)]) {
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env("KWATI_TEST_THEMES_ROOT", themes_root)
+        .envs(variables.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_theme_installed_while_kwati_runs_is_listed_and_drawn() {
+    let Some(themes_root) = std::env::var_os("KWATI_TEST_THEMES_ROOT").map(PathBuf::from) else {
+        let dir = TempDir::new("installed_late");
+        let themes_root = dir.path.join("data/icons");
+        fs::create_dir_all(&themes_root).unwrap();
+        return run_alone(
+            "a_theme_installed_while_kwati_runs_is_listed_and_drawn",
+            &themes_root,
+            &[
+                ("HOME", &dir.path),
+                ("XDG_DATA_HOME", &dir.path.join("data")),
+                ("XDG_DATA_DIRS", &dir.path.join("none")),
+            ],
+        );
+    };
+
+    assert!(list_installed_themes().is_empty());
+    write_breeze(&themes_root);
+    assert_eq!(list_installed_themes(), ["Breeze", "Breeze Dark"]);
+    assert_breeze_dark_resolves(&IconResolver::new(), &themes_root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cursor_theme_is_not_taken_for_the_icon_theme_of_its_name() {
+    let Some(themes_root) = std::env::var_os("KWATI_TEST_THEMES_ROOT").map(PathBuf::from) else {
+        let dir = TempDir::new("cursors");
+        let own = dir.path.join("data/icons");
+        write_cursor_theme(&own.join("breeze_cursors"), "Breeze Dark");
+        write_cursor_theme(&own.join("Breeze_Light"), "Breeze Light");
+        fs::create_dir_all(own.join("mine")).unwrap();
+        fs::write(
+            own.join("mine/index.theme"),
+            "[Icon Theme]\nName=My theme\nInherits=breeze-dark\n",
+        )
+        .unwrap();
+        let themes_root = dir.path.join("system/icons");
+        write_breeze(&themes_root);
+        return run_alone(
+            "a_cursor_theme_is_not_taken_for_the_icon_theme_of_its_name",
+            &themes_root,
+            &[
+                ("HOME", &dir.path),
+                ("XDG_DATA_HOME", &dir.path.join("data")),
+                ("XDG_DATA_DIRS", &dir.path.join("system")),
+            ],
+        );
+    };
+
+    let resolver = IconResolver::new();
+    assert_resolves_as_breeze_dark("My theme", &resolver, &themes_root);
+    assert_breeze_dark_resolves(&resolver, &themes_root);
+    assert_eq!(
+        list_installed_themes(),
+        ["Breeze", "Breeze Dark", "My theme"]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_listed_theme_is_drawn_when_the_data_variables_are_empty() {
+    let Some(themes_root) = std::env::var_os("KWATI_TEST_THEMES_ROOT").map(PathBuf::from) else {
+        let dir = TempDir::new("empty_variables");
+        let themes_root = dir.path.join(".local/share/icons");
+        write_breeze(&themes_root);
+        return run_alone(
+            "a_listed_theme_is_drawn_when_the_data_variables_are_empty",
+            &themes_root,
+            &[
+                ("HOME", &dir.path),
+                ("XDG_DATA_HOME", Path::new("")),
+                ("XDG_DATA_DIRS", Path::new("")),
+            ],
+        );
+    };
+
+    assert!(list_installed_themes().contains(&"Breeze Dark".to_string()));
+    assert_breeze_dark_resolves(&IconResolver::new(), &themes_root);
 }
 
 #[test]
