@@ -974,6 +974,32 @@ fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppCont
         let (l1, l2) = label("你好世界！你好", width_of("你好世界") + px(2.));
         assert_eq!((l1.as_str(), l2.as_deref()), ("你好世", Some("界！你好")));
 
+        // A better place that would cut off the end of the name is not taken.
+        for (name, line1, line2) in [
+            (
+                "CV (Joao_da_Silva_2026).docx",
+                "CV (Joao_da_Silva_202",
+                "6).docx",
+            ),
+            (
+                "a(relatorio_final_2026).pdf",
+                "a(relatorio_final_202",
+                "6).pdf",
+            ),
+            (" (123456789012345).jpg", " (12345678901234", "5).jpg"),
+            ("foto!2026_12_30.jpg", "foto", "!2026_12_30.jpg"),
+        ] {
+            let mark = name.find([')', '!']).unwrap();
+            let (l1, l2) = label(
+                name,
+                width_of(&name[..mark + 1]).max(width_of(line2)) + px(2.),
+            );
+            let (l1_tight, l2_tight) =
+                label(name, width_of(&name[..mark]).max(width_of(line2)) + px(2.));
+            assert_eq!((l1.as_str(), l2.as_deref()), (line1, Some(line2)), "{name}");
+            assert_eq!((l1_tight, l2_tight), (l1, l2), "{name}");
+        }
+
         for name in ["Meu relatorio.pdf", "relatorio_anual_2026.pdf"] {
             for quarters in 80..800 {
                 let width = px(quarters as f32 / 4.);
@@ -985,6 +1011,79 @@ fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppCont
             }
         }
     });
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Compares every label with the one that the line wrapper alone would give.
+#[gpui::test]
+fn labels_hide_no_more_than_the_line_wrapper_does(cx: &mut TestAppContext) {
+    let dir = fixture("grid_label_sweep", 0);
+    let (_main, cx) = open_window(cx, &dir);
+    let closing = [')', ']', '}', '!', '?', ';', '”', '！', '）', '。'];
+    let opening = ['(', '[', '{', '“', '（'];
+    let visible = |text: &str| -> String { text.split_whitespace().collect() };
+    let mut leading_marks = 0;
+
+    cx.update(|window, cx| {
+        let font = gpui::font(Fonts::get(cx).sans);
+        let mut wrapper = window.text_system().line_wrapper(font.clone(), BODY_SIZE);
+        for name in [
+            "Foto da praia (2).jpg",
+            "CV (Joao_da_Silva_2026).docx",
+            "a(relatorio_final_2026).pdf",
+            " (123456789012345).jpg",
+            " relatorio_final_2026!.pdf",
+            "  a).relatorio_final.pdf",
+            "(abc).relatorio_final_2026.pdf",
+            "foto ((2)).relatorio_final.pdf",
+            "foto!2026_12_30.jpg",
+            "Feliz ano novo!!! [2026].png",
+            "fotografe\u{301}).zip",
+            "你好世界！你好（二）。你好世界",
+            "“Ata” da reuniao; versao {final}?.odt",
+            "relatorio_financeiro_anual_2026_final.pdf",
+        ] {
+            for half_pixels in 80..520 {
+                let width = px(half_pixels as f32 / 2.);
+                let inner = width - px(1.);
+                let mut fits = |text: &str| {
+                    let text = gpui::SharedString::from(text.trim_start().to_owned());
+                    wrapper.truncate_line(text.clone(), inner, "…", &mut Vec::new()) == text
+                };
+                let (l1, l2) = fit_two_line_label(name, width, font.clone(), BODY_SIZE, window);
+                let shown = format!("{l1}{}", l2.as_deref().unwrap_or_default());
+                let case = format!("{name:?} in {width}: {l1:?} / {l2:?}");
+                assert!(fits(&l1) && l2.as_deref().is_none_or(&mut fits), "{case}");
+                assert_ne!(l2.as_deref(), Some("…"), "{case}");
+
+                let fragments = [gpui::LineFragment::text(name)];
+                let cut = window
+                    .text_system()
+                    .line_wrapper(font.clone(), BODY_SIZE)
+                    .wrap_line(&fragments, inner)
+                    .next()
+                    .map(|boundary| boundary.ix);
+                let is_whole = cut.is_none_or(|ix| fits(&name[ix..]));
+                if is_whole {
+                    assert_eq!(visible(&shown), visible(name), "{case}");
+                }
+                if l2.is_some_and(|line| line.starts_with(closing)) {
+                    leading_marks += 1;
+                    let is_avoidable = name[..cut.unwrap()].char_indices().any(|(ix, c)| {
+                        let before = &name[..ix];
+                        !before.trim().is_empty()
+                            && !before.ends_with(opening)
+                            && !c.is_whitespace()
+                            && !closing.contains(&c)
+                            && (!is_whole || fits(&name[ix..]))
+                    });
+                    assert!(!is_avoidable, "{case}");
+                }
+            }
+        }
+    });
+    assert!(leading_marks > 0, "no name had to start a line with a mark");
 
     let _ = fs::remove_dir_all(&dir);
 }

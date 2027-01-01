@@ -2831,7 +2831,9 @@ pub fn fit_two_line_label(
         return (clean.into_owned(), None);
     };
 
-    let split_ix = readable_split(&clean, boundary.ix);
+    let split_ix = readable_split(&clean, boundary.ix, |rest| {
+        truncate_line_with_wrapper(&mut wrapper, rest, safe_width) == rest
+    });
     if split_ix == 0 || split_ix >= clean.len() {
         return (
             truncate_line_with_wrapper(&mut wrapper, &clean, safe_width),
@@ -2881,16 +2883,17 @@ fn truncate_line_with_wrapper(wrapper: &mut LineWrapper, text: &str, max_width: 
         .to_string()
 }
 
-/// Moves `split_ix`, where the line wrapper cuts `text`, back to the nearest earlier place that
-/// does not leave a closing mark at the start of the second line: the wrapper cuts before any
-/// character that is not part of a word. Without such a place, the character before the marks goes
-/// with them.
-fn readable_split(text: &str, split_ix: usize) -> usize {
+/// Moves `split_ix`, where the line wrapper cuts `text`, back to where no closing mark starts the
+/// second line: the wrapper cuts before any character that is not part of a word. That is the
+/// nearest space or opening bracket, or else the character before the marks. Neither may cut off
+/// the end of a second line that `fits` as the wrapper cut it.
+fn readable_split(text: &str, split_ix: usize, mut fits: impl FnMut(&str) -> bool) -> usize {
     let is_closing = |c| ")]}!?;’”»…、。，．）］｝」』】》〉！？：；".contains::<char>(c);
     let is_opening = |c| "([{‘“«（［｛「『【《〈".contains::<char>(c);
     if !text[split_ix..].trim_start().starts_with(is_closing) {
         return split_ix;
     }
+    let mut between_words = None;
     let mut before_marks = None;
     let mut characters = text[..split_ix].grapheme_indices(true).rev().peekable();
     while let Some((ix, character)) = characters.next() {
@@ -2904,11 +2907,19 @@ fn readable_split(text: &str, split_ix: usize) -> usize {
             continue;
         }
         if character.starts_with(is_opening) || previous.starts_with(char::is_whitespace) {
-            return ix;
+            between_words = Some(ix).filter(|ix| !text[..*ix].trim().is_empty());
+            break;
         }
         before_marks.get_or_insert(ix);
     }
-    before_marks.unwrap_or(split_ix)
+    let mut fits_from = |ix: &usize| fits(text[*ix..].trim_start());
+    between_words
+        .filter(&mut fits_from)
+        .or_else(|| before_marks.filter(&mut fits_from))
+        .or_else(|| Some(split_ix).filter(&mut fits_from))
+        .or(before_marks)
+        .or(between_words)
+        .unwrap_or(split_ix)
 }
 
 /// Computes how many `104 px` tiles fit horizontally inside `width` with `12 px` outer
