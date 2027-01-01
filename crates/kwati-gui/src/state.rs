@@ -215,6 +215,9 @@ const MAX_RELOAD_PAUSE: Duration = Duration::from_secs(5);
 
 const JOB_TICK: Duration = Duration::from_millis(100);
 
+/// The size from which a freed listing, here of about 3 MB, is worth giving back to the system.
+const LARGE_LISTING_ENTRIES: usize = 10_000;
+
 /// How a finished directory load updates the browsing position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arrival {
@@ -337,14 +340,40 @@ impl PreparedListing {
         if *self.entries != *shown.entries {
             return self;
         }
+        let groups = self.groups.clone();
+        self.free();
         Self {
-            groups: self.groups,
+            groups,
             ..shown.clone()
         }
     }
 
     fn has_entries_of(&self, shown: &Self) -> bool {
         Arc::ptr_eq(&self.entries, &shown.entries)
+    }
+
+    /// Frees the listing on a background thread, because a large one takes long.
+    pub(crate) fn free_on(self, background: &BackgroundExecutor) {
+        background.spawn(async move { self.free() }).detach();
+    }
+
+    fn free(self) {
+        let Self {
+            entries,
+            index,
+            groups,
+        } = self;
+        drop((index, groups));
+        // The state and the view each free the listing they showed. Only the last of them has
+        // memory to give back.
+        let Some(entries) = Arc::into_inner(entries) else {
+            return;
+        };
+        let is_large = entries.len() >= LARGE_LISTING_ENTRIES;
+        drop(entries);
+        if is_large {
+            kwati_core::release_freed_memory();
+        }
     }
 }
 
@@ -2622,7 +2651,9 @@ impl AppState {
                     }
                     unwanted
                 });
-                background.spawn(async move { drop(unwanted) }).detach();
+                if let Ok(Some(unwanted)) = unwanted {
+                    unwanted.free_on(&background);
+                }
             }
         }));
     }
@@ -3390,8 +3421,7 @@ impl AppState {
         self.entry_index = listing.index;
         self.entry_groups = listing.groups;
         if let Some(foreground) = &self.foreground {
-            let background = foreground.cx.background_executor();
-            background.spawn(async move { drop(replaced) }).detach();
+            replaced.free_on(foreground.cx.background_executor());
         }
         let mut selection = std::mem::take(&mut self.selection);
         selection.retain(|location| {
