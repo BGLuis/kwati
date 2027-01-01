@@ -662,6 +662,7 @@ pub struct SidebarView {
     motion: MotionTracker<SidebarMotionKey>,
     resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
     cached_icon_prefs: IconPreferences,
+    cached_icon_generation: u64,
     _state_sub: Subscription,
     _device_poll: Task<()>,
     _place_poll: Task<()>,
@@ -768,6 +769,7 @@ impl SidebarView {
             motion: MotionTracker::new(),
             resolved_icon_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
+            cached_icon_generation: 0,
             _state_sub: state_sub,
             _device_poll: device_poll,
             _place_poll: place_poll,
@@ -784,8 +786,10 @@ impl SidebarView {
         prefs: &IconPreferences,
         resolver: &IconResolver,
     ) -> ResolvedIcon {
-        if *prefs != self.cached_icon_prefs {
+        let generation = resolver.generation();
+        if *prefs != self.cached_icon_prefs || generation != self.cached_icon_generation {
             self.cached_icon_prefs = prefs.clone();
+            self.cached_icon_generation = generation;
             self.resolved_icon_cache.clear();
         }
         let size_px = (icon_size / px(1.0)).round().max(1.0) as u16;

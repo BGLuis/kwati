@@ -10,16 +10,15 @@ use gpui::{
     div, px, rgb, size, App, AppContext as _, Asset, AssetSource, Context, Hsla, IntoElement,
     Render, TestAppContext, VisualTestContext, Window,
 };
-#[cfg(target_os = "linux")]
-use kwati_core::list_installed_themes;
 use kwati_core::{
-    IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, Location,
-    MotionPreference, PlaceEntry, ResolvedIcon,
+    list_installed_themes, IconColor, IconConfig, IconGroup, IconPreferences, IconResolver,
+    IconSource, Location, MotionPreference, PlaceEntry, ResolvedIcon,
 };
 use kwati_gui::components::{resolve_icon_color, Assets, IconName};
 use kwati_gui::state::AppState;
 use kwati_gui::theme::Theme;
-use kwati_gui::views::MainView;
+use kwati_gui::views::settings_view::SettingsSectionId;
+use kwati_gui::views::{MainView, SettingsView};
 
 struct TempDir {
     path: PathBuf,
@@ -431,6 +430,99 @@ fn icon_theme_deleted_custom_image_falls_back_to_builtin_and_symbolic_svg_loads(
     assert_eq!(
         resolver.resolve(&prefs, IconName::FilePdf.key_name(), 16),
         ResolvedIcon::BuiltIn
+    );
+}
+
+#[gpui::test]
+fn the_settings_warn_about_a_chosen_theme_that_gives_no_icon(cx: &mut TestAppContext) {
+    let dir = TempDir::new("no_icons");
+    write_breeze(&dir.path);
+    write_index_theme(&dir.path.join("cursors"), "Cursors", Some("hicolor"));
+    // What every theme falls back to does not make up for a theme without icons.
+    write_index_theme(&dir.path.join("hicolor"), "Hicolor", None);
+    fs::write(dir.path.join("hicolor/16x16/places/folder.svg"), SAMPLE_SVG).unwrap();
+
+    let resolver = Arc::new(IconResolver::with_base_paths(vec![dir.path.clone()]));
+    let state = cx.new(|_| {
+        AppState::new(Location::Local(dir.path.clone())).with_icon_resolver(Arc::clone(&resolver))
+    });
+    cx.update(|cx| cx.set_global(Theme::light()));
+    let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state, cx));
+    view.update(cx, |view, cx| {
+        view.open(cx);
+        view.select_section(SettingsSectionId::Icons, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.installed_themes(), list_installed_themes());
+    });
+
+    let theme = |name: &str| IconSource::Theme(name.into());
+    for (base, documents, warns) in [
+        (IconSource::BuiltIn, None, false),
+        (theme("Cursors"), None, true),
+        (theme("Breeze Dark"), None, false),
+        (theme("Not installed"), None, true),
+        (theme("Hicolor"), None, false),
+        (theme("Breeze"), Some(theme("Cursors")), true),
+    ] {
+        view.update(cx, |view, cx| {
+            view.set_icon_base(base.clone(), cx).unwrap();
+            view.set_icon_group_override(IconGroup::Documents, documents, cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+        let warning = cx.debug_bounds("settings-icon-theme-warning");
+        assert_eq!(warning.is_some(), warns, "{base:?}");
+    }
+}
+
+#[gpui::test]
+fn a_chosen_theme_installed_later_is_drawn_once_the_settings_open(cx: &mut TestAppContext) {
+    let dir = TempDir::new("chosen_first");
+    let (folder, themes_root) = (dir.path.join("workspace"), dir.path.join("icons"));
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::create_dir_all(&themes_root).unwrap();
+
+    let resolver = Arc::new(IconResolver::with_base_paths(vec![themes_root.clone()]));
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|_| {
+            let mut state =
+                AppState::new(Location::Local(folder.clone())).with_icon_resolver(resolver);
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state.settings.places = Some(vec![PlaceEntry::folder("Place", folder.clone())]);
+            state
+                .set_icon_base(IconSource::Theme("Breeze Dark".into()))
+                .unwrap();
+            state.reload_entries();
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.run_until_parked();
+    let pictures = |cx: &mut VisualTestContext| cx.painted().matches("PolychromeSprite").count();
+    assert_eq!(pictures(cx), 0);
+
+    write_breeze(&themes_root);
+    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    settings.update(cx, |settings, cx| settings.open(cx));
+    cx.run_until_parked();
+    settings.update(cx, |settings, cx| settings.close(cx));
+    cx.run_until_parked();
+    let with_sidebar = pictures(cx);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.set_sidebar_open(false);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    let without_sidebar = pictures(cx);
+    assert!(without_sidebar > 0, "the list does not use the theme");
+    assert!(
+        with_sidebar > without_sidebar,
+        "the sidebar does not use the theme"
     );
 }
 

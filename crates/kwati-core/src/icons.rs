@@ -1,12 +1,13 @@
 //! Icon source preferences, preset storage (`icons.toml`), and freedesktop/image resolution (#112).
 
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -727,6 +728,18 @@ impl IconPreferences {
         &self.base
     }
 
+    /// The icon themes chosen as the base, for a group, or for a type.
+    pub fn themes(&self) -> BTreeSet<&str> {
+        std::iter::once(&self.base)
+            .chain(self.groups.values())
+            .chain(self.types.values())
+            .filter_map(|source| match source {
+                IconSource::Theme(theme) => Some(theme.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns the effective [`IconColor`] for `type_key` using precedence:
     /// type color override -> group color override -> base color override -> [`default_icon_color`].
     pub fn effective_color(&self, type_key: &str) -> IconColor {
@@ -1115,6 +1128,7 @@ pub fn list_installed_themes() -> Vec<String> {
 pub struct IconResolver {
     base_paths: Option<Vec<PathBuf>>,
     cache: Mutex<HashMap<(String, String, u16), Option<PathBuf>>>,
+    generation: AtomicU64,
 }
 
 impl IconResolver {
@@ -1127,7 +1141,7 @@ impl IconResolver {
     pub fn with_base_paths(base_paths: Vec<PathBuf>) -> Self {
         Self {
             base_paths: Some(base_paths),
-            cache: Mutex::new(HashMap::new()),
+            ..Self::default()
         }
     }
 
@@ -1136,6 +1150,32 @@ impl IconResolver {
         if let Ok(mut guard) = self.cache.lock() {
             guard.clear();
         }
+    }
+
+    /// Changes when [`Self::refresh`] finds other icons, so that views drop those they keep.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Repeats the lookups made so far, for themes installed or removed since, and returns
+    /// whether any icon changed. Reads the disk.
+    pub fn refresh(&self) -> bool {
+        let cached = self.cache.lock().map(|c| c.clone()).unwrap_or_default();
+        let changed: Vec<_> = cached
+            .into_iter()
+            .filter_map(|(key, before)| {
+                let now = self.lookup_theme_uncached(&key.0, &key.1, key.2);
+                (now != before).then_some((key, now))
+            })
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.extend(changed);
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Resolves `type_key` at `size` px using `prefs`, falling back to [`ResolvedIcon::BuiltIn`]
@@ -1182,6 +1222,19 @@ impl IconResolver {
     fn lookup_theme_uncached(&self, theme: &str, type_key: &str, size: u16) -> Option<PathBuf> {
         let (base_paths, name) = self.locate_theme(theme);
         lookup_in_base_paths(&base_paths, &name, freedesktop_candidates(type_key), size)
+    }
+
+    /// Whether `theme` or a theme it inherits from has an icon for any type. `hicolor`, which
+    /// every theme falls back to, only counts when it is the theme asked for. Reads the disk.
+    pub fn theme_has_icons(&self, theme: &str) -> bool {
+        let (base_paths, name) = self.locate_theme(theme);
+        let themes = theme_and_parents(&base_paths, &name);
+        ICON_TYPE_SPECS
+            .iter()
+            .flat_map(|spec| freedesktop_candidates(spec.key))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .any(|icon| lookup_in_themes(&themes, icon, 16).is_some())
     }
 
     /// The folders to look for `theme` and its parents in, and its name there.
