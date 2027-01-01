@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, transparent_black, uniform_list, Context, CursorStyle, Entity,
+    div, prelude::*, px, transparent_black, uniform_list, App, Context, CursorStyle, Entity,
     EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, Pixels,
     ScrollStrategy, UniformListScrollHandle, Window,
 };
@@ -343,6 +343,29 @@ impl TrashView {
             return;
         }
         cx.emit(TrashViewEvent::ConfirmEmptyTrash { items });
+    }
+
+    /// Whether the selected items can be restored, and whether the trash can be emptied.
+    fn enabled_buttons(&self, cx: &App) -> (bool, bool) {
+        let state = self.app_state.read(cx);
+        let is_idle = !state.trash_loading && !self.pending_restore;
+        (
+            is_idle && !state.trash_selection.is_empty(),
+            is_idle && !state.trash_items.is_empty(),
+        )
+    }
+
+    /// The list and the buttons on screen, in the order that `Tab` goes through them.
+    pub fn tab_order(&self, cx: &App) -> Vec<FocusHandle> {
+        let (can_restore, can_empty) = self.enabled_buttons(cx);
+        let mut handles = vec![self.focus_handle.clone()];
+        if can_restore {
+            handles.push(self.restore_focus_handle.clone());
+        }
+        if can_empty {
+            handles.push(self.empty_focus_handle.clone());
+        }
+        handles
     }
 
     fn on_sort_column_click(&mut self, column: TrashSortColumn, cx: &mut Context<Self>) {
@@ -807,23 +830,11 @@ impl Render for TrashView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let restore_focused = this.restore_focus_handle.is_focused(window);
                 let empty_focused = this.empty_focus_handle.is_focused(window);
-                let (can_restore, can_empty) = {
-                    let s = this.app_state.read(cx);
-                    (
-                        !s.trash_selection.is_empty() && !s.trash_loading && !this.pending_restore,
-                        !s.trash_items.is_empty() && !s.trash_loading && !this.pending_restore,
-                    )
-                };
+                let (can_restore, can_empty) = this.enabled_buttons(cx);
                 let modifiers = event.keystroke.modifiers;
                 match event.keystroke.key.as_str() {
                     "tab" => {
-                        let mut handles = vec![this.focus_handle.clone()];
-                        if can_restore {
-                            handles.push(this.restore_focus_handle.clone());
-                        }
-                        if can_empty {
-                            handles.push(this.empty_focus_handle.clone());
-                        }
+                        let handles = this.tab_order(cx);
                         if handles.len() > 1 {
                             cx.stop_propagation();
                             cycle_focus_handles(&handles, modifiers.shift, window);

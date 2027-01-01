@@ -38,8 +38,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, AnyElement, AnyView, App, Bounds, Context,
-    CursorStyle, DragMoveEvent, EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels,
-    Rgba, SharedString, StyleRefinement, Task, Window, WindowBackgroundAppearance,
+    CursorStyle, DragMoveEvent, EmptyView, Entity, KeyDownEvent, MouseDownEvent, ObjectFit,
+    PathBuilder, Pixels, Rgba, SharedString, StyleRefinement, Task, Window,
+    WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
@@ -64,7 +65,7 @@ use crate::actions::{
     DisconnectRemote, ManageServers, OpenProperties, OpenSettings, ReconnectRemote, RefreshListing,
     ReportProblem, TogglePreview, ToggleSidebar,
 };
-use crate::components::{Ellipsize, Tooltip};
+use crate::components::{cycle_focus_handles, Ellipsize, Tooltip};
 use crate::layout::{
     sheet_left_margin, PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT,
 };
@@ -549,6 +550,31 @@ impl MainView {
             self.trash.read(cx).focus_handle.focus(window);
         } else {
             self.list.read(cx).focus_handle.focus(window);
+        }
+    }
+
+    /// Takes `Tab` to the buttons of the connection row, which are beside the listing and the
+    /// trash and not in them.
+    fn on_sheet_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let buttons = self.network.read(cx).tab_order(cx);
+        if event.keystroke.key != "tab" || buttons.is_empty() {
+            return;
+        }
+        let mut handles = if self.app_state.read(cx).trash_active {
+            self.trash.read(cx).tab_order(cx)
+        } else {
+            vec![self.list.read(cx).focus_handle.clone()]
+        };
+        handles.extend(buttons);
+        // The field of a rename in progress keeps the keyboard.
+        if handles.iter().any(|handle| handle.is_focused(window)) {
+            cx.stop_propagation();
+            cycle_focus_handles(&handles, event.keystroke.modifiers.shift, window);
         }
     }
 
@@ -1803,6 +1829,9 @@ impl Render for MainView {
         self.list.update(cx, |list, _| {
             list.set_expected_list_width(expected_list_width)
         });
+        if self.network.read(cx).is_focus_on_gone_button(window, cx) {
+            self.focus_active_content(window, cx);
+        }
         let network = self.network.read(cx);
         let is_network_above_listing = network.is_above_listing(cx);
         let is_network_over_listing = network.is_over_listing(cx);
@@ -1832,6 +1861,7 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .capture_key_down(cx.listener(Self::on_sheet_key_down))
                     .when(is_network_above_listing, |column| {
                         column.child(
                             div()
