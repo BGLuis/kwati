@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, find_trashed, is_already_in, move_between, move_entry,
-    purge_trash_items_report, restore_conflict, restore_trash_items, Backend, BackendError,
-    Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location,
+    copy_between, copy_entry, find_trashed, move_between, move_entry, purge_trash_items_report,
+    restore_conflict, restore_trash_items, AlreadyIn, Backend, BackendError, Confirmed,
+    ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, ListOptions, LocalBackend, Location,
     PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget,
     UndoAction, UndoStack,
 };
@@ -427,7 +427,8 @@ fn size_of_location(
         EntryKind::File => Some(meta.len),
         EntryKind::Symlink => Some(0),
         EntryKind::Dir => {
-            let listing = backend.list(location).ok()?;
+            let options = ListOptions::default().show_hidden(true);
+            let listing = backend.list_with_options(location, &options).ok()?;
             let mut sum = 0u64;
             for entry in listing.iter() {
                 sum = sum.saturating_add(size_of_location(
@@ -507,13 +508,22 @@ fn run_transfer(
         &transfer.cancel,
     );
 
+    let mut already_in = AlreadyIn::new(&transfer.dest_dir, dst_backend);
+
     for (index, src) in transfer.sources.iter().enumerate() {
         if transfer.cancel.load(Ordering::Relaxed) {
             report.outcome = CopyOutcome::Cancelled;
             break;
         }
-        if transfer.is_move() && is_already_in(src, &transfer.dest_dir) {
-            continue;
+        if transfer.is_move() {
+            match already_in.holds(src) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    report.error = Some(describe_backend_error(&err));
+                    break;
+                }
+            }
         }
 
         let Some(src_backend) = transfer.src_backends.get(&backend_key(src)).map(|b| &**b) else {
@@ -1490,4 +1500,34 @@ pub fn execute_undo(state: &mut AppState) -> Result<String, String> {
 
     let res = state.undo_stack.undo();
     apply_undo_result(state, None, res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_progress_of_a_transfer_counts_hidden_files() {
+        let dir = std::env::temp_dir().join(format!("kwati_hidden_total_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/docs")).unwrap();
+        std::fs::create_dir(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/docs/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("src/docs/.env"), "hidden").unwrap();
+        let mut transfer = Transfer::copy(
+            [dir.join("src/docs")],
+            dir.join("dest"),
+            ConflictPolicy::Replace,
+        );
+        let state = AppState::new(Location::Local(dir.clone()));
+        transfer.resolve_backends(&state).unwrap();
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+
+        let report = run_transfer(&transfer, &done, &total);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.error.is_none());
+        assert_eq!(done.into_inner(), 7);
+        assert_eq!(total.into_inner(), 7);
+    }
 }

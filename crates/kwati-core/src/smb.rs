@@ -7,17 +7,20 @@ use std::time::{Duration, SystemTime};
 use smb::{
     Client, ClientConfig, ConnectionConfig, CreateOptions, Dialect, DirAccessMask, Directory,
     FileAccessMask, FileAttributes, FileBasicInformation, FileCreateArgs,
-    FileDispositionInformation, FileIdBothDirectoryInformation, FileRenameInformation,
-    FileStandardInformation, GetLen, Resource, ResourceHandle, Status, UncPath,
+    FileDispositionInformation, FileIdBothDirectoryInformation, FileInternalInformation,
+    FileRenameInformation, FileStandardInformation, GetLen, Resource, ResourceHandle, Status,
+    UncPath,
 };
 
 use crate::chunking::split_range;
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    EntryMeta, FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// The server does not know the kind of information asked for. Missing from the `smb` crate.
+const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
 const SMB_CONCURRENT_CHUNK_SIZE: u32 = 1024 * 1024;
 const SMB_MAX_CONCURRENT_CHUNKS: usize = 4;
 const SMB_CHUNK_RETRY_ATTEMPTS: u32 = 2;
@@ -167,6 +170,25 @@ impl SmbBackend {
         result?;
         closed?;
         Ok(entries)
+    }
+
+    /// `None` when `location` is not a folder.
+    fn index_and_creation(
+        &self,
+        location: &Location,
+    ) -> Result<Option<(u64, Option<SystemTime>)>, BackendError> {
+        let access = FileAccessMask::new().with_file_read_attributes(true);
+        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
+        if !matches!(handle.0, Some(Resource::Directory(_))) {
+            return Ok(None);
+        }
+        handle.with(|resource| {
+            let handle = handle_of(resource);
+            let index = handle.query_info::<FileInternalInformation>()?.index_number;
+            let created = handle.query_info::<FileBasicInformation>()?.creation_time;
+            let created = (!created.is_zero()).then(|| SystemTime::from(created));
+            Ok(Some((index, created)))
+        })
     }
 
     fn delete_tree(&self, location: &Location) -> Result<(), BackendError> {
@@ -506,6 +528,30 @@ impl Backend for SmbBackend {
         Ok((!info.last_write_time.is_zero()).then(|| SystemTime::from(info.last_write_time)))
     }
 
+    /// The server resolves the symlinks on the way, so the id is that of the folder they lead to.
+    fn folder_id(&self, location: &Location) -> Result<Option<FolderId>, BackendError> {
+        let Some(share) = share_of(location.path()) else {
+            return Ok(None);
+        };
+        let (index, created) = match self.index_and_creation(location) {
+            Ok(Some(info)) => info,
+            Ok(None) => return Ok(None),
+            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::Unsupported => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        // What a file system without such numbers reports.
+        if index == 0 || index == u64::MAX {
+            return Ok(None);
+        }
+        Ok(Some(FolderId {
+            share: share.to_lowercase(),
+            index,
+            created,
+        }))
+    }
+
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
         let args = FileCreateArgs::make_overwrite(
             FileAttributes::new(),
@@ -542,6 +588,18 @@ impl Backend for SmbBackend {
             CreateOptions::new().with_directory_file(true),
         );
         self.open(location, &args)?.with(|_| Ok(()))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        let access = FileAccessMask::new()
+            .with_delete(true)
+            .with_file_read_attributes(true);
+        let args = FileCreateArgs {
+            options: CreateOptions::new().with_directory_file(true),
+            ..FileCreateArgs::make_open_existing(access)
+        };
+        let handle = self.open(location, &args)?;
+        handle.with(|resource| handle_of(resource).set_info(FileDispositionInformation::default()))
     }
 
     fn delete_permanently(
@@ -641,7 +699,9 @@ fn smb_error(err: smb::Error) -> BackendError {
             Some(Status::U32_NETWORK_NAME_DELETED)
             | Some(Status::U32_USER_SESSION_DELETED)
             | Some(Status::U32_NETWORK_SESSION_EXPIRED) => ConnectionAborted,
-            Some(Status::U32_NOT_SUPPORTED) | Some(Status::U32_NOT_IMPLEMENTED) => Unsupported,
+            Some(Status::U32_NOT_SUPPORTED)
+            | Some(Status::U32_NOT_IMPLEMENTED)
+            | Some(STATUS_INVALID_INFO_CLASS) => Unsupported,
             _ => Other,
         },
     };

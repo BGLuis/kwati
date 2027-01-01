@@ -553,6 +553,17 @@ impl Backend for SftpBackend {
         Ok(meta.modified().ok())
     }
 
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        let path = self.block(self.sftp.canonicalize(self.path(location)?))?;
+        if !path.starts_with('/') {
+            return Err(BackendError::Unsupported);
+        }
+        Ok(Location::Remote {
+            profile_id: self.profile_id.clone(),
+            path: path.into(),
+        })
+    }
+
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
         let file = self.block(self.sftp.create(self.path(location)?))?;
         Ok(Box::new(BlockingFile::new(&self.rt, file)))
@@ -576,6 +587,10 @@ impl Backend for SftpBackend {
             );
         }
         self.block(self.sftp.create_dir(path))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.block(self.sftp.remove_dir(self.path(location)?))
     }
 
     fn delete_permanently(

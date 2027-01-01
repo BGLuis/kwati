@@ -85,6 +85,7 @@ jobs:
       KWATI_SMB_TEST_USER: kwati
       KWATI_SMB_TEST_PASSWORD: kwati-ci-password
       KWATI_SMB_TEST_SHARE: share
+      KWATI_SMB_TEST_LINK: kwati-link
       # alpine:3.20
       SAMBA_IMAGE: alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     steps:
@@ -106,6 +107,7 @@ jobs:
               adduser -D -H $KWATI_SMB_TEST_USER &&
               printf '%s\n%s\n' '$KWATI_SMB_TEST_PASSWORD' '$KWATI_SMB_TEST_PASSWORD' | smbpasswd -a -s $KWATI_SMB_TEST_USER &&
               mkdir -p /share && chown $KWATI_SMB_TEST_USER /share &&
+              ln -s kwati-linked/$KWATI_SMB_TEST_LINK /share/$KWATI_SMB_TEST_LINK &&
               printf '[global]\n server role = standalone server\n map to guest = never\n $3\n[share]\n path = /share\n read only = no\n valid users = $KWATI_SMB_TEST_USER\n' > /etc/samba/smb.conf &&
               exec smbd --foreground --no-process-group --debug-stdout"
           }

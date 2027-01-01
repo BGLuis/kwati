@@ -8,6 +8,7 @@ mod delete;
 pub mod drag_preview;
 pub mod drive_health;
 pub mod drives;
+mod folder_ids;
 pub mod folder_preview;
 mod format;
 mod ftp;
@@ -63,6 +64,7 @@ pub use drive_health::{
     BenchmarkSize, DriveHealthReport, DriveHealthStatus, SmartAttrStatus, SmartAttribute,
 };
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
+pub use folder_ids::FolderId;
 pub use folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
     FolderPreviewItem, FolderPreviewItemKind, FolderPreviewPalette, FolderPreviewSummary,
@@ -113,7 +115,7 @@ pub use remote_edit::{
     content_digest, PrepareOutcome, RemoteEditWatcher, RemoteFileCache, SyncOutcome,
 };
 pub use remote_poll::{RemotePoller, MIN_POLL_INTERVAL};
-pub use same_dir::is_already_in;
+pub use same_dir::AlreadyIn;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
@@ -1018,6 +1020,19 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// The path the server itself gives to the existing `location`, with the symlinks on the way
+    /// resolved when the protocol can tell.
+    fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Recognises a folder however its path is spelled, for a protocol that follows symlinks
+    /// without telling where they lead. `None` when `location` is not a folder or has no id; an id
+    /// that cannot be read is an error, because the folder may be any other.
+    fn folder_id(&self, _location: &Location) -> Result<Option<FolderId>, BackendError> {
+        Ok(None)
+    }
+
     /// Creates the file, or truncates it if it exists.
     fn open_write(&self, _location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         Err(BackendError::Unsupported)
@@ -1047,6 +1062,11 @@ pub trait Backend: Send + Sync {
         let mut file = self.open_write(location)?;
         file.flush()?;
         Ok(())
+    }
+
+    /// Removes an empty folder. Fails, without deleting anything, when it holds an entry.
+    fn remove_dir(&self, _location: &Location) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
     }
 
     /// Deletes a file, a symlink (never followed) or a folder with its contents.
@@ -1183,6 +1203,10 @@ impl Backend for LocalBackend {
 
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
         Ok(create_file(local_path(location)?)?)
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        Ok(delete::remove_dir(local_path(location)?)?)
     }
 
     fn delete_permanently(

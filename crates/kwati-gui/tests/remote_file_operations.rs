@@ -269,6 +269,15 @@ impl Backend for MemBackend {
         Ok(())
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        if !self.list(location)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into());
+        }
+        let mut st = self.state.lock().unwrap();
+        st.dirs.remove(location.path());
+        Ok(())
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,
@@ -365,6 +374,10 @@ impl Backend for CaseInsensitive {
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.files.create_dir(&lower_case(location))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.remove_dir(&lower_case(location))
     }
 
     fn delete_permanently(
@@ -986,4 +999,78 @@ fn cancelling_stops_the_checks_made_before_a_transfer() {
     let _ = execute_transfer(&mut state, transfer);
 
     assert_eq!(backend.stats.load(Ordering::Relaxed), 1);
+}
+
+fn move_a_txt_from_docs(files: &MemBackend, backend: Arc<dyn Backend>) -> String {
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+    files.insert_file("/docs/a.txt", b"content".to_vec());
+    let transfer = Transfer::moving([at("/docs/a.txt")], at("/Docs"), ConflictPolicy::Replace)
+        .with_source_backend(Some("srv".into()), backend.clone())
+        .with_dest_backend(backend);
+    let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+    execute_transfer(&mut state, transfer).unwrap();
+    state.status_message.unwrap()
+}
+
+#[test]
+fn moving_a_file_onto_itself_on_a_server_that_ignores_case_keeps_it() {
+    let files = MemBackend::new(TrashMode::Unavailable);
+
+    let status = move_a_txt_from_docs(&files, Arc::new(CaseInsensitive::new(files.clone())));
+
+    assert_eq!(files.read_file("/docs/a.txt").unwrap(), b"content");
+    assert_eq!(status, "Moved 0 item(s)");
+}
+
+#[test]
+fn a_server_that_tells_case_apart_moves_between_folders_that_differ_only_in_case() {
+    let files = MemBackend::new(TrashMode::Unavailable);
+    files.insert_file("/Docs/a.txt", b"old".to_vec());
+
+    let status = move_a_txt_from_docs(&files, Arc::new(files.clone()));
+
+    assert_eq!(files.read_file("/Docs/a.txt").unwrap(), b"content");
+    assert!(!files.has_file("/docs/a.txt"));
+    assert_eq!(status, "Moved 1 item(s)");
+}
+
+#[gpui::test]
+fn pasting_cut_files_where_they_already_are_says_so_however_the_folder_is_spelled(
+    cx: &mut TestAppContext,
+) {
+    let files = MemBackend::new(TrashMode::Unavailable);
+    files.insert_file("/docs/a.txt", b"content".to_vec());
+    let (state, dialogs, vcx) =
+        open_dialogs_harness(cx, Location::Local(std::env::temp_dir()), vec![]);
+    let server = files.clone();
+    let connection = ReconnectingBackend::new(
+        move || Ok(Box::new(CaseInsensitive::new(server.clone())) as Box<dyn Backend>),
+        RetryPolicy::new(std::time::Duration::from_millis(1), 1),
+    )
+    .unwrap();
+    state.update(vcx, |state, _| {
+        state.remote.add_connection("srv", connection)
+    });
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+
+    dialogs.update(vcx, |dialogs, cx| {
+        dialogs.begin_paste([at("/docs/a.txt")], at("/Docs"), true, cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(matches!(
+        dialogs.read_with(vcx, |d, _| d.current_dialog.clone()),
+        DialogKind::None
+    ));
+    assert_eq!(
+        state.read_with(vcx, |st, _| st.status_message.clone()),
+        Some("Os itens já estão nesta pasta".into())
+    );
+    assert!(files.has_file("/docs/a.txt"));
 }

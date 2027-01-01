@@ -1,5 +1,5 @@
 use crate::{
-    Backend, BackendError, Confirmed, EntryMeta, Listing, Location, RangeSource, ReadSeek,
+    Backend, BackendError, Confirmed, EntryMeta, FolderId, Listing, Location, RangeSource, ReadSeek,
 };
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
@@ -183,6 +183,14 @@ impl Backend for ReconnectingBackend {
         self.read(|b| b.stat_modified(location))
     }
 
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        self.read(|b| b.canonicalize(location))
+    }
+
+    fn folder_id(&self, location: &Location) -> Result<Option<FolderId>, BackendError> {
+        self.read(|b| b.folder_id(location))
+    }
+
     fn open_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         self.write(|b| b.open_write(location))
     }
@@ -197,6 +205,10 @@ impl Backend for ReconnectingBackend {
 
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
         self.write(|b| b.create_file(location))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.write(|b| b.remove_dir(location))
     }
 
     fn delete_permanently(
