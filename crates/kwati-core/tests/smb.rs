@@ -756,6 +756,43 @@ fn smb_a_folder_replaced_with_a_link_meanwhile_is_not_followed() {
     }
 }
 
+/// Someone acts on `t/sub` once the first of the files next to it is gone.
+#[test]
+fn smb_what_others_delete_or_add_meanwhile_is_passed_over_or_kept() {
+    let script = "mkdir -p t/sub/deep && touch t/1 t/2 t/3 t/4 t/5 t/sub/f t/sub/g";
+    for act in [
+        "rm t/sub/f",
+        "rm -r t/sub/deep",
+        "rm -r t/sub",
+        "touch t/sub/new",
+    ] {
+        let Some(linked) = Linked::with_script(script) else {
+            return;
+        };
+
+        let deleted = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                linked.shell(&format!(
+                    "while [ -e t/1 ] && [ -e t/2 ] && [ -e t/3 ] && [ -e t/4 ] && [ -e t/5 ]; \
+                     do :; done; {act}"
+                ))
+            });
+            linked.delete("t")
+        });
+
+        println!("{act}: {deleted:?}");
+        if act == "touch t/sub/new" {
+            assert_eq!(linked.entries("t*"), "./t\n./t/sub\n./t/sub/new\n");
+            let err = deleted.unwrap_err().to_string();
+            let path = format!("{}/t/sub was not deleted", linked.server.dir);
+            assert!(err.contains(&path) && err.contains("a new entry"), "{err}");
+        } else {
+            deleted.unwrap();
+            assert_eq!(linked.entries("t*"), "", "{act}");
+        }
+    }
+}
+
 /// With `hide unreadable`, the link is all there is to see.
 #[test]
 fn smb_a_link_to_what_is_not_listed_is_not_followed() {

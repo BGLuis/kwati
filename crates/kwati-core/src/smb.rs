@@ -374,8 +374,8 @@ impl SmbBackend {
         for (name, node) in &tree.nodes {
             let location = location.join(name.as_ref());
             match node {
-                Node::Link => self.delete_listed(&location, name, tree, true)?,
-                Node::Folder(inner) => self.delete_links(&location, inner)?,
+                Node::Link => or_gone(self.delete_listed(&location, name, tree, true))?,
+                Node::Folder(inner) => or_gone(self.delete_links(&location, inner))?,
                 Node::Entry => {}
             }
         }
@@ -388,14 +388,15 @@ impl SmbBackend {
         }
         for (name, node) in &tree.nodes {
             if matches!(node, Node::Entry) {
-                self.delete_listed(&location.join(name.as_ref()), name, tree, false)?;
+                let location = location.join(name.as_ref());
+                or_gone(self.delete_listed(&location, name, tree, false))?;
             }
         }
         for (name, node) in &tree.nodes {
             if let Node::Folder(inner) = node {
                 let location = location.join(name.as_ref());
-                self.delete_rest(&location, inner)?;
-                self.delete_listed(&location, name, tree, false)?;
+                let emptied = self.delete_rest(&location, inner);
+                or_gone(emptied.and_then(|()| self.delete_listed(&location, name, tree, false)))?;
             }
         }
         Ok(())
@@ -618,6 +619,15 @@ fn known_id(id: u64) -> Option<u64> {
     (id != 0 && id != u64::MAX).then_some(id)
 }
 
+/// Passes over what someone else has deleted. A link that leads nowhere is not found either, and
+/// then its folder is not deleted, as it is not empty.
+fn or_gone(deleted: Result<(), BackendError>) -> Result<(), BackendError> {
+    match deleted {
+        Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        deleted => deleted,
+    }
+}
+
 /// Names what was not deleted. Samba leaves the symlinks that lead nowhere, and since 4.22 those
 /// that lead to another one, out of a listing, or lists them and then does not find them.
 fn stopped(location: &Location, err: BackendError) -> BackendError {
@@ -626,7 +636,10 @@ fn stopped(location: &Location, err: BackendError) -> BackendError {
         return err;
     };
     let why = match err.kind() {
-        DirectoryNotEmpty | NotFound => ", maybe because of a link that is broken or not listed",
+        DirectoryNotEmpty => {
+            ", maybe because of a new entry, or of a link that is broken or not listed"
+        }
+        NotFound => ", maybe because of a link that is broken",
         _ => "",
     };
     let path = location.path().display();
