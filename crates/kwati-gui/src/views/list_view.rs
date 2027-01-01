@@ -1332,11 +1332,9 @@ impl ListView {
             } else if event.modifiers.secondary() {
                 state.toggle_select_location(location);
                 cx.notify();
-            } else if state.selection.len() > 1 && state.selection.contains(&location) {
-                // Keep multi-selection intact on press so dragging moves all selected items;
+            } else if state.press_location(location) {
+                // A multi-selection stays intact on press so dragging moves all selected items;
                 // a plain click without drag collapses it on mouse release.
-            } else if state.selection.len() != 1 || !state.selection.contains(&location) {
-                state.selection.select_only(location);
                 cx.notify();
             }
         });
@@ -1368,8 +1366,7 @@ impl ListView {
 
         self.app_state.update(cx, |state, cx| {
             let location = state.location_of(&entry);
-            if !state.selection.contains(&location) {
-                state.selection.select_only(location);
+            if state.press_location(location) {
                 cx.notify();
             }
         });
@@ -1401,8 +1398,7 @@ impl ListView {
             }
         }
         self.app_state.update(cx, |state, cx| {
-            if !state.selection.is_empty() {
-                state.clear_selection();
+            if state.clear_selection() {
                 cx.notify();
             }
         });
@@ -1513,8 +1509,7 @@ impl ListView {
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            if !state.selection.is_empty() {
-                state.clear_selection();
+            if state.clear_selection() {
                 cx.notify();
             }
         });
@@ -1656,8 +1651,7 @@ impl ListView {
             ))
         } else {
             self.app_state.update(cx, |state, cx| {
-                if !state.selection.is_empty() {
-                    state.clear_selection();
+                if state.clear_selection() {
                     cx.notify();
                 }
             });
