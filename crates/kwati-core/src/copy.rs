@@ -77,17 +77,104 @@ pub fn copy_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
-    copy_entry_with(src, dest_dir, options, on_progress, &mut |_, _| {})
+    copy_entry_with(src, dest_dir, options, on_progress, None, &Disk::REAL)
 }
 
-/// [`copy_entry`], giving `on_entry` each entry of the source that it copies, with the metadata from
-/// just before. Those that it skips or does not see are left out.
+pub(crate) type OnEntry<'a> = &'a mut dyn FnMut(&Path, &fs::Metadata);
+
+/// The last steps of writing, where a full disk, a quota or a lost network mount may first show.
+pub(crate) struct Disk {
+    pub(crate) close: fn(fs::File) -> io::Result<()>,
+    pub(crate) sync: fn(&fs::File) -> io::Result<()>,
+    /// Writes all that waits for the file system that holds the file.
+    pub(crate) sync_file_system: fn(&fs::File) -> io::Result<()>,
+}
+
+impl Disk {
+    pub(crate) const REAL: Self = Self {
+        close,
+        sync: |file| unless_unsupported(sync(file)),
+        sync_file_system: |file| unless_unsupported(sync_file_system(file)),
+    };
+}
+
+/// Dropping the file would ignore the error.
+#[cfg(unix)]
+fn close(file: fs::File) -> io::Result<()> {
+    use std::os::unix::io::IntoRawFd;
+
+    match unsafe { libc::close(file.into_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(unix))]
+fn close(_file: fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync(file: &fs::File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// `File::sync_all` also empties the cache of the drive, which takes far longer and which network
+/// mounts refuse.
+#[cfg(target_os = "macos")]
+fn sync(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    match unsafe { libc::fsync(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Some file systems cannot sync, and a move to them must still work.
+fn unless_unsupported(synced: io::Result<()>) -> io::Result<()> {
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    let is_windows_code =
+        |err: &io::Error| cfg!(windows) && matches!(err.raw_os_error(), Some(1 | 50));
+    match synced {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) || is_windows_code(&err) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
+}
+
+/// Fails too when something could not be written since `file` was opened.
+#[cfg(target_os = "linux")]
+fn sync_file_system(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    match unsafe { libc::syncfs(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_file_system(_file: &fs::File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// [`copy_entry`] for a caller that removes the source afterwards when it gives `on_entry`. That
+/// gets each entry of the source that is copied, with the metadata from just before; those skipped
+/// or not seen are left out. The copy is then on the disk when this returns.
 pub(crate) fn copy_entry_with(
     src: &Path,
     dest_dir: &Path,
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
-    on_entry: &mut dyn FnMut(&Path, &fs::Metadata),
+    on_entry: Option<OnEntry>,
+    disk: &Disk,
 ) -> io::Result<CopyOutcome> {
     let name = src
         .file_name()
@@ -108,7 +195,11 @@ pub(crate) fn copy_entry_with(
     let mut job = Job {
         options,
         on_progress,
-        on_entry,
+        disk,
+        // A file alone does not have to wait for what others write.
+        syncs_each_file: on_entry.is_some() && fs::symlink_metadata(src)?.is_file(),
+        on_entry: on_entry.map(|on_entry| on_entry as _),
+        file_systems: Vec::new(),
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
@@ -117,7 +208,14 @@ pub(crate) fn copy_entry_with(
         buf: Vec::new(),
     };
     job.report();
-    match job.entry(src, &target) {
+    job.will_write_in(dest_dir);
+    let copied = job.entry(src, &target).and_then(|completed| {
+        if completed {
+            job.sync()?;
+        }
+        Ok(completed)
+    });
+    match copied {
         Ok(true) => Ok(CopyOutcome::Completed),
         Ok(false) => {
             job.rollback();
@@ -262,7 +360,11 @@ impl Target {
 struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
-    on_entry: &'a mut dyn FnMut(&Path, &fs::Metadata),
+    on_entry: Option<OnEntry<'a>>,
+    disk: &'a Disk,
+    syncs_each_file: bool,
+    /// Each file system that is written to, by device, as a folder opened before.
+    file_systems: Vec<(u64, fs::File)>,
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -292,6 +394,40 @@ impl Job<'_> {
                 _ => fs::remove_file(path),
             };
         }
+    }
+
+    fn note_copied(&mut self, src: &Path, meta: &fs::Metadata) {
+        if let Some(on_entry) = &mut self.on_entry {
+            on_entry(src, meta);
+        }
+    }
+
+    /// Prepares [`Job::sync`] for what goes into the existing folder `dir`. Syncing a file system
+    /// once takes a fraction of the time that syncing each file does.
+    fn will_write_in(&mut self, dir: &Path) {
+        if self.on_entry.is_none() || self.syncs_each_file {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let opened = fs::File::open(dir).and_then(|dir| Ok((dir.metadata()?.dev(), dir)));
+            if let Ok((device, dir)) = opened {
+                if self.file_systems.iter().all(|(known, _)| *known != device) {
+                    self.file_systems.push((device, dir));
+                }
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = dir;
+        self.syncs_each_file = true;
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut folders = self.file_systems.iter();
+        folders.try_for_each(|(_, folder)| (self.disk.sync_file_system)(folder))
     }
 
     fn is_written(&self, path: &Path, meta: &fs::Metadata) -> bool {
@@ -330,13 +466,15 @@ impl Job<'_> {
         if meta.is_file() {
             return self.file(src, &target, &meta);
         }
-        (self.on_entry)(src, &meta);
+        self.note_copied(src, &meta);
 
         let dst = target.path;
         if meta.is_dir() {
             if fs::symlink_metadata(&dst).is_err() {
                 fs::create_dir(&dst)?;
                 self.created.push(dst.clone());
+            } else {
+                self.will_write_in(&dst);
             }
             self.folders.push(dst.clone());
             for child in fs::read_dir(src)? {
@@ -434,7 +572,10 @@ impl Job<'_> {
             self.report();
         }
         writer.set_permissions(meta.permissions())?;
-        drop(writer);
+        if self.syncs_each_file {
+            (self.disk.sync)(&writer)?;
+        }
+        (self.disk.close)(writer)?;
         let Some(dst) = self.put_in_place(&partial, target)? else {
             fs::remove_file(&partial)?;
             self.created.pop();
@@ -445,7 +586,7 @@ impl Job<'_> {
             self.created.push(dst.clone());
         }
         self.note_written(&dst)?;
-        (self.on_entry)(src, meta);
+        self.note_copied(src, meta);
         Ok(true)
     }
 
