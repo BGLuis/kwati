@@ -438,12 +438,15 @@ impl Job<'_> {
         traces(meta).any(|trace| self.written.contains(&trace))
     }
 
-    fn note_written(&mut self, path: &Path) -> io::Result<()> {
+    fn note_written(&mut self, path: &Path) {
         // It never replaces anything, so it does not have to know.
-        if self.options.policy != ConflictPolicy::KeepBoth {
-            self.written.extend(traces(&fs::symlink_metadata(path)?));
+        if self.options.policy == ConflictPolicy::KeepBoth {
+            return;
         }
-        Ok(())
+        // Others may have taken it away already, which is no reason to undo the job.
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            self.written.extend(traces(&meta));
+        }
     }
 
     /// Returns `Ok(false)` when cancelled.
@@ -585,7 +588,7 @@ impl Job<'_> {
         if !target.replaces {
             self.created.push(dst.clone());
         }
-        self.note_written(&dst)?;
+        self.note_written(&dst);
         self.note_copied(src, meta);
         Ok(true)
     }
@@ -620,6 +623,7 @@ impl Job<'_> {
     fn symlink(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         self.created.push(dst.to_path_buf());
-        self.note_written(dst)
+        self.note_written(dst);
+        Ok(())
     }
 }
