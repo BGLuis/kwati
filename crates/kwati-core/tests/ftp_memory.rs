@@ -33,6 +33,8 @@ struct Server {
     /// Where each symlink leads to.
     links: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     kind: Links,
+    /// A folder that someone replaces with a link to the other when the first one is removed.
+    swap: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -53,6 +55,7 @@ impl Server {
             tree: Arc::new(Mutex::new(tree.collect())),
             links: Arc::default(),
             kind: Links::Told,
+            swap: Arc::default(),
             resolve,
             pwd,
         }
@@ -190,6 +193,11 @@ impl Server {
                 }
                 ("RMD", Some(None)) if self.list(&path, true).is_empty() => {
                     self.tree.lock().unwrap().remove(&path);
+                    if let Some((folder, target)) = self.swap.lock().unwrap().take() {
+                        let is_outside = |path: &PathBuf, _: &mut _| !path.starts_with(&folder);
+                        self.tree.lock().unwrap().retain(is_outside);
+                        self.links.lock().unwrap().insert(folder, target);
+                    }
                     say("250 done")
                 }
                 ("MKD", None) => {
@@ -494,6 +502,28 @@ fn a_link_is_not_taken_for_a_folder_of_its_name_elsewhere() {
 
     assert!(err.contains("/t/ a/link is a link"), "{err}");
     assert_eq!(kept(&server), 2);
+}
+
+#[test]
+fn a_folder_replaced_with_a_link_while_others_are_emptied_is_not_entered() {
+    let nodes = [
+        ("/keep", None),
+        ("/keep/f", Some("k")),
+        ("/t", None),
+        ("/t/a", None),
+        ("/t/b", None),
+        ("/t/b/f", Some("f")),
+    ];
+    for kind in [Links::ListOnly, Links::Told] {
+        let server = Server::with_links(kind, &nodes, &[]);
+        *server.swap.lock().unwrap() = Some(("/t/b".into(), "/keep".into()));
+
+        let deleted = delete(&server, "/t");
+
+        assert_eq!(kept(&server), 2, "{kind:?}");
+        deleted.unwrap();
+        assert!(server.links().is_empty());
+    }
 }
 
 #[test]

@@ -509,7 +509,13 @@ impl Inner {
         let links = self.remove_links(path, &folders)?;
         folders.retain(|name| !links.contains(name));
         for name in folders {
-            self.delete_tree(&child(path, &name))?;
+            let path = child(path, &name);
+            // Someone may have put a link in its place while the others were emptied.
+            match self.session.rm(&path) {
+                Ok(()) => continue,
+                Err(err) if is_refusal(&err) => self.delete_tree(&path)?,
+                Err(err) => return Err(not_deleted(&path, err)),
+            }
         }
         let mut removed = self.session.rmdir(path);
         if self.mlsd
