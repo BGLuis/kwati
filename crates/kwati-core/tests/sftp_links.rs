@@ -1,0 +1,443 @@
+//! The SFTP backend against a server of this process, which answers about links as some servers do:
+//! ProFTPD follows them in every answer but a listing.
+#![cfg(unix)]
+
+use std::collections::HashMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::{fs, process};
+
+use kwati_core::{
+    move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy, ConnectionProfile,
+    CopyOptions, KnownHosts, LocalBackend, Location, Protocol, Secrets, SecretsError, SftpBackend,
+};
+use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+use russh::keys::PrivateKey;
+use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
+};
+use tokio::runtime::Runtime;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Answers {
+    lstat_follows: bool,
+    listing_follows: bool,
+    real_path_resolves: bool,
+    has_lsetstat: bool,
+    /// The top folder can be used, but not listed.
+    top_is_unlisted: bool,
+}
+
+const PROFTPD: Answers = Answers {
+    lstat_follows: true,
+    listing_follows: false,
+    real_path_resolves: true,
+    has_lsetstat: false,
+    top_is_unlisted: false,
+};
+
+#[derive(Clone)]
+struct Ssh {
+    root: PathBuf,
+    answers: Answers,
+}
+
+impl russh::server::Server for Ssh {
+    type Handler = Connection;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Connection {
+        Connection {
+            ssh: self.clone(),
+            channels: HashMap::new(),
+        }
+    }
+}
+
+struct Connection {
+    ssh: Ssh,
+    channels: HashMap<ChannelId, Channel<Msg>>,
+}
+
+impl russh::server::Handler for Connection {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let channel = self.channels.remove(&id).expect("the channel is open");
+        session.channel_success(id)?;
+        let disk = Disk {
+            ssh: self.ssh.clone(),
+            listings: HashMap::new(),
+        };
+        russh_sftp::server::run(channel.into_stream(), disk).await;
+        Ok(())
+    }
+}
+
+struct Disk {
+    ssh: Ssh,
+    /// What is left to send of each open folder.
+    listings: HashMap<String, Vec<File>>,
+}
+
+impl Disk {
+    fn real(&self, path: &str) -> PathBuf {
+        self.ssh.root.join(path.trim_start_matches('/'))
+    }
+}
+
+fn status(err: io::Error) -> StatusCode {
+    match err.kind() {
+        io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+        io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+        _ => StatusCode::Failure,
+    }
+}
+
+fn done(id: u32, result: io::Result<()>) -> Result<Status, StatusCode> {
+    result.map_err(status)?;
+    Ok(Status {
+        id,
+        status_code: StatusCode::Ok,
+        error_message: String::new(),
+        language_tag: String::new(),
+    })
+}
+
+fn attributes(meta: &fs::Metadata) -> FileAttributes {
+    FileAttributes {
+        size: Some(meta.len()),
+        permissions: Some(meta.permissions().mode()),
+        ..FileAttributes::empty()
+    }
+}
+
+impl russh_sftp::server::Handler for Disk {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(&mut self, _: u32, _: HashMap<String, String>) -> Result<Version, StatusCode> {
+        let mut version = Version::new();
+        if self.ssh.answers.has_lsetstat {
+            let name = "lsetstat@openssh.com".to_owned();
+            version.extensions.insert(name, "1".to_owned());
+        }
+        Ok(version)
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        if self.ssh.answers.top_is_unlisted && path == "/" {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(self.real(&path)).map_err(status)? {
+            let entry = entry.map_err(status)?;
+            let meta = if self.ssh.answers.listing_follows {
+                fs::metadata(entry.path())
+            } else {
+                entry.metadata()
+            }
+            .map_err(status)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            files.push(File::new(name, attributes(&meta)));
+        }
+        self.listings.insert(path.clone(), files);
+        Ok(Handle { id, handle: path })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, StatusCode> {
+        let files = self.listings.insert(handle, Vec::new()).unwrap_or_default();
+        if files.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Name { id, files })
+    }
+
+    async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
+        self.listings.remove(&handle);
+        done(id, Ok(()))
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let attrs = attributes(&fs::metadata(self.real(&path)).map_err(status)?);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        if self.ssh.answers.lstat_follows {
+            return self.stat(id, path).await;
+        }
+        let attrs = attributes(&fs::symlink_metadata(self.real(&path)).map_err(status)?);
+        Ok(Attrs { id, attrs })
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        let real = if self.ssh.answers.real_path_resolves {
+            let real = self.real(&path).canonicalize().map_err(status)?;
+            let below = real.strip_prefix(&self.ssh.root).expect("is in the root");
+            Path::new("/").join(below).display().to_string()
+        } else {
+            path
+        };
+        let files = vec![File::dummy(real)];
+        Ok(Name { id, files })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        _: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        Ok(Handle { id, handle: path })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        let mut data = Vec::new();
+        let mut file = fs::File::open(self.real(&handle)).map_err(status)?;
+        file.seek(SeekFrom::Start(offset)).map_err(status)?;
+        file.take(len.into())
+            .read_to_end(&mut data)
+            .map_err(status)?;
+        if data.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Data { id, data })
+    }
+
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        done(id, fs::remove_file(self.real(&path)))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        done(id, fs::remove_dir(self.real(&path)))
+    }
+}
+
+struct Password;
+
+impl Secrets for Password {
+    fn get(&self, _: &str) -> Result<Option<String>, SecretsError> {
+        Ok(Some("password".into()))
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), SecretsError> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), SecretsError> {
+        Ok(())
+    }
+}
+
+struct Server {
+    backend: SftpBackend,
+    root: PathBuf,
+    _rt: Runtime,
+}
+
+impl Server {
+    /// Holds `keep`, which the links `t/l` and `lk` lead to, and the folder `t/s`.
+    fn new(answers: Answers) -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("kwati_sftp_links_{}_{n}", process::id()));
+        for folder in ["server/t/s", "server/keep/s", "dest"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        for file in ["t/f", "t/s/f", "keep/f", "keep/s/f"] {
+            fs::write(root.join("server").join(file), file).unwrap();
+        }
+        symlink("../keep", root.join("server/t/l")).unwrap();
+        symlink("keep", root.join("server/lk")).unwrap();
+
+        let rt = Runtime::new().unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let key = KeypairData::from(Ed25519Keypair::from_seed(&[7; 32]));
+        let config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::new(key, "").unwrap()],
+            ..Default::default()
+        });
+        let mut ssh = Ssh {
+            root: root.join("server"),
+            answers,
+        };
+        rt.spawn(async move { ssh.run_on_socket(config, &listener).await });
+
+        let profile = ConnectionProfile {
+            id: "server".into(),
+            name: "test".into(),
+            protocol: Protocol::Sftp,
+            host: "127.0.0.1".into(),
+            port,
+            user: "user".into(),
+            start_path: "/".into(),
+            auth: AuthMethod::Password,
+            private_key_path: None,
+            allow_insecure: false,
+        };
+        let known_hosts = KnownHosts::new(root.join("known_hosts"));
+        let Err(err) = SftpBackend::connect(&profile, &Password, &known_hosts) else {
+            panic!("an empty known_hosts must not connect");
+        };
+        known_hosts.trust(err.host_key_unknown().unwrap()).unwrap();
+        Self {
+            backend: SftpBackend::connect(&profile, &Password, &known_hosts).unwrap(),
+            root,
+            _rt: rt,
+        }
+    }
+
+    fn delete(&self, path: &str) -> Result<(), BackendError> {
+        self.backend
+            .delete_permanently(&at(path), Confirmed::user_confirmed())
+    }
+
+    fn move_away(&self, path: &str) -> Result<(), BackendError> {
+        let dest = Location::Local(self.root.join("dest"));
+        let options = CopyOptions::new(ConflictPolicy::Skip, Arc::default());
+        move_between(
+            &self.backend,
+            &at(path),
+            &LocalBackend::new(),
+            &dest,
+            &options,
+            &mut |_| {},
+        )
+        .map(drop)
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.root
+            .join("server")
+            .join(path)
+            .symlink_metadata()
+            .is_ok()
+    }
+
+    fn assert_keep_is_whole(&self) {
+        for file in ["keep/f", "keep/s/f"] {
+            assert!(self.has(file), "{file} was lost");
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn at(path: &str) -> Location {
+    Location::Remote {
+        profile_id: "server".into(),
+        path: Path::new("/").join(path),
+    }
+}
+
+#[test]
+fn a_link_that_the_server_calls_a_folder_is_deleted_alone() {
+    let s = Server::new(PROFTPD);
+    let deleted = s.delete("t/l");
+    s.assert_keep_is_whole();
+    deleted.unwrap();
+    assert!(!s.has("t/l"));
+    s.delete("t").unwrap();
+    assert!(!s.has("t"));
+}
+
+#[test]
+fn a_move_keeps_what_a_link_that_the_server_calls_a_folder_leads_to() {
+    for path in ["t/l", "t"] {
+        let s = Server::new(PROFTPD);
+        let moved = s.move_away(path);
+        s.assert_keep_is_whole();
+        moved.unwrap();
+        assert!(!s.has(path), "{path} was not moved");
+        assert!(s
+            .root
+            .join("dest")
+            .join(path.trim_start_matches("t/"))
+            .exists());
+    }
+}
+
+#[test]
+fn nothing_is_lost_behind_a_link_that_only_the_listing_calls_a_folder() {
+    let answers = Answers {
+        listing_follows: true,
+        ..Answers::default()
+    };
+    let s = Server::new(answers);
+    let stopped = s.delete("t");
+    s.assert_keep_is_whole();
+    stopped.unwrap_err();
+    s.delete("t/l").unwrap();
+    s.assert_keep_is_whole();
+
+    let s = Server::new(answers);
+    let moved = s.move_away("t");
+    s.assert_keep_is_whole();
+    moved.unwrap();
+    assert!(!s.has("t") && s.root.join("dest/t/s/f").exists());
+}
+
+#[test]
+fn a_folder_is_deleted_without_a_listing_of_its_parent_only_if_lstat_is_right() {
+    let mut answers = Answers {
+        top_is_unlisted: true,
+        ..PROFTPD
+    };
+    let s = Server::new(answers);
+    for path in ["lk", "t"] {
+        let refused = s.delete(path);
+        s.assert_keep_is_whole();
+        let err = refused.unwrap_err().to_string();
+        assert!(err.contains("does not tell whether"), "{err}");
+    }
+    assert!(s.has("t/s/f"));
+
+    answers.lstat_follows = false;
+    answers.has_lsetstat = true;
+    let s = Server::new(answers);
+    s.delete("lk").unwrap();
+    s.delete("t").unwrap();
+    s.assert_keep_is_whole();
+    assert!(!s.has("lk") && !s.has("t"));
+}

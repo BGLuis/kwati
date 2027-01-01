@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, Handle};
@@ -10,13 +11,13 @@ use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCe
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File;
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode, Version};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 
 use crate::chunking::split_range;
-use crate::same_dir::{link_unknown, FILES_PER_CHECK};
+use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
     AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry,
     EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
@@ -315,6 +316,7 @@ fn check_profile(profile: &ConnectionProfile) -> io::Result<()> {
 pub struct SftpBackend {
     profile_id: String,
     sftp: SftpSession,
+    lstat_tells_links: OnceLock<bool>,
     _session: Handle<HostKeyHandler>,
     rt: Arc<Runtime>,
 }
@@ -362,6 +364,7 @@ impl SftpBackend {
         Ok(Self {
             profile_id: profile.id.clone(),
             sftp,
+            lstat_tells_links: OnceLock::new(),
             _session: session,
             rt,
         })
@@ -431,6 +434,33 @@ impl SftpBackend {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Whether a request by path answers for a link itself. ProFTPD follows it, and only its listings
+    /// are right. `lsetstat@openssh.com` has no use but to tell the two apart, so a server that
+    /// offers it does so.
+    fn lstat_tells_links(&self) -> bool {
+        *self.lstat_tells_links.get_or_init(|| {
+            self.rt
+                .block_on(self.raw_session())
+                .is_ok_and(|(_, version)| version.extensions.contains_key("lsetstat@openssh.com"))
+        })
+    }
+
+    /// A second session, which the methods of [`SftpSession`] do not reach.
+    async fn raw_session(&self) -> io::Result<(RawSftpSession, Version)> {
+        let channel = self
+            ._session
+            .channel_open_session()
+            .await
+            .map_err(ssh_error)?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(ssh_error)?;
+        let raw = RawSftpSession::new(channel.into_stream());
+        let version = raw.init().await.map_err(sftp_error)?;
+        Ok((raw, version))
     }
 
     fn exists(&self, path: &str) -> Result<Option<FileType>, BackendError> {
@@ -563,17 +593,7 @@ impl Backend for SftpBackend {
     fn open_range_source(&self, location: &Location) -> Result<Box<dyn RangeSource>, BackendError> {
         let path = self.path(location)?;
         let (raw, handle, len) = self.rt.block_on(async {
-            let channel = self
-                ._session
-                .channel_open_session()
-                .await
-                .map_err(ssh_error)?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(ssh_error)?;
-            let raw = RawSftpSession::new(channel.into_stream());
-            raw.init().await.map_err(sftp_error)?;
+            let (raw, _) = self.raw_session().await?;
             let handle = raw
                 .open(path, OpenFlags::READ, FileAttributes::empty())
                 .await
@@ -638,8 +658,40 @@ impl Backend for SftpBackend {
         self.block(self.sftp.remove_dir(self.path(location)?))
     }
 
-    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
-        Ok(Vec::new())
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        let Some(first) = names.first().filter(|_| !self.lstat_tells_links()) else {
+            return Ok(Vec::new());
+        };
+        let entries = match self.block(self.sftp.read_dir(self.path(folder)?)) {
+            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(link_unknown(folder.join(first).path()).into());
+            }
+            entries => entries?,
+        };
+        let kinds: HashMap<_, _> = entries
+            .map(|entry| (OsString::from(entry.file_name()), entry.file_type()))
+            .collect();
+        let mut removed = Vec::new();
+        for name in names {
+            let link = folder.join(name);
+            match kinds.get(name) {
+                Some(FileType::Dir | FileType::File) => {}
+                Some(FileType::Symlink) => {
+                    self.block(self.sftp.remove_file(self.path(&link)?))
+                        .map_err(|err| match err {
+                            BackendError::Io(err) => link_kept(link.path(), err).into(),
+                            err => err,
+                        })?;
+                    removed.push(name.clone());
+                }
+                _ => return Err(link_unknown(link.path()).into()),
+            }
+        }
+        Ok(removed)
     }
 
     fn delete_permanently(
@@ -648,10 +700,15 @@ impl Backend for SftpBackend {
         _confirmed: Confirmed,
     ) -> Result<(), BackendError> {
         let path = self.path(location)?;
-        match self.exists(&path)? {
-            Some(FileType::Dir) => self.delete_tree(&path, None),
-            _ => self.block(self.sftp.remove_file(path)),
+        if self.exists(&path)? != Some(FileType::Dir) {
+            return self.block(self.sftp.remove_file(path));
         }
+        if let (Some(dir), Some(name)) = (location.parent(), location.file_name()) {
+            if !self.remove_links(&dir, &[name.to_owned()])?.is_empty() {
+                return Ok(());
+            }
+        }
+        self.delete_tree(&path, None)
     }
 }
 
