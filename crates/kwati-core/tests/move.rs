@@ -1,5 +1,5 @@
 use kwati_core::{
-    copy_entry, move_entry, move_entry_with, ConflictPolicy, CopyOptions, CopyOutcome,
+    copy_entry, move_entry, move_entry_with, ConflictPolicy, CopyOptions, CopyOutcome, Progress,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct TestDir {
     path: PathBuf,
@@ -342,4 +343,165 @@ fn skipping_a_file_that_faces_the_source_still_merges_the_rest() {
     assert_eq!(fs::read_to_string(src.join("x")).unwrap(), "file");
     assert_eq!(fs::read_to_string(t.path().join("x/f")).unwrap(), "f");
     assert!(!src.join("f").exists());
+}
+
+/// Runs `action` once the last byte of the source was copied.
+fn when_all_is_copied(mut action: impl FnMut()) -> impl FnMut(Progress) {
+    move |progress| {
+        if progress.bytes_done == progress.bytes_total {
+            action();
+        }
+    }
+}
+
+#[test]
+fn what_appears_in_the_source_during_a_move_is_kept() {
+    let late = ["late.txt", ".late", "late/deep/file", ".late.d/file"];
+    for policy in [
+        ConflictPolicy::Skip,
+        ConflictPolicy::Replace,
+        ConflictPolicy::KeepBoth,
+    ] {
+        for target_exists in [false, true] {
+            let case = format!("{policy:?}, target exists: {target_exists}");
+            let t = TestDir::new("move_late_entries");
+            let (src, dest) = (t.path().join("src"), t.path().join("dest"));
+            let folders = ["a", "b", "c/deep", ".d"];
+            for folder in folders {
+                fs::create_dir_all(src.join(folder)).unwrap();
+                fs::write(src.join(folder).join("f"), folder).unwrap();
+            }
+            fs::create_dir(&dest).unwrap();
+            if target_exists {
+                fs::create_dir(dest.join("src")).unwrap();
+            }
+            let arrived = match policy {
+                ConflictPolicy::KeepBoth if target_exists => dest.join("src (1)"),
+                _ => dest.join("src"),
+            };
+            let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+
+            let outcome = move_entry_with(
+                &src,
+                &dest,
+                &opts,
+                &mut when_all_is_copied(|| {
+                    for folder in folders.iter().chain(&[""]) {
+                        for name in late {
+                            let path = src.join(folder).join(name);
+                            fs::create_dir_all(path.parent().unwrap()).unwrap();
+                            fs::write(path, "late").unwrap();
+                        }
+                        fs::create_dir(src.join(folder).join("empty")).unwrap();
+                    }
+                }),
+                &crosses_devices,
+            )
+            .unwrap();
+
+            assert_eq!(outcome, CopyOutcome::Completed, "{case}");
+            let mut untouched = 0;
+            for folder in folders {
+                let (from, to) = (src.join(folder), arrived.join(folder));
+                assert!(!from.join("f").exists(), "{case}");
+                assert_eq!(fs::read_to_string(to.join("f")).unwrap(), folder, "{case}");
+                // The folder that was being read may still have shown them to the copy.
+                for name in late {
+                    let place = [&from, &to].into_iter().find(|dir| dir.join(name).exists());
+                    let place = place.unwrap_or_else(|| panic!("{case}: {folder}/{name} is lost"));
+                    assert_eq!(fs::read_to_string(place.join(name)).unwrap(), "late");
+                    untouched += usize::from(*place == from);
+                }
+                assert!(from.join("empty").exists() || to.join("empty").exists());
+            }
+            assert!(untouched >= (folders.len() - 1) * late.len(), "{case}");
+            for name in late {
+                let kept = src.join(name).exists() || arrived.join(name).exists();
+                assert!(kept, "{case}: {name} is lost");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_target_that_appears_during_a_move_keeps_the_source_that_it_skips() {
+    let t = TestDir::new("move_late_target");
+    let (src, dest) = tree(t.path());
+    let theirs = dest.join("src/sub/big.bin");
+    let opts = CopyOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(false)));
+
+    move_entry_with(
+        &src,
+        &dest,
+        &opts,
+        &mut |progress| {
+            if progress.bytes_done == 0 {
+                fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+                fs::write(&theirs, "theirs").unwrap();
+            }
+        },
+        &crosses_devices,
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "theirs");
+    assert_eq!(fs::read(src.join("sub/big.bin")).unwrap(), [7u8; 64]);
+    assert!(!src.join("small.txt").exists());
+    assert_eq!(fs::read(dest.join("src/small.txt")).unwrap(), b"hi");
+}
+
+#[test]
+fn a_file_changed_after_it_was_copied_stays_in_the_source() {
+    let minute = Duration::from_secs(60);
+    for (edited, later) in [("x", Duration::ZERO), ("edited", minute)] {
+        let t = TestDir::new("move_changed_file");
+        let (src, dest) = (t.path().join("f"), t.path().join("dest"));
+        fs::create_dir(&dest).unwrap();
+        fs::write(&src, "before").unwrap();
+        let modified = fs::metadata(&src).unwrap().modified().unwrap();
+
+        let outcome = move_entry_with(
+            &src,
+            &dest,
+            &options(),
+            &mut when_all_is_copied(|| {
+                fs::write(&src, edited).unwrap();
+                let file = fs::File::options().write(true).open(&src).unwrap();
+                file.set_modified(modified + later).unwrap();
+            }),
+            &crosses_devices,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, CopyOutcome::Completed);
+        assert_eq!(fs::read_to_string(&src).unwrap(), edited);
+        assert_eq!(fs::read_to_string(dest.join("f")).unwrap(), "before");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_moved_without_what_they_lead_to() {
+    let t = TestDir::new("move_links");
+    let (src, dest) = tree(t.path());
+    let outside = t.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    let links = [
+        ("folder", outside.clone()),
+        ("file", outside.join("keep.txt")),
+        ("broken", outside.join("missing")),
+    ];
+    for (name, target) in &links {
+        std::os::unix::fs::symlink(target, src.join(name)).unwrap();
+    }
+
+    move_entry_with(&src, &dest, &options(), &mut |_| {}, &crosses_devices).unwrap();
+
+    assert!(!src.exists());
+    for (name, target) in &links {
+        let moved = fs::read_link(dest.join("src").join(name)).unwrap();
+        assert_eq!(moved, *target);
+    }
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
 }

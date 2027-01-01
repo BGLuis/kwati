@@ -68,6 +68,18 @@ pub fn copy_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
+    copy_entry_with(src, dest_dir, options, on_progress, &mut |_, _| {})
+}
+
+/// [`copy_entry`], giving `on_entry` each entry of the source that it copies, just before it does,
+/// with the metadata of that moment. Those that it skips or does not see are left out.
+pub(crate) fn copy_entry_with(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    on_entry: &mut dyn FnMut(&Path, &fs::Metadata),
+) -> io::Result<CopyOutcome> {
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
@@ -87,6 +99,7 @@ pub fn copy_entry(
     let mut job = Job {
         options,
         on_progress,
+        on_entry,
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
@@ -200,6 +213,7 @@ fn copy_range_step(
 struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
+    on_entry: &'a mut dyn FnMut(&Path, &fs::Metadata),
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -238,6 +252,7 @@ impl Job<'_> {
             self.report();
             return Ok(true);
         };
+        (self.on_entry)(src, &meta);
 
         if meta.is_dir() {
             if fs::symlink_metadata(&dst).is_err() {
