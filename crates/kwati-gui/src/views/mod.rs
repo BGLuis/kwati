@@ -1445,7 +1445,7 @@ impl MainView {
         }
     }
 
-    pub(crate) fn on_report_problem(
+    fn on_report_problem(
         &mut self,
         _: &ReportProblem,
         window: &mut Window,

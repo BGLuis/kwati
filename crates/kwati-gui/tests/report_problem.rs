@@ -59,6 +59,44 @@ fn report_is_saved_beside_the_log_for_the_user_to_review(cx: &mut TestAppContext
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[gpui::test]
+fn report_waits_for_the_dialog_open_in_the_explorer(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_gui_report_busy_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
+    cx.update(|cx| cx.set_global(Theme::light()));
+    let (main, cx) = cx.add_window_view(|window, cx| MainView::new(state, window, cx));
+    let explorer = cx.update(|window, _| window.window_handle());
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let new_folder = DialogKind::NewFolder {
+        parent: Location::Local(dir.clone()),
+        error: None,
+    };
+    main.update(cx, |main, cx| {
+        main.dialogs
+            .update(cx, |dialogs, cx| dialogs.show(new_folder.clone(), cx))
+    });
+
+    let settings = cx.update(|_, cx| WindowRegistry::settings(cx)).unwrap();
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    let button = settings_cx.debug_bounds("settings-report-problem").unwrap();
+    settings_cx.simulate_mouse_down(button.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.dialogs.read(cx).current_dialog, new_folder);
+    });
+    assert!(cx.update(|_, cx| cx.active_window()) == Some(explorer));
+    assert!(
+        cx.windows().contains(&settings.into()),
+        "Settings stay open to ask for the report again"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 // Elsewhere the log directory cannot be moved away from the one of the user.
 #[cfg(target_os = "linux")]
 #[gpui::test]

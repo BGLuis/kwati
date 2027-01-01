@@ -638,13 +638,23 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.remove_window();
-        cx.defer(|cx| {
-            if let Some(explorer) = WindowRegistry::explorer(cx) {
-                let _ = explorer.update(cx, |main, window, cx| {
-                    window.activate_window();
+        let settings = window.window_handle();
+        cx.defer(move |cx| {
+            let Some(explorer) = WindowRegistry::explorer(cx) else {
+                return;
+            };
+            let opened = explorer.update(cx, |main, window, cx| {
+                window.activate_window();
+                // The report would replace the dialog, and what was typed in it.
+                let free = !main.any_blocking_modal_open(cx);
+                if free {
                     main.on_report_problem(&ReportProblem, window, cx);
-                });
+                }
+                free
+            });
+            // Wayland activates the explorer for a window that has the focus, so this one goes last.
+            if opened.is_ok_and(|opened| opened) {
+                let _ = settings.update(cx, |_, window, _| window.remove_window());
             }
         });
     }
