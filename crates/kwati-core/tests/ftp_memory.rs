@@ -507,6 +507,28 @@ fn what_was_chosen_behind_a_link_is_deleted() {
     assert_eq!(server.links(), ["/t/link"]);
 }
 
+/// MLSD no longer shows a link once what it leads to is gone.
+#[test]
+fn a_moved_link_to_what_moves_with_it_goes_too() {
+    let nodes = [
+        ("/dest", None),
+        ("/t", None),
+        ("/t/a", None),
+        ("/t/a/f", Some("f")),
+        ("/t/b", None),
+    ];
+    let links = [("/t/b/link", "/t/a"), ("/t/b/file", "/t/a/f")];
+    let server = Server::with_links(Links::Told, &nodes, &links);
+
+    assert!(transfer(&server, true, "/t", "/dest"));
+
+    assert!(server.links().is_empty());
+    assert!(!server.nodes().contains_key(Path::new("/t")));
+    for file in ["/dest/t/b/link/f", "/dest/t/b/file"] {
+        assert!(server.nodes().contains_key(Path::new(file)), "{file}");
+    }
+}
+
 #[test]
 fn a_moved_folder_or_link_does_not_empty_what_a_link_leads_to() {
     for kind in [Links::Told, Links::Stuck, Links::Untold, Links::ListOnly] {

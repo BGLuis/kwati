@@ -284,18 +284,44 @@ fn refuse_removing_written(
 
 /// Removes only what is in `moved`: a symlink that led nowhere before the move may now show what
 /// has just arrived, and others may add to the source. `location` is no link to a folder unless the
-/// server tells so. Returns whether it was removed.
+/// server tells so.
 fn remove_moved(
     src: &dyn Backend,
     location: &Location,
     moved: &HashSet<Location>,
+) -> Result<(), BackendError> {
+    let mut left = Vec::new();
+    remove_moved_links(src, location, moved, &mut left)?;
+    for (location, is_folder) in left {
+        if !is_folder {
+            src.delete_permanently(&location, Confirmed::user_confirmed())?;
+            continue;
+        }
+        match src.remove_dir(&location) {
+            Ok(()) => {}
+            // Not every server says why it refuses.
+            Err(_) if list_all(src, &location).is_ok_and(|left| !left.is_empty()) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Removes the links to folders, before what they lead to is gone: a server may not list them
+/// after that. Adds the rest to `left`, each folder after what it holds and only when all of that
+/// goes. Returns whether all of `location` goes.
+fn remove_moved_links(
+    src: &dyn Backend,
+    location: &Location,
+    moved: &HashSet<Location>,
+    left: &mut Vec<(Location, bool)>,
 ) -> Result<bool, BackendError> {
     if !moved.contains(location) {
         return Ok(false);
     }
     // A listing shows a symlink to a folder as a folder.
     if src.stat(location)?.kind != EntryKind::Dir {
-        src.delete_permanently(location, Confirmed::user_confirmed())?;
+        left.push((location.clone(), false));
         return Ok(true);
     }
     let entries = list_all(src, location)?;
@@ -304,27 +330,25 @@ fn remove_moved(
         .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
         .map(|entry| entry.name.clone())
         .collect();
-    let links = src.remove_links(location, &folders)?;
+    let links = match folders.as_slice() {
+        [] => Vec::new(),
+        folders => src.remove_links(location, folders)?,
+    };
     let mut emptied = true;
     for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
         let child = location.join(entry.name());
         if entry.is_dir() {
-            emptied &= remove_moved(src, &child, moved)?;
+            emptied &= remove_moved_links(src, &child, moved, left)?;
         } else if moved.contains(&child) {
-            src.delete_permanently(&child, Confirmed::user_confirmed())?;
+            left.push((child, false));
         } else {
             emptied = false;
         }
     }
-    if !emptied {
-        return Ok(false);
+    if emptied {
+        left.push((location.clone(), true));
     }
-    match src.remove_dir(location) {
-        Ok(()) => Ok(true),
-        // Not every server says why it refuses.
-        Err(_) if list_all(src, location).is_ok_and(|left| !left.is_empty()) => Ok(false),
-        Err(err) => Err(err),
-    }
+    Ok(emptied)
 }
 
 fn is_denied(err: &BackendError) -> bool {

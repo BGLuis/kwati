@@ -1136,7 +1136,14 @@ impl Backend for FtpBackend {
         _confirmed: Confirmed,
     ) -> Result<(), BackendError> {
         self.with(location, |inner, path| {
-            if inner.stat(path)?.kind != EntryKind::Dir {
+            let entry = match inner.stat(path) {
+                // MLSD leaves out a link once what it leads to is gone.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return inner.session.rm(path).map_err(|_| err);
+                }
+                entry => entry?,
+            };
+            if entry.kind != EntryKind::Dir {
                 let removed = inner.session.rm(path);
                 return removed.map_err(|err| not_deleted(path, err));
             }
