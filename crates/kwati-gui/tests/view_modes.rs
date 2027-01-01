@@ -1000,6 +1000,15 @@ fn the_second_line_of_a_label_starts_with_something_to_read(cx: &mut TestAppCont
             assert_eq!((l1_tight, l2_tight), (l1, l2), "{name}");
         }
 
+        // A name that is cut off anyway is not split inside a word.
+        let (l1, l2) = label(
+            "Feliz ano novo! Mensagem para todos.txt",
+            width_of("Feliz ano novo") + px(2.),
+        );
+        let l2 = l2.unwrap();
+        assert_eq!(l1, "Feliz ano");
+        assert!(l2.starts_with("novo! ") && l2.ends_with('…'), "{l2}");
+
         for name in ["Meu relatorio.pdf", "relatorio_anual_2026.pdf"] {
             for quarters in 80..800 {
                 let width = px(quarters as f32 / 4.);

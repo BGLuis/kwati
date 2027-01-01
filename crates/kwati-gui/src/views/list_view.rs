@@ -2917,8 +2917,8 @@ fn readable_split(text: &str, split_ix: usize, mut fits: impl FnMut(&str) -> boo
         .filter(&mut fits_from)
         .or_else(|| before_marks.filter(&mut fits_from))
         .or_else(|| Some(split_ix).filter(&mut fits_from))
-        .or(before_marks)
         .or(between_words)
+        .or(before_marks)
         .unwrap_or(split_ix)
 }
 
