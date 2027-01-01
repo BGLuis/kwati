@@ -1158,8 +1158,9 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
     let dir = fixture("grouped_grid", 0);
     let (main, cx) = open_window(cx, &dir);
 
-    let now = SystemTime::now();
-    let day = Duration::from_secs(86_400);
+    let today = local_today();
+    show_on(&main, today, cx);
+    let ten_days_ago = noon(days_before(today, 10));
     let entries = vec![
         // Today (2 items)
         Entry::new(
@@ -1168,35 +1169,35 @@ fn grouped_grid_date_sections_keyboard_nav_and_mode_switching(cx: &mut TestAppCo
             false,
         )
         .with_size(120)
-        .with_modified(now),
+        .with_modified(noon(today)),
         Entry::new(
             OsString::from("today_b.zip"),
             dir.join("today_b.zip"),
             false,
         )
         .with_size(240)
-        .with_modified(now - Duration::from_secs(60)),
+        .with_modified(noon(today) - Duration::from_secs(60)),
         // Yesterday (1 file)
         Entry::new(OsString::from("yest.pdf"), dir.join("yest.pdf"), false)
             .with_size(500)
-            .with_modified(now - day),
+            .with_modified(noon(days_before(today, 1))),
         // 10 days ago ("Uma semana atrás"): 1 folder + 2 files -> folder must stay inside this group
         Entry::new(OsString::from("week1_dir"), dir.join("week1_dir"), true)
-            .with_modified(now - day * 10 - Duration::from_secs(120)),
+            .with_modified(ten_days_ago - Duration::from_secs(120)),
         Entry::new(
             OsString::from("week1_a.pdf"),
             dir.join("week1_a.pdf"),
             false,
         )
         .with_size(900)
-        .with_modified(now - day * 10),
+        .with_modified(ten_days_ago),
         Entry::new(
             OsString::from("week1_b.pdf"),
             dir.join("week1_b.pdf"),
             false,
         )
         .with_size(900)
-        .with_modified(now - day * 10 - Duration::from_secs(30)),
+        .with_modified(ten_days_ago - Duration::from_secs(30)),
     ];
 
     main.update(cx, |main, cx| {
