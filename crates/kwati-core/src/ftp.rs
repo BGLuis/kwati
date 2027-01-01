@@ -240,20 +240,20 @@ struct Remote {
 
 /// Turns the lines of an `MLSD` or `LIST` reply into entries. `LIST` has no standard format, so
 /// each line is tried as Unix style, then as DOS style; lines in neither (a `total` line, a
-/// server's banner) and the `.` and `..` entries are dropped.
-fn parse_listing(lines: &[String], mlsd: bool) -> Vec<Remote> {
+/// server's banner) and the `.` and `..` entries are dropped. `pads` is whether the server may put
+/// more than one space before every name, which ends with the first name that has none.
+fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
     if mlsd {
         let files = lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok());
         return files.filter_map(remote_entry).collect();
     }
     let raw: Vec<_> = lines.iter().map(|line| listed_kind(line)).collect();
-    // The parser strips the spaces, and would give a file called ` a` for the one called `a`. Some
-    // servers may put more than one before every name.
-    let pads = raw.iter().flatten().all(|(name, _)| name.starts_with(' '));
+    // The parser strips the spaces, and would give a file called ` a` for the one called `a`.
+    *pads &= raw.iter().flatten().all(|(name, _)| name.starts_with(' '));
     let entry = |(line, raw): (&String, Option<(String, EntryKind)>)| {
         let parsed = ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line));
         let mut entry = parsed.ok().and_then(remote_entry)?;
-        if let Some((name, _)) = raw.filter(|(name, _)| !pads && name.trim_start() == entry.name) {
+        if let Some((name, _)) = raw.filter(|(name, _)| !*pads && name.trim_start() == entry.name) {
             entry.name = name;
         }
         Some(entry)
@@ -463,6 +463,8 @@ impl Session {
 struct Inner {
     session: Session,
     mlsd: bool,
+    /// As [`parse_listing`] has seen it in this session.
+    pads: bool,
 }
 
 impl Inner {
@@ -472,7 +474,8 @@ impl Inner {
         } else {
             self.session.list(path)
         };
-        Ok(parse_listing(&lines.map_err(ftp_error)?, self.mlsd))
+        let lines = lines.map_err(ftp_error)?;
+        Ok(parse_listing(&lines, self.mlsd, &mut self.pads))
     }
 
     fn stat(&mut self, path: &str) -> io::Result<Remote> {
@@ -752,7 +755,11 @@ impl FtpBackend {
         session.clear_timeouts();
         Ok(Self {
             profile_id: profile.id.clone(),
-            inner: Arc::new(Mutex::new(Inner { session, mlsd })),
+            inner: Arc::new(Mutex::new(Inner {
+                session,
+                mlsd,
+                pads: true,
+            })),
             transferring: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1542,15 +1549,17 @@ mod tests {
 
     #[test]
     fn a_list_line_keeps_the_space_that_a_name_starts_with() {
-        let names = |lines: &[&str]| {
-            let entries = parse_listing(&self::lines(lines), false);
+        let mut pads = true;
+        let mut names = |lines: &[&str]| {
+            let entries = parse_listing(&self::lines(lines), false, &mut pads);
             entries.into_iter().map(|e| e.name).collect::<Vec<_>>()
         };
         let link = "lrwxrwxrwx 1 1000 1000 4 Jan 01 10:00  a -> /keep";
         let file = "-rw-r--r-- 1 1000 1000 4 Jan 01 10:00 a";
-        assert_eq!(names(&[link, file]), [" a", "a"]);
-        // Nothing tells this from a server that puts two spaces before each name.
+        // Nothing tells this yet from a server that puts two spaces before each name.
         assert_eq!(names(&[link]), ["a"]);
+        assert_eq!(names(&[link, file]), [" a", "a"]);
+        assert_eq!(names(&[link]), [" a"]);
     }
 
     #[test]
@@ -1577,6 +1586,7 @@ mod tests {
                 "type=OS.unix=socket;size=0; sock",
             ]),
             true,
+            &mut true,
         );
         let mtime = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_603_120_770));
         assert_eq!(
@@ -1610,6 +1620,7 @@ mod tests {
                 "drwxr-xr-x    2 ftp      ftp          4096 Nov 05  2018 ..",
             ]),
             false,
+            &mut true,
         );
         let summary: Vec<_> = entries
             .iter()
@@ -1635,6 +1646,7 @@ mod tests {
                 "this line is in no known format",
             ]),
             false,
+            &mut true,
         );
         let summary: Vec<_> = entries
             .iter()

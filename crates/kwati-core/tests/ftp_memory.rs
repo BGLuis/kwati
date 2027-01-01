@@ -543,6 +543,28 @@ fn a_folder_replaced_with_a_link_while_others_are_emptied_is_not_entered() {
     }
 }
 
+/// By then the server has listed `/t` itself, without more spaces than one before it.
+#[test]
+fn a_name_that_starts_with_a_space_is_known_without_others_beside_it() {
+    let nodes = [
+        ("/dest", None),
+        ("/t", None),
+        ("/t/sub", None),
+        ("/t/sub/ f", Some("f")),
+    ];
+    for moves in [false, true] {
+        let server = Server::with_links(Links::ListOnly, &nodes, &[]);
+
+        if moves {
+            assert!(transfer(&server, true, "/t", "/dest"));
+            assert!(server.nodes().contains_key(Path::new("/dest/t/sub/ f")));
+        } else {
+            delete(&server, "/t").unwrap();
+        }
+        assert!(!server.nodes().contains_key(Path::new("/t")), "{moves}");
+    }
+}
+
 #[test]
 fn a_delete_notices_soon_that_a_folder_of_many_files_was_replaced() {
     let files = (0..100).flat_map(|n| [format!("/keep/{n:02}"), format!("/t/{n:02}")]);
