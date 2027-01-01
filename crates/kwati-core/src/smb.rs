@@ -14,7 +14,7 @@ use smb::{
 };
 
 use crate::chunking::split_range;
-use crate::same_dir::{is_unsupported, link_kept, link_unknown};
+use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
     EntryMeta, FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
@@ -386,10 +386,12 @@ impl SmbBackend {
         if !tree.nodes.is_empty() {
             self.refuse_replaced(location, tree)?;
         }
-        for (name, node) in &tree.nodes {
-            if matches!(node, Node::Entry) {
-                let location = location.join(name.as_ref());
-                or_gone(self.delete_listed(&location, name, tree, false))?;
+        let is_entry = |(_, node): &&(String, Node)| matches!(node, Node::Entry);
+        let files = tree.nodes.iter().filter(is_entry);
+        for (n, (name, _)) in (1..).zip(files) {
+            or_gone(self.delete_listed(&location.join(name.as_ref()), name, tree, false))?;
+            if n % FILES_PER_CHECK == 0 {
+                self.refuse_replaced(location, tree)?;
             }
         }
         for (name, node) in &tree.nodes {

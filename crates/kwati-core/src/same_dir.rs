@@ -80,6 +80,10 @@ pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// How many files are deleted, at most, before their folder is looked at again. They go by path, and
+/// someone may put a link in the place of the folder.
+pub(crate) const FILES_PER_CHECK: usize = 50;
+
 /// For a link that could not be removed, which leaves what it leads to alone.
 pub(crate) fn link_kept(path: &Path, reason: io::Error) -> io::Error {
     let path = path.display();

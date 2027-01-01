@@ -16,6 +16,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 
 use crate::chunking::split_range;
+use crate::same_dir::FILES_PER_CHECK;
 use crate::{
     AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry,
     EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
@@ -379,7 +380,11 @@ impl SftpBackend {
 
     fn delete_tree(&self, path: &str) -> Result<(), BackendError> {
         let entries = self.block(self.sftp.read_dir(path))?;
-        for entry in entries {
+        for (n, entry) in entries.enumerate() {
+            if n % FILES_PER_CHECK == 0 && self.exists(path)? != Some(FileType::Dir) {
+                let message = format!("{path} was replaced meanwhile, so what is there was kept");
+                return Err(io::Error::other(message).into());
+            }
             let name = entry.file_name();
             if name == "." || name == ".." {
                 continue;

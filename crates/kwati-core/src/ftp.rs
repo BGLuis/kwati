@@ -18,7 +18,7 @@ use suppaftp::{
     TransferStream,
 };
 
-use crate::same_dir::{link_kept, link_unknown};
+use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
     EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
@@ -505,22 +505,22 @@ impl Inner {
         let (folders, others): (Vec<_>, Vec<_>) = entries
             .into_iter()
             .partition(|entry| entry.kind == EntryKind::Dir);
-        for entry in others {
-            let path = child(path, &entry.name);
+        for (n, entry) in (1..).zip(others) {
+            let file = child(path, &entry.name);
             self.session
-                .rm(&path)
-                .map_err(|err| not_deleted(&path, err))?;
+                .rm(&file)
+                .map_err(|err| not_deleted(&file, err))?;
+            if n % FILES_PER_CHECK == 0 && self.remove_new_link(path)? {
+                return Ok(());
+            }
         }
         let mut folders: Vec<_> = folders.into_iter().map(|entry| entry.name).collect();
         let links = self.remove_links(path, &folders)?;
         folders.retain(|name| !links.contains(name));
         for name in folders {
             let path = child(path, &name);
-            // Someone may have put a link in its place while the others were emptied.
-            match self.session.rm(&path) {
-                Ok(()) => continue,
-                Err(err) if is_refusal(&err) => self.delete_tree(&path)?,
-                Err(err) => return Err(not_deleted(&path, err)),
+            if !self.remove_new_link(&path)? {
+                self.delete_tree(&path)?;
             }
         }
         let mut removed = self.session.rmdir(path);
@@ -531,6 +531,16 @@ impl Inner {
             removed = self.session.rmdir(path);
         }
         removed.map_err(|err| not_deleted(path, err))
+    }
+
+    /// Removes the link that someone may have put in the place of the folder `path` since it was
+    /// listed. Returns whether there was one that the server lets be removed.
+    fn remove_new_link(&mut self, path: &str) -> io::Result<bool> {
+        match self.session.rm(path) {
+            Ok(()) => Ok(true),
+            Err(err) if is_refusal(&err) => Ok(false),
+            Err(err) => Err(not_deleted(path, err)),
+        }
     }
 
     /// Removes those of `names`, listed as folders in `dir`, that are links, and returns them. To

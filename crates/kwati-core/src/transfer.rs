@@ -8,6 +8,7 @@ use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
     refuse_merging_into_source, refuse_replacing_holder, remote_path_below, replaces_holder,
+    FILES_PER_CHECK,
 };
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
@@ -354,8 +355,11 @@ impl MovedFolder {
         if !self.files.is_empty() || !self.folders.is_empty() {
             refuse_replaced(src, &self.location, ids)?;
         }
-        for file in &self.files {
+        for (n, file) in (1..).zip(&self.files) {
             src.delete_permanently(file, Confirmed::user_confirmed())?;
+            if n % FILES_PER_CHECK == 0 {
+                refuse_replaced(src, &self.location, ids)?;
+            }
         }
         let mut emptied = self.goes;
         for folder in &self.folders {

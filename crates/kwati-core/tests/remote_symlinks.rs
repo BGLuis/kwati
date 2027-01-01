@@ -600,6 +600,35 @@ fn a_move_keeps_what_a_folder_was_replaced_with_while_it_removes_the_source() {
     }
 }
 
+/// It takes long to delete many files, and nothing looks at their folder for each.
+#[test]
+fn a_move_notices_soon_that_a_folder_of_many_files_was_replaced() {
+    let files: Vec<_> = (0..100).map(|n| format!("{n}")).collect();
+    for kind in KINDS {
+        let server = Server::new(
+            kind,
+            &[("a", None), ("a/x", None), ("b", None), ("keep", None)],
+        );
+        for file in &files {
+            fs::write(server.root.join("a/x").join(file), "moved").unwrap();
+            fs::write(server.root.join("keep").join(file), "other").unwrap();
+        }
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x")).unwrap();
+        };
+        *server.late.lock().unwrap() = Some(Box::new(swap));
+
+        let moved = server.transfer(true, "/a/x", "/b", ConflictPolicy::Skip);
+
+        let kept = fs::read_dir(server.root.join("keep")).unwrap().count();
+        assert!(kept >= 50, "{kind:?} {kept} {moved:?}");
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x was replaced"), "{kind:?} {err}");
+    }
+}
+
 /// What the folder is known by is from before it was copied.
 #[test]
 fn a_move_to_another_server_keeps_what_a_copied_folder_was_replaced_with() {

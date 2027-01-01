@@ -317,6 +317,40 @@ fn sftp_deleting_or_moving_a_folder_keeps_what_its_links_lead_to() {
 
 #[cfg(unix)]
 #[test]
+fn sftp_a_delete_notices_soon_that_a_folder_of_many_files_was_replaced() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    const FILES: usize = 1000;
+    let [folder, keep, gone] = ["t", "keep", "gone"].map(|dir| s.at(dir).path().to_owned());
+    for dir in [&folder, &keep] {
+        fs::create_dir(dir).unwrap();
+        for n in 0..FILES {
+            fs::write(dir.join(n.to_string()), "").unwrap();
+        }
+    }
+    let count = |dir: &std::path::Path| fs::read_dir(dir).unwrap().count();
+
+    let deleted = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while count(&folder) == FILES {}
+            fs::rename(&folder, &gone).unwrap();
+            std::os::unix::fs::symlink(&keep, &folder).unwrap();
+        });
+        s.backend
+            .delete_permanently(&s.at("t"), Confirmed::user_confirmed())
+    });
+
+    assert!(count(&gone) > 0, "replaced too late");
+    assert!(count(&keep) >= FILES - 50, "{} {deleted:?}", count(&keep));
+    let err = deleted.unwrap_err().to_string();
+    assert!(err.contains("/t was replaced"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn sftp_move_recognises_a_folder_reached_through_a_symlink() {
     let s = Server::new();
     if !std::path::Path::new(&s.dir).is_dir() {

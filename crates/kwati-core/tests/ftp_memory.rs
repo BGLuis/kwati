@@ -27,14 +27,20 @@ enum Links {
     ListOnly,
 }
 
+struct Swap {
+    after: &'static str,
+    folder: &'static str,
+    target: &'static str,
+}
+
 #[derive(Clone)]
 struct Server {
     tree: Arc<Mutex<Tree>>,
     /// Where each symlink leads to.
     links: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     kind: Links,
-    /// A folder that someone replaces with a link to the other when the first one is removed.
-    swap: Arc<Mutex<Option<(PathBuf, PathBuf)>>>,
+    /// The folder that someone replaces with a link to another once an entry is removed.
+    swap: Arc<Mutex<Option<Swap>>>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -76,6 +82,16 @@ impl Server {
             let path = dir.join(name);
             links.get(&path).cloned().unwrap_or(path)
         })
+    }
+
+    fn swap_after(&self, removed: &Path) {
+        let mut swap = self.swap.lock().unwrap();
+        if let Some(swap) = swap.take_if(|swap| removed == Path::new(swap.after)) {
+            let is_outside = |path: &PathBuf, _: &mut _| !path.starts_with(swap.folder);
+            self.tree.lock().unwrap().retain(is_outside);
+            let (folder, target) = (swap.folder.into(), swap.target.into());
+            self.links.lock().unwrap().insert(folder, target);
+        }
     }
 
     fn links(&self) -> Vec<String> {
@@ -189,15 +205,12 @@ impl Server {
                 }
                 ("DELE", Some(Some(_))) => {
                     self.tree.lock().unwrap().remove(&path);
+                    self.swap_after(&path);
                     say("250 done")
                 }
                 ("RMD", Some(None)) if self.list(&path, true).is_empty() => {
                     self.tree.lock().unwrap().remove(&path);
-                    if let Some((folder, target)) = self.swap.lock().unwrap().take() {
-                        let is_outside = |path: &PathBuf, _: &mut _| !path.starts_with(&folder);
-                        self.tree.lock().unwrap().retain(is_outside);
-                        self.links.lock().unwrap().insert(folder, target);
-                    }
+                    self.swap_after(&path);
                     say("250 done")
                 }
                 ("MKD", None) => {
@@ -516,7 +529,11 @@ fn a_folder_replaced_with_a_link_while_others_are_emptied_is_not_entered() {
     ];
     for kind in [Links::ListOnly, Links::Told] {
         let server = Server::with_links(kind, &nodes, &[]);
-        *server.swap.lock().unwrap() = Some(("/t/b".into(), "/keep".into()));
+        *server.swap.lock().unwrap() = Some(Swap {
+            after: "/t/a",
+            folder: "/t/b",
+            target: "/keep",
+        });
 
         let deleted = delete(&server, "/t");
 
@@ -524,6 +541,26 @@ fn a_folder_replaced_with_a_link_while_others_are_emptied_is_not_entered() {
         deleted.unwrap();
         assert!(server.links().is_empty());
     }
+}
+
+#[test]
+fn a_delete_notices_soon_that_a_folder_of_many_files_was_replaced() {
+    let files = (0..100).flat_map(|n| [format!("/keep/{n:02}"), format!("/t/{n:02}")]);
+    let files: Vec<_> = files.collect();
+    let mut nodes = vec![("/keep", None), ("/t", None)];
+    nodes.extend(files.iter().map(|file| (file.as_str(), Some("f"))));
+    let server = Server::with_links(Links::Told, &nodes, &[]);
+    *server.swap.lock().unwrap() = Some(Swap {
+        after: "/t/00",
+        folder: "/t",
+        target: "/keep",
+    });
+
+    let deleted = delete(&server, "/t");
+
+    assert!(kept(&server) >= 50, "{}", kept(&server));
+    deleted.unwrap();
+    assert!(server.links().is_empty());
 }
 
 #[test]
