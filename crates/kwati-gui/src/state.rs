@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::channel::{mpsc, oneshot};
 use futures::{select_biased, FutureExt, StreamExt};
-use gpui::{App, AsyncApp, BackgroundExecutor, Context, RenderImage, Task, WeakEntity, Window};
+use gpui::{
+    App, AsyncApp, BackgroundExecutor, Context, EventEmitter, RenderImage, Task, WeakEntity, Window,
+};
 use kwati_core::grouping::{
     build_entry_groups_with_date, local_today, sort_entries_grouped_with_date,
     system_time_to_local_date, EntryGroup,
@@ -30,7 +32,9 @@ use kwati_core::{
     SortDirection, SortOrder, TrashItem, UndoStack, ViewMode, VolumeKind,
 };
 
-use crate::actions::navigation::{open_with_system, LocalOpener};
+use crate::actions::navigation::{
+    open_with_system, resolve_initial_folder, resolve_typed_path, LocalOpener,
+};
 use crate::actions::remote_files::{
     default_remote_opener, sync_remote_edit, RemoteExternalOpener, StreamLauncherResolver,
 };
@@ -167,6 +171,9 @@ impl JobStatus {
     }
 }
 
+/// Emitted by [`AppState`] when nothing but the progress of its jobs may have changed.
+pub struct JobsProgressed;
+
 /// Kind of preview content (owned by inspect-worker).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
@@ -222,6 +229,14 @@ enum Arrival {
     Back,
     Forward,
     Reload,
+}
+
+/// A navigation that has not arrived yet.
+enum PendingNavigation {
+    /// The disk was asked about the path the user gave, and no folder is being read. This is not a
+    /// navigation when it is an [`Arrival::Reload`]: it is the first read of the startup folder.
+    Check(Arrival),
+    Read(Location, Arrival),
 }
 
 /// Whether a reload of the current folder shows that it is connecting. How it ends always shows.
@@ -394,12 +409,15 @@ pub struct AppState {
     entry_index: Arc<HashMap<PathBuf, usize>>,
     entry_groups: Option<Arc<PreparedGroups>>,
     pub selection: Selection,
-    /// Where the last range ended, and the selection revision this holds for.
+    /// The end of the last range that `Shift` moves, and the selection revision this holds for.
+    /// After any other change of the selection, that end is the anchor.
     selection_cursor: Option<(Location, u64)>,
     pub trash_active: bool,
     pub trash_items: Arc<Vec<TrashItem>>,
     pub trash_selection: HashSet<OsString>,
     pub trash_selection_anchor: Option<OsString>,
+    /// The end of a range that `Shift` moves, when it is not the anchor.
+    trash_selection_cursor: Option<OsString>,
     pub trash_loading: bool,
     pub trash_revision: u64,
     pub trash_sort_column: TrashSortColumn,
@@ -470,7 +488,10 @@ pub struct AppState {
     /// Entries moved away since `MainView`, which can reach the OS clipboard, last took them.
     pub(crate) moved_sources: Vec<Location>,
     foreground: Option<Foreground>,
-    pending_navigation: Option<(Location, Arrival)>,
+    pending_navigation: Option<PendingNavigation>,
+    // The current location is the path Kwatí was started with, as given: the disk has not said yet
+    // which folder that is.
+    is_initial_unresolved: bool,
     reconnect_target: Option<Location>,
     connect_generation: u64,
     // Set while the status bar shows a failed read, so a later successful read clears that
@@ -510,6 +531,8 @@ pub struct AppState {
     frame_bg_task: Option<Task<()>>,
 }
 
+impl EventEmitter<JobsProgressed> for AppState {}
+
 impl AppState {
     /// Creates an isolated in-memory state suitable for headless tests (no disk config/keyring I/O).
     pub fn new(initial_location: Location) -> Self {
@@ -529,6 +552,7 @@ impl AppState {
             trash_items: Arc::new(Vec::new()),
             trash_selection: HashSet::new(),
             trash_selection_anchor: None,
+            trash_selection_cursor: None,
             trash_loading: false,
             trash_revision: 0,
             trash_sort_column: TrashSortColumn::DeletedAt,
@@ -590,6 +614,7 @@ impl AppState {
             icons_path: None,
             foreground: None,
             pending_navigation: None,
+            is_initial_unresolved: false,
             reconnect_target: None,
             connect_generation: 0,
             read_failure_shown: None,
@@ -785,10 +810,11 @@ impl AppState {
         }));
     }
 
-    /// Resets settings to defaults and persists them if `settings_path` is configured.
+    /// Resets the options (see [`Settings::reset_options`]) and persists them if `settings_path`
+    /// is configured.
     pub fn reset_settings(&mut self) -> Result<(), String> {
         self.update_settings(|settings| {
-            *settings = Settings::default();
+            settings.reset_options();
             Ok(())
         })?;
         let resolved = self.chosen_folder_settings();
@@ -1590,6 +1616,13 @@ impl AppState {
         self.begin_load(self.current_location.clone(), Arrival::Reload);
     }
 
+    /// Reads the folder that Kwatí was started with for the first time. Its path may be a file, or
+    /// have `..`, which only the disk can resolve.
+    pub fn open_initial_folder(&mut self) {
+        self.is_initial_unresolved = true;
+        self.reload_entries();
+    }
+
     /// Reloads from a filesystem watcher or background remote poll (no accent insert flash).
     /// While a navigation is pending the reload waits, and runs only if that navigation does
     /// not leave the current folder. A change during a reload is read after it, and changes that
@@ -1677,8 +1710,7 @@ impl AppState {
         self.cancel_load();
         self.is_sort_owed = false;
         self.trash_active = true;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         self.preview_state = None;
         self.reload_trash();
     }
@@ -1691,8 +1723,7 @@ impl AppState {
         self.trash_active = false;
         self.trash_task = None;
         self.trash_loading = false;
-        self.trash_selection.clear();
-        self.trash_selection_anchor = None;
+        self.clear_trash_selection();
         // Opening the trash may have cancelled a sort, and reading the folder may fail.
         self.arrange_as_chosen();
         self.reload_entries();
@@ -1738,18 +1769,28 @@ impl AppState {
         }
     }
 
-    /// Replaces the listed trash items while preserving selection by `TrashItem::id`.
+    /// Replaces the listed trash items while preserving selection by `TrashItem::id`. An end of
+    /// the range that left goes to the nearest item still selected.
     pub fn set_trash_items(&mut self, items: Vec<TrashItem>) {
         self.trash_revision = self.trash_revision.wrapping_add(1);
         let valid_ids: HashSet<OsString> = items.iter().map(|i| i.id.clone()).collect();
         self.trash_selection.retain(|id| valid_ids.contains(id));
-        if !self
-            .trash_selection_anchor
-            .as_ref()
-            .is_some_and(|a| valid_ids.contains(a))
-        {
-            self.trash_selection_anchor = None;
-        }
+        let still_listed = |end: OsString| {
+            if valid_ids.contains(&end) {
+                return Some(end);
+            }
+            let end_ix = self.trash_items.iter().position(|item| item.id == end)?;
+            self.trash_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| self.trash_selection.contains(&item.id))
+                .min_by_key(|(ix, _)| ix.abs_diff(end_ix))
+                .map(|(_, item)| item.id.clone())
+        };
+        let anchor = self.trash_selection_anchor.clone().and_then(still_listed);
+        let cursor = self.trash_selection_cursor.clone().and_then(still_listed);
+        self.trash_selection_anchor = anchor;
+        self.trash_selection_cursor = cursor;
         self.trash_items = Arc::new(items);
     }
 
@@ -1799,7 +1840,7 @@ impl AppState {
     }
 
     pub fn select_trash_only(&mut self, id: OsString) {
-        self.trash_selection.clear();
+        self.clear_trash_selection();
         self.trash_selection_anchor = Some(id.clone());
         self.trash_selection.insert(id);
     }
@@ -1807,8 +1848,9 @@ impl AppState {
     pub fn toggle_trash_item(&mut self, id: OsString) {
         if !self.trash_selection.remove(&id) {
             self.trash_selection.insert(id.clone());
-            self.trash_selection_anchor = Some(id);
         }
+        self.trash_selection_anchor = Some(id);
+        self.trash_selection_cursor = None;
     }
 
     pub fn select_trash_index(&mut self, index: usize) {
@@ -1817,16 +1859,31 @@ impl AppState {
         }
     }
 
+    fn trash_index_of(&self, id: &OsStr) -> Option<usize> {
+        self.trash_items.iter().position(|item| item.id == id)
+    }
+
+    fn trash_anchor_index(&self) -> Option<usize> {
+        self.trash_selection_anchor
+            .as_deref()
+            .and_then(|anchor| self.trash_index_of(anchor))
+            .or_else(|| self.selected_trash_index())
+    }
+
+    /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
+    pub fn trash_cursor_index(&self) -> Option<usize> {
+        self.trash_selection_cursor
+            .as_deref()
+            .and_then(|cursor| self.trash_index_of(cursor))
+            .or_else(|| self.trash_anchor_index())
+    }
+
     pub fn select_trash_range_to(&mut self, target_index: usize, keep_existing: bool) {
         let Some(target_item) = self.trash_items.get(target_index) else {
             return;
         };
         let target_id = target_item.id.clone();
-        let anchor_idx = self
-            .trash_selection_anchor
-            .as_ref()
-            .and_then(|anchor| self.trash_items.iter().position(|item| &item.id == anchor));
-        let (start, end, preserved_anchor) = match anchor_idx {
+        let (start, end, preserved_anchor) = match self.trash_anchor_index() {
             Some(a_idx) => {
                 let anchor_id = self.trash_items[a_idx].id.clone();
                 if a_idx <= target_index {
@@ -1835,7 +1892,7 @@ impl AppState {
                     (target_index, a_idx, anchor_id)
                 }
             }
-            None => (target_index, target_index, target_id),
+            None => (target_index, target_index, target_id.clone()),
         };
         if !keep_existing {
             self.trash_selection.clear();
@@ -1844,6 +1901,7 @@ impl AppState {
             self.trash_selection.insert(item.id.clone());
         }
         self.trash_selection_anchor = Some(preserved_anchor);
+        self.trash_selection_cursor = Some(target_id);
     }
 
     pub fn select_all_trash_items(&mut self) {
@@ -1857,9 +1915,14 @@ impl AppState {
         }
     }
 
-    pub fn clear_trash_selection(&mut self) {
+    /// Clears the selection and the anchor, which may be on an item that is not selected. Returns
+    /// whether there was anything to clear.
+    pub fn clear_trash_selection(&mut self) -> bool {
+        let had_any = !self.trash_selection.is_empty() || self.trash_selection_anchor.is_some();
         self.trash_selection.clear();
         self.trash_selection_anchor = None;
+        self.trash_selection_cursor = None;
+        had_any
     }
 
     pub fn select_next_trash(&mut self) -> Option<usize> {
@@ -1931,12 +1994,25 @@ impl AppState {
         if let Some((reload, _)) = &mut self.paused_reload {
             *reload = OwedReload::Quiet;
         }
-        let was_navigating = self.pending_navigation.take().is_some();
+        let was_navigating = match self.pending_navigation.take() {
+            Some(PendingNavigation::Check(arrival) | PendingNavigation::Read(_, arrival)) => {
+                arrival != Arrival::Reload
+            }
+            None => false,
+        };
         if self.reload_owed.take().is_some() && was_navigating {
             // Any other would bring back the banner that was just cancelled.
             self.run_owed_reload(OwedReload::Quiet);
         }
         self.end_connecting();
+    }
+
+    /// Gives up on the folder of [`Self::open_typed_folder`] while the disk has not answered, and on
+    /// nothing else: another navigation may have taken its place already.
+    pub fn cancel_typed_folder(&mut self) {
+        if let Some(PendingNavigation::Check(Arrival::Visit)) = self.pending_navigation {
+            self.cancel_load();
+        }
     }
 
     /// Ends the `Connecting` status of a read that is over without reaching its folder.
@@ -1956,6 +2032,105 @@ impl AppState {
     /// to history. A failed read reports in the status bar and leaves the listing as it was.
     pub fn navigate_to(&mut self, location: Location) {
         self.begin_load(location, Arrival::Visit);
+    }
+
+    /// Opens the folder at `path`, as typed by the user, once the disk says that it is one. The
+    /// receiver gets whether it is. It gets nothing when something else took the place of this
+    /// navigation, or when the disk did not answer, which is reported as for any other folder.
+    pub fn open_typed_folder(&mut self, path: PathBuf) -> oneshot::Receiver<bool> {
+        let (sender, is_folder) = oneshot::channel();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.check_path(
+            path,
+            Arrival::Visit,
+            |path| Some(resolve_typed_path(path)).filter(|folder| folder.is_dir()),
+            move |state, folder| {
+                let _ = sender.send(folder.is_some());
+                match folder {
+                    Some(folder) => {
+                        state.clear_status();
+                        state.navigate_to(folder.into());
+                    }
+                    None => state.cancel_load(),
+                }
+            },
+        );
+        is_folder
+    }
+
+    fn resolve_initial_location(&mut self) {
+        let path = self.current_location.path().to_path_buf();
+        self.check_path(
+            path,
+            Arrival::Reload,
+            resolve_initial_folder,
+            |state, folder| {
+                state.is_initial_unresolved = false;
+                state.pending_navigation = None;
+                let folder = Location::Local(folder);
+                if folder != state.current_location {
+                    state.history = History::with_initial(folder.clone());
+                    state.current_location = folder;
+                }
+                state.begin_load(state.current_location.clone(), Arrival::Reload);
+            },
+        );
+    }
+
+    /// Asks the disk about `path`, which the user gave, and hands the answer to `done`. Takes the
+    /// place of any load, as the navigation to `path` would, and another one takes its place.
+    fn check_path<T: Send + 'static>(
+        &mut self,
+        path: PathBuf,
+        arrival: Arrival,
+        check: impl FnOnce(&Path) -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T) + 'static,
+    ) {
+        let Some(foreground) = &self.foreground else {
+            let found = check(&path);
+            done(self, found);
+            return;
+        };
+        let this = foreground.this.clone();
+        let background = foreground.cx.background_executor().clone();
+        let queries = self.volume_queries();
+        let timeout = self.list_timeout();
+        self.pending_navigation = Some(PendingNavigation::Check(arrival));
+        self.load_task = Some(foreground.cx.spawn(async move |cx| {
+            let (expects_network, limit) = {
+                let (queries, path) = (queries.clone(), path.clone());
+                background
+                    .spawn(async move {
+                        let expects_network = queries.is_named_on_network(&path);
+                        (expects_network, volume_timeout(&path, timeout))
+                    })
+                    .await
+            };
+            let question = {
+                let (queries, path) = (queries.clone(), path.clone());
+                move || queries.check(&path, check)
+            };
+            let found = ask_in_time(&queries, &background, &path, limit, question, || {
+                this.update(cx, |state, cx| {
+                    if state.show_connecting(arrival, expects_network) {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .await;
+            this.update(cx, |state, cx| {
+                match found {
+                    Ok(found) => done(state, found),
+                    Err(err) => {
+                        let target = Location::Local(path);
+                        state.finish_load(target, arrival, None, expects_network, Err(err));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Navigates back in history, returning true if there was a previous location.
@@ -1992,9 +2167,18 @@ impl AppState {
         // A reload must not cancel a navigation still being read; restart that navigation
         // instead so it picks up the current listing options.
         let (target, arrival) = match (arrival, self.pending_navigation.take()) {
-            (Arrival::Reload, Some(pending)) => pending,
+            (Arrival::Reload, Some(PendingNavigation::Read(target, arrival))) => (target, arrival),
+            // The folder is read after the check, with the options of that time.
+            (Arrival::Reload, Some(check @ PendingNavigation::Check(_))) => {
+                self.pending_navigation = Some(check);
+                return;
+            }
             _ => (target, arrival),
         };
+        if arrival == Arrival::Reload && self.is_initial_unresolved {
+            self.resolve_initial_location();
+            return;
+        }
         self.reload_started = None;
         let paused = self.paused_reload.take().map(|(reload, _)| reload);
         let unread_change = std::mem::take(&mut self.changed_during_reload)
@@ -2099,7 +2283,7 @@ impl AppState {
         if arrival == Arrival::Reload {
             self.reload_started = Some(background.now());
         } else {
-            self.pending_navigation = Some((target.clone(), arrival));
+            self.pending_navigation = Some(PendingNavigation::Read(target.clone(), arrival));
         }
         self.load_task = Some(foreground.cx.spawn(async move |cx| {
             let (expects_network, volume) = match &target {
@@ -2120,7 +2304,11 @@ impl AppState {
                             .spawn(async move { volume_timeout(&path, timeout) })
                             .await
                     };
-                    let volume = find_volume(&queries, &background, path, limit, || {
+                    let question = {
+                        let (queries, path) = (queries.clone(), path.clone());
+                        move || queries.kind(&path)
+                    };
+                    let volume = ask_in_time(&queries, &background, path, limit, question, || {
                         this.update(cx, |state, cx| {
                             // A banner that is already up may be about another folder.
                             let needs_banner = known_volume != Some(VolumeKind::Local)
@@ -2374,6 +2562,7 @@ impl AppState {
                 self.history.forward();
             }
         }
+        self.is_initial_unresolved = false;
         self.reload_pause_end = None;
         self.trash_active = false;
         self.trash_task = None;
@@ -2392,7 +2581,7 @@ impl AppState {
     pub(crate) fn track_job<T: Send + 'static>(
         &mut self,
         rx: futures::channel::oneshot::Receiver<T>,
-        tick: impl Fn(&mut AppState) + 'static,
+        tick: impl Fn(&mut [JobStatus]) + 'static,
         done: impl FnOnce(&mut AppState, Option<T>) + 'static,
     ) {
         let Some(foreground) = &self.foreground else {
@@ -2407,10 +2596,8 @@ impl AppState {
                     let this = this.clone();
                     cx.spawn(async move |cx| loop {
                         timer.timer(JOB_TICK).await;
-                        let ticked = this.update(cx, |state, cx| {
-                            tick(state);
-                            cx.notify();
-                        });
+                        let ticked =
+                            this.update(cx, |state, cx| state.update_job_progress(&tick, cx));
                         if ticked.is_err() {
                             break;
                         }
@@ -2433,7 +2620,7 @@ impl AppState {
     pub(crate) fn spawn_job<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
-        tick: impl Fn(&mut AppState) + 'static,
+        tick: impl Fn(&mut [JobStatus]) + 'static,
         done: impl FnOnce(&mut AppState, T) + 'static,
     ) {
         let Some(foreground) = &self.foreground else {
@@ -2451,10 +2638,8 @@ impl AppState {
                     let timer = background.clone();
                     cx.spawn(async move |cx| loop {
                         timer.timer(JOB_TICK).await;
-                        let ticked = this.update(cx, |state, cx| {
-                            tick(state);
-                            cx.notify();
-                        });
+                        let ticked =
+                            this.update(cx, |state, cx| state.update_job_progress(&tick, cx));
                         if ticked.is_err() {
                             break;
                         }
@@ -3375,15 +3560,37 @@ impl AppState {
         self.entries = listing.entries;
         self.entry_index = listing.index;
         self.entry_groups = listing.groups;
+        self.retain_listed_selection(&replaced.index);
         if let Some(foreground) = &self.foreground {
             let background = foreground.cx.background_executor();
             background.spawn(async move { drop(replaced) }).detach();
         }
+    }
+
+    /// Drops the selected entries that are no longer listed. An end of the range that is among
+    /// them goes to the nearest entry still selected, by the order of `previous_index`.
+    fn retain_listed_selection(&mut self, previous_index: &HashMap<PathBuf, usize>) {
+        let anchor = self.selection.anchor().cloned();
+        let cursor = self.range_cursor().cloned();
         let mut selection = std::mem::take(&mut self.selection);
-        selection.retain(|location| {
+        let is_listed = |location: &Location| {
             self.matches_current_backend(location) && self.entry_index.contains_key(location.path())
-        });
+        };
+        selection.retain(is_listed);
+        let still_listed = |end: Location| {
+            if is_listed(&end) {
+                return Some(end);
+            }
+            let end_ix = *previous_index.get(end.path())?;
+            selection
+                .iter()
+                .filter_map(|location| Some((*previous_index.get(location.path())?, location)))
+                .min_by_key(|(ix, _)| (ix.abs_diff(end_ix), *ix))
+                .map(|(_, location)| location.clone())
+        };
+        let (anchor, cursor) = (anchor.and_then(still_listed), cursor.and_then(still_listed));
         self.selection = selection;
+        self.set_range_ends(anchor, cursor);
     }
 
     pub(crate) fn listing(&self) -> PreparedListing {
@@ -3505,21 +3712,63 @@ impl AppState {
     }
 
     /// Selects every listed entry using `location_of` so both local and remote entries work.
+    /// The ends of the range stay where they were.
     pub fn select_all_entries(&mut self) {
-        let first = self.entries.first().map(|e| self.location_of(e));
+        let anchor = self.selection.anchor().cloned();
+        let cursor = self.range_cursor().cloned();
         for entry in self.entries.iter() {
             self.selection.select(self.location_of(entry));
         }
-        if self.selection.anchor().is_none() {
-            if let Some(first) = first {
-                self.selection.set_anchor(Some(first));
-            }
-        }
+        self.set_range_ends(anchor, cursor);
     }
 
-    /// Clears the selection and anchor.
-    pub fn clear_selection(&mut self) {
+    /// Selects only `location`, as a press on it does. A larger selection that holds it stays, for
+    /// a drag or a menu to act on all of it. Returns whether anything changed.
+    pub fn press_location(&mut self, location: Location) -> bool {
+        let is_picked = self.selection.len() > 1 || self.selection.anchor() == Some(&location);
+        if is_picked && self.selection.contains(&location) {
+            return false;
+        }
+        self.selection.select_only(location);
+        true
+    }
+
+    /// Clears the selection and the anchor, which may be on an entry that is not selected. Returns
+    /// whether there was anything to clear.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selection.is_empty() && self.selection.anchor().is_none() {
+            return false;
+        }
         self.selection.clear();
+        true
+    }
+
+    fn listed_index(&self, location: &Location) -> Option<usize> {
+        self.matches_current_backend(location)
+            .then(|| self.entry_index_of(location.path()))
+            .flatten()
+    }
+
+    fn range_cursor(&self) -> Option<&Location> {
+        self.selection_cursor
+            .as_ref()
+            .filter(|(_, revision)| *revision == self.selection.revision())
+            .map(|(cursor, _)| cursor)
+    }
+
+    fn set_range_ends(&mut self, anchor: Option<Location>, cursor: Option<Location>) {
+        self.selection.set_anchor(anchor);
+        self.selection_cursor = cursor.map(|cursor| (cursor, self.selection.revision()));
+    }
+
+    /// Returns the index of the anchor, the end of a range that `Shift` keeps in place: the entry
+    /// last picked by itself, even if that took it out of the selection. Without one, a range
+    /// starts at the first selected entry.
+    fn selection_anchor_index(&self) -> Option<usize> {
+        self.selection
+            .anchor()
+            .and_then(|anchor| self.listed_index(anchor))
+            .or_else(|| self.selected_index())
     }
 
     /// Selects the range between the current anchor and `target_index`, preserving the anchor.
@@ -3529,12 +3778,7 @@ impl AppState {
             return;
         };
         let target_loc = self.location_of(target_entry);
-        let anchor_idx = self
-            .selection
-            .anchor()
-            .filter(|anchor| self.matches_current_backend(anchor))
-            .and_then(|anchor| self.entry_index_of(anchor.path()));
-        let (start, end, preserved_anchor) = match anchor_idx {
+        let (start, end, preserved_anchor) = match self.selection_anchor_index() {
             Some(a_idx) => {
                 let anchor_loc = self.location_of(&self.entries[a_idx]);
                 if a_idx <= target_index {
@@ -3552,34 +3796,14 @@ impl AppState {
         for entry in &self.entries[start..=end] {
             self.selection.select(self.location_of(entry));
         }
-        self.selection.set_anchor(Some(preserved_anchor));
-        self.selection_cursor = Some((target_loc, self.selection.revision()));
+        self.set_range_ends(Some(preserved_anchor), Some(target_loc));
     }
 
     /// Returns the index of the end of the selection that `Shift` moves; the anchor is the other.
     pub fn selection_cursor_index(&self) -> Option<usize> {
-        let index_of = |location: &Location| {
-            self.matches_current_backend(location)
-                .then(|| self.entry_index_of(location.path()))
-                .flatten()
-        };
-        let cursor = self
-            .selection_cursor
-            .as_ref()
-            .filter(|(_, revision)| *revision == self.selection.revision())
-            .and_then(|(cursor, _)| index_of(cursor));
-        if cursor.is_some() {
-            return cursor;
-        }
-        let first = self.selected_index()?;
-        if self.selection.anchor().and_then(index_of) != Some(first) {
-            return Some(first);
-        }
-        self.selection
-            .iter()
-            .filter(|location| self.matches_current_backend(location))
-            .filter_map(|location| self.entry_index.get(location.path()).copied())
-            .max()
+        self.range_cursor()
+            .and_then(|cursor| self.listed_index(cursor))
+            .or_else(|| self.selection_anchor_index())
     }
 
     /// Replaces (or merges into `base_locations`) the selection with the listed entries at `indices`.
@@ -3594,19 +3818,16 @@ impl AppState {
                 self.selection.select(loc.clone());
             }
         }
-        let mut first_touched = None;
+        let (mut first, mut last) = (None, None);
         for ix in indices {
             if let Some(entry) = self.entries.get(ix) {
-                let loc = self.location_of(entry);
-                if first_touched.is_none() {
-                    first_touched = Some(loc.clone());
-                }
-                self.selection.select(loc);
+                first = first.or(Some(ix));
+                last = Some(ix);
+                self.selection.select(self.location_of(entry));
             }
         }
-        if let Some(first) = first_touched {
-            self.selection.set_anchor(Some(first));
-        }
+        let location_at = |ix: usize| self.location_of(&self.entries[ix]);
+        self.set_range_ends(first.map(location_at), last.map(location_at));
     }
 
     /// Returns whether `entry` (under `current_location`) is selected.
@@ -3812,6 +4033,17 @@ impl AppState {
         self.active_jobs.push(job);
     }
 
+    /// Updates how far the running jobs are. Everything that observes the state draws again when
+    /// it is notified, so this emits [`JobsProgressed`] instead.
+    pub fn update_job_progress(
+        &mut self,
+        update: impl FnOnce(&mut [JobStatus]),
+        cx: &mut Context<Self>,
+    ) {
+        update(&mut self.active_jobs);
+        cx.emit(JobsProgressed);
+    }
+
     /// Completes a job and keeps a transient summary record for the `secondary` 1s completion fade,
     /// while removing it from `active_jobs` immediately.
     pub fn complete_job(&mut self, id: u64) {
@@ -3860,18 +4092,16 @@ impl AppState {
     }
 }
 
-/// Asks for the volume of `path` until `timeout`, calling `on_slow` once if it takes long.
-async fn find_volume(
+/// Asks `question`, about something at `path`, until `timeout`, calling `on_slow` once if it takes
+/// long.
+async fn ask_in_time<T: Send + 'static>(
     queries: &VolumeQueries,
     background: &BackgroundExecutor,
     path: &Path,
     timeout: Duration,
+    question: impl FnOnce() -> T + Send + 'static,
     mut on_slow: impl FnMut(),
-) -> io::Result<VolumeKind> {
-    let question = {
-        let (queries, path) = (queries.clone(), path.to_path_buf());
-        move || queries.kind(&path)
-    };
+) -> io::Result<T> {
     // Clicking a folder again while its disk wakes must not make it fail, so only the deadline
     // below ends the wait.
     let mut answer = pin!(queries
@@ -4003,7 +4233,9 @@ fn describe(err: &BackendError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kwati_core::PlaceKind;
+    use crate::views::MainView;
+    use gpui::{px, size, AppContext as _, TestAppContext, VisualTestContext};
+    use kwati_core::{MotionPreference, PlaceKind};
 
     #[test]
     fn a_default_place_gone_from_disk_is_the_one_removed() {
@@ -4025,5 +4257,48 @@ mod tests {
 
         assert!(listing.has_entries_of(&shown));
         assert!(listing.groups.is_some());
+    }
+
+    #[gpui::test]
+    fn the_ticks_of_a_job_draw_its_bar_and_not_the_list(cx: &mut TestAppContext) {
+        let (main, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| {
+                let mut state = AppState::new(Location::Local("/kwati-none".into()));
+                state.settings.motion_preference = MotionPreference::Reduced;
+                state.never_watch_for_test();
+                state.attach(cx);
+                state
+            });
+            MainView::new(state, window, cx)
+        });
+        cx.simulate_resize(size(px(1024.), px(700.)));
+        cx.run_until_parked();
+        let state = main.read_with(cx, |main, _| main.app_state.clone());
+        let (_running, result) = oneshot::channel::<()>();
+        state.update(cx, |state, cx| {
+            state.add_job(JobStatus::new(1, "Copiando", JobKind::Copy, 100));
+            let tick = |jobs: &mut [JobStatus]| {
+                let processed = jobs[0].bytes_processed + 10;
+                jobs[0].update_progress(processed);
+            };
+            state.track_job(result, tick, |_, _| {});
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let list_draws = |cx: &mut VisualTestContext| {
+            main.read_with(cx, |main, cx| main.list.read(cx).render_count)
+        };
+        let before = list_draws(cx);
+        let mut shown = cx.debug_bounds("job-progress").unwrap().size.width;
+        for _ in 0..10 {
+            cx.executor().advance_clock(JOB_TICK);
+            cx.run_until_parked();
+            let width = cx.debug_bounds("job-progress").unwrap().size.width;
+            assert!(width > shown, "the bar stayed at {width:?}");
+            shown = width;
+        }
+        let drawn = list_draws(cx) - before;
+        assert!(drawn <= 1, "the list was drawn {drawn} times in ten ticks");
     }
 }

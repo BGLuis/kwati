@@ -6,16 +6,15 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use futures::channel::oneshot;
 use gpui::{
     div, prelude::*, transparent_black, Context, CursorStyle, Entity, EventEmitter, KeyDownEvent,
-    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Window,
+    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Stateful, Task, Window,
 };
 
 use kwati_core::{ConnectionState, Location, ViewMode};
 
-use crate::actions::navigation::{
-    resolve_typed_path, ToggleGroupItems, TogglePreview, ToggleSidebar,
-};
+use crate::actions::navigation::{ToggleGroupItems, TogglePreview, ToggleSidebar};
 use crate::actions::{DisconnectRemote, OpenSettings, ReconnectRemote, RefreshListing};
 use crate::components::interactive::hover_bg;
 use crate::components::{animated_icon_sized, IconMotion, IconName, TextInput, Tooltip};
@@ -149,6 +148,8 @@ pub struct HeaderView {
     shown_location: Location,
     shown_trash_active: bool,
     home: Option<PathBuf>,
+    // The address as it was committed, while the disk has not said whether that folder exists.
+    address_check: Option<(String, Task<()>)>,
     pub(super) path_bar: PathBar,
     hovered: HashSet<HeaderControl>,
     pressed: HashSet<HeaderControl>,
@@ -177,6 +178,14 @@ impl HeaderView {
             input.set_text(initial_path, cx);
             input
         });
+        cx.observe(&address_input, |this, input, cx| {
+            let text = input.read(cx).text();
+            let check = this.address_check.as_ref();
+            if check.is_some_and(|(committed, _)| committed != text) {
+                this.drop_address_check(cx);
+            }
+        })
+        .detach();
         cx.observe(&app_state, |this, app_state, cx| {
             let (location, trash_active) = {
                 let state = app_state.read(cx);
@@ -209,6 +218,7 @@ impl HeaderView {
             shown_location,
             shown_trash_active,
             home,
+            address_check: None,
             path_bar,
             hovered: HashSet::new(),
             pressed: HashSet::new(),
@@ -256,8 +266,11 @@ impl HeaderView {
     /// Validates the entered path and navigates to it if it exists and is a directory (or
     /// navigates within the active remote server when `current_location` is remote).
     /// If missing locally, displays an error in the status bar and keeps current listing intact.
-    pub fn commit_address(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.address_input.read(cx).text().trim().to_string();
+    /// The disk is asked in the background, and the address stays open until it answers. Typing
+    /// something else meanwhile, or opening the address again, gives up on that folder.
+    pub fn commit_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let committed = self.address_input.read(cx).text().to_string();
+        let typed = committed.trim().to_string();
         if typed.is_empty() {
             return;
         }
@@ -309,31 +322,49 @@ impl HeaderView {
             } else {
                 PathBuf::from(unquoted)
             };
-            let target_path = resolve_typed_path(&expanded);
-            if target_path.exists() && target_path.is_dir() {
-                self.app_state.update(cx, |state, cx| {
-                    state.navigate_to(target_path.clone().into());
-                    state.clear_status();
-                    cx.notify();
-                });
-                self.sync_address_input(cx);
-                cx.emit(HeaderViewEvent::AddressClosed);
-            } else {
-                let err_msg = format!("Pasta não encontrada: {}", typed);
-                self.address_input.update(cx, |input, cx| {
-                    input.trigger_shake(cx);
-                });
-                self.app_state.update(cx, |state, _cx| {
-                    state.set_status(err_msg);
-                });
-            }
+            let is_folder = self
+                .app_state
+                .update(cx, |state, _| state.open_typed_folder(expanded));
+            let check = cx.spawn_in(window, async move |this, cx| {
+                let is_folder = is_folder.await;
+                this.update_in(cx, |this, window, cx| {
+                    this.address_check = None;
+                    match is_folder {
+                        Ok(true) => this.leave_address(window, cx),
+                        Ok(false) => this.reject_address(&typed, cx),
+                        Err(oneshot::Canceled) => {}
+                    }
+                })
+                .ok();
+            });
+            self.address_check = Some((committed, check));
         }
         cx.notify();
+    }
+
+    fn drop_address_check(&mut self, cx: &mut Context<Self>) {
+        if self.address_check.take().is_some() {
+            self.app_state.update(cx, |state, cx| {
+                state.cancel_typed_folder();
+                cx.notify();
+            });
+        }
+    }
+
+    fn reject_address(&mut self, typed: &str, cx: &mut Context<Self>) {
+        self.address_input.update(cx, |input, cx| {
+            input.trigger_shake(cx);
+        });
+        self.app_state.update(cx, |state, cx| {
+            state.set_status(format!("Pasta não encontrada: {typed}"));
+            cx.notify();
+        });
     }
 
     /// Reverts the address input back to the current directory path and clears status error.
     pub fn revert_address(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.sync_address_input(cx);
+        self.drop_address_check(cx);
         self.app_state.update(cx, |state, _cx| {
             state.clear_status();
         });

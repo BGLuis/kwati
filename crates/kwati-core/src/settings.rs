@@ -1576,6 +1576,17 @@ impl Settings {
         Ok((settings, warnings))
     }
 
+    /// Returns every option to its default. Keeps what the user made elsewhere (places, bookmarks,
+    /// and folder views) and what a newer version saved, with the version that tells its format.
+    pub fn reset_options(&mut self) {
+        let previous = std::mem::take(self);
+        self.version = previous.version;
+        self.folder_preferences = previous.folder_preferences;
+        self.bookmarks = previous.bookmarks;
+        self.places = previous.places;
+        self.unknown = previous.unknown;
+    }
+
     /// Resolves the effective display and sorting settings for `location`, applying any per-folder
     /// overrides on top of the global defaults.
     pub fn resolve_folder_settings(&self, location: &Location) -> ResolvedFolderSettings {

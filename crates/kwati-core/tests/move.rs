@@ -1,4 +1,7 @@
-use kwati_core::{move_entry, move_entry_with, ConflictPolicy, CopyOptions, CopyOutcome};
+use kwati_core::{
+    copy_entry, move_entry, move_entry_with, ConflictPolicy, CopyOptions, CopyOutcome,
+};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -199,4 +202,144 @@ fn replacing_the_folder_that_holds_the_source_is_refused() {
     assert!(result.is_err());
     assert_eq!(fs::read(holder.join("app")).unwrap(), b"binary");
     assert_eq!(fs::read(holder.join("other.txt")).unwrap(), b"other");
+}
+
+/// Moving or copying `a/x/x` into `a` merges it into `a/x`, where its own `x` lands on the source.
+#[test]
+fn a_merge_that_reaches_its_own_source_is_refused() {
+    for inner in ["x", "b/x"] {
+        for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+            for transfer in [move_entry, copy_entry] {
+                let t = TestDir::new("merge_reaches_source");
+                let holder = t.path().join("a");
+                let src = holder.join("x").join(inner);
+                let files = [
+                    (holder.join("x/kept"), "holder"),
+                    (src.join("f"), "outer"),
+                    (src.join(inner).join("f"), "inner"),
+                    (src.join(inner).join("g"), "only"),
+                ];
+                for (path, content) in &files {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, content).unwrap();
+                }
+                let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+
+                let result = transfer(&src, &holder, &opts, &mut |_| {});
+
+                assert!(result.is_err(), "{inner} {policy:?}");
+                for (path, content) in &files {
+                    assert_eq!(fs::read_to_string(path).unwrap(), *content, "{path:?}");
+                }
+                assert!(!src.join("g").exists());
+                assert!(!holder.join("x/f").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_without_the_inner_folder_still_merges_into_its_holder() {
+    for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+        let t = TestDir::new("merge_into_holder");
+        let src = t.path().join("x/b/x");
+        fs::create_dir_all(src.join("b")).unwrap();
+        fs::write(src.join("b/f"), "f").unwrap();
+        let opts = CopyOptions::new(policy, Arc::new(AtomicBool::new(false)));
+
+        move_entry(&src, t.path(), &opts, &mut |_| {}).unwrap();
+
+        assert_eq!(fs::read_to_string(t.path().join("x/b/f")).unwrap(), "f");
+        assert!(!src.exists());
+    }
+}
+
+/// `a/x` is a link, so the transfer never merges into the folder it points to.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_holder_is_replaced_instead_of_refused() {
+    let t = TestDir::new("link_to_holder");
+    let (real, dest) = (t.path().join("real"), t.path().join("a"));
+    fs::create_dir_all(real.join("x/x")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(real.join("x/x/g"), "only").unwrap();
+    std::os::unix::fs::symlink(&real, dest.join("x")).unwrap();
+
+    move_entry(&real.join("x"), &dest, &replace(), &mut |_| {}).unwrap();
+
+    assert!(!dest.join("x").is_symlink());
+    assert_eq!(fs::read_to_string(dest.join("x/x/g")).unwrap(), "only");
+}
+
+#[test]
+fn keeping_both_moves_the_folder_out_of_its_holder() {
+    let t = TestDir::new("keep_both_out_of_holder");
+    fs::create_dir_all(t.path().join("x/x/x")).unwrap();
+    fs::write(t.path().join("x/x/x/g"), "only").unwrap();
+
+    move_entry(&t.path().join("x/x"), t.path(), &options(), &mut |_| {}).unwrap();
+
+    let moved = t.path().join("x (1)/x/g");
+    assert_eq!(fs::read_to_string(moved).unwrap(), "only");
+    assert!(!t.path().join("x/x").exists());
+}
+
+/// Every entry below `root`, with the content of the files.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            entries.extend(snapshot(&path));
+            entries.insert(path, None);
+        } else {
+            let content = fs::read(&path).unwrap();
+            entries.insert(path, Some(content));
+        }
+    }
+    entries
+}
+
+/// Replacing the folder that holds the source with a file is refused before the other entries
+/// replace anything, whatever order the folder is read in.
+#[test]
+fn a_file_facing_the_folder_that_holds_the_source_is_refused_up_front() {
+    for (source, file) in [("a/x/x", "x"), ("a/x/b/x", "b")] {
+        for transfer in [move_entry, copy_entry] {
+            let t = TestDir::new("file_faces_holder");
+            let src = t.path().join(source);
+            let target = t.path().join("a/x");
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join(file), "file").unwrap();
+            for n in 0..8 {
+                fs::create_dir(target.join(format!("d{n}"))).unwrap();
+                fs::write(target.join(format!("d{n}/old")), "old").unwrap();
+                fs::write(src.join(format!("d{n}")), "new").unwrap();
+                fs::write(target.join(format!("k{n}")), "old").unwrap();
+                fs::write(src.join(format!("k{n}")), "new").unwrap();
+            }
+            let before = snapshot(t.path());
+
+            let result = transfer(&src, &t.path().join("a"), &replace(), &mut |_| {});
+
+            assert!(result.is_err(), "{source}");
+            assert_eq!(snapshot(t.path()), before, "{source}");
+        }
+    }
+}
+
+#[test]
+fn skipping_a_file_that_faces_the_source_still_merges_the_rest() {
+    let t = TestDir::new("skip_file_facing_source");
+    let src = t.path().join("x/x");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x"), "file").unwrap();
+    fs::write(src.join("f"), "f").unwrap();
+    let opts = CopyOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(false)));
+
+    move_entry(&src, t.path(), &opts, &mut |_| {}).unwrap();
+
+    assert_eq!(fs::read_to_string(src.join("x")).unwrap(), "file");
+    assert_eq!(fs::read_to_string(t.path().join("x/f")).unwrap(), "f");
+    assert!(!src.join("f").exists());
 }

@@ -1,9 +1,13 @@
 //! Icon source preferences, preset storage (`icons.toml`), and freedesktop/image resolution (#112).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -724,6 +728,18 @@ impl IconPreferences {
         &self.base
     }
 
+    /// The icon themes chosen as the base, for a group, or for a type.
+    pub fn themes(&self) -> BTreeSet<&str> {
+        std::iter::once(&self.base)
+            .chain(self.groups.values())
+            .chain(self.types.values())
+            .filter_map(|source| match source {
+                IconSource::Theme(theme) => Some(theme.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Returns the effective [`IconColor`] for `type_key` using precedence:
     /// type color override -> group color override -> base color override -> [`default_icon_color`].
     pub fn effective_color(&self, type_key: &str) -> IconColor {
@@ -1088,7 +1104,15 @@ pub fn is_symbolic_icon_path(path: &Path) -> bool {
 pub fn list_installed_themes() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
-        let mut themes = freedesktop_icons::list_themes();
+        let mut themes: Vec<String> = linux_icon_base_paths()
+            .iter()
+            .filter_map(|base| fs::read_dir(base).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|entry| parse_theme_dir(&entry.path()))
+            .filter(ParsedTheme::leads_to_icons)
+            .filter_map(|theme| theme.display_name)
+            .collect();
         themes.sort_by_cached_key(|t| t.to_ascii_lowercase());
         themes.dedup();
         themes
@@ -1104,6 +1128,7 @@ pub fn list_installed_themes() -> Vec<String> {
 pub struct IconResolver {
     base_paths: Option<Vec<PathBuf>>,
     cache: Mutex<HashMap<(String, String, u16), Option<PathBuf>>>,
+    generation: AtomicU64,
 }
 
 impl IconResolver {
@@ -1116,7 +1141,7 @@ impl IconResolver {
     pub fn with_base_paths(base_paths: Vec<PathBuf>) -> Self {
         Self {
             base_paths: Some(base_paths),
-            cache: Mutex::new(HashMap::new()),
+            ..Self::default()
         }
     }
 
@@ -1125,6 +1150,32 @@ impl IconResolver {
         if let Ok(mut guard) = self.cache.lock() {
             guard.clear();
         }
+    }
+
+    /// Changes when [`Self::refresh`] finds other icons, so that views drop those they keep.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Repeats the lookups made so far, for themes installed or removed since, and returns
+    /// whether any icon changed. Reads the disk.
+    pub fn refresh(&self) -> bool {
+        let cached = self.cache.lock().map(|c| c.clone()).unwrap_or_default();
+        let changed: Vec<_> = cached
+            .into_iter()
+            .filter_map(|(key, before)| {
+                let now = self.lookup_theme_uncached(&key.0, &key.1, key.2);
+                (now != before).then_some((key, now))
+            })
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.extend(changed);
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Resolves `type_key` at `size` px using `prefs`, falling back to [`ResolvedIcon::BuiltIn`]
@@ -1169,84 +1220,45 @@ impl IconResolver {
     }
 
     fn lookup_theme_uncached(&self, theme: &str, type_key: &str, size: u16) -> Option<PathBuf> {
-        let candidates = freedesktop_candidates(type_key);
+        let (base_paths, name) = self.locate_theme(theme);
+        lookup_in_base_paths(&base_paths, &name, freedesktop_candidates(type_key), size)
+    }
 
+    /// Whether `theme` or a theme it inherits from has an icon for any type. `hicolor`, which
+    /// every theme falls back to, only counts when it is the theme asked for. Reads the disk.
+    pub fn theme_has_icons(&self, theme: &str) -> bool {
+        let (base_paths, name) = self.locate_theme(theme);
+        let themes = theme_and_parents(&base_paths, &name);
+        ICON_TYPE_SPECS
+            .iter()
+            .flat_map(|spec| freedesktop_candidates(spec.key))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .any(|icon| lookup_in_themes(&themes, icon, 16).is_some())
+    }
+
+    /// The folders to look for `theme` and its parents in, and its name there.
+    fn locate_theme(&self, theme: &str) -> (Vec<PathBuf>, String) {
         if let Some(base_paths) = &self.base_paths {
-            return lookup_in_base_paths(base_paths, theme, candidates, size);
-        }
-
-        // Cross-platform support for pointing Theme(...) directly at a theme directory.
-        let as_path = Path::new(theme);
-        if as_path.is_dir() && as_path.join("index.theme").is_file() {
-            let mut bases = Vec::new();
-            if let Some(parent) = as_path.parent() {
-                bases.push(parent.to_path_buf());
-            }
-            if let Some(found) = lookup_direct_theme_dir(as_path, &bases, candidates, size) {
-                return Some(found);
-            }
+            return (base_paths.clone(), theme.to_string());
         }
 
         #[cfg(target_os = "linux")]
-        {
-            lookup_system_linux(theme, candidates, size)
-        }
+        let mut base_paths = linux_icon_base_paths();
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (candidates, size);
-            None
-        }
-    }
-}
+        let mut base_paths = Vec::new();
 
-#[cfg(target_os = "linux")]
-fn lookup_system_linux(theme: &str, candidates: &[&str], size: u16) -> Option<PathBuf> {
-    let dir_name = resolve_linux_theme_dir_name(theme);
-    let theme_arg = dir_name.as_deref().unwrap_or(theme);
-    for candidate in candidates {
-        if let Some(path) = freedesktop_icons::lookup(candidate)
-            .with_size(size)
-            .with_theme(theme_arg)
-            .with_cache()
-            .find()
-        {
-            if path.is_file() {
-                return Some(path);
+        // Cross-platform support for pointing Theme(...) directly at a theme directory.
+        let as_path = Path::new(theme);
+        if as_path.join("index.theme").is_file() {
+            if let (Some(parent), Some(name)) = (as_path.parent(), as_path.file_name()) {
+                base_paths.insert(0, parent.to_path_buf());
+                return (base_paths, name.to_string_lossy().into_owned());
             }
         }
-    }
-    None
-}
 
-/// Maps a theme's display `Name=` (as returned by `freedesktop_icons::list_themes()`, e.g.
-/// `"Breeze Dark"`) to its directory name (`"breeze-dark"`), which `lookup().with_theme()` expects.
-#[cfg(target_os = "linux")]
-fn resolve_linux_theme_dir_name(theme: &str) -> Option<String> {
-    for base in linux_icon_base_paths() {
-        if base.join(theme).join("index.theme").is_file() {
-            return Some(theme.to_string());
-        }
+        (base_paths, theme.to_string())
     }
-    for base in linux_icon_base_paths() {
-        let Ok(entries) = fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let index = path.join("index.theme");
-            if !index.is_file() {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&index) {
-                if parse_theme_display_name(&content)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(theme))
-                {
-                    return Some(entry.file_name().to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1255,18 +1267,26 @@ fn linux_icon_base_paths() -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         paths.push(home.join(".icons"));
     }
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        paths.push(PathBuf::from(data_home).join("icons"));
-    } else if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(".local/share/icons"));
+    if let Some(data_home) = dirs::data_dir() {
+        paths.push(data_home.join("icons"));
     }
-    let data_dirs =
-        std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    for dir in std::env::split_paths(&data_dirs) {
+    for dir in xdg_data_dirs(std::env::var_os("XDG_DATA_DIRS")) {
         paths.push(dir.join("icons"));
     }
     paths.into_iter().filter(|p| p.is_dir()).collect()
 }
+
+/// The folders in the value of `XDG_DATA_DIRS`, which means the default ones when empty.
+#[cfg(target_os = "linux")]
+fn xdg_data_dirs(value: Option<OsString>) -> Vec<PathBuf> {
+    let value = value
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&value).collect()
+}
+
+/// The theme every other one falls back to.
+const FALLBACK_THEME: &str = "hicolor";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirType {
@@ -1332,10 +1352,18 @@ impl ThemeDirectorySpec {
 }
 
 struct ParsedTheme {
-    dir: PathBuf,
+    /// Every folder of the theme, in the order of the base paths.
+    dirs: Vec<PathBuf>,
     display_name: Option<String>,
     inherits: Vec<String>,
     directories: Vec<ThemeDirectorySpec>,
+}
+
+impl ParsedTheme {
+    /// False for a theme of cursors only.
+    fn leads_to_icons(&self) -> bool {
+        !self.directories.is_empty() || !self.inherits.is_empty()
+    }
 }
 
 fn parse_theme_display_name(ini: &str) -> Option<String> {
@@ -1469,56 +1497,67 @@ fn parse_theme_dir(dir: &Path) -> Option<ParsedTheme> {
     );
 
     Some(ParsedTheme {
-        dir: dir.to_path_buf(),
+        dirs: vec![dir.to_path_buf()],
         display_name,
         inherits,
         directories,
     })
 }
 
-fn find_theme_dirs(base_paths: &[PathBuf], theme_name: &str) -> Vec<ParsedTheme> {
-    let mut exact = Vec::new();
-    let mut by_display = Vec::new();
+/// The theme in the folders named `theme_name`, or else the one with that display name.
+fn find_theme(base_paths: &[PathBuf], theme_name: &str) -> Option<ParsedTheme> {
+    theme_in_folders(base_paths, theme_name).or_else(|| {
+        let named = base_paths
+            .iter()
+            .filter_map(|base| fs::read_dir(base).ok())
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("index.theme"))
+                    .ok()
+                    .and_then(|index| parse_theme_display_name(&index))
+                    .is_some_and(|name| name.eq_ignore_ascii_case(theme_name))
+            })
+            .filter_map(|entry| theme_in_folders(base_paths, entry.file_name().to_str()?));
+        first_with_icons(named)
+    })
+}
 
-    for base in base_paths {
-        let candidate = base.join(theme_name);
-        if candidate.is_dir() {
-            if let Some(parsed) = parse_theme_dir(&candidate) {
-                exact.push(parsed);
-            }
-        }
-    }
-    if !exact.is_empty() {
-        return exact;
-    }
+/// A folder that only adds icons to a theme found elsewhere has no index of its own.
+fn theme_in_folders(base_paths: &[PathBuf], folder: &str) -> Option<ParsedTheme> {
+    let dirs: Vec<PathBuf> = base_paths
+        .iter()
+        .map(|base| base.join(folder))
+        .filter(|dir| dir.is_dir())
+        .collect();
+    let index = first_with_icons(dirs.iter().filter_map(|dir| parse_theme_dir(dir)))?;
+    Some(ParsedTheme { dirs, ..index })
+}
 
-    for base in base_paths {
-        let Ok(entries) = fs::read_dir(base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(parsed) = parse_theme_dir(&path) {
-                    if parsed
-                        .display_name
-                        .as_deref()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(theme_name))
-                    {
-                        by_display.push(parsed);
-                    }
-                }
-            }
+/// The first theme with icon folders, or else the first that inherits icons. The cursor themes of
+/// KDE have the names of its icon themes, so the first of a name may have neither.
+fn first_with_icons(themes: impl Iterator<Item = ParsedTheme>) -> Option<ParsedTheme> {
+    let mut inheriting = None;
+    for theme in themes.filter(ParsedTheme::leads_to_icons) {
+        if !theme.directories.is_empty() {
+            return Some(theme);
         }
+        inheriting.get_or_insert(theme);
     }
-    by_display
+    inheriting
 }
 
 fn lookup_in_theme_obj(theme: &ParsedTheme, icon_name: &str, size: u16) -> Option<PathBuf> {
     let target = i32::from(size);
+    let find_in = |spec: &ThemeDirectorySpec| {
+        theme
+            .dirs
+            .iter()
+            .find_map(|dir| try_icon_files(&dir.join(&spec.name), icon_name))
+    };
     for dir in &theme.directories {
         if dir.matches_exact(target, 1) {
-            if let Some(found) = try_icon_files(&theme.dir.join(&dir.name), icon_name) {
+            if let Some(found) = find_in(dir) {
                 return Some(found);
             }
         }
@@ -1526,12 +1565,7 @@ fn lookup_in_theme_obj(theme: &ParsedTheme, icon_name: &str, size: u16) -> Optio
 
     let mut ordered: Vec<&ThemeDirectorySpec> = theme.directories.iter().collect();
     ordered.sort_by_key(|d| d.size_distance(target, 1));
-    for dir in ordered {
-        if let Some(found) = try_icon_files(&theme.dir.join(&dir.name), icon_name) {
-            return Some(found);
-        }
-    }
-    None
+    ordered.into_iter().find_map(find_in)
 }
 
 fn try_icon_files(dir: &Path, icon_name: &str) -> Option<PathBuf> {
@@ -1544,32 +1578,39 @@ fn try_icon_files(dir: &Path, icon_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn lookup_single_in_chain(
+/// `theme_name` and the themes it inherits from, in lookup order, without those in `visited`.
+fn theme_chain(
     base_paths: &[PathBuf],
     theme_name: &str,
-    icon_name: &str,
-    size: u16,
     visited: &mut HashSet<String>,
-) -> Option<PathBuf> {
+) -> Vec<ParsedTheme> {
     if !visited.insert(theme_name.to_ascii_lowercase()) {
-        return None;
+        return Vec::new();
     }
-    let themes = find_theme_dirs(base_paths, theme_name);
-    for theme in &themes {
-        if let Some(found) = lookup_in_theme_obj(theme, icon_name, size) {
-            return Some(found);
-        }
+    let Some(theme) = find_theme(base_paths, theme_name) else {
+        return Vec::new();
+    };
+    let parents = theme.inherits.clone();
+    let mut chain = vec![theme];
+    for parent in parents {
+        chain.extend(theme_chain(base_paths, &parent, visited));
     }
-    for theme in &themes {
-        for parent in &theme.inherits {
-            if let Some(found) =
-                lookup_single_in_chain(base_paths, parent, icon_name, size, visited)
-            {
-                return Some(found);
-            }
-        }
+    chain
+}
+
+/// `theme_name` and the themes it inherits from, without the one all of them fall back to.
+fn theme_and_parents(base_paths: &[PathBuf], theme_name: &str) -> Vec<ParsedTheme> {
+    let mut visited = HashSet::new();
+    if !theme_name.eq_ignore_ascii_case(FALLBACK_THEME) {
+        visited.insert(FALLBACK_THEME.to_string());
     }
-    None
+    theme_chain(base_paths, theme_name, &mut visited)
+}
+
+fn lookup_in_themes(themes: &[ParsedTheme], icon_name: &str, size: u16) -> Option<PathBuf> {
+    themes
+        .iter()
+        .find_map(|theme| lookup_in_theme_obj(theme, icon_name, size))
 }
 
 fn lookup_in_base_paths(
@@ -1578,55 +1619,12 @@ fn lookup_in_base_paths(
     candidates: &[&str],
     size: u16,
 ) -> Option<PathBuf> {
-    for candidate in candidates {
-        let mut visited = HashSet::new();
-        if let Some(found) =
-            lookup_single_in_chain(base_paths, theme_name, candidate, size, &mut visited)
-        {
-            return Some(found);
-        }
-        if !visited.contains("hicolor") {
-            if let Some(found) =
-                lookup_single_in_chain(base_paths, "hicolor", candidate, size, &mut visited)
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn lookup_direct_theme_dir(
-    theme_dir: &Path,
-    base_paths: &[PathBuf],
-    candidates: &[&str],
-    size: u16,
-) -> Option<PathBuf> {
-    let parsed = parse_theme_dir(theme_dir)?;
-    for candidate in candidates {
-        if let Some(found) = lookup_in_theme_obj(&parsed, candidate, size) {
-            return Some(found);
-        }
-        let mut visited = HashSet::new();
-        if let Some(name) = theme_dir.file_name().and_then(|n| n.to_str()) {
-            visited.insert(name.to_ascii_lowercase());
-        }
-        for parent in &parsed.inherits {
-            if let Some(found) =
-                lookup_single_in_chain(base_paths, parent, candidate, size, &mut visited)
-            {
-                return Some(found);
-            }
-        }
-        if !visited.contains("hicolor") {
-            if let Some(found) =
-                lookup_single_in_chain(base_paths, "hicolor", candidate, size, &mut visited)
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
+    let themes = theme_and_parents(base_paths, theme_name);
+    // Its index is the largest of all, and a complete theme never needs it.
+    let fallback = LazyCell::new(|| theme_and_parents(base_paths, FALLBACK_THEME));
+    candidates.iter().find_map(|icon| {
+        lookup_in_themes(&themes, icon, size).or_else(|| lookup_in_themes(&fallback, icon, size))
+    })
 }
 
 #[cfg(test)]
@@ -1658,6 +1656,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_xdg_data_dirs_mean_the_default_ones() {
+        let default = ["/usr/local/share", "/usr/share"].map(PathBuf::from);
+        assert_eq!(xdg_data_dirs(None), default);
+        assert_eq!(xdg_data_dirs(Some("".into())), default);
+        assert_eq!(
+            xdg_data_dirs(Some("/a:/b".into())),
+            ["/a", "/b"].map(PathBuf::from)
+        );
     }
 
     #[test]

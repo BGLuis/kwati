@@ -144,3 +144,143 @@ fn a_tooltip_is_drawn_as_a_small_menu(cx: &mut gpui::TestAppContext) {
         });
     }
 }
+
+/// Text can change another pane and leave the field as it was, so the field is reused while its
+/// input handler is out of the window. Losing its place there would leave it without keyboard.
+#[gpui::test]
+fn a_reused_field_keeps_taking_text_when_the_window_is_drawn_while_it_arrives(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::{
+        canvas, div, prelude::*, AnyView, App, Bounds, Context, Entity, FocusHandle, InputHandler,
+        Pixels, Point, Render, StyleRefinement, UTF16Selection, Window,
+    };
+    use std::ops::Range;
+
+    struct Typed(String);
+
+    impl Render for Typed {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.0.clone())
+        }
+    }
+
+    struct Field {
+        typed: Entity<Typed>,
+        focus_handle: FocusHandle,
+    }
+
+    impl Render for Field {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let typed = self.typed.clone();
+            let focus_handle = self.focus_handle.clone();
+            div().track_focus(&self.focus_handle).child(canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| window.handle_input(&focus_handle, TypeInto(typed), cx),
+            ))
+        }
+    }
+
+    struct TypeInto(Entity<Typed>);
+
+    impl InputHandler for TypeInto {
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            text: &str,
+            _: &mut Window,
+            cx: &mut App,
+        ) {
+            self.0.update(cx, |typed, cx| {
+                typed.0.push_str(text);
+                cx.notify();
+            });
+        }
+
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<UTF16Selection> {
+            None
+        }
+
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+            None
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<String> {
+            None
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    struct Panes {
+        field: Entity<Field>,
+        typed: Entity<Typed>,
+    }
+
+    impl Render for Panes {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(AnyView::from(self.field.clone()).cached(StyleRefinement::default()))
+                .child(AnyView::from(self.typed.clone()).cached(StyleRefinement::default()))
+        }
+    }
+
+    let (panes, cx) = cx.add_window_view(|window, cx| {
+        let typed = cx.new(|_| Typed(String::new()));
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window);
+        let field = cx.new(|_| Field {
+            typed: typed.clone(),
+            focus_handle,
+        });
+        Panes { field, typed }
+    });
+    cx.run_until_parked();
+
+    let typed = panes.read_with(cx, |panes, _| panes.typed.clone());
+    for text in ["a", "b", "c"] {
+        cx.simulate_ime_commit(text);
+        typed.update(cx, |_, cx| cx.notify());
+    }
+
+    typed.read_with(cx, |typed, _| assert_eq!(typed.0, "abc"));
+}

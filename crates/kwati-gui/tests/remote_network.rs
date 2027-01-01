@@ -1012,6 +1012,28 @@ fn the_banner_mentions_the_network_only_for_a_folder_on_it() {
 
 #[gpui::test]
 fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui::TestAppContext) {
+    // The connection row does this on every frame while the folder is read.
+    the_header_shows_a_dropped_connection_after(
+        |main, cx| main.network.update(cx, |_, cx| cx.notify()),
+        cx,
+    );
+}
+
+#[gpui::test]
+fn the_header_shows_a_connection_that_drops_while_a_job_runs(cx: &mut gpui::TestAppContext) {
+    the_header_shows_a_dropped_connection_after(
+        |main, cx| {
+            main.app_state
+                .update(cx, |state, cx| state.update_job_progress(|_| {}, cx))
+        },
+        cx,
+    );
+}
+
+fn the_header_shows_a_dropped_connection_after(
+    draw: fn(&mut kwati_gui::views::MainView, &mut gpui::Context<kwati_gui::views::MainView>),
+    cx: &mut gpui::TestAppContext,
+) {
     let remote = |path: &str| Location::Remote {
         profile_id: "srv".into(),
         path: path.into(),
@@ -1046,8 +1068,7 @@ fn the_header_shows_a_connection_that_drops_while_a_folder_is_read(cx: &mut gpui
 
     let read = std::thread::spawn(move || backend.list(&remote("/b")).is_err());
     is_retrying.recv().unwrap();
-    // The connection row does this on every frame while the folder is read.
-    main.update(vcx, |main, cx| main.network.update(cx, |_, cx| cx.notify()));
+    main.update(vcx, draw);
     vcx.run_until_parked();
     assert!(header_draws(vcx) > before);
 
@@ -1273,6 +1294,106 @@ fn the_connection_row_can_be_cancelled(cx: &mut gpui::TestAppContext) {
         assert_eq!(state.current_location, "/".into());
     });
     let _ = std::fs::remove_dir_all(&share);
+}
+
+#[gpui::test]
+fn the_buttons_of_the_connection_row_answer_to_the_keyboard(cx: &mut gpui::TestAppContext) {
+    use NetworkMountStatus::{Connecting, MountBusy, TimedOut};
+
+    cx.update(kwati_gui::actions::register_keybindings);
+    let root = std::env::temp_dir().join(format!("kwati_test_net_keys_{}", std::process::id()));
+    for ix in 0..3 {
+        std::fs::create_dir_all(root.join(format!("folder{ix}"))).unwrap();
+    }
+    for (status, to_cancel, to_retry) in [
+        (Connecting, "tab", None),
+        (TimedOut, "shift-tab", Some("tab")),
+        (MountBusy, "tab tab", Some("shift-tab shift-tab")),
+    ] {
+        for activate in ["enter", "space"] {
+            let (state, vcx) = open_window(Location::Local(root.clone()), 0, cx);
+            state.update(vcx, |state, _| state.reload_entries());
+            vcx.run_until_parked();
+            let mut press = |keys: &str| {
+                show_status(&state, status, vcx);
+                vcx.simulate_keystrokes(keys);
+                vcx.simulate_keystrokes(activate);
+                vcx.run_until_parked();
+                state.read_with(vcx, |state, _| {
+                    assert_eq!(state.current_location, (&root).into());
+                    assert_ne!(state.network_status, status, "{keys}");
+                    let message = state.status_message.as_deref();
+                    message.is_some_and(|message| message.ends_with("cancelada"))
+                })
+            };
+            if let Some(keys) = to_retry {
+                assert!(!press(keys), "{status:?} was cancelled");
+            }
+            assert!(press(to_cancel), "{status:?} was not cancelled");
+
+            // The button is gone, and the listing has the keyboard again.
+            vcx.simulate_keystrokes("end");
+            state.read_with(vcx, |state, _| assert_eq!(state.selected_index(), Some(2)));
+
+            // Once around, `Tab` is back on the listing.
+            show_status(&state, status, vcx);
+            vcx.simulate_keystrokes(if to_retry.is_some() {
+                "tab tab tab home"
+            } else {
+                "tab tab home"
+            });
+            state.read_with(vcx, |state, _| assert_eq!(state.selected_index(), Some(0)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn tab_reaches_the_connection_row_from_the_trash_and_not_from_a_rename(
+    cx: &mut gpui::TestAppContext,
+) {
+    use NetworkMountStatus::TimedOut;
+
+    let (main, vcx) = open_main_view("/".into(), 3, cx);
+    let state = main.read_with(vcx, |main, _| main.app_state.clone());
+
+    state.update(vcx, |state, _| state.select_index(1));
+    main.update_in(vcx, |main, window, cx| {
+        main.list.update(cx, |list, cx| {
+            assert!(list.begin_rename_selected(window, cx))
+        })
+    });
+    show_status(&state, TimedOut, vcx);
+    vcx.simulate_keystrokes("tab");
+    main.update_in(vcx, |main, window, cx| {
+        let input = main.list.read(cx).rename_input().read(cx);
+        assert!(input.focus_handle.is_focused(window));
+    });
+
+    // Not `open_trash`, which would list the real one.
+    state.update(vcx, |state, cx| {
+        state.trash_active = true;
+        state.set_trash_items(vec![kwati_core::TrashItem {
+            id: "1".into(),
+            name: "a.txt".into(),
+            original_parent: "/".into(),
+            time_deleted: 0,
+        }]);
+        cx.notify();
+    });
+    main.update_in(vcx, |main, window, cx| {
+        main.trash.read(cx).focus_handle.focus(window)
+    });
+    vcx.run_until_parked();
+    // The list, "Esvaziar lixeira", "Tentar novamente", and "Cancelar".
+    vcx.simulate_keystrokes("tab tab tab enter");
+    vcx.run_until_parked();
+    state.read_with(vcx, |state, _| {
+        assert_eq!(state.network_status, NetworkMountStatus::Disconnected);
+        assert!(state.trash_active);
+    });
+    vcx.simulate_keystrokes("down");
+    state.read_with(vcx, |state, _| assert_eq!(state.trash_selection.len(), 1));
 }
 
 #[gpui::test]

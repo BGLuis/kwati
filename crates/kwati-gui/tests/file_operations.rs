@@ -447,6 +447,72 @@ fn a_click_or_tab_during_the_volume_check_confirms_nothing(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_permanent_deletion_reports_its_failure_after_its_dialog_is_closed(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("closed_delete");
+    let removable = test_dir.join("removable.txt");
+    fs::write(&removable, "vanish").unwrap();
+    let missing = test_dir.join("missing.txt");
+    let state = cx.new(|_| {
+        let mut state = AppState::new(Location::Local(test_dir.clone()));
+        state.reload_entries();
+        state
+    });
+    let dialogs = cx.new(|cx| DialogsView::new(state.clone(), cx));
+
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_delete([removable.clone(), missing], cx);
+        dialogs.confirm_permanent_delete(cx);
+        dialogs.close(cx);
+    });
+    assert!(removable.exists(), "the deletion ended before the close");
+    cx.run_until_parked();
+
+    assert!(!removable.exists());
+    state.read_with(cx, |state, _| {
+        let status = state.status_message.as_deref().unwrap_or_default();
+        assert!(
+            status.starts_with("Failed to delete permanently: "),
+            "{status:?}"
+        );
+        assert!(state.entries.is_empty(), "the deleted file is still listed");
+    });
+    let _ = fs::remove_dir_all(test_dir);
+}
+
+#[gpui::test]
+fn a_dialog_opened_during_a_permanent_deletion_stays_open(cx: &mut TestAppContext) {
+    let test_dir = create_temp_test_dir("dialog_during_delete");
+    let file = test_dir.join("removable.txt");
+    fs::write(&file, "vanish").unwrap();
+    let state = cx.new(|_| AppState::new(Location::Local(test_dir.clone())));
+    let dialogs = cx.new(|cx| DialogsView::new(state.clone(), cx));
+
+    dialogs.update(cx, |dialogs, cx| {
+        dialogs.open_confirm_delete([file.clone()], cx);
+        dialogs.confirm_permanent_delete(cx);
+        dialogs.close(cx);
+        dialogs.open_new_folder(test_dir.clone(), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(!file.exists());
+    dialogs.read_with(cx, |dialogs, cx| {
+        assert_eq!(
+            dialogs.current_dialog,
+            DialogKind::NewFolder {
+                parent: Location::Local(test_dir.clone()),
+                error: None,
+            }
+        );
+        assert_eq!(
+            state.read(cx).status_message.as_deref(),
+            Some("Permanently deleted 1 item(s)")
+        );
+    });
+    let _ = fs::remove_dir_all(test_dir);
+}
+
+#[gpui::test]
 fn a_volume_that_does_not_answer_is_not_asked_forever(cx: &mut TestAppContext) {
     let test_dir = create_temp_test_dir("silent_volume_check");
     let target = Location::Local(test_dir.join("remote.txt"));

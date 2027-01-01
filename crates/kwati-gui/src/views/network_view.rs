@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, relative, App, Context, Div, Entity, MouseButton,
-    MouseDownEvent, Pixels, SharedString, Stateful, Subscription, Window,
+    canvas, div, point, prelude::*, px, relative, App, Context, Div, Entity, FocusHandle,
+    KeyDownEvent, MouseButton, Pixels, SharedString, Stateful, Subscription, Window,
 };
 use kwati_core::{ConnectionState, Location};
 
@@ -113,6 +113,8 @@ pub struct NetworkView {
     motion: MotionTracker<u8>,
     slot: Slot,
     fitted_report: Rc<RefCell<Option<FittedReport>>>,
+    retry_focus_handle: FocusHandle,
+    cancel_focus_handle: FocusHandle,
     _state_sub: Subscription,
 }
 
@@ -133,6 +135,8 @@ impl NetworkView {
             motion: MotionTracker::new(),
             slot,
             fitted_report: Rc::default(),
+            retry_focus_handle: cx.focus_handle(),
+            cancel_focus_handle: cx.focus_handle(),
             _state_sub: state_sub,
         }
     }
@@ -153,6 +157,27 @@ impl NetworkView {
             self.app_state.read(cx).network_status,
             NetworkMountStatus::TimedOut | NetworkMountStatus::MountBusy
         )
+    }
+
+    /// The buttons on screen, in the order that `Tab` goes through them.
+    pub fn tab_order(&self, cx: &App) -> Vec<FocusHandle> {
+        match self.app_state.read(cx).network_status {
+            NetworkMountStatus::Connecting => vec![self.cancel_focus_handle.clone()],
+            NetworkMountStatus::TimedOut | NetworkMountStatus::MountBusy => vec![
+                self.retry_focus_handle.clone(),
+                self.cancel_focus_handle.clone(),
+            ],
+            NetworkMountStatus::Connected | NetworkMountStatus::Disconnected => Vec::new(),
+        }
+    }
+
+    /// Whether the keyboard is on a button that went away with the status that showed it.
+    pub fn is_focus_on_gone_button(&self, window: &Window, cx: &App) -> bool {
+        let is_focused = |handle: &FocusHandle| handle.is_focused(window);
+        [&self.retry_focus_handle, &self.cancel_focus_handle]
+            .into_iter()
+            .any(is_focused)
+            && !self.tab_order(cx).iter().any(is_focused)
     }
 
     /// The lines of the last report drawn.
@@ -290,13 +315,70 @@ impl NetworkView {
         cx.notify();
     }
 
-    fn on_retry(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.retry(cx);
+    fn retry_button(
+        &self,
+        id: &'static str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_focused = self.retry_focus_handle.is_focused(window);
+        row_button(id, &self.retry_focus_handle, Self::retry, cx)
+            .border_color(if is_focused { theme.text } else { theme.accent })
+            .bg(theme.accent)
+            .text_color(theme.on_accent)
+            .child("Tentar novamente")
     }
 
-    fn on_cancel(&mut self, _: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel(cx);
+    fn cancel_button(
+        &self,
+        id: &'static str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_focused = self.cancel_focus_handle.is_focused(window);
+        let hover = theme.border;
+        row_button(id, &self.cancel_focus_handle, Self::cancel, cx)
+            .border_color(if is_focused {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .bg(theme.surface)
+            .hover(move |s| s.bg(hover))
+            .text_color(theme.text)
+            .child("Cancelar")
     }
+}
+
+fn row_button(
+    id: &'static str,
+    focus_handle: &FocusHandle,
+    activate: fn(&mut NetworkView, &mut Context<NetworkView>),
+    cx: &mut Context<NetworkView>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .track_focus(focus_handle)
+        .flex_shrink_0()
+        .px(space::S8)
+        .py(space::S2)
+        .rounded(radius::CONTROL)
+        .border_1()
+        .text_label()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| activate(this, cx)),
+        )
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                activate(this, cx);
+            }
+        }))
 }
 
 fn with_whole_text_in_tooltip(text: SharedString, cx: &mut Context<NetworkView>) -> Stateful<Div> {
@@ -402,24 +484,7 @@ impl Render for NetworkView {
                         theme.text,
                     ))
                     .child(self.report_text(text, cx))
-                    .child(
-                        div()
-                            .id("network-connecting-cancel")
-                            .debug_selector(|| "network-connecting-cancel".into())
-                            .flex_shrink_0()
-                            .px(space::S8)
-                            .py(space::S2)
-                            .rounded(radius::CONTROL)
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.surface)
-                            .hover(|s| s.bg(theme.border))
-                            .text_label()
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .child("Cancelar")
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
-                    )
+                    .child(self.cancel_button("network-connecting-cancel", &theme, window, cx))
                     .when(show_indeterminate, |row| {
                         row.child(
                             div()
@@ -466,37 +531,8 @@ impl Render for NetworkView {
                         .flex_shrink_0()
                         .items_center()
                         .gap(space::S8)
-                        .child(
-                            div()
-                                .id("network-timeout-retry")
-                                .debug_selector(|| "network-timeout-retry".into())
-                                .px(space::S8)
-                                .py(space::S2)
-                                .rounded(radius::CONTROL)
-                                .bg(theme.accent)
-                                .text_label()
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .child("Tentar novamente")
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_retry)),
-                        )
-                        .child(
-                            div()
-                                .id("network-timeout-cancel")
-                                .debug_selector(|| "network-timeout-cancel".into())
-                                .px(space::S8)
-                                .py(space::S2)
-                                .rounded(radius::CONTROL)
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.surface)
-                                .hover(|s| s.bg(theme.border))
-                                .text_label()
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .child("Cancelar")
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
-                        ),
+                        .child(self.retry_button("network-timeout-retry", &theme, window, cx))
+                        .child(self.cancel_button("network-timeout-cancel", &theme, window, cx)),
                 ),
             NetworkMountStatus::MountBusy => row
                 .gap(space::S8)
@@ -510,37 +546,8 @@ impl Render for NetworkView {
                         .flex_shrink_0()
                         .items_center()
                         .gap(space::S8)
-                        .child(
-                            div()
-                                .id("network-busy-retry")
-                                .debug_selector(|| "network-busy-retry".into())
-                                .px(space::S8)
-                                .py(space::S2)
-                                .rounded(radius::CONTROL)
-                                .bg(theme.accent)
-                                .text_label()
-                                .text_color(theme.on_accent)
-                                .cursor_pointer()
-                                .child("Tentar novamente")
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_retry)),
-                        )
-                        .child(
-                            div()
-                                .id("network-busy-cancel")
-                                .debug_selector(|| "network-busy-cancel".into())
-                                .px(space::S8)
-                                .py(space::S2)
-                                .rounded(radius::CONTROL)
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.surface)
-                                .hover(|s| s.bg(theme.border))
-                                .text_label()
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .child("Cancelar")
-                                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_cancel)),
-                        ),
+                        .child(self.retry_button("network-busy-retry", &theme, window, cx))
+                        .child(self.cancel_button("network-busy-cancel", &theme, window, cx)),
                 ),
         }
     }

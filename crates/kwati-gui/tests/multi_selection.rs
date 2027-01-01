@@ -19,6 +19,7 @@ use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::layout::WINDOW_MIN_WIDTH;
 use kwati_gui::state::AppState;
 use kwati_gui::tokens::Fonts;
+use kwati_gui::views::list_view::{GRID_GAP, GRID_PAD_X, GRID_TILE_HEIGHT, GRID_TILE_WIDTH};
 use kwati_gui::views::{format_selection_summary, DialogKind, MainView, SettingsView};
 
 /// How long gpui waits before it shows a tooltip (`TOOLTIP_SHOW_DELAY`).
@@ -81,6 +82,13 @@ fn click_at(cx: &mut VisualTestContext, pos: Point<Pixels>, modifiers: Modifiers
     cx.simulate_mouse_move(pos, None, modifiers);
     cx.simulate_mouse_down(pos, MouseButton::Left, modifiers);
     cx.simulate_mouse_up(pos, MouseButton::Left, modifiers);
+}
+
+fn press_at(cx: &mut VisualTestContext, pos: Point<Pixels>, button: MouseButton) {
+    cx.simulate_mouse_move(pos, None, Modifiers::none());
+    cx.simulate_mouse_down(pos, button, Modifiers::none());
+    cx.simulate_mouse_up(pos, button, Modifiers::none());
+    cx.run_until_parked();
 }
 
 fn row_center(main: &Entity<MainView>, cx: &mut VisualTestContext, ix: usize) -> Point<Pixels> {
@@ -332,6 +340,14 @@ fn the_moving_end_is_forgotten_when_the_selection_changes_another_way(cx: &mut T
     update_state(&main, cx, |state| state.select_indices(40..=45, None));
     assert_eq!(rows_after(&main, cx, "shift-down"), rows(40..=46));
 
+    // One that added nothing to the selection it started with has no row to leave it on.
+    extend_10_to_15(cx);
+    update_state(&main, cx, |state| {
+        let base = state.selection.locations().clone();
+        state.select_indices([], Some(&base));
+    });
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(10..=11));
+
     // The last three rows of the selection leave the folder.
     extend_10_to_15(cx);
     update_state(&main, cx, |state| {
@@ -375,6 +391,319 @@ fn shift_moves_the_end_of_a_range_added_to_another_selection(cx: &mut TestAppCon
         assert_eq!(selected_rows(&main, cx), [rows(10..=15), vec![50]].concat());
 
         assert_eq!(rows_after(&main, cx, key), rows(10..=last), "{key}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Lists 100 files and selects `first..=last`, as a click on `first` and `Shift` on `last` do.
+fn select_range(main: &Entity<MainView>, cx: &mut VisualTestContext, first: usize, last: usize) {
+    list_files(main, cx, 100);
+    update_state(main, cx, |state| {
+        state.select_index(first);
+        state.select_range_to(last, false);
+    });
+}
+
+fn toggle_row(main: &Entity<MainView>, cx: &mut VisualTestContext, ix: usize) {
+    update_state(main, cx, |state| {
+        let row = state.location_of(&state.entries[ix]);
+        state.toggle_select_location(row);
+    });
+}
+
+fn reload_without(main: &Entity<MainView>, cx: &mut VisualTestContext, gone: &[usize]) {
+    update_state(main, cx, |state| {
+        let mut entries = state.entries.to_vec();
+        for &ix in gone.iter().rev() {
+            entries.remove(ix);
+        }
+        state.set_entries(entries);
+    });
+}
+
+#[gpui::test]
+fn selecting_everything_does_not_move_the_ends_of_the_range(cx: &mut TestAppContext) {
+    let root = fixture("select_all_ends");
+    let (main, cx) = open_window(cx, &root);
+
+    for (key, expected) in [
+        ("shift-end", rows(10..=99)),
+        ("shift-home", rows(0..=10)),
+        ("shift-down", rows(10..=16)),
+    ] {
+        select_range(&main, cx, 10, 15);
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(rows_after(&main, cx, key), expected, "{key}");
+    }
+
+    // With nothing picked before, the range starts at the top.
+    for (key, expected) in [
+        ("shift-end", rows(0..=99)),
+        ("shift-down", rows(0..=1)),
+        ("shift-home", vec![0]),
+    ] {
+        cx.simulate_keystrokes("escape ctrl-a");
+        assert_eq!(rows_after(&main, cx, key), expected, "{key}");
+    }
+
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    let (row_3, row_6) = (row_center(&main, cx, 3), row_center(&main, cx, 6));
+    click_at(cx, row_3, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-a");
+    click_at(cx, row_6, shift);
+    assert_eq!(selected_rows(&main, cx), rows(3..=6));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn an_end_of_the_range_that_leaves_the_folder_goes_to_the_nearest_selected_entry(
+    cx: &mut TestAppContext,
+) {
+    let root = fixture("lost_end");
+    let (main, cx) = open_window(cx, &root);
+
+    select_range(&main, cx, 10, 15);
+    reload_without(&main, cx, &[10, 11]);
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(10..=14));
+
+    // Backwards, the end that `Shift` moves is the first row.
+    select_range(&main, cx, 15, 10);
+    reload_without(&main, cx, &[14, 15]);
+    assert_eq!(rows_after(&main, cx, "shift-up"), rows(9..=13));
+
+    select_range(&main, cx, 10, 15);
+    reload_without(&main, cx, &[10, 15]);
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(10..=14));
+
+    list_files(&main, cx, 100);
+    cx.simulate_keystrokes("escape");
+    for ix in [20, 30, 40] {
+        toggle_row(&main, cx, ix);
+    }
+    reload_without(&main, cx, &[40]);
+    assert_eq!(rows_after(&main, cx, "shift-down"), rows(30..=31));
+
+    // Nothing of the selection is left to extend.
+    select_range(&main, cx, 10, 11);
+    reload_without(&main, cx, &[10, 11]);
+    assert_eq!(rows_after(&main, cx, "shift-down"), [0]);
+
+    // A deletion that fails for some of the items takes the others out of the selection.
+    select_range(&main, cx, 10, 15);
+    update_state(&main, cx, |state| {
+        let anchor = state.location_of(&state.entries[10]);
+        state.selection.deselect(&anchor);
+    });
+    reload_without(&main, cx, &[10]);
+    assert_eq!(rows_after(&main, cx, "shift-end"), rows(10..=98));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn shift_extends_from_the_entry_last_toggled(cx: &mut TestAppContext) {
+    let root = fixture("toggled_anchor");
+    let (main, cx) = open_window(cx, &root);
+    let secondary = Modifiers::secondary_key();
+    list_files(&main, cx, 100);
+    let (row_2, row_8) = (row_center(&main, cx, 2), row_center(&main, cx, 8));
+
+    for (key, expected) in [
+        ("shift-down", rows(8..=9)),
+        ("shift-up", rows(7..=8)),
+        ("shift-pagedown", rows(8..=28)),
+    ] {
+        cx.simulate_keystrokes("home escape");
+        cx.run_until_parked();
+        click_at(cx, row_2, secondary);
+        click_at(cx, row_8, secondary);
+        assert_eq!(selected_rows(&main, cx), [2, 8]);
+        assert_eq!(rows_after(&main, cx, key), expected, "{key}");
+
+        cx.simulate_keystrokes("home escape");
+        cx.run_until_parked();
+        click_at(cx, row_8, secondary);
+        click_at(cx, row_8, secondary);
+        assert!(selected_rows(&main, cx).is_empty());
+        assert_eq!(rows_after(&main, cx, key), expected, "{key} on nothing");
+    }
+
+    // A click on the only entry still selected picks it again, in the menu of the right button too.
+    for button in [MouseButton::Left, MouseButton::Right] {
+        cx.simulate_keystrokes("home escape");
+        cx.run_until_parked();
+        for row in [row_2, row_8, row_8] {
+            click_at(cx, row, secondary);
+        }
+        press_at(cx, row_2, button);
+        if button == MouseButton::Right {
+            cx.simulate_keystrokes("escape");
+        }
+        assert_eq!(selected_rows(&main, cx), [2]);
+        assert_eq!(
+            rows_after(&main, cx, "shift-down"),
+            rows(2..=3),
+            "{button:?}"
+        );
+    }
+
+    // A reload and a sort leave the anchor on the same file, selected or not.
+    for is_selected in [true, false] {
+        list_files(&main, cx, 100);
+        cx.simulate_keystrokes("escape");
+        toggle_row(&main, cx, 2);
+        toggle_row(&main, cx, 8);
+        if !is_selected {
+            toggle_row(&main, cx, 8);
+        }
+        reload_without(&main, cx, &[0]);
+        update_state(&main, cx, |state| {
+            let mut entries = state.entries.to_vec();
+            entries.reverse();
+            state.set_entries(entries);
+        });
+        // The row of `file_008.txt` now.
+        assert_eq!(rows_after(&main, cx, "shift-down"), rows(91..=92));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_range_after_an_explicit_clear_starts_as_with_no_selection(cx: &mut TestAppContext) {
+    let root = fixture("clear_anchor");
+    let (main, cx) = open_window(cx, &root);
+    let secondary = Modifiers::secondary_key();
+    let row_3 = row_center(&main, cx, 3);
+    let empty = row_center(&main, cx, 4) + point(px(0.), px(60.));
+
+    for clear in ["escape", "left press", "right press"] {
+        for (keys, expected) in [("shift-down", vec![0]), ("ctrl-a shift-end", rows(0..=4))] {
+            click_at(cx, row_3, secondary);
+            click_at(cx, row_3, secondary);
+            assert!(selected_rows(&main, cx).is_empty());
+            match clear {
+                "left press" => press_at(cx, empty, MouseButton::Left),
+                "right press" => {
+                    press_at(cx, empty, MouseButton::Right);
+                    cx.simulate_keystrokes("escape");
+                }
+                _ => cx.simulate_keystrokes("escape"),
+            }
+            assert_eq!(
+                rows_after(&main, cx, keys),
+                expected,
+                "{keys} after {clear}"
+            );
+            cx.simulate_keystrokes("escape");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn shift_extends_from_the_rows_a_rubber_band_adds(cx: &mut TestAppContext) {
+    let root = fixture("added_rubber_band");
+    let (main, cx) = open_window(cx, &root);
+    let secondary = Modifiers::secondary_key();
+    let band = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
+        cx.simulate_mouse_move(from, None, secondary);
+        cx.simulate_mouse_down(from, MouseButton::Left, secondary);
+        cx.simulate_mouse_move(to, MouseButton::Left, secondary);
+        cx.simulate_mouse_up(to, MouseButton::Left, secondary);
+        cx.run_until_parked();
+    };
+    let (row_0, row_3) = (row_center(&main, cx, 0), row_center(&main, cx, 3));
+    let empty = row_center(&main, cx, 4) + point(px(0.), px(40.));
+
+    click_at(cx, row_0, Modifiers::none());
+    band(cx, empty, row_3);
+    assert_eq!(selected_rows(&main, cx), [0, 3, 4]);
+    assert_eq!(rows_after(&main, cx, "shift-up"), [3]);
+
+    // One that touches nothing keeps the selection, and the range starts at its first row.
+    for _ in 0..5 {
+        click_at(cx, row_0, Modifiers::none());
+        click_at(cx, row_3, secondary);
+        band(cx, empty, empty + point(px(30.), px(20.)));
+        assert_eq!(selected_rows(&main, cx), [0, 3]);
+        assert_eq!(rows_after(&main, cx, "shift-down"), rows(0..=1));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Center of the tile at `ix` in the first row of a grid that is not grouped.
+fn first_row_tile_center(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    ix: usize,
+) -> Point<Pixels> {
+    main.read_with(cx, |main, cx| {
+        let list = main.list.read(cx);
+        assert!(ix < list.grid_columns());
+        let bounds = list.scroll_handle.0.borrow().base_handle.bounds();
+        bounds.origin
+            + point(
+                GRID_PAD_X + (GRID_TILE_WIDTH + GRID_GAP) * ix as f32 + GRID_TILE_WIDTH / 2.,
+                GRID_GAP / 2. + GRID_TILE_HEIGHT / 2.,
+            )
+    })
+}
+
+#[gpui::test]
+fn the_grid_extends_from_the_same_anchor_as_the_list(cx: &mut TestAppContext) {
+    let root = fixture("grid_anchor");
+    let (main, cx) = open_window(cx, &root);
+
+    for is_grouped in [false, true] {
+        update_state(&main, cx, |state| {
+            state.set_view_mode(ViewMode::Grid);
+            if is_grouped {
+                state.toggle_group_items();
+            }
+        });
+        list_files(&main, cx, 100);
+        assert_eq!(
+            main.read_with(cx, |main, cx| main.app_state.read(cx).is_grouped_grid()),
+            is_grouped
+        );
+
+        cx.simulate_keystrokes("escape");
+        if !is_grouped {
+            let [tile_1, tile_3] = [1, 3].map(|ix| first_row_tile_center(&main, cx, ix));
+            for tile in [tile_1, tile_3, tile_3] {
+                click_at(cx, tile, Modifiers::secondary_key());
+            }
+            click_at(cx, tile_1, Modifiers::none());
+            assert_eq!(rows_after(&main, cx, "shift-right"), rows(1..=2));
+            cx.simulate_keystrokes("escape");
+        }
+
+        toggle_row(&main, cx, 20);
+        toggle_row(&main, cx, 80);
+        assert_eq!(rows_after(&main, cx, "shift-right"), rows(80..=81));
+
+        cx.simulate_keystrokes("escape");
+        toggle_row(&main, cx, 20);
+        toggle_row(&main, cx, 20);
+        assert_eq!(rows_after(&main, cx, "shift-right"), rows(20..=21));
+
+        update_state(&main, cx, |state| state.select_index(50));
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(rows_after(&main, cx, "shift-end"), rows(50..=99));
+
+        select_range(&main, cx, 10, 15);
+        reload_without(&main, cx, &[10]);
+        assert_eq!(rows_after(&main, cx, "shift-right"), rows(10..=15));
     }
 
     let _ = fs::remove_dir_all(&root);

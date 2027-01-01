@@ -3,21 +3,22 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gpui::file_clipboard::{decode_drop_effect, encode_drop_effect, encode_drop_files};
 use gpui::{
     point, px, size, AppContext as _, ClipboardItem, Entity, Modifiers, MouseButton,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{ConflictPolicy, Location};
+use kwati_core::{ConflictPolicy, Location, VolumeKind};
 use kwati_gui::actions::operations::{
     can_paste, clear_clipboard, cut_location_set, read_clipboard, start_transfer, write_clipboard,
     Transfer,
 };
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::{register_text_input_keybindings, TextInput};
-use kwati_gui::state::AppState;
+use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::views::{ContextMenuAction, ContextMenuEntry, MainView};
 
 /// Kwatí's side of the clipboard is one per process, so these tests must not overlap.
@@ -275,6 +276,344 @@ fn a_folder_copied_elsewhere_is_not_pasted_into_itself(cx: &mut TestAppContext) 
 
     assert!(status(&main, cx).contains("a folder cannot go into itself"));
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn type_address(main: &Entity<MainView>, cx: &mut VisualTestContext, typed: &Path) {
+    main.update_in(cx, |main, window, cx| {
+        main.header.update(cx, |header, cx| {
+            header.focus_address(window, cx);
+            let typed = typed.to_string_lossy().into_owned();
+            header
+                .address_input
+                .update(cx, |input, cx| input.set_text(typed, cx));
+            header.commit_address(window, cx);
+        })
+    });
+}
+
+fn location(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Location {
+    main.read_with(cx, |main, cx| {
+        main.app_state.read(cx).current_location.clone()
+    })
+}
+
+fn network_status(main: &Entity<MainView>, cx: &mut VisualTestContext) -> NetworkMountStatus {
+    main.read_with(cx, |main, cx| main.app_state.read(cx).network_status)
+}
+
+fn names(main: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<String> {
+    main.read_with(cx, |main, cx| {
+        let entries = &main.app_state.read(cx).entries;
+        entries
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect()
+    })
+}
+
+fn address_has_focus(main: &Entity<MainView>, cx: &mut VisualTestContext) -> bool {
+    main.update_in(cx, |main, window, cx| {
+        let input = main.header.read(cx).address_input.read(cx);
+        input.focus_handle.is_focused(window)
+    })
+}
+
+/// Keeps everything asked about `silent` unanswered until the returned sender is dropped.
+fn silence(main: &Entity<MainView>, cx: &mut VisualTestContext, silent: &Path) -> mpsc::Sender<()> {
+    let (release, gate) = mpsc::channel::<()>();
+    let (gate, silent) = (Mutex::new(gate), silent.to_path_buf());
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.set_volume_query_for_test(Arc::new(move |path| {
+                if path == silent {
+                    let _ = gate.lock().unwrap().recv();
+                }
+                VolumeKind::Local
+            }));
+            state.never_watch_for_test();
+        })
+    });
+    release
+}
+
+fn wait_until(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what} never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[gpui::test]
+fn a_missing_typed_folder_is_reported_without_leaving_the_listing(cx: &mut TestAppContext) {
+    let root = fixture("typed_missing");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    for typed in [root.join("missing"), root.join("elsewhere/photo.png")] {
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, _| state.clear_status())
+        });
+        type_address(&main, cx, &typed);
+        assert_eq!(status(&main, cx), "", "the disk was asked in the UI thread");
+
+        cx.run_until_parked();
+        let report = format!("Pasta não encontrada: {}", typed.display());
+        assert_eq!(status(&main, cx), report);
+        assert!(address_has_focus(&main, cx));
+        assert_eq!(location(&main, cx), Location::Local(root.join("here")));
+        assert_eq!(names(&main, cx), ["notes.txt"]);
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The first listing is abandoned for the typed folder, and nothing else would read it again.
+#[gpui::test]
+fn a_missing_typed_folder_does_not_lose_a_reload_still_running(cx: &mut TestAppContext) {
+    let root = fixture("typed_during_reload");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    fs::write(root.join("here/new.txt"), "new").unwrap();
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.never_watch_for_test();
+            state.reload_entries();
+        })
+    });
+    type_address(&main, cx, &root.join("missing"));
+    cx.run_until_parked();
+
+    assert_eq!(names(&main, cx), ["new.txt", "notes.txt"]);
+    assert!(status(&main, cx).starts_with("Pasta não encontrada"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_typed_folder_that_answers_late_does_not_replace_the_one_opened_since(cx: &mut TestAppContext) {
+    let root = fixture("typed_late");
+    fs::create_dir(root.join("slow")).unwrap();
+    let _clipboard = clipboard();
+    for name in ["slow", "missing"] {
+        let typed = root.join(name);
+        let (main, cx) = open_window(cx, &root.join("here"));
+        let release = silence(&main, cx, &typed);
+        type_address(&main, cx, &typed);
+        cx.run_until_parked();
+
+        let elsewhere = Location::Local(root.join("elsewhere"));
+        main.update(cx, |main, cx| {
+            main.app_state.update(cx, |state, cx| {
+                state.navigate_to(elsewhere.clone());
+                cx.notify();
+            })
+        });
+        wait_until(cx, "the other folder", |cx| {
+            location(&main, cx) == elsewhere
+        });
+
+        drop(release);
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(location(&main, cx), elsewhere, "{name}");
+        assert_eq!(status(&main, cx), "", "{name}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_typed_folder_opens_once_its_disk_answers(cx: &mut TestAppContext) {
+    let root = fixture("typed_slow");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    let typed = root.join("elsewhere");
+    let release = silence(&main, cx, &typed);
+    type_address(&main, cx, &typed);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(network_status(&main, cx), NetworkMountStatus::Connecting);
+
+    // Neither a refresh nor a change in the open folder gives up on the typed one.
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.reload_entries();
+            state.reload_entries_from_background();
+        })
+    });
+    cx.run_until_parked();
+    assert!(address_has_focus(&main, cx));
+    assert_eq!(location(&main, cx), Location::Local(root.join("here")));
+
+    drop(release);
+    wait_until(cx, "the typed folder", |cx| {
+        location(&main, cx) == Location::Local(typed.clone())
+    });
+    assert!(!address_has_focus(&main, cx));
+    assert_eq!(network_status(&main, cx), NetworkMountStatus::Disconnected);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_late_answer_does_not_disturb_the_next_path_being_typed(cx: &mut TestAppContext) {
+    let root = fixture("typed_again");
+    let _clipboard = clipboard();
+    for name in ["elsewhere", "missing"] {
+        let (main, cx) = open_window(cx, &root.join("here"));
+        let typed = root.join(name);
+        let release = silence(&main, cx, &typed);
+        type_address(&main, cx, &typed);
+        cx.run_until_parked();
+        cx.simulate_input("x");
+
+        drop(release);
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cx.simulate_input("y");
+        let address = main.read_with(cx, |main, cx| {
+            let header = main.header.read(cx);
+            header.address_input.read(cx).text().to_string()
+        });
+        assert_eq!(address, format!("{}xy", typed.display()));
+        assert!(address_has_focus(&main, cx), "{name}");
+        assert_eq!(location(&main, cx), Location::Local(root.join("here")));
+        assert_eq!(status(&main, cx), "", "{name}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn open(main: &Entity<MainView>, cx: &mut VisualTestContext, folder: &Path) {
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.navigate_to(folder.to_path_buf().into());
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector);
+    let center = bounds.expect("nothing to click on").center();
+    cx.simulate_click(center, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Clicks on `button` in `here`, opened after `elsewhere` and before `here/next`, while a typed
+/// folder does not answer. The header writes the address again as it navigates, which is not the
+/// user typing another path.
+fn assert_first_click_leads_to(cx: &mut TestAppContext, button: &'static str, opened: &str) {
+    let root = fixture(button);
+    let here = root.join("here");
+    for dir in ["slow", "here/next"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let _clipboard = clipboard();
+    for is_bar_focused in [true, false] {
+        let (main, cx) = open_window(cx, &root.join("elsewhere"));
+        open(&main, cx, &here);
+        open(&main, cx, &here.join("next"));
+        press(cx, "alt-left");
+        assert_eq!(location(&main, cx), Location::Local(here.clone()));
+
+        let _release = silence(&main, cx, &root.join("slow"));
+        type_address(&main, cx, &root.join("slow"));
+        if !is_bar_focused {
+            main.update_in(cx, |main, window, cx| {
+                main.list.read(cx).focus_handle.focus(window)
+            });
+        }
+        cx.run_until_parked();
+        click_on(cx, button);
+        wait_until(cx, "the folder of the button", |cx| {
+            location(&main, cx) == Location::Local(root.join(opened))
+        });
+        assert_eq!(status(&main, cx), "");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn up_leaves_a_typed_folder_that_does_not_answer(cx: &mut TestAppContext) {
+    assert_first_click_leads_to(cx, "header-up", "");
+}
+
+#[gpui::test]
+fn back_leaves_a_typed_folder_that_does_not_answer(cx: &mut TestAppContext) {
+    assert_first_click_leads_to(cx, "header-back", "elsewhere");
+}
+
+#[gpui::test]
+fn forward_leaves_a_typed_folder_that_does_not_answer(cx: &mut TestAppContext) {
+    assert_first_click_leads_to(cx, "header-forward", "here/next");
+}
+
+/// The folder under the trash is not navigated to, so nothing takes the place of the typed one.
+#[gpui::test]
+fn leaving_the_trash_gives_up_on_a_typed_folder_that_does_not_answer(cx: &mut TestAppContext) {
+    let root = fixture("typed_in_trash");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    let typed = root.join("elsewhere");
+    let release = silence(&main, cx, &typed);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, cx| {
+            state.open_trash();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    type_address(&main, cx, &typed);
+    cx.run_until_parked();
+
+    click_on(cx, "header-back");
+    drop(release);
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    main.read_with(cx, |main, cx| {
+        assert!(!main.app_state.read(cx).trash_active);
+    });
+    assert_eq!(location(&main, cx), Location::Local(root.join("here")));
+    assert_eq!(names(&main, cx), ["notes.txt"]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[gpui::test]
+fn a_typed_folder_that_never_answers_is_given_up_on(cx: &mut TestAppContext) {
+    let root = fixture("typed_silent");
+    let _clipboard = clipboard();
+    let (main, cx) = open_window(cx, &root.join("here"));
+    let typed = root.join("elsewhere");
+    let _release = silence(&main, cx, &typed);
+
+    type_address(&main, cx, &typed);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    press(cx, "escape");
+    assert_eq!(network_status(&main, cx), NetworkMountStatus::Disconnected);
+
+    type_address(&main, cx, &typed);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    assert_eq!(network_status(&main, cx), NetworkMountStatus::TimedOut);
+    assert!(status(&main, cx).starts_with("Cannot open"));
+    assert_eq!(location(&main, cx), Location::Local(root.join("here")));
+    assert_eq!(names(&main, cx), ["notes.txt"]);
     let _ = fs::remove_dir_all(&root);
 }
 

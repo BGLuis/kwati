@@ -979,6 +979,59 @@ impl MenuScroll {
     }
 }
 
+/// Whether both entries are the same row of the menu, whatever its label or state says now.
+fn is_same_row(a: &ContextMenuEntry, b: &ContextMenuEntry) -> bool {
+    match (a, b) {
+        (ContextMenuEntry::Item { action: a, .. }, ContextMenuEntry::Item { action: b, .. }) => {
+            a == b
+        }
+        (
+            ContextMenuEntry::Submenu { label: a, .. },
+            ContextMenuEntry::Submenu { label: b, .. },
+        ) => a == b,
+        (ContextMenuEntry::Separator, ContextMenuEntry::Separator) => true,
+        _ => false,
+    }
+}
+
+fn same_rows(a: &[ContextMenuEntry], b: &[ContextMenuEntry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| is_same_row(a, b))
+}
+
+/// Where the row at `ix` of `old` is in `new`.
+fn moved_row(old: &[ContextMenuEntry], new: &[ContextMenuEntry], ix: usize) -> Option<usize> {
+    let row = old.get(ix)?;
+    new.iter().position(|entry| is_same_row(entry, row))
+}
+
+/// Where the focus at `ix` of `old` goes in `new`: to the same row, kept in view if it was, or to
+/// the first row that takes the focus when that one is gone.
+fn follow_focus(
+    old: &[ContextMenuEntry],
+    new: &[ContextMenuEntry],
+    ix: usize,
+    scroll: &MenuScroll,
+) -> Option<usize> {
+    let followed = moved_row(old, new, ix)
+        .filter(|&ix| is_entry_navigable(&new[ix]))
+        .or_else(|| first_enabled_index_in(new))?;
+    if followed != ix && !scroll.hides(ix) {
+        // The new row has no bounds until it is laid out, so `MenuScroll::reveal` cannot see it.
+        scroll.handle.scroll_to_item(followed);
+    }
+    Some(followed)
+}
+
+fn submenu_items(
+    entries: &[ContextMenuEntry],
+    parent_ix: Option<usize>,
+) -> Option<&[ContextMenuEntry]> {
+    match entries.get(parent_ix?) {
+        Some(ContextMenuEntry::Submenu { items, .. }) => Some(items),
+        _ => None,
+    }
+}
+
 fn submenu_anchor_position(
     menu_pos: Point<Pixels>,
     main_entries: &[ContextMenuEntry],
@@ -1110,30 +1163,37 @@ impl ContextMenuView {
         self.load_generation = self.load_generation.wrapping_add(1);
     }
 
-    fn clamp_focus_indices(&mut self) {
-        if self
+    /// Replaces the rows of the open menu. The focus and the open submenu follow their rows, so
+    /// that Enter runs the action that had the focus.
+    fn replace_entries(&mut self, entries: Vec<ContextMenuEntry>) {
+        let old = std::mem::replace(&mut self.entries, entries);
+        if !same_rows(&old, &self.entries) {
+            self.hovered_index = None;
+            self.submenu_hovered_index = None;
+        }
+        self.focused_index = self
             .focused_index
-            .is_some_and(|ix| !self.entries.get(ix).is_some_and(is_entry_navigable))
-        {
-            self.focused_index = first_enabled_index_in(&self.entries);
+            .and_then(|ix| follow_focus(&old, &self.entries, ix, &self.menu_scroll));
+
+        let Some(old_parent) = self.open_submenu else {
+            return;
+        };
+        self.open_submenu = moved_row(&old, &self.entries, old_parent);
+        let (Some(old_items), Some(items)) = (
+            submenu_items(&old, Some(old_parent)),
+            submenu_items(&self.entries, self.open_submenu),
+        ) else {
+            self.open_submenu = None;
+            self.submenu_focused_index = None;
+            self.submenu_hovered_index = None;
+            return;
+        };
+        if !same_rows(old_items, items) {
+            self.submenu_hovered_index = None;
         }
-        if let Some(sub_ix) = self.open_submenu {
-            match self.entries.get(sub_ix) {
-                Some(ContextMenuEntry::Submenu { items, .. }) => {
-                    if self
-                        .submenu_focused_index
-                        .is_some_and(|ix| !items.get(ix).is_some_and(is_entry_navigable))
-                    {
-                        self.submenu_focused_index = first_enabled_index_in(items);
-                    }
-                }
-                _ => {
-                    self.open_submenu = None;
-                    self.submenu_focused_index = None;
-                    self.submenu_hovered_index = None;
-                }
-            }
-        }
+        self.submenu_focused_index = self
+            .submenu_focused_index
+            .and_then(|ix| follow_focus(old_items, items, ix, &self.submenu_scroll));
     }
 
     pub fn is_open(&self) -> bool {
@@ -1170,11 +1230,7 @@ impl ContextMenuView {
     }
 
     pub fn open_submenu_entries(&self) -> Option<&[ContextMenuEntry]> {
-        let ix = self.open_submenu?;
-        match self.entries.get(ix) {
-            Some(ContextMenuEntry::Submenu { items, .. }) => Some(items.as_slice()),
-            _ => None,
-        }
+        submenu_items(&self.entries, self.open_submenu)
     }
 
     /// Opens the menu at `position` with items matching the current selection and clipboard.
@@ -1313,7 +1369,7 @@ impl ContextMenuView {
                             menu.load_task = None;
                             let icon_refs = apps.iter().map(|app| app.icon_name.clone()).collect();
                             menu.open_with_apps = apps;
-                            menu.entries = build_context_menu_entries(
+                            let entries = build_context_menu_entries(
                                 &[],
                                 has_clipboard,
                                 folder_bookmarked,
@@ -1321,7 +1377,7 @@ impl ContextMenuView {
                                 folder_state,
                                 undo_label,
                             );
-                            menu.clamp_focus_indices();
+                            menu.replace_entries(entries);
                             menu.schedule_app_icons(icon_refs, cx);
                             cx.notify();
                         });
@@ -1376,7 +1432,7 @@ impl ContextMenuView {
                             menu.load_task = None;
                             let icon_refs = apps.iter().map(|app| app.icon_name.clone()).collect();
                             menu.open_with_apps = apps;
-                            menu.entries = build_context_menu_entries_with_executable(
+                            let entries = build_context_menu_entries_with_executable(
                                 std::slice::from_ref(&loc),
                                 trash_available,
                                 has_clipboard,
@@ -1386,7 +1442,7 @@ impl ContextMenuView {
                                 folder_state,
                                 undo_label,
                             );
-                            menu.clamp_focus_indices();
+                            menu.replace_entries(entries);
                             menu.schedule_app_icons(icon_refs, cx);
                             cx.notify();
                         });
@@ -1421,9 +1477,9 @@ impl ContextMenuView {
                             }
                             menu.load_task = None;
                             if trash_available != initial_trash {
-                                menu.entries =
+                                let entries =
                                     build_multi_selection_menu_entries(trash_available, all_local);
-                                menu.clamp_focus_indices();
+                                menu.replace_entries(entries);
                                 cx.notify();
                             }
                         });

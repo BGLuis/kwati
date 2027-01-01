@@ -39,7 +39,7 @@ actions!(
 
 /// Makes a path given by the user mean the same folder in the applications that get it through the
 /// clipboard: they cannot resolve a relative one, and may take `link/..` for the folder that holds
-/// the link.
+/// the link. Asks the disk about a path with `..`, which a mount may never answer.
 pub fn resolve_typed_path(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if path.components().any(|part| part == Component::ParentDir) {
@@ -48,25 +48,30 @@ pub fn resolve_typed_path(path: &Path) -> PathBuf {
     path
 }
 
-/// Resolves the initial directory opened by the `kwati [path]` CLI entrypoint.
+/// The path that the `kwati [path]` CLI entrypoint was asked to open, without asking the disk about
+/// it: see [`resolve_initial_folder`].
 ///
-/// Opens the user's home directory when no path argument is supplied (falling back to the current
-/// working directory if the home directory cannot be determined). Expands a leading `~`, resolves
-/// relative paths against the current working directory, and opens the parent folder when given a
-/// path to a regular file.
-pub fn resolve_initial_path(arg: Option<&OsStr>) -> PathBuf {
-    resolve_initial_path_with(arg, dirs::home_dir().as_deref())
+/// This is the user's home directory when no path argument is supplied (falling back to the current
+/// working directory if the home directory cannot be determined). Expands a leading `~` and resolves
+/// relative paths against the current working directory.
+pub fn initial_path(arg: Option<&OsStr>) -> PathBuf {
+    initial_path_with(arg, dirs::home_dir().as_deref())
 }
 
-fn resolve_initial_path_with(arg: Option<&OsStr>, home_dir: Option<&Path>) -> PathBuf {
+fn initial_path_with(arg: Option<&OsStr>, home_dir: Option<&Path>) -> PathBuf {
     let raw = match arg {
         Some(raw) if !raw.is_empty() => expand_leading_tilde(Path::new(raw), home_dir),
         _ => home_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))),
     };
+    std::path::absolute(&raw).unwrap_or(raw)
+}
 
-    let resolved = resolve_typed_path(&raw);
+/// The folder to open for an [`initial_path`]: the parent folder when it is a regular file. Asks the
+/// disk, which a mount may never answer.
+pub fn resolve_initial_folder(path: &Path) -> PathBuf {
+    let resolved = resolve_typed_path(path);
     if resolved.is_file() {
         if let Some(parent) = resolved.parent() {
             if !parent.as_os_str().is_empty() {
@@ -166,17 +171,14 @@ mod tests {
     #[test]
     fn initial_path_defaults_to_home_when_omitted_or_empty() {
         let home = std::env::temp_dir().join("kwati-test-home");
-        assert_eq!(resolve_initial_path_with(None, Some(&home)), home);
-        assert_eq!(
-            resolve_initial_path_with(Some(OsStr::new("")), Some(&home)),
-            home
-        );
+        assert_eq!(initial_path_with(None, Some(&home)), home);
+        assert_eq!(initial_path_with(Some(OsStr::new("")), Some(&home)), home);
     }
 
     #[test]
     fn initial_path_falls_back_to_cwd_when_home_is_missing() {
         let cwd = std::env::current_dir().expect("current dir");
-        assert_eq!(resolve_initial_path_with(None, None), cwd);
+        assert_eq!(initial_path_with(None, None), cwd);
     }
 
     #[test]
@@ -184,33 +186,24 @@ mod tests {
         let home = std::env::temp_dir().join("kwati-test-home");
         let cwd = std::env::current_dir().expect("current dir");
 
-        assert_eq!(
-            resolve_initial_path_with(Some(OsStr::new(".")), Some(&home)),
-            cwd
-        );
+        assert_eq!(initial_path_with(Some(OsStr::new(".")), Some(&home)), cwd);
 
         let sub = cwd.join("crates");
-        assert_eq!(
-            resolve_initial_path_with(Some(sub.as_os_str()), Some(&home)),
-            sub
-        );
+        assert_eq!(initial_path_with(Some(sub.as_os_str()), Some(&home)), sub);
     }
 
     #[test]
     fn initial_path_expands_leading_tilde_only() {
         let home = std::env::temp_dir().join("kwati-test-home");
+        assert_eq!(initial_path_with(Some(OsStr::new("~")), Some(&home)), home);
         assert_eq!(
-            resolve_initial_path_with(Some(OsStr::new("~")), Some(&home)),
-            home
-        );
-        assert_eq!(
-            resolve_initial_path_with(Some(OsStr::new("~/Documents")), Some(&home)),
+            initial_path_with(Some(OsStr::new("~/Documents")), Some(&home)),
             home.join("Documents")
         );
 
         let cwd = std::env::current_dir().expect("current dir");
         assert_eq!(
-            resolve_initial_path_with(Some(OsStr::new("./~")), Some(&home)),
+            initial_path_with(Some(OsStr::new("./~")), Some(&home)),
             cwd.join("~")
         );
     }
@@ -225,7 +218,7 @@ mod tests {
         let file = base.join("sample.txt");
         std::fs::write(&file, b"hello").expect("write temp file");
 
-        let resolved = resolve_initial_path_with(Some(file.as_os_str()), None);
+        let resolved = resolve_initial_folder(&file);
         let _ = std::fs::remove_dir_all(&base);
 
         assert_eq!(resolved, base);
