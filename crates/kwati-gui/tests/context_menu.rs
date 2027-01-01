@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
@@ -1943,17 +1943,18 @@ fn open_with_submenu_launches_desktop_script_and_reports_missing_executable(
     let good_subitem = menu_item_bounds(cx, "context-menu-subitem-0");
     left_click(cx, good_subitem, Modifiers::none());
 
-    // Wait briefly for the spawned script to write the marker file.
-    let mut recorded = String::new();
-    for _ in 0..100 {
-        if let Ok(content) = fs::read_to_string(&marker) {
-            if !content.is_empty() {
-                recorded = content;
-                break;
-            }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let recorded = loop {
+        let content = fs::read_to_string(&marker).unwrap_or_default();
+        if !content.is_empty() {
+            break content;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the script to write the marker file"
+        );
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     assert_eq!(recorded, target.display().to_string());
 
     // Launch broken .desktop entry and verify error surfaces in state.status_message.
