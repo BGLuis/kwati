@@ -211,6 +211,7 @@ pub(crate) fn copy_entry_with(
         total: size_of(src)?,
         created: Vec::new(),
         folders: vec![Folder::default()],
+        #[cfg(unix)]
         folder_inodes: HashMap::new(),
         buf: Vec::new(),
     };
@@ -486,6 +487,7 @@ struct Job<'a> {
     /// but for the first under `KeepBoth`, which never replaces anything.
     folders: Vec<Folder>,
     /// `folders` by device and inode.
+    #[cfg(unix)]
     folder_inodes: HashMap<(u64, u64), usize>,
     buf: Vec<u8>,
 }
