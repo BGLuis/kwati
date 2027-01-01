@@ -787,10 +787,11 @@ impl AppState {
         }));
     }
 
-    /// Resets settings to defaults and persists them if `settings_path` is configured.
+    /// Resets the options (see [`Settings::reset_options`]) and persists them if `settings_path`
+    /// is configured.
     pub fn reset_settings(&mut self) -> Result<(), String> {
         self.update_settings(|settings| {
-            *settings = Settings::default();
+            settings.reset_options();
             Ok(())
         })?;
         let resolved = self.chosen_folder_settings();
