@@ -1178,8 +1178,9 @@ pub trait Backend: Send + Sync {
         .into())
     }
 
-    /// Deletes the file at `location` unless it is no longer as `version` says, and returns whether
-    /// it did. What changes just before the delete may go unnoticed.
+    /// Deletes the file or link at `location` unless it is no longer as `version` says, and returns
+    /// whether it did. What changes just before the delete may go unnoticed, so a backend that
+    /// deletes folders with their contents must not do it here.
     fn delete_unchanged(
         &self,
         location: &Location,
@@ -1330,6 +1331,20 @@ impl Backend for LocalBackend {
 
     fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
         Ok(Vec::new())
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        let path = local_path(location)?;
+        delete::remove_file_or_link(path, fs::symlink_metadata(path)?.file_type())?;
+        Ok(true)
     }
 
     fn delete_permanently(

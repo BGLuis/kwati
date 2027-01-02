@@ -326,11 +326,7 @@ fn remove_entry(
     version: &EntryVersion,
     kept: &mut Vec<Location>,
 ) -> Result<bool, BackendError> {
-    let confirmed = Confirmed::user_confirmed();
-    let removed = match version.meta.kind {
-        EntryKind::File => src.delete_unchanged(location, version, confirmed)?,
-        _ => src.delete_permanently(location, confirmed).map(|()| true)?,
-    };
+    let removed = src.delete_unchanged(location, version, Confirmed::user_confirmed())?;
     if !removed {
         kept.push(location.clone());
     }

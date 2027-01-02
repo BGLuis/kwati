@@ -1,8 +1,8 @@
 use kwati_core::{
     copy_between, is_trash_browsing_supported, list_trash, move_between, purge_trash_items,
     AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry,
-    EntryKind, EntryMeta, FolderId, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
-    RetryPolicy, TrashItem,
+    EntryKind, EntryMeta, EntryVersion, FolderId, Listing, LocalBackend, Location, Progress,
+    ReconnectingBackend, RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -1571,4 +1571,87 @@ fn a_move_keeps_a_file_that_changed_after_it_was_copied() {
     assert_eq!(fs::read(docs.join("a")).unwrap(), b"new");
     assert!(!docs.join("b").exists());
     assert_eq!(dst.get("/b/docs/a"), Some(Some(b"old".to_vec())));
+}
+
+/// Someone puts the folder `gone` in the place of the link `l` when it is about to be removed.
+#[cfg(unix)]
+struct SwappingBackend(LocalBackend);
+
+#[cfg(unix)]
+impl SwappingBackend {
+    fn swap(&self, location: &Location) {
+        if location.path().ends_with("l") {
+            fs::remove_file(location.path()).unwrap();
+            fs::create_dir(location.path()).unwrap();
+            fs::write(location.path().join("new"), "new").unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Backend for SwappingBackend {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        self.0.list(location)
+    }
+
+    fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.0.stat(location)
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
+        self.0.open_read(location)
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.0.remove_dir(location)
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.swap(location);
+        self.0.delete_unchanged(location, version, confirmed)
+    }
+
+    fn delete_permanently(
+        &self,
+        location: &Location,
+        confirmed: Confirmed,
+    ) -> Result<(), BackendError> {
+        self.swap(location);
+        self.0.delete_permanently(location, confirmed)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_keeps_a_folder_put_in_the_place_of_a_link() {
+    for from in ["t", "t/l"] {
+        let dir = TestDir::new("swapped_link");
+        let t = dir.path.join("t");
+        fs::create_dir(&t).unwrap();
+        fs::write(t.join("f"), "f").unwrap();
+        std::os::unix::fs::symlink("f", t.join("l")).unwrap();
+        let dst = MemBackend::with(&[("/b", None)]);
+
+        let moved = move_between(
+            &SwappingBackend(LocalBackend::new()),
+            &Location::Local(dir.path.join(from)),
+            &dst,
+            &remote("/b"),
+            &options(ConflictPolicy::Skip),
+            &mut |_| {},
+        );
+
+        assert_eq!(fs::read(t.join("l/new")).unwrap(), b"new", "{from}");
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("changed during the move"), "{err}");
+    }
 }
