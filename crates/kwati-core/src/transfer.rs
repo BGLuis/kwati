@@ -534,11 +534,12 @@ fn size_of(
 }
 
 /// Whether a server on Windows may take `name`, which a Unix system can hold, for a path that leads
-/// out of its folder. One that leads further into it, as `a\b`, is an ordinary name elsewhere.
+/// out of its folder. One that leads further into it, as `a\b`, is an ordinary name elsewhere. The
+/// dot that [`partial_names`] puts first makes `..` of a `.` there.
 fn may_leave_on_windows(name: &str) -> bool {
     let has_drive =
         matches!(name.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic());
-    has_drive || name.starts_with('\\') || name.split('\\').any(|part| part == "..")
+    has_drive || name.starts_with('\\') || name.split('\\').any(|part| matches!(part, "." | ".."))
 }
 
 fn listed_twice(location: &Location) -> BackendError {
