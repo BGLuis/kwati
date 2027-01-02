@@ -489,13 +489,17 @@ fn list_source(backend: &dyn Backend, location: &Location) -> Result<Listing, Ba
 }
 
 /// The entry `name` of `folder` in the target. A backend gives only names that lead into the folder,
-/// but what one tells is not trusted with the rest of the disk.
+/// but what one tells is not trusted with the rest of the disk, or of another server.
 fn in_target(folder: &Location, name: &OsStr) -> Result<Location, BackendError> {
-    let is_sound = is_plain_name(name);
-    // After a colon Windows takes the name of a stream in the file, which no folder shows.
-    let has_stream = cfg!(windows) && name.as_encoded_bytes().contains(&b':');
-    if matches!(folder, Location::Local(_)) && (!is_sound || has_stream) {
-        let message = format!("{} cannot be the name of a file here", name.display());
+    let is_sound = match folder {
+        // After a colon Windows takes the name of a stream in the file, which no folder shows.
+        Location::Local(_) => {
+            is_plain_name(name) && !(cfg!(windows) && name.as_encoded_bytes().contains(&b':'))
+        }
+        Location::Remote { .. } => !may_leave_on_windows(&name.to_string_lossy()),
+    };
+    if !is_sound {
+        let message = format!("{name:?} cannot be the name of a file there");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message).into());
     }
     Ok(folder.join(name))
@@ -527,6 +531,14 @@ fn size_of(
         EntryKind::File => Ok(meta.len),
         EntryKind::Symlink => Ok(0),
     }
+}
+
+/// Whether a server on Windows may take `name`, which a Unix system can hold, for a path that leads
+/// out of its folder. One that leads further into it, as `a\b`, is an ordinary name elsewhere.
+fn may_leave_on_windows(name: &str) -> bool {
+    let has_drive =
+        matches!(name.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic());
+    has_drive || name.starts_with('\\') || name.split('\\').any(|part| part == "..")
 }
 
 fn listed_twice(location: &Location) -> BackendError {

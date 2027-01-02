@@ -1655,3 +1655,39 @@ fn a_move_keeps_a_folder_put_in_the_place_of_a_link() {
         assert!(err.contains("changed during the move"), "{err}");
     }
 }
+
+/// The server may run on Windows, which the client cannot tell.
+#[cfg(unix)]
+#[test]
+fn a_name_that_windows_takes_for_a_way_out_is_not_written_to_a_server() {
+    for (name, is_allowed) in [
+        ("..\\..\\keep\\f", false),
+        ("a\\..\\..\\f", false),
+        ("..\\f", false),
+        ("a\\..", false),
+        ("\\f", false),
+        ("\\\\host\\share\\f", false),
+        ("C:\\f", false),
+        ("a\\b", true),
+        ("a..\\b", true),
+        ("a:b", true),
+        ("..f", true),
+    ] {
+        let file = format!("/t/{name}");
+        let src = MemBackend::with(&[("/t", None), (&file, Some("f"))]);
+        let dst = MemBackend::with(&[("/b", None)]);
+
+        let moved = move_between(
+            &src,
+            &remote("/t"),
+            &dst,
+            &remote("/b"),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert_eq!(moved.is_ok(), is_allowed, "{name}");
+        assert_eq!(src.get(&file).is_some(), !is_allowed, "{name}");
+        assert_eq!(dst.nodes().len(), if is_allowed { 4 } else { 2 }, "{name}");
+    }
+}
