@@ -908,7 +908,7 @@ fn encrypted_zip_and_7z_password_handling_and_redaction() {
 }
 
 #[test]
-fn rar_cannot_compress_and_missing_tool_error() {
+fn rar_cannot_compress() {
     assert!(!ArchiveFormat::Rar.can_compress());
     let tmp = TestDir::new("rar");
     let src = tmp.path().join("a.txt");
@@ -924,40 +924,6 @@ fn rar_cannot_compress_and_missing_tool_error() {
         err,
         ArchiveError::CannotCompressFormat(ArchiveFormat::Rar)
     ));
-
-    // Temporarily clear PATH to verify ToolMissing is returned cleanly when no RAR CLI is found.
-    struct PathGuard(Option<std::ffi::OsString>);
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            if let Some(val) = self.0.take() {
-                std::env::set_var("PATH", val);
-            } else {
-                std::env::remove_var("PATH");
-            }
-        }
-    }
-    let _guard = PathGuard(std::env::var_os("PATH"));
-    std::env::set_var("PATH", "");
-
-    let fake_rar = tmp.path().join("test.rar");
-    fs::write(&fake_rar, b"Rar!\x1A\x07\x01\x00").unwrap();
-    let err = extract_archive(
-        &fake_rar,
-        &tmp.path().join("rar_out"),
-        &default_extract_opts(ConflictPolicy::Replace),
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ArchiveError::ToolMissing {
-                format: ArchiveFormat::Rar,
-                ..
-            }
-        ),
-        "expected ToolMissing for RAR with empty PATH, got {err:?}"
-    );
 }
 
 #[cfg(unix)]
@@ -1070,6 +1036,84 @@ fn rejects_chained_symlink_escapes_and_loops() {
             "expected UnsafePath for symlink loop, got {err:?}"
         );
         assert!(!out.exists());
+    }
+}
+
+/// Each link alone stays inside, but together they lead to the parent of the staging directory.
+#[cfg(unix)]
+#[test]
+fn an_entry_replaces_an_earlier_link_instead_of_following_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const INNER_LINK: (&str, &str) = ("a/b/up", "../..");
+
+    fn tar_with(path: &Path, link_target: &str, content: Option<&[u8]>) {
+        let mut builder = tar::Builder::new(File::create(path).unwrap());
+        for (name, target) in [INNER_LINK, ("out", link_target)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, name, target).unwrap();
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(content.map_or(0, |data| data.len() as u64));
+        if content.is_none() {
+            header.set_entry_type(tar::EntryType::Directory);
+        }
+        builder
+            .append_data(&mut header, "out", content.unwrap_or_default())
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    fn zip_with(path: &Path, link_target: &str, content: Option<&[u8]>) {
+        let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+        for (name, target) in [INNER_LINK, ("out", link_target)] {
+            writer.add_symlink(name, target, options).unwrap();
+        }
+        // The same place under another name, because a zip does not hold a name twice.
+        match content {
+            Some(data) => {
+                writer.start_file("./out", options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            None => writer.add_directory("./out", options).unwrap(),
+        }
+        writer.finish().unwrap();
+    }
+
+    type Build = fn(&Path, &str, Option<&[u8]>);
+    for (format, build) in [("tar", tar_with as Build), ("zip", zip_with as Build)] {
+        for (link_target, content) in [
+            ("a/b/up/../outside.txt", Some(&b"data"[..])),
+            ("a/b/up/..", None),
+        ] {
+            let tmp = TestDir::new("entry_over_link");
+            let archive = tmp.path().join(format!("links.{format}"));
+            build(&archive, link_target, content);
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+            let dest = tmp.path().join("dest");
+            let result = extract_archive(
+                &archive,
+                &dest,
+                &default_extract_opts(ConflictPolicy::Replace),
+                &mut |_| {},
+            );
+
+            assert!(
+                !tmp.path().join("outside.txt").exists(),
+                "{format}: {result:?}"
+            );
+            let mode = fs::metadata(tmp.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{format}: {result:?}");
+            result.unwrap();
+            let out = fs::symlink_metadata(dest.join("out")).unwrap();
+            assert_eq!(out.is_dir(), content.is_none(), "{format}");
+            assert!(!out.is_symlink(), "{format}");
+        }
     }
 }
 

@@ -3968,6 +3968,7 @@ dependencies = [
  "nucleo-matcher",
  "objc2-app-kit",
  "objc2-foundation",
+ "rar-reader",
  "resvg",
  "russh",
  "russh-sftp",
@@ -5928,6 +5929,12 @@ name = "rangemap"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
+
+[[package]]
+name = "rar-reader"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7fe14c4af845152fdef04b4b16be2745c7539d946972cd6c72f7fae58982f7"
 
 [[package]]
 name = "rav1e"
