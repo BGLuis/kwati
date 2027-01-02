@@ -969,6 +969,30 @@ pub struct EntryVersion {
     pub modified: Option<std::time::SystemTime>,
 }
 
+/// Fails when a server holds another size than what was `written` to the file, if it tells.
+fn check_written(written: u64, held: Option<u64>) -> io::Result<()> {
+    match held {
+        Some(held) if held != written => Err(io::Error::other(format!(
+            "the server holds {held} of the {written} bytes that were written"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// A local file to write, whose errors on closing are not lost after a flush.
+struct LocalFile(Option<fs::File>);
+
+impl io::Write for LocalFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let file = self.0.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.take().map_or(Ok(()), copy::close)
+    }
+}
+
 /// Whether the file is not as `version` says. One that is not found is a link, if it can be deleted:
 /// what it led to may have gone first in the same move.
 fn is_changed(
@@ -1105,7 +1129,8 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
-    /// Creates the file, or truncates it if it exists.
+    /// Creates the file, or truncates it if it exists. Only a flush tells whether the file was
+    /// stored: it finishes the file, and nothing can be written after it.
     fn open_write(&self, _location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         Err(BackendError::Unsupported)
     }
@@ -1302,11 +1327,13 @@ impl Backend for LocalBackend {
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
-        Ok(Box::new(fs::File::create(local_path(location)?)?))
+        let file = fs::File::create(local_path(location)?)?;
+        Ok(Box::new(LocalFile(Some(file))))
     }
 
     fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
-        Ok(Box::new(fs::File::create_new(local_path(location)?)?))
+        let file = fs::File::create_new(local_path(location)?)?;
+        Ok(Box::new(LocalFile(Some(file))))
     }
 
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {

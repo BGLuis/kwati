@@ -20,9 +20,9 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed,
-    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
-    Listing, Location, Protocol, RangeSource, Secrets,
+    already_exists, check_written, is_changed, is_plain_name, is_single_name, not_plain,
+    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
+    EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -816,6 +816,17 @@ impl FtpBackend {
         })
     }
 
+    fn upload(&self, inner: &mut Inner, path: &str) -> io::Result<Box<dyn Write + Send>> {
+        let data = inner.session.upload(path, &self.transferring);
+        Ok(Box::new(Upload {
+            data: data.map_err(ftp_error)?,
+            path: path.to_owned(),
+            written: 0,
+            inner: Arc::clone(&self.inner),
+            transferring: Arc::clone(&self.transferring),
+        }))
+    }
+
     fn with<T>(
         &self,
         location: &Location,
@@ -1153,12 +1164,7 @@ impl Backend for FtpBackend {
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
-        self.with(location, |inner, path| {
-            inner
-                .session
-                .upload(path, &self.transferring)
-                .map_err(ftp_error)
-        })
+        self.with(location, |inner, path| self.upload(inner, path))
     }
 
     /// The server has no command for this. Another program may take the name just after the check.
@@ -1167,8 +1173,7 @@ impl Backend for FtpBackend {
             if inner.is_taken(path)? {
                 return Err(already_exists());
             }
-            let upload = inner.session.upload(path, &self.transferring);
-            upload.map_err(ftp_error)
+            self.upload(inner, path)
         })
     }
 
@@ -1295,34 +1300,38 @@ impl<T: TlsStream> Transfer<T> {
         }
     }
 
-    fn stream(&mut self) -> io::Result<&mut TransferStream<T>> {
-        self.stream.as_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the transfer is already finished",
-            )
-        })
-    }
-
     fn finish(&mut self) -> io::Result<()> {
-        let result = self
-            .stream
-            .take()
-            .map_or(Ok(()), |stream| stream.finish().map_err(ftp_error));
+        // Another transfer may run by then.
+        let Some(stream) = self.stream.take() else {
+            return Ok(());
+        };
+        let result = stream.finish().map_err(ftp_error);
         self.transferring.store(false, Ordering::SeqCst);
         result
     }
 }
 
 impl<T: TlsStream> Read for Transfer<T> {
+    /// The server tells only after the data whether that was all of it.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream()?.read(buf)
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(0);
+        };
+        let read = stream.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            self.finish()?;
+        }
+        Ok(read)
     }
 }
 
 impl<T: TlsStream> Write for Transfer<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream()?.write(buf)
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            let message = "the transfer is already finished";
+            io::Error::new(io::ErrorKind::BrokenPipe, message)
+        })?;
+        stream.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1336,6 +1345,36 @@ impl<T: TlsStream> Write for Transfer<T> {
 impl<T: TlsStream> Drop for Transfer<T> {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+/// A file that is sent, and whose size is asked for once it was.
+struct Upload {
+    data: Box<dyn Write + Send>,
+    path: String,
+    written: u64,
+    inner: Arc<Mutex<Inner>>,
+    transferring: Arc<AtomicBool>,
+}
+
+impl Write for Upload {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.data.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.data.flush()?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.transferring.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match inner.session.size(&self.path) {
+            Ok(held) => check_written(self.written, Some(held as u64)),
+            Err(err) if is_refusal(&err) => Ok(()),
+            Err(err) => Err(ftp_error(err)),
+        }
     }
 }
 

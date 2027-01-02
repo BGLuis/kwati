@@ -9,15 +9,15 @@ use smb::{
     Client, ClientConfig, ConnectionConfig, CreateOptions, Dialect, DirAccessMask, Directory,
     FileAccessMask, FileAllInformation, FileAttributes, FileBasicInformation, FileCreateArgs,
     FileDispositionInformation, FileFsAttributeInformation, FileIdBothDirectoryInformation,
-    FileInternalInformation, FileRenameInformation, GetLen, Resource, ResourceHandle, Status,
-    UncPath,
+    FileInternalInformation, FileRenameInformation, FileStandardInformation, GetLen, Resource,
+    ResourceHandle, Status, UncPath,
 };
 
 use crate::chunking::split_range;
 use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed, Backend,
-    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
+    check_written, is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed,
+    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
     FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
@@ -870,35 +870,53 @@ impl Drop for Handle {
     }
 }
 
-/// An open remote file as a blocking `Read` or `Write`, closed when dropped.
-struct SmbFile(Option<smb::File>);
+/// An open remote file as a blocking `Read` or `Write`, closed by a flush or when dropped.
+struct SmbFile {
+    file: Option<smb::File>,
+    written: u64,
+}
 
 impl SmbFile {
-    fn file(&mut self) -> &mut smb::File {
-        self.0.as_mut().expect("open until dropped")
+    fn new(file: smb::File) -> Self {
+        Self {
+            file: Some(file),
+            written: 0,
+        }
+    }
+
+    fn file(&mut self) -> io::Result<&mut smb::File> {
+        Ok(self.file.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
     }
 }
 
 impl Read for SmbFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file().read(buf)
+        self.file()?.read(buf)
     }
 }
 
 impl Write for SmbFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file().write(buf)
+        let written = self.file()?.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file().flush()
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let flushed = file.flush();
+        let info = file.query_info::<FileStandardInformation>();
+        let closed = file.close().map_err(smb_io_error);
+        flushed.and(closed)?;
+        check_written(self.written, info.ok().map(|info| info.end_of_file))
     }
 }
 
 impl Drop for SmbFile {
     fn drop(&mut self) {
-        if let Some(file) = self.0.take() {
-            let _ = file.flush();
+        if let Some(file) = self.file.take() {
             let _ = file.close();
         }
     }
@@ -1091,7 +1109,7 @@ impl Backend for SmbBackend {
         let file = self
             .open(location, &FileCreateArgs::make_open_existing(access))?
             .into_file()?;
-        Ok(Box::new(SmbFile(Some(file))))
+        Ok(Box::new(SmbFile::new(file)))
     }
 
     fn open_read_seek(&self, location: &Location) -> Result<Box<dyn ReadSeek>, BackendError> {
@@ -1149,7 +1167,7 @@ impl Backend for SmbBackend {
             CreateOptions::new().with_non_directory_file(true),
         );
         let file = self.open(location, &args)?.into_file()?;
-        Ok(Box::new(SmbFile(Some(file))))
+        Ok(Box::new(SmbFile::new(file)))
     }
 
     fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
@@ -1158,7 +1176,7 @@ impl Backend for SmbBackend {
             CreateOptions::new().with_non_directory_file(true),
         );
         let file = self.open(location, &args)?.into_file()?;
-        Ok(Box::new(SmbFile(Some(file))))
+        Ok(Box::new(SmbFile::new(file)))
     }
 
     /// Renames within one share, replacing `to` when it is an existing file.
@@ -1332,6 +1350,10 @@ fn status_of(err: &smb::Error) -> Option<u32> {
 /// Maps `smb` failures to the [`io::ErrorKind`]s the rest of the crate reasons about, so a lost
 /// connection is seen by [`is_dropped_connection`](crate::is_dropped_connection).
 fn smb_error(err: smb::Error) -> BackendError {
+    smb_io_error(err).into()
+}
+
+fn smb_io_error(err: smb::Error) -> io::Error {
     use io::ErrorKind::*;
     let kind = match &err {
         smb::Error::IoError(io) => io.kind(),
@@ -1364,7 +1386,7 @@ fn smb_error(err: smb::Error) -> BackendError {
             _ => Other,
         },
     };
-    io::Error::new(kind, err.to_string()).into()
+    io::Error::new(kind, err.to_string())
 }
 
 #[cfg(test)]

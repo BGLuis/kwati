@@ -20,9 +20,10 @@ use tokio::task::JoinSet;
 use crate::chunking::split_range;
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_changed, is_plain_name, is_single_name, not_plain, AuthMethod,
-    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    already_exists, check_written, is_changed, is_plain_name, is_single_name, not_plain,
+    AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry,
+    EntryKind, EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, ReadSeek,
+    Secrets,
 };
 
 const SFTP_MAX_READ_CHUNK: u32 = 256 * 1024 - 4096;
@@ -820,6 +821,7 @@ impl Backend for SftpBackend {
 struct BlockingFile {
     rt: Arc<Runtime>,
     file: Option<File>,
+    written: u64,
 }
 
 impl BlockingFile {
@@ -827,37 +829,47 @@ impl BlockingFile {
         Self {
             rt: rt.clone(),
             file: Some(file),
+            written: 0,
         }
     }
 
-    fn file(&mut self) -> &mut File {
-        self.file.as_mut().expect("the file is open until dropped")
+    fn file(&mut self) -> io::Result<&mut File> {
+        Ok(self.file.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
     }
 }
 
 impl Read for BlockingFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().read(buf))
+        rt.block_on(self.file()?.read(buf))
     }
 }
 
 impl Seek for BlockingFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().seek(pos))
+        rt.block_on(self.file()?.seek(pos))
     }
 }
 
 impl Write for BlockingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().write(buf))
+        let written = rt.block_on(self.file()?.write(buf))?;
+        self.written += written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let rt = self.rt.clone();
-        rt.block_on(self.file().flush())
+        let Some(mut file) = self.file.take() else {
+            return Ok(());
+        };
+        self.rt.block_on(async {
+            file.flush().await?;
+            let held = file.metadata().await.ok().and_then(|meta| meta.size);
+            file.shutdown().await?;
+            check_written(self.written, held)
+        })
     }
 }
 

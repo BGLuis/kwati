@@ -27,6 +27,15 @@ enum Links {
     ListOnly,
 }
 
+/// How the server loses the second half of what it is sent or sends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Loses {
+    Stored,
+    Sent,
+    /// Without an error but in the last reply.
+    SentAndTold,
+}
+
 struct Swap {
     after: &'static str,
     folder: &'static str,
@@ -42,6 +51,7 @@ struct Server {
     /// The folder that someone replaces with a link to another once an entry is removed.
     swap: Arc<Mutex<Option<Swap>>>,
     tells_sizes: bool,
+    loses: Option<Loses>,
     /// A file in the listing of `/t` with MLSD, and a link in that with LIST.
     lists_in_t: Option<&'static str>,
     links_in_t: Option<&'static str>,
@@ -67,6 +77,7 @@ impl Server {
             kind: Links::Told,
             swap: Arc::default(),
             tells_sizes: true,
+            loses: None,
             lists_in_t: None,
             links_in_t: None,
             resolve,
@@ -201,13 +212,23 @@ impl Server {
                 }
                 ("RETR", Some(Some(content))) => {
                     let _ = say("150 data");
-                    let _ = accept(&mut data).write_all(&content);
-                    say("226 done")
+                    let len = match self.loses {
+                        Some(Loses::Sent | Loses::SentAndTold) => content.len() / 2,
+                        _ => content.len(),
+                    };
+                    let _ = accept(&mut data).write_all(&content[..len]);
+                    match self.loses {
+                        Some(Loses::SentAndTold) => say("426 broken"),
+                        _ => say("226 done"),
+                    }
                 }
                 ("STOR", None | Some(Some(_))) => {
                     let _ = say("150 data");
                     let mut content = Vec::new();
                     let _ = accept(&mut data).read_to_end(&mut content);
+                    if self.loses == Some(Loses::Stored) {
+                        content.truncate(content.len() / 2);
+                    }
                     self.tree.lock().unwrap().insert(path, Some(content));
                     say("226 done")
                 }
@@ -757,6 +778,27 @@ fn a_link_that_list_shows_out_of_its_folder_is_not_removed() {
             let err = deleted.unwrap_err().to_string();
             assert!(err.contains("is not the name of an entry"), "{err}");
             assert_eq!(server.links(), ["/t/broken"]);
+        }
+    }
+}
+
+#[test]
+fn a_file_that_arrives_in_part_fails_the_transfer_and_stays() {
+    for loses in [Loses::Stored, Loses::Sent, Loses::SentAndTold] {
+        for moves in [true, false] {
+            let nodes = [
+                ("/t", None),
+                ("/t/f", Some("a whole file")),
+                ("/dest", None),
+                ("/dest/t", None),
+                ("/dest/t/f", Some("old")),
+            ];
+            let mut server = Server::with_links(Links::Told, &nodes, &[]);
+            server.loses = Some(loses);
+            let before = server.nodes();
+
+            assert!(!transfer(&server, moves, "/t", "/dest"), "{loses:?}");
+            assert_eq!(server.nodes(), before, "{loses:?}");
         }
     }
 }

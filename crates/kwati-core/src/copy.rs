@@ -99,7 +99,7 @@ impl Disk {
 
 /// Dropping the file would ignore the error.
 #[cfg(unix)]
-fn close(file: fs::File) -> io::Result<()> {
+pub(crate) fn close(file: fs::File) -> io::Result<()> {
     use std::os::unix::io::IntoRawFd;
 
     match unsafe { libc::close(file.into_raw_fd()) } {
@@ -109,7 +109,7 @@ fn close(file: fs::File) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn close(_file: fs::File) -> io::Result<()> {
+pub(crate) fn close(_file: fs::File) -> io::Result<()> {
     Ok(())
 }
 
@@ -169,6 +169,73 @@ fn sync_file_system(_file: &fs::File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Gets what a job writes onto the disk before the source is removed. Syncing a file system once
+/// takes a fraction of the time that syncing each file does.
+pub(crate) struct Syncs<'a> {
+    disk: &'a Disk,
+    each_file: bool,
+    /// Each file system that is written to, by device, as a folder opened before.
+    file_systems: Vec<(u64, fs::File)>,
+    /// The folders that files which were synced one by one went to, for the names of those.
+    folders: Vec<PathBuf>,
+}
+
+impl<'a> Syncs<'a> {
+    /// A file `alone` does not have to wait for what others write.
+    pub(crate) fn new(disk: &'a Disk, alone: bool) -> Self {
+        Self {
+            disk,
+            each_file: alone,
+            file_systems: Vec::new(),
+            folders: Vec::new(),
+        }
+    }
+
+    /// Prepares [`Syncs::finish`] for what goes into the folder `dir`.
+    pub(crate) fn will_write_in(&mut self, dir: &Path) {
+        #[cfg(target_os = "linux")]
+        if !self.each_file {
+            use std::os::unix::fs::MetadataExt;
+
+            let opened = fs::File::open(dir).and_then(|dir| Ok((dir.metadata()?.dev(), dir)));
+            if let Ok((device, dir)) = opened {
+                if self.file_systems.iter().all(|(known, _)| *known != device) {
+                    self.file_systems.push((device, dir));
+                }
+                return;
+            }
+        }
+        self.each_file = true;
+        self.folders.push(dir.to_path_buf());
+    }
+
+    /// Syncs a finished file, if [`Syncs::finish`] would not.
+    pub(crate) fn file(&self, file: &fs::File) -> io::Result<()> {
+        if self.each_file {
+            (self.disk.sync)(file)?;
+        }
+        Ok(())
+    }
+
+    /// [`Syncs::file`] for one that is closed already.
+    pub(crate) fn closed_file(&self, path: &Path) -> io::Result<()> {
+        if self.each_file {
+            // Windows syncs only what was opened to write.
+            self.file(&fs::File::options().write(true).open(path)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&self) -> io::Result<()> {
+        for (_, folder) in &self.file_systems {
+            (self.disk.sync_file_system)(folder)?;
+        }
+        // Windows does not open folders this way, nor does a system open those it cannot read.
+        let folders = self.folders.iter().map(fs::File::open);
+        folders.flatten().try_for_each(|dir| (self.disk.sync)(&dir))
+    }
+}
+
 /// [`copy_entry`] for a caller that removes the source afterwards when it gives `on_entry`. That
 /// gets each entry of the source that is copied, with the metadata from just before; those skipped
 /// or not seen are left out. The copy is then on the disk when this returns, though on Windows the
@@ -197,15 +264,13 @@ pub(crate) fn copy_entry_with(
             Err(err) => Err(err),
         },
     )?;
+    let is_file = fs::symlink_metadata(src)?.is_file();
     let mut job = Job {
         options,
         on_progress,
         disk,
-        // A file alone does not have to wait for what others write.
-        syncs_each_file: on_entry.is_some() && fs::symlink_metadata(src)?.is_file(),
+        syncs: on_entry.as_ref().map(|_| Syncs::new(disk, is_file)),
         on_entry: on_entry.map(|on_entry| on_entry as _),
-        file_systems: Vec::new(),
-        folders_to_sync: Vec::new(),
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
@@ -218,7 +283,7 @@ pub(crate) fn copy_entry_with(
         .entry(src, &target, Arrivals::RECEIVER)
         .and_then(|completed| {
             if completed {
-                job.sync()?;
+                job.syncs.as_ref().map_or(Ok(()), Syncs::finish)?;
             }
             Ok(completed)
         });
@@ -337,11 +402,7 @@ struct Job<'a> {
     on_progress: &'a mut dyn FnMut(Progress),
     on_entry: Option<OnEntry<'a>>,
     disk: &'a Disk,
-    syncs_each_file: bool,
-    /// Each file system that is written to, by device, as a folder opened before.
-    file_systems: Vec<(u64, fs::File)>,
-    /// The folders that files which were synced one by one went to, for the names of those.
-    folders_to_sync: Vec<PathBuf>,
+    syncs: Option<Syncs<'a>>,
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -377,35 +438,10 @@ impl Job<'_> {
         }
     }
 
-    /// Prepares [`Job::sync`] for what goes into the folder `dir`. Syncing a file system once takes
-    /// a fraction of the time that syncing each file does.
     fn will_write_in(&mut self, dir: &Path) {
-        if self.on_entry.is_none() {
-            return;
+        if let Some(syncs) = &mut self.syncs {
+            syncs.will_write_in(dir);
         }
-        #[cfg(target_os = "linux")]
-        if !self.syncs_each_file {
-            use std::os::unix::fs::MetadataExt;
-
-            let opened = fs::File::open(dir).and_then(|dir| Ok((dir.metadata()?.dev(), dir)));
-            if let Ok((device, dir)) = opened {
-                if self.file_systems.iter().all(|(known, _)| *known != device) {
-                    self.file_systems.push((device, dir));
-                }
-                return;
-            }
-        }
-        self.syncs_each_file = true;
-        self.folders_to_sync.push(dir.to_path_buf());
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        for (_, folder) in &self.file_systems {
-            (self.disk.sync_file_system)(folder)?;
-        }
-        // Windows does not open folders this way, nor does a system open those it cannot read.
-        let folders = self.folders_to_sync.iter().map(fs::File::open);
-        folders.flatten().try_for_each(|dir| (self.disk.sync)(&dir))
     }
 
     /// Gives the index in `arrivals` of the existing folder `path`, which the job is about to fill.
@@ -581,8 +617,8 @@ impl Job<'_> {
             self.report();
         }
         writer.set_permissions(meta.permissions())?;
-        if self.syncs_each_file {
-            (self.disk.sync)(&writer)?;
+        if let Some(syncs) = &self.syncs {
+            syncs.file(&writer)?;
         }
         (self.disk.close)(writer)?;
         let Some(dst) = self.put_in_place(&partial, target)? else {

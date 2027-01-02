@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::arrivals::{Arrivals, Identity, Target};
-use crate::copy::partial_names;
+use crate::copy::{partial_names, Disk, Syncs};
 use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
@@ -32,7 +32,7 @@ pub fn copy_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
-    let known = Known::new(src, from, dest_dir, false)?;
+    let known = Known::new(src, from, dest_dir, None)?;
     run(src, from, dst, dest_dir, &known, options, on_progress).map(|(outcome, _)| outcome)
 }
 
@@ -50,8 +50,20 @@ pub fn move_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
+    move_between_on(src, from, dst, dest_dir, options, on_progress, &Disk::REAL)
+}
+
+fn move_between_on(
+    src: &dyn Backend,
+    from: &Location,
+    dst: &dyn Backend,
+    dest_dir: &Location,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    disk: &Disk,
+) -> Result<CopyOutcome, BackendError> {
     // Replacing the target with `from` and then removing `from` would delete the only copy.
-    let known = Known::new(src, from, dest_dir, true)?;
+    let known = Known::new(src, from, dest_dir, Some(disk))?;
     let is_in_dest = match from.parent() {
         _ if is_already_in(&known.real_from, &known.real_dest) => true,
         Some(parent) => known.ids.same_folder(&parent, dest_dir)?,
@@ -94,7 +106,8 @@ struct Known<'a> {
     real_from: Location,
     real_dest: Location,
     ids: FolderIds<'a>,
-    removes_source: bool,
+    /// Where the source is to be removed, what gets the copy onto the disk before.
+    disk: Option<&'a Disk>,
 }
 
 impl<'a> Known<'a> {
@@ -102,14 +115,14 @@ impl<'a> Known<'a> {
         src: &'a dyn Backend,
         from: &Location,
         dest_dir: &Location,
-        removes_source: bool,
+        disk: Option<&'a Disk>,
     ) -> Result<Self, BackendError> {
         let (real_from, real_dest) = comparable(from, dest_dir, src)?;
         Ok(Self {
             real_from,
             real_dest,
             ids: FolderIds::new(src),
-            removes_source,
+            disk,
         })
     }
 }
@@ -162,8 +175,16 @@ fn run(
         dest_dir,
         &target,
         options.policy,
-        known.removes_source,
+        known.disk.is_some(),
     )?;
+    let syncs = match (known.disk, dest_dir) {
+        (Some(disk), Location::Local(dir)) => {
+            let mut syncs = Syncs::new(disk, folders.is_empty());
+            syncs.will_write_in(dir);
+            Some(syncs)
+        }
+        _ => None,
+    };
     let mut job = Job {
         src,
         dst,
@@ -172,7 +193,8 @@ fn run(
         done: 0,
         total,
         ids: &known.ids,
-        removes_source: known.removes_source,
+        removes_source: known.disk.is_some(),
+        syncs,
         root: from,
         scanned: folders.iter().cloned().collect(),
         folders,
@@ -183,7 +205,15 @@ fn run(
         buf: Vec::new(),
     };
     job.report();
-    match job.entry(from, &target, Arrivals::RECEIVER) {
+    let copied = job
+        .entry(from, &target, Arrivals::RECEIVER)
+        .and_then(|completed| {
+            if completed {
+                job.syncs.as_ref().map_or(Ok(()), Syncs::finish)?;
+            }
+            Ok(completed)
+        });
+    match copied {
         Ok(true) => {
             let done = Done {
                 folders: job.folders,
@@ -597,6 +627,7 @@ struct Job<'a> {
     total: u64,
     ids: &'a FolderIds<'a>,
     removes_source: bool,
+    syncs: Option<Syncs<'a>>,
     root: &'a Location,
     /// The folder `root` and those in it. Empty when it is a file.
     folders: Vec<Location>,
@@ -713,6 +744,9 @@ impl Job<'_> {
             self.dst.create_dir(&to)?;
             self.put(&to);
             self.created.push((to.clone(), EntryKind::Dir));
+        }
+        if let (Some(syncs), Location::Local(to)) = (&mut self.syncs, &to) {
+            syncs.will_write_in(to);
         }
         // Tells later whether the folder is still the one that was copied.
         if self.removes_source {
@@ -835,6 +869,17 @@ impl Job<'_> {
         }
         writer.flush()?;
         drop(writer);
+        if let (Some(syncs), Location::Local(partial)) = (&self.syncs, &partial) {
+            syncs.closed_file(partial)?;
+        }
+        // A server may end the data early without an error.
+        if matches!(from, Location::Remote { .. })
+            && len < version.meta.len
+            && self.src.version(from)? == version
+        {
+            let message = format!("only {len} of {} bytes could be read", version.meta.len);
+            return Err(io::Error::other(message).into());
+        }
         let Some(to) = self.put_in_place(&partial, target, parent)? else {
             let confirmed = Confirmed::user_confirmed();
             self.dst.delete_permanently(&partial, confirmed)?;
@@ -881,5 +926,45 @@ impl Job<'_> {
             }
             to = free.next().ok_or(taken)??;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LocalBackend;
+    use std::fs;
+
+    /// The disk of a download may first be found full when it is synced.
+    #[test]
+    fn a_disk_found_full_when_a_download_is_synced_keeps_the_source() {
+        let root = std::env::temp_dir().join(format!("kwati_sync_moved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("f"), "content").unwrap();
+        let mut disk = Disk::REAL;
+        disk.sync = |_| Err(io::ErrorKind::StorageFull.into());
+        disk.sync_file_system = disk.sync;
+        let options = CopyOptions::new(ConflictPolicy::Skip, Default::default());
+
+        let results = [&src, &src.join("f")].map(|moved| {
+            let backend = LocalBackend::new();
+            let (from, to) = (Location::Local(moved.clone()), dest.clone().into());
+            move_between_on(&backend, &from, &backend, &to, &options, &mut |_| {}, &disk)
+        });
+
+        let arrived = fs::read_dir(&dest).unwrap().count();
+        let is_kept = src.join("f").exists();
+        fs::remove_dir_all(&root).unwrap();
+        for result in results {
+            assert!(matches!(
+                result,
+                Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::StorageFull
+            ));
+        }
+        assert!(is_kept);
+        assert_eq!(arrived, 0);
     }
 }

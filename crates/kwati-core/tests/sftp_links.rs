@@ -2,9 +2,9 @@
 //! ProFTPD follows them in every answer but a listing, and SFTPGo resolves no real path.
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -30,6 +30,14 @@ enum Swap {
     AfterFirstRemoval,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Loses {
+    /// Tells it when the file is closed, as with a quota on a network mount.
+    AllOnClose,
+    /// Tells only the size that is left.
+    Half,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Answers {
     lstat_follows: bool,
@@ -43,6 +51,8 @@ struct Answers {
     swap: Option<Swap>,
     /// A file in the listing of the folder `t` under a name that no folder can hold.
     lists_in_t: Option<&'static str>,
+    /// What becomes of a file that is written.
+    loses: Option<Loses>,
 }
 
 const PROFTPD: Answers = Answers {
@@ -54,6 +64,7 @@ const PROFTPD: Answers = Answers {
     top_is_unlisted: false,
     swap: None,
     lists_in_t: None,
+    loses: None,
 };
 
 #[derive(Clone)]
@@ -107,6 +118,7 @@ impl russh::server::Handler for Connection {
         let disk = Disk {
             ssh: self.ssh.clone(),
             listings: HashMap::new(),
+            written: HashSet::new(),
         };
         russh_sftp::server::run(channel.into_stream(), disk).await;
         Ok(())
@@ -117,6 +129,8 @@ struct Disk {
     ssh: Ssh,
     /// What is left to send of each open folder.
     listings: HashMap<String, Vec<File>>,
+    /// The open files that were written to.
+    written: HashSet<String>,
 }
 
 impl Disk {
@@ -218,7 +232,14 @@ impl russh_sftp::server::Handler for Disk {
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, StatusCode> {
         self.listings.remove(&handle);
+        if self.written.remove(&handle) && self.ssh.answers.loses == Some(Loses::AllOnClose) {
+            return Err(StatusCode::Failure);
+        }
         done(id, Ok(()))
+    }
+
+    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, StatusCode> {
+        self.stat(id, handle).await
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
@@ -250,9 +271,12 @@ impl russh_sftp::server::Handler for Disk {
         &mut self,
         id: u32,
         path: String,
-        _: OpenFlags,
+        flags: OpenFlags,
         _: FileAttributes,
     ) -> Result<Handle, StatusCode> {
+        if flags.contains(OpenFlags::CREATE) {
+            fs::File::create(self.real(&path)).map_err(status)?;
+        }
         Ok(Handle { id, handle: path })
     }
 
@@ -273,6 +297,26 @@ impl russh_sftp::server::Handler for Disk {
             return Err(StatusCode::Eof);
         }
         Ok(Data { id, data })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: String,
+        offset: u64,
+        mut data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        if self.ssh.answers.loses == Some(Loses::Half) {
+            data.truncate(data.len() / 2);
+        }
+        let file = fs::File::options().write(true).open(self.real(&handle));
+        let written = file.and_then(|file| file.write_all_at(&data, offset));
+        self.written.insert(handle);
+        done(id, written)
+    }
+
+    async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        done(id, fs::rename(self.real(&from), self.real(&to)))
     }
 
     async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
@@ -635,4 +679,30 @@ fn a_folder_with_names_that_only_windows_refuses_is_browsed_and_copied() {
     }
     s.delete("t/s").unwrap();
     assert!(!s.has("t/s"));
+}
+
+#[test]
+fn a_file_that_the_server_did_not_keep_whole_stays_at_the_source() {
+    for loses in [None, Some(Loses::AllOnClose), Some(Loses::Half)] {
+        let server = Server::new(Answers {
+            loses,
+            ..Answers::default()
+        });
+        let file = server.root.join("new");
+        fs::write(&file, "a whole file").unwrap();
+
+        let moved = move_between(
+            &LocalBackend::new(),
+            &Location::Local(file.clone()),
+            &server.backend,
+            &at("keep"),
+            &CopyOptions::new(ConflictPolicy::Skip, Arc::default()),
+            &mut |_| {},
+        );
+
+        assert_eq!(moved.is_err(), loses.is_some(), "{loses:?}");
+        assert_eq!(file.exists(), loses.is_some(), "{loses:?}");
+        assert_eq!(server.has("keep/new"), loses.is_none(), "{loses:?}");
+        assert!(!server.has("keep/.new.kwati-partial"), "{loses:?}");
+    }
 }
