@@ -57,7 +57,8 @@ pub use bounded::{
 };
 pub use connection::{is_dropped_connection, ConnectionState, ReconnectingBackend, RetryPolicy};
 pub use copy::{
-    copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress, DEFAULT_CHUNK_SIZE,
+    copy_entry, copy_entry_tracked, ConflictPolicy, CopyOptions, CopyOutcome, Progress,
+    Transferred, DEFAULT_CHUNK_SIZE,
 };
 pub use delete::{delete_permanently, Confirmed};
 pub use drive_health::{
@@ -82,7 +83,7 @@ pub use icons::{
     ResolvedIcon, ICON_TYPE_SPECS,
 };
 pub use memory::release_freed_memory;
-pub use move_entry::{move_entry, move_entry_with};
+pub use move_entry::{move_entry, move_entry_tracked, move_entry_with};
 pub use open_with::{
     add_association, all_applications, applications_for, applications_for_mime,
     clear_default_application, create_custom_desktop_entry, detect_mime_for_path, executable_kind,

@@ -1240,6 +1240,41 @@ fn undo_of_folders_with_the_same_name_leaves_the_renamed_one() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn undo_of_a_copy_is_for_the_name_that_it_got() {
+    let root = create_temp_test_dir("undo_late_name");
+    let big = root.join("big");
+    // Large enough to be noticed on the way.
+    fs::File::create(&big).unwrap().set_len(1 << 27).unwrap();
+
+    for attempt in 0..20 {
+        let dest = root.join(format!("dest {attempt}"));
+        fs::create_dir(&dest).unwrap();
+        let (partial, theirs) = (dest.join(".big.kwati-partial"), dest.join("big"));
+        let other_program = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !partial.exists() && start.elapsed().as_secs() < 10 {
+                std::hint::spin_loop();
+            }
+            fs::File::create_new(theirs)
+        });
+        let state = transfer_with(false, vec![big.clone()], &dest, || {});
+        if other_program.join().unwrap().is_err() {
+            // The copy was faster.
+            continue;
+        }
+
+        assert_eq!(fs::metadata(dest.join("big")).unwrap().len(), 0);
+        let Some(UndoAction::Copy { entries }) = state.undo_stack.peek() else {
+            panic!("the copy is not recorded");
+        };
+        assert_eq!(entries[0].destination_path, dest.join("big (1)"));
+        let _ = fs::remove_dir_all(root);
+        return;
+    }
+    panic!("the copy was always faster");
+}
+
 /// Undo would otherwise bring back part of a batch without saying so.
 #[cfg(unix)]
 #[test]

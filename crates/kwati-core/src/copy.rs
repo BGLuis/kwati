@@ -46,6 +46,16 @@ pub enum CopyOutcome {
     Cancelled,
 }
 
+/// What a copy or a move of an entry did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transferred {
+    pub outcome: CopyOutcome,
+    /// Where the entry is now, unless it was skipped, merged into a folder that was there, or took
+    /// the place of what had its name. Not always its name in the folder that it went to, which
+    /// others may have taken.
+    pub created: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CopyOptions {
     pub policy: ConflictPolicy,
@@ -76,6 +86,16 @@ pub fn copy_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
+    copy_entry_tracked(src, dest_dir, options, on_progress).map(|copied| copied.outcome)
+}
+
+/// [`copy_entry`] for a caller that needs to know where the copy is.
+pub fn copy_entry_tracked(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<Transferred> {
     copy_entry_with(src, dest_dir, options, on_progress, None, &Disk::REAL)
 }
 
@@ -247,7 +267,7 @@ pub(crate) fn copy_entry_with(
     on_progress: &mut dyn FnMut(Progress),
     on_entry: Option<OnEntry>,
     disk: &Disk,
-) -> io::Result<CopyOutcome> {
+) -> io::Result<Transferred> {
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
@@ -265,6 +285,7 @@ pub(crate) fn copy_entry_with(
         },
     )?;
     let is_file = fs::symlink_metadata(src)?.is_file();
+    let existed = fs::symlink_metadata(&target).is_ok();
     let mut job = Job {
         options,
         on_progress,
@@ -288,10 +309,23 @@ pub(crate) fn copy_entry_with(
             Ok(completed)
         });
     match copied {
-        Ok(true) => Ok(CopyOutcome::Completed),
+        Ok(true) => {
+            // Inside a folder that was merged into, the first may be any.
+            let created =
+                job.created.into_iter().next().filter(|path| {
+                    path.parent() == Some(dest_dir) && !(existed && *path == target)
+                });
+            Ok(Transferred {
+                outcome: CopyOutcome::Completed,
+                created,
+            })
+        }
         Ok(false) => {
             job.rollback();
-            Ok(CopyOutcome::Cancelled)
+            Ok(Transferred {
+                outcome: CopyOutcome::Cancelled,
+                created: None,
+            })
         }
         Err(err) => {
             job.rollback();

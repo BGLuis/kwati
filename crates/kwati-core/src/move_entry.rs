@@ -1,4 +1,6 @@
-use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress};
+use crate::copy::{
+    copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress, Transferred,
+};
 use crate::delete::remove_dir;
 use crate::rename_noreplace;
 use crate::same_dir::is_local_already_in;
@@ -25,7 +27,18 @@ pub fn move_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
-    move_entry_with(src, dest_dir, options, on_progress, &rename_noreplace)
+    move_entry_tracked(src, dest_dir, options, on_progress).map(|moved| moved.outcome)
+}
+
+/// [`move_entry`] for a caller that needs to know where the entry went.
+pub fn move_entry_tracked(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<Transferred> {
+    let rename = &rename_noreplace;
+    move_entry_on(src, dest_dir, options, on_progress, rename, &Disk::REAL)
 }
 
 /// [`move_entry`] with the rename operation supplied, so callers can simulate a failure.
@@ -38,6 +51,7 @@ pub fn move_entry_with(
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<CopyOutcome> {
     move_entry_on(src, dest_dir, options, on_progress, rename, &Disk::REAL)
+        .map(|moved| moved.outcome)
 }
 
 fn move_entry_on(
@@ -47,18 +61,22 @@ fn move_entry_on(
     on_progress: &mut dyn FnMut(Progress),
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
     disk: &Disk,
-) -> io::Result<CopyOutcome> {
+) -> io::Result<Transferred> {
+    let completed = |created| Transferred {
+        outcome: CopyOutcome::Completed,
+        created,
+    };
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     // Replacing the target with `src` and then removing `src` would delete the only copy.
     if is_local_already_in(src, dest_dir) {
-        return Ok(CopyOutcome::Completed);
+        return Ok(completed(None));
     }
     let target = dest_dir.join(name);
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
-            Ok(()) => return Ok(CopyOutcome::Completed),
+            Ok(()) => return Ok(completed(Some(target))),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -72,11 +90,11 @@ fn move_entry_on(
         copied.insert(path.to_path_buf(), Version::of(meta));
     };
     let on_entry: OnEntry = &mut on_entry;
-    let outcome = copy_entry_with(src, dest_dir, options, on_progress, Some(on_entry), disk)?;
-    if outcome == CopyOutcome::Completed {
+    let moved = copy_entry_with(src, dest_dir, options, on_progress, Some(on_entry), disk)?;
+    if moved.outcome == CopyOutcome::Completed {
         remove_copied(src, &copied)?;
     }
-    Ok(outcome)
+    Ok(moved)
 }
 
 /// Tells whether an entry is still the one that was copied.

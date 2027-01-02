@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, find_trashed, move_between, move_entry, purge_trash_items_report,
-    restore_conflict, restore_trash_items, AlreadyIn, Backend, BackendError, Confirmed,
-    ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, ListOptions, LocalBackend, Location,
-    PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget,
-    UndoAction, UndoStack,
+    copy_between, copy_entry_tracked, find_trashed, move_between, move_entry_tracked,
+    purge_trash_items_report, restore_conflict, restore_trash_items, AlreadyIn, Backend,
+    BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, ListOptions,
+    LocalBackend, Location, PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport,
+    Transferred, TrashItem, TrashedTarget, UndoAction, UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -558,11 +558,17 @@ fn run_transfer(
             }
         };
 
+        let mut created = None;
+        let mut tracked = |transferred: Transferred| {
+            created = transferred.created;
+            transferred.outcome
+        };
         let result = if !transfer.is_move() {
             if let (Location::Local(src_path), Location::Local(dst_path)) =
                 (src, &transfer.dest_dir)
             {
-                copy_entry(src_path, dst_path, &options, &mut on_progress)
+                copy_entry_tracked(src_path, dst_path, &options, &mut on_progress)
+                    .map(&mut tracked)
                     .map_err(BackendError::from)
             } else {
                 copy_between(
@@ -577,7 +583,9 @@ fn run_transfer(
         } else if let (Location::Local(src_path), Location::Local(dst_path), false) =
             (src, &transfer.dest_dir, transfer.simulate_cross_device)
         {
-            move_entry(src_path, dst_path, &options, &mut on_progress).map_err(BackendError::from)
+            move_entry_tracked(src_path, dst_path, &options, &mut on_progress)
+                .map(&mut tracked)
+                .map_err(BackendError::from)
         } else {
             move_between(
                 src_backend,
@@ -598,8 +606,8 @@ fn run_transfer(
                     if policy == ConflictPolicy::Replace {
                         replaceable.mark_replaced(&target);
                     }
-                    if both_local && !target_existed {
-                        if let (Location::Local(from), Location::Local(to)) = (src, target) {
+                    if !target_existed {
+                        if let (Location::Local(from), Some(to)) = (src, created) {
                             if let Some(undo) = &mut report.undo {
                                 match PathSnapshot::capture(&to) {
                                     Ok(snapshot) => undo.push((from.clone(), to, snapshot)),
