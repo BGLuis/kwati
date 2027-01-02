@@ -159,6 +159,16 @@ impl Arrivals {
             || entry.inode.is_none() && (holder.is_unsure || holder.may_have_made(name))
     }
 
+    /// Whether the job may have put there what has `name` according to the server, which lists it
+    /// under another: some tell one letter case or form from another only in their listings.
+    pub(crate) fn may_have_taken(&self, parent: usize, name: &OsStr) -> bool {
+        let unknown = Identity::default();
+        let is_old = self.folders[parent].lists_alike(name);
+        self.has_written(parent, name, unknown)
+            || self.may_have_folder(parent, name, unknown)
+            || !is_old && !self.folders[parent].written.is_empty()
+    }
+
     /// Adds a folder that is not known yet and gives its index. `listed` holds the names in it
     /// before, if the job merges into it.
     pub(crate) fn add_folder(

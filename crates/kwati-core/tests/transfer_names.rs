@@ -294,6 +294,50 @@ fn what_took_the_place_of_another_kind_is_not_replaced_by_its_second_name() {
     }
 }
 
+/// The server refuses the second name, which its listing does not show.
+#[test]
+fn an_entry_whose_name_the_job_has_taken_is_not_skipped_in_silence() {
+    for (one, two) in [("A", "a"), (COMPOSED, DECOMPOSED), (DECOMPOSED, COMPOSED)] {
+        for is_folder in [true, false] {
+            let [first, inside, second] = [
+                format!("/t/{one}"),
+                format!("/t/{one}/f"),
+                format!("/t/{two}"),
+            ];
+            let mut nodes = vec![("/t", None)];
+            if is_folder {
+                nodes.extend([(&*first, None), (&*inside, Some("one"))]);
+            } else {
+                nodes.push((&first, Some("one")));
+            }
+            nodes.push((&second, Some("two")));
+            let src = Server::new(exact, &nodes);
+            let mut dst = Server::new(without_case_and_form, &[]);
+            dst.stats_by_listing = true;
+
+            transfer(false, &src, &dst, ConflictPolicy::Skip).unwrap();
+
+            let case = format!("{one:?} {is_folder}");
+            assert_eq!(dst.contents(), ["one", "two"], "{case}");
+        }
+    }
+}
+
+#[test]
+fn what_was_there_before_is_still_skipped() {
+    let src = Server::new(
+        exact,
+        &[("/t", None), ("/t/0", Some("new")), ("/t/A", Some("new"))],
+    );
+    let old = [("/t", None), ("/t/a", Some("old"))];
+    let mut dst = Server::new(without_case_and_form, &old);
+    dst.stats_by_listing = true;
+
+    transfer(false, &src, &dst, ConflictPolicy::Skip).unwrap();
+
+    assert_eq!(dst.contents(), ["new", "old"]);
+}
+
 /// Opens a new connection each time, as often as `allowed`.
 fn reconnecting(server: &Server, allowed: usize) -> (ReconnectingBackend, Arc<AtomicUsize>) {
     let (server, opened) = (server.clone(), Arc::new(AtomicUsize::new(0)));

@@ -972,13 +972,11 @@ impl Job<'_> {
                 Err(err) if is_taken(&err) => err,
                 Err(err) => return Err(err),
             };
-            // A server may list a file in one letter case and find it in any.
             let name = to.file_name().unwrap_or_default();
-            let is_own = || {
-                let unknown = Identity::default();
-                self.arrivals.has_written(parent, name, unknown)
-            };
-            if self.options.policy == ConflictPolicy::Skip && !is_own() {
+            if self.options.policy == ConflictPolicy::Skip
+                && !(self.arrivals.may_have_taken(parent, name)
+                    && stat_if_exists(self.dst, &to)?.is_none())
+            {
                 return Ok(None);
             }
             to = free.next().ok_or(taken)??;
