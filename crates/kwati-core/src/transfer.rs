@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,8 +13,8 @@ use crate::same_dir::{
     FILES_PER_CHECK,
 };
 use crate::{
-    Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
-    EntryMeta, ListOptions, Listing, Location, Progress,
+    is_plain_name, not_plain, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
+    CopyOutcome, EntryKind, EntryMeta, ListOptions, Listing, Location, Progress,
 };
 
 /// Copies `from` (file or folder) on `src` into `dest_dir` on `dst` under its own name,
@@ -120,7 +120,7 @@ fn run(
         ))
     })?;
     refuse_into_itself(&known.real_from, &known.real_dest)?;
-    let target = dest_dir.join(name);
+    let target = in_target(dest_dir, name)?;
     let below = match (from, &target) {
         (Location::Local(from), Location::Local(target)) => path_below(from, target),
         _ => remote_path_below(&known.real_from, &known.real_dest.join(name), src)?,
@@ -323,7 +323,7 @@ impl MovedFolder {
         moved: &HashSet<Location>,
         ids: &FolderIds,
     ) -> Result<Self, BackendError> {
-        let entries = list_all(src, location)?;
+        let entries = list_source(src, location)?;
         let folders: Vec<_> = entries
             .iter()
             .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
@@ -435,6 +435,28 @@ fn list_all(backend: &dyn Backend, location: &Location) -> Result<Listing, Backe
     backend.list_with_options(location, &ListOptions::default().show_hidden(true))
 }
 
+/// [`list_all`] for a folder of the source, which fails where an entry cannot be read.
+fn list_source(backend: &dyn Backend, location: &Location) -> Result<Listing, BackendError> {
+    let listing = list_all(backend, location)?;
+    match &listing.left_out {
+        Some(name) => Err(not_plain(name).into()),
+        None => Ok(listing),
+    }
+}
+
+/// The entry `name` of `folder` in the target. A backend gives only names that lead into the folder,
+/// but what one tells is not trusted with the rest of the disk.
+fn in_target(folder: &Location, name: &OsStr) -> Result<Location, BackendError> {
+    let is_sound = is_plain_name(name);
+    // After a colon Windows takes the name of a stream in the file, which no folder shows.
+    let has_stream = cfg!(windows) && name.as_encoded_bytes().contains(&b':');
+    if matches!(folder, Location::Local(_)) && (!is_sound || has_stream) {
+        let message = format!("{} cannot be the name of a file here", name.display());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message).into());
+    }
+    Ok(folder.join(name))
+}
+
 /// Adds to `folders` those found on the way, each after the one that holds it. Fails where two
 /// entries have one name, as Samba may give to names that Windows cannot hold: only one of them can
 /// be read, and the other would be lost with its folder.
@@ -449,7 +471,7 @@ fn size_of(
             folders.push(location.clone());
             let mut sum = 0;
             let mut names = HashSet::new();
-            let listing = list_all(backend, location)?;
+            let listing = list_source(backend, location)?;
             for entry in listing.iter() {
                 if !names.insert(entry.name()) {
                     return Err(listed_twice(&location.join(entry.name())));
@@ -639,9 +661,9 @@ impl Job<'_> {
             self.ids.get(from)?;
         }
         let folder = self.enter_folder(parent, &to, target.existed)?;
-        for entry in list_all(self.src, from)?.iter() {
+        for entry in list_source(self.src, from)?.iter() {
             let name = entry.name();
-            if !self.entry(&from.join(name), &to.join(name), folder)? {
+            if !self.entry(&from.join(name), &in_target(&to, name)?, folder)? {
                 return Ok(false);
             }
         }

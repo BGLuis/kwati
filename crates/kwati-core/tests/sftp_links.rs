@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::{fs, process};
 
 use kwati_core::{
-    move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy, ConnectionProfile,
-    CopyOptions, KnownHosts, LocalBackend, Location, Protocol, Secrets, SecretsError, SftpBackend,
+    copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
+    ConnectionProfile, CopyOptions, KnownHosts, LocalBackend, Location, Protocol, Secrets,
+    SecretsError, SftpBackend,
 };
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::PrivateKey;
@@ -40,6 +41,8 @@ struct Answers {
     top_is_unlisted: bool,
     /// When someone puts the link `lk` in the place of the folder `t`.
     swap: Option<Swap>,
+    /// A file in the listing of the folder `t` under a name that no folder can hold.
+    lists_in_t: Option<&'static str>,
 }
 
 const PROFTPD: Answers = Answers {
@@ -50,6 +53,7 @@ const PROFTPD: Answers = Answers {
     has_lsetstat: false,
     top_is_unlisted: false,
     swap: None,
+    lists_in_t: None,
 };
 
 #[derive(Clone)]
@@ -191,6 +195,10 @@ impl russh_sftp::server::Handler for Disk {
             } else {
                 attributes(&meta)
             };
+            files.push(File::new(name, attrs));
+        }
+        if let Some(name) = self.ssh.answers.lists_in_t.filter(|_| path == "/t") {
+            let attrs = attributes(&fs::metadata(self.real("t/f")).map_err(status)?);
             files.push(File::new(name, attrs));
         }
         if path == "/" {
@@ -373,6 +381,18 @@ impl Server {
         .map(drop)
     }
 
+    fn copy_away(&self, path: &str, policy: ConflictPolicy) -> Result<(), BackendError> {
+        copy_between(
+            &self.backend,
+            &at(path),
+            &LocalBackend::new(),
+            &Location::Local(self.root.join("dest")),
+            &CopyOptions::new(policy, Arc::default()),
+            &mut |_| {},
+        )
+        .map(drop)
+    }
+
     fn has(&self, path: &str) -> bool {
         self.root
             .join("server")
@@ -523,4 +543,96 @@ fn a_delete_notices_a_link_in_the_place_of_the_chosen_folder_after_it_was_listed
     assert!(s.has("keep/f"), "keep/f was lost");
     let err = stopped.unwrap_err().to_string();
     assert!(err.contains("was replaced meanwhile"), "{err}");
+}
+
+/// These lead to a file that is there, but for the last, which the library leaves out by itself.
+const ESCAPING: [&str; 6] = [
+    "../keep/f",
+    "../../server/keep/f",
+    "/keep/f",
+    "s/../../keep/f",
+    "",
+    "..",
+];
+
+fn listing_in_t(name: &'static str) -> Server {
+    Server::new(Answers {
+        lists_in_t: Some(name),
+        ..Answers::default()
+    })
+}
+
+fn assert_refused(name: &str, result: Result<(), BackendError>) {
+    if name != ".." {
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("is not the name of an entry"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn a_listed_name_that_leads_out_of_its_folder_is_left_out() {
+    for name in ESCAPING {
+        let listing = listing_in_t(name).backend.list(&at("t")).unwrap();
+        let names: Vec<_> = listing.iter().map(|entry| entry.display_name()).collect();
+        assert_eq!(names, ["l", "s", "f"], "{name}");
+        assert_eq!(listing.left_out.is_some(), name != "..", "{name}");
+    }
+}
+
+#[test]
+fn a_download_writes_only_in_its_folder() {
+    for name in ESCAPING {
+        for policy in [ConflictPolicy::Replace, ConflictPolicy::KeepBoth] {
+            let s = listing_in_t(name);
+            let here = s.root.join("dest/keep");
+            fs::create_dir(&here).unwrap();
+            fs::write(here.join("f"), "here").unwrap();
+
+            let copied = s.copy_away("t", policy);
+
+            assert_eq!(fs::read(here.join("f")).unwrap(), b"here", "{name}");
+            assert_eq!(fs::read_dir(&here).unwrap().count(), 1, "{name}");
+            assert_refused(name, copied);
+        }
+    }
+}
+
+#[test]
+fn a_delete_stays_in_its_folder() {
+    for name in ESCAPING {
+        let s = listing_in_t(name);
+        let deleted = s.delete("t");
+        s.assert_keep_is_whole();
+        assert_refused(name, deleted);
+    }
+}
+
+#[test]
+fn a_move_stays_in_its_folder() {
+    for name in ESCAPING {
+        let s = listing_in_t(name);
+        let moved = s.move_away("t");
+        s.assert_keep_is_whole();
+        assert_refused(name, moved);
+        assert!(name == ".." || s.has("t/f") && s.has("t/s/f"), "{name}");
+    }
+}
+
+/// Of these, a server on Windows could hold none.
+#[test]
+fn a_folder_with_names_that_only_windows_refuses_is_browsed_and_copied() {
+    let s = Server::new(Answers::default());
+    let names = ["C:", "a:b", "a\\b", "..\\keep"];
+    for name in names {
+        fs::write(s.root.join("server/t/s").join(name), name).unwrap();
+    }
+
+    let listing = s.backend.list(&at("t/s")).unwrap();
+    assert_eq!(listing.len(), names.len() + 1);
+    s.copy_away("t/s", ConflictPolicy::Skip).unwrap();
+    for name in names {
+        assert!(s.root.join("dest/s").join(name).exists(), "{name}");
+    }
+    s.delete("t/s").unwrap();
+    assert!(!s.has("t/s"));
 }

@@ -42,6 +42,8 @@ struct Server {
     /// The folder that someone replaces with a link to another once an entry is removed.
     swap: Arc<Mutex<Option<Swap>>>,
     tells_sizes: bool,
+    /// A file in the listing of `/t`.
+    lists_in_t: Option<&'static str>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -64,6 +66,7 @@ impl Server {
             kind: Links::Told,
             swap: Arc::default(),
             tells_sizes: true,
+            lists_in_t: None,
             resolve,
             pwd,
         }
@@ -179,8 +182,12 @@ impl Server {
                     say(&format!("227 (127,0,0,1,{},{})", port / 256, port % 256))
                 }
                 ("MLSD", Some(None)) => {
+                    let mut listed = self.mlsd(&path);
+                    if let Some(name) = self.lists_in_t.filter(|_| typed == Path::new("/t")) {
+                        listed += &format!("type=file;size=1; {name}\r\n");
+                    }
                     let _ = say("150 data");
-                    let _ = accept(&mut data).write_all(self.mlsd(&path).as_bytes());
+                    let _ = accept(&mut data).write_all(listed.as_bytes());
                     say("226 done")
                 }
                 ("RETR", Some(Some(content))) => {
@@ -696,4 +703,29 @@ fn a_name_in_use_is_neither_written_nor_renamed_onto() {
 
 fn is_taken(result: Result<(), BackendError>) -> bool {
     matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+#[test]
+fn a_listed_name_that_leads_out_of_its_folder_is_not_followed() {
+    let nodes = [
+        ("/t", None),
+        ("/t/f", Some("f")),
+        ("/keep", None),
+        ("/keep/f", Some("kept")),
+        ("/dest", None),
+    ];
+    let mut server = Server::with_links(Links::Told, &nodes, &[]);
+    server.lists_in_t = Some("../keep/f");
+    let backend = server.connect();
+    let before = server.nodes();
+
+    let listing = backend.list(&remote("/t")).unwrap();
+    assert_eq!(listing.len(), 1);
+    let deleted = backend.delete_permanently(&remote("/t"), Confirmed::user_confirmed());
+    let err = deleted.unwrap_err().to_string();
+    assert!(err.contains("is not the name of an entry"), "{err}");
+    for moves in [true, false] {
+        assert!(!transfer(&server, moves, "/t", "/dest"));
+    }
+    assert_eq!(server.nodes(), before);
 }

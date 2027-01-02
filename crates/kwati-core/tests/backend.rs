@@ -683,6 +683,8 @@ struct AliasingBackend {
     stats_by_listing: bool,
     /// As Samba does for names that Windows cannot hold, which it gives another name.
     lists_twice: fn(&Path) -> bool,
+    /// A file that the folder `docs` lists, under a name that is none.
+    lists_in_docs: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -703,6 +705,7 @@ impl AliasingBackend {
             denies_id: |_| false,
             stats_by_listing: false,
             lists_twice: |_| false,
+            lists_in_docs: None,
         }
     }
 
@@ -744,6 +747,10 @@ impl Backend for AliasingBackend {
         let twins = entries.iter().filter(|e| (self.lists_twice)(e.path()));
         let twins: Vec<_> = twins.cloned().collect();
         entries.extend(twins);
+        if location.path().ends_with("docs") {
+            let named = |name: &str| Entry::new(name.into(), location.path().join(name), false);
+            entries.extend(self.lists_in_docs.map(named));
+        }
         Ok(Listing::new(entries))
     }
 
@@ -1499,5 +1506,32 @@ fn a_folder_of_the_job_is_known_under_another_form_of_its_name() {
                 );
             }
         }
+    }
+}
+
+/// Whatever a backend lets through.
+#[test]
+fn nothing_is_written_out_of_the_local_target() {
+    let nodes = [
+        ("/docs", None),
+        ("/docs/../planted", Some("p")),
+        ("/planted", Some("p")),
+    ];
+    let mut src = AliasingBackend::new(&nodes, Path::to_path_buf, Tells::Nothing);
+    for name in ["../planted", "/planted"] {
+        src.lists_in_docs = Some(name);
+        let dir = TestDir::new("planted");
+
+        let result = copy_between(
+            &src,
+            &remote("/docs"),
+            &LocalBackend::new(),
+            &Location::Local(dir.path.clone()),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.unwrap_err().to_string().contains(name));
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0, "{name}");
     }
 }

@@ -159,7 +159,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub mod selection;
 pub use selection::Selection;
@@ -450,6 +450,9 @@ pub struct Listing {
     /// time later means that they changed since. `None` when that cannot be told, as for a remote
     /// folder.
     pub folder_modified: Option<std::time::SystemTime>,
+    /// A name that the server gave and that is not in `entries`, because it leads out of the folder
+    /// or to nothing in it. The folder is then not as empty, nor as complete, as it looks.
+    pub left_out: Option<String>,
 }
 
 impl Listing {
@@ -458,6 +461,7 @@ impl Listing {
         Self {
             entries,
             folder_modified: None,
+            left_out: None,
         }
     }
 
@@ -572,6 +576,7 @@ pub fn list_dir_with_options(path: &Path, options: &ListOptions) -> io::Result<L
     Ok(Listing {
         entries,
         folder_modified,
+        left_out: None,
     })
 }
 
@@ -956,6 +961,21 @@ pub struct EntryMeta {
     pub len: u64,
 }
 
+/// Whether `name`, as a server lists it, leads to an entry of the listed folder and not elsewhere.
+fn is_plain_name(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref();
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
+}
+
+fn not_plain(name: &str) -> io::Error {
+    let message = format!("the server lists {name:?}, which is not the name of an entry");
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 fn already_exists() -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, "target already exists")
 }
@@ -987,7 +1007,11 @@ pub trait Backend: Send + Sync {
         match location {
             Location::Local(path) => Ok(list_dir_with_options(path, options)?),
             Location::Remote { .. } => {
-                let mut entries = self.list(location)?.into_entries();
+                let Listing {
+                    mut entries,
+                    left_out,
+                    ..
+                } = self.list(location)?;
                 entries.retain(|entry| options.show_hidden || !entry.is_hidden);
                 sort_entries_with(
                     &mut entries,
@@ -999,6 +1023,7 @@ pub trait Backend: Send + Sync {
                 Ok(Listing {
                     entries,
                     folder_modified: None,
+                    left_out,
                 })
             }
         }

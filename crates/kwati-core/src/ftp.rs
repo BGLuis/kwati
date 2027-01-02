@@ -20,8 +20,9 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile,
-    Entry, EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
+    already_exists, is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError,
+    Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, Listing, Location, Protocol,
+    RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -263,7 +264,7 @@ fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
 
 fn remote_entry(file: File) -> Option<Remote> {
     let name = file.name();
-    if matches!(name, "." | "..") || name.contains('/') {
+    if matches!(name, "." | "..") {
         return None;
     }
     let kind = if file.is_directory() {
@@ -522,6 +523,9 @@ impl Inner {
 
     fn delete_tree(&mut self, path: &str) -> io::Result<()> {
         let entries = self.read_dir(path)?;
+        if let Some(entry) = entries.iter().find(|entry| !is_plain_name(&entry.name)) {
+            return Err(not_plain(&entry.name));
+        }
         let (folders, others): (Vec<_>, Vec<_>) = entries
             .into_iter()
             .partition(|entry| entry.kind == EntryKind::Dir);
@@ -1056,15 +1060,17 @@ fn sanitized_banner_line(bytes: &[u8]) -> String {
 impl Backend for FtpBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         self.with(location, |inner, dir| {
-            let entries = inner
-                .read_dir(dir)?
-                .into_iter()
-                .map(|entry| {
-                    let path = location.path().join(&entry.name);
-                    Entry::new(entry.name.into(), path, entry.kind == EntryKind::Dir)
-                })
-                .collect();
-            Ok(Listing::new(entries))
+            let entries = inner.read_dir(dir)?.into_iter();
+            let (plain, others): (Vec<_>, Vec<_>) =
+                entries.partition(|entry| is_plain_name(&entry.name));
+            let entries = plain.into_iter().map(|entry| {
+                let path = location.path().join(&entry.name);
+                Entry::new(entry.name.into(), path, entry.kind == EntryKind::Dir)
+            });
+            Ok(Listing {
+                left_out: others.into_iter().next().map(|entry| entry.name),
+                ..Listing::new(entries.collect())
+            })
         })
     }
 

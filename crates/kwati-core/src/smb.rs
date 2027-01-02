@@ -16,8 +16,9 @@ use smb::{
 use crate::chunking::split_range;
 use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError, Confirmed,
+    ConnectionProfile, Entry, EntryKind, EntryMeta, FolderId, Listing, Location, Protocol,
+    RangeSource, ReadSeek, Secrets,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,14 +158,19 @@ impl SmbBackend {
         Ok(value)
     }
 
-    fn list_dir(&self, location: &Location) -> Result<Vec<Entry>, BackendError> {
+    fn list_dir(&self, location: &Location) -> Result<Listing, BackendError> {
         let mut entries = Vec::new();
+        let mut left_out = None;
         for item in self
             .query_dir(location, DirAccessMask::new(), |_| Ok(()))?
             .0
         {
             let name = item.file_name.to_string();
             if name == "." || name == ".." {
+                continue;
+            }
+            if !is_entry_name(&name) {
+                left_out = Some(name);
                 continue;
             }
             let attributes = item.file_attributes;
@@ -184,7 +190,10 @@ impl SmbBackend {
             }
             entries.push(entry);
         }
-        Ok(entries)
+        Ok(Listing {
+            left_out,
+            ..Listing::new(entries)
+        })
     }
 
     /// `None` when `location` is not a folder.
@@ -221,6 +230,7 @@ impl SmbBackend {
             match item.file_name.to_string() {
                 name if name == "." => folder.id = id,
                 name if name == ".." => folder.holder = id,
+                name if !is_entry_name(&name) => return Err(not_plain(&name).into()),
                 name => folder.items.push(Item {
                     name,
                     is_dir: item.file_attributes.directory(),
@@ -1033,7 +1043,7 @@ impl Drop for SmbRangeSource {
 
 impl Backend for SmbBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
-        Ok(Listing::new(self.list_dir(location)?))
+        self.list_dir(location)
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
@@ -1216,6 +1226,11 @@ impl Backend for SmbBackend {
     }
 }
 
+/// Every server of the protocol parts a path at the backslash.
+fn is_entry_name(name: &str) -> bool {
+    is_plain_name(name) && !name.contains('\\')
+}
+
 fn share_of(path: &Path) -> Option<&str> {
     path.components().find_map(|part| match part {
         Component::Normal(name) => name.to_str(),
@@ -1314,6 +1329,16 @@ fn smb_error(err: smb::Error) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listed_name_with_a_separator_is_no_entry() {
+        for name in ["..\\..\\f", "\\f", "a\\f", "../f", "/f", "a/", "..", ""] {
+            assert!(!is_entry_name(name), "{name}");
+        }
+        for name in ["f", "...", ".f", "a b.txt", "N0TES~1"] {
+            assert!(is_entry_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_listed_name_is_told_from_the_name_of_something_else() {

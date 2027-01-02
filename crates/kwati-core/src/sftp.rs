@@ -20,9 +20,9 @@ use tokio::task::JoinSet;
 use crate::chunking::split_range;
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed,
-    ConnectionProfile, Entry, EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource,
-    ReadSeek, Secrets,
+    already_exists, is_plain_name, not_plain, AuthMethod, AuthenticationFailed, Backend,
+    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, Listing, Location,
+    Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const SFTP_MAX_READ_CHUNK: u32 = 256 * 1024 - 4096;
@@ -407,7 +407,12 @@ impl SftpBackend {
         entries: ReadDir,
         real: Option<String>,
     ) -> Result<(), BackendError> {
-        for (n, entry) in entries.enumerate() {
+        let entries: Vec<_> = entries.collect();
+        let names = entries.iter().map(|entry| entry.file_name());
+        if let Some(name) = names.into_iter().find(|name| !is_plain_name(name)) {
+            return Err(not_plain(&name).into());
+        }
+        for (n, entry) in entries.iter().enumerate() {
             let is_dir = entry.file_type() == FileType::Dir;
             // Without resolved real paths, a folder of this name would pass where a link leads.
             let is_due = n > 0 && n % FILES_PER_CHECK == 0 || is_dir;
@@ -415,9 +420,6 @@ impl SftpBackend {
                 return Err(replaced(path));
             }
             let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
             let child = format!("{}/{name}", path.trim_end_matches('/'));
             if is_dir {
                 self.delete_tree(&child, real.as_deref())?;
@@ -598,9 +600,11 @@ impl Backend for SftpBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         let dir = self.path(location)?;
         let mut entries = Vec::new();
+        let mut left_out = None;
         for item in self.block(self.sftp.read_dir(dir.as_str()))? {
             let name = item.file_name();
-            if name == "." || name == ".." {
+            if !is_plain_name(&name) {
+                left_out = Some(name);
                 continue;
             }
             let path = location.path().join(&name);
@@ -614,7 +618,10 @@ impl Backend for SftpBackend {
             };
             entries.push(Entry::new(name.into(), path, is_dir));
         }
-        Ok(Listing::new(entries))
+        Ok(Listing {
+            left_out,
+            ..Listing::new(entries)
+        })
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {

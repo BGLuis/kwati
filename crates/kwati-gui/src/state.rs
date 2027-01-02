@@ -2291,6 +2291,7 @@ impl AppState {
             let Listing {
                 entries,
                 folder_modified,
+                ..
             } = read(volume)?;
             let listing = PreparedListing::new(entries, group_by).or_shown(&shown);
             Ok((listing, folder_modified))
