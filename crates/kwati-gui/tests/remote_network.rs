@@ -167,6 +167,51 @@ fn dropping_a_load_does_not_wait_for_a_session_that_is_reconnecting(cx: &mut gpu
     assert!(read.join().unwrap());
 }
 
+/// Has nothing but a name that cannot be shown in `/odd`, and nothing in the other folders.
+struct LeavesOut;
+
+impl Backend for LeavesOut {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        let mut listing = Listing::new(Vec::new());
+        listing.left_out = (location.path() == Path::new("/odd")).then(|| "../x".to_owned());
+        Ok(listing)
+    }
+}
+
+/// It would otherwise look empty, and nothing would tell why it cannot be copied or deleted.
+#[test]
+fn a_folder_that_is_not_shown_whole_says_so() {
+    let at = |path: &str| Location::Remote {
+        profile_id: "srv".into(),
+        path: path.into(),
+    };
+    let mut state = AppState::new(Location::Local(std::env::temp_dir()));
+    let connect = || Ok(Box::new(LeavesOut) as Box<dyn Backend>);
+    let backend = ReconnectingBackend::new(connect, RetryPolicy::default()).unwrap();
+    state.remote.add_connection("srv", backend);
+    let is_told = |state: &AppState| {
+        let status = state.status_message.as_deref();
+        status.is_some_and(|status| status.contains("not shown"))
+    };
+
+    state.navigate_to(at("/odd"));
+    assert!(is_told(&state), "{:?}", state.status_message);
+    state.reload_entries_from_background();
+    assert!(is_told(&state));
+    state.reload_entries();
+    assert!(is_told(&state));
+
+    state.set_status("Moved 1 item(s)");
+    state.reload_entries();
+    assert!(!is_told(&state), "the result of a job was hidden");
+
+    state.navigate_to(at("/"));
+    state.navigate_to(at("/odd"));
+    assert!(is_told(&state));
+    state.navigate_to(at("/"));
+    assert_eq!(state.status_message, None);
+}
+
 #[test]
 fn test_host_key_fingerprint_trust_and_decline() {
     use kwati_gui::views::remote_dialogs::RemoteDialogKind;

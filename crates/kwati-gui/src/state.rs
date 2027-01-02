@@ -251,13 +251,20 @@ enum OwedReload {
     Shown,
 }
 
+/// What a listing tells about its folder besides the entries.
+struct FolderFacts {
+    modified: Option<SystemTime>,
+    /// As [`Listing::left_out`] tells.
+    is_incomplete: bool,
+}
+
 /// What the failed read shown in the status bar was for, which decides what clears it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadFailure {
     /// Cleared by any later read that works.
     OnScreen,
     /// Reading the current folder again in the background says nothing about the folder that
-    /// did not open, so that leaves this one shown.
+    /// did not open, so that leaves this one shown. So it does for a folder that opened in part.
     Navigation,
 }
 
@@ -2287,14 +2294,18 @@ impl AppState {
 
         let group_by = order.group_by();
         let shown = self.listing();
-        let read = move |volume| -> io::Result<(PreparedListing, Option<SystemTime>)> {
+        let read = move |volume| -> io::Result<(PreparedListing, FolderFacts)> {
             let Listing {
                 entries,
                 folder_modified,
-                ..
+                left_out,
             } = read(volume)?;
             let listing = PreparedListing::new(entries, group_by).or_shown(&shown);
-            Ok((listing, folder_modified))
+            let facts = FolderFacts {
+                modified: folder_modified,
+                is_incomplete: left_out.is_some(),
+            };
+            Ok((listing, facts))
         };
 
         if self.foreground.is_some() && is_network {
@@ -2373,7 +2384,7 @@ impl AppState {
                 Err(err) => (None, Err(err)),
             };
             // The order may be chosen again while the folder is read, or while it is sorted here.
-            while let Ok((listing, folder_modified)) = result {
+            while let Ok((listing, facts)) = result {
                 let chosen = this.update(cx, |state, _| {
                     ListingOrder::of(&state.settings.resolve_folder_settings(&target))
                 });
@@ -2381,12 +2392,12 @@ impl AppState {
                     return;
                 };
                 if chosen == order {
-                    result = Ok((listing, folder_modified));
+                    result = Ok((listing, facts));
                     break;
                 }
                 order = chosen;
                 let sorted = background.spawn(async move { listing.sorted(order) }).await;
-                result = Ok((sorted, folder_modified));
+                result = Ok((sorted, facts));
             }
             this.update(cx, |state, cx| {
                 // Finishing may start another reload, which sets its own start.
@@ -2453,7 +2464,7 @@ impl AppState {
         arrival: Arrival,
         volume: Option<VolumeKind>,
         expects_network: bool,
-        result: io::Result<(PreparedListing, Option<SystemTime>)>,
+        result: io::Result<(PreparedListing, FolderFacts)>,
     ) -> bool {
         self.pending_navigation = None;
         let reload_owed = self
@@ -2462,7 +2473,7 @@ impl AppState {
             .filter(|_| arrival != Arrival::Reload);
         let origin = std::mem::take(&mut self.pending_change_origin);
         match result {
-            Ok((listing, folder_modified)) => {
+            Ok((listing, facts)) => {
                 let reads_same_folder = self.current_location == target;
                 let is_noop_background_reload = arrival == Arrival::Reload
                     && origin == EntryChangeOrigin::WatcherOrPoll
@@ -2483,20 +2494,24 @@ impl AppState {
                 } else if let Some(kind) = volume {
                     self.record_current_volume(kind);
                 }
-                self.folder_modified = folder_modified;
+                self.folder_modified = facts.modified;
                 if arrival != Arrival::Reload || self.folder_watch.is_none() {
                     self.watch_for_changes();
                 }
                 if is_noop_background_reload {
                     let prev_net = self.network_status;
                     let cleared_err = self.settle_read_failure(arrival);
-                    return cleared_err || self.network_status != prev_net;
+                    let tells = facts.is_incomplete && self.tell_incomplete(arrival);
+                    return cleared_err || tells || self.network_status != prev_net;
                 }
                 self.show_as_chosen(listing);
                 if arrival != Arrival::Reload {
                     self.arrival_revision = self.listing_revision;
                 }
                 self.settle_read_failure(arrival);
+                if facts.is_incomplete {
+                    self.tell_incomplete(arrival);
+                }
                 if let Some(reload) = reload_owed.filter(|_| reads_same_folder) {
                     self.run_owed_reload(reload);
                 }
@@ -2585,6 +2600,20 @@ impl AppState {
             self.clear_status();
         }
         cleared
+    }
+
+    /// Tells, in the log too, that the folder just read holds more than is shown. A reload does not
+    /// hide another message with that. Returns whether it told.
+    fn tell_incomplete(&mut self, arrival: Arrival) -> bool {
+        if arrival == Arrival::Reload && self.status_message.is_some() {
+            return false;
+        }
+        log::warn!("a folder on a server lists a name that cannot be used, which is not shown");
+        self.set_status(
+            "Part of this folder is not shown: the server lists a name that cannot be used",
+        );
+        self.read_failure_shown = Some(ReadFailure::Navigation);
+        true
     }
 
     fn arrive(&mut self, target: Location, arrival: Arrival) {
