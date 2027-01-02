@@ -1,12 +1,11 @@
-use std::collections::{HashMap, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
 
+use crate::arrivals::{Arrivals, Identity};
 use crate::delete::remove_file_or_link;
 use crate::rename_noreplace;
 use crate::same_dir::{
@@ -210,19 +209,19 @@ pub(crate) fn copy_entry_with(
         done: 0,
         total: size_of(src)?,
         created: Vec::new(),
-        folders: vec![Folder::default()],
-        #[cfg(unix)]
-        folder_inodes: HashMap::new(),
+        arrivals: Arrivals::new(),
         buf: Vec::new(),
     };
     job.report();
     job.will_write_in(dest_dir);
-    let copied = job.entry(src, &target, 0).and_then(|completed| {
-        if completed {
-            job.sync()?;
-        }
-        Ok(completed)
-    });
+    let copied = job
+        .entry(src, &target, Arrivals::RECEIVER)
+        .and_then(|completed| {
+            if completed {
+                job.sync()?;
+            }
+            Ok(completed)
+        });
     match copied {
         Ok(true) => Ok(CopyOutcome::Completed),
         Ok(false) => {
@@ -327,133 +326,6 @@ fn copy_range_step(
     Err(err)
 }
 
-/// What tells that an entry is one that the job wrote, whatever name leads to it. Any is enough: some
-/// file systems (FAT, FUSE) give an entry another inode later or under another spelling, some
-/// servers change the modification time afterwards, and names have more forms than letter case.
-#[derive(PartialEq, Eq, Hash)]
-enum Trace {
-    Name(String),
-    #[cfg(unix)]
-    Inode(u64, u64),
-    Version(u64, SystemTime),
-}
-
-fn traces(name: &OsStr, meta: Option<&fs::Metadata>) -> impl Iterator<Item = Trace> {
-    let version = meta.and_then(|meta| Some(Trace::Version(meta.len(), meta.modified().ok()?)));
-    #[cfg(unix)]
-    let inode = meta.map(|meta| {
-        let (device, inode) = inode_of(meta);
-        Trace::Inode(device, inode)
-    });
-    #[cfg(not(unix))]
-    let inode = None;
-    let name = Trace::Name(without_case(name));
-    [Some(name), inode, version].into_iter().flatten()
-}
-
-fn without_case(name: &OsStr) -> String {
-    name.to_string_lossy().to_lowercase()
-}
-
-#[cfg(unix)]
-fn inode_of(meta: &fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-
-    (meta.dev(), meta.ino())
-}
-
-/// A folder in the target, to tell what the job wrote there from what others did.
-#[derive(Default)]
-struct Folder {
-    /// The names it listed before the job wrote there, by the name in lower case, less those whose
-    /// entry the job took the place of. Two names that it listed are never one entry.
-    listed: HashMap<String, Vec<OsString>>,
-    /// The files and links that the job put there.
-    written: HashSet<Trace>,
-    /// Those of `written` that took the place of an entry that is still in `listed`, under a name
-    /// that differs in more than letter case.
-    written_to_listed: HashSet<Trace>,
-    /// The folders in it that the job created or merged into, as indexes of [`Job::folders`].
-    folders: HashMap<String, usize>,
-    /// Those of `folders` that are still in `listed` in the same way.
-    listed_folders: HashMap<String, usize>,
-}
-
-impl Folder {
-    fn of(path: &Path) -> Self {
-        let mut folder = Self::default();
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let alike = folder.listed.entry(without_case(&name)).or_default();
-            alike.push(name);
-        }
-        folder
-    }
-
-    fn lists(&self, name: &OsStr) -> bool {
-        let alike = self.listed.get(&without_case(name));
-        alike.is_some_and(|alike| alike.iter().any(|listed| listed == name))
-    }
-
-    /// Notes that the job takes the place of what `name` led to, if that `existed`. Returns whether
-    /// it is still listed, under a name that differs in more than letter case.
-    fn take(&mut self, name: &OsStr, existed: bool) -> bool {
-        match self.listed.get_mut(&without_case(name)) {
-            Some(alike) if alike.iter().any(|listed| listed == name) => {
-                alike.retain(|listed| listed != name);
-                false
-            }
-            _ if !existed => false,
-            Some(alike) if !alike.is_empty() => {
-                alike.clear();
-                false
-            }
-            _ => true,
-        }
-    }
-
-    fn has_written(&self, name: &OsStr, meta: &fs::Metadata) -> bool {
-        let mut traces = traces(name, Some(meta));
-        if self.lists(name) {
-            // Someone else may have deleted the listed entry since, and only the inode tells that.
-            return traces.any(|trace| {
-                let is_inode = !matches!(trace, Trace::Name(_) | Trace::Version(..));
-                self.written_to_listed.contains(&trace) || is_inode && self.written.contains(&trace)
-            });
-        }
-        // Times may be coarse or missing, so they do not count when the name leads to an old entry.
-        let alike = self.listed.get(&without_case(name));
-        let is_old = alike.is_some_and(|alike| !alike.is_empty());
-        traces.any(|trace| {
-            let counts = !is_old || !matches!(trace, Trace::Version(..));
-            self.written_to_listed.contains(&trace) || counts && self.written.contains(&trace)
-        })
-    }
-
-    fn note_written(&mut self, name: &OsStr, meta: Option<&fs::Metadata>, existed: bool) {
-        self.written.extend(traces(name, meta));
-        if self.take(name, existed) {
-            self.written_to_listed.extend(traces(name, meta));
-        }
-    }
-
-    fn folder(&self, name: &OsStr) -> Option<usize> {
-        let candidates = if self.lists(name) {
-            &self.listed_folders
-        } else {
-            &self.folders
-        };
-        candidates.get(&without_case(name)).copied()
-    }
-
-    fn note_folder(&mut self, name: &OsStr, index: usize, existed: bool) {
-        self.folders.insert(without_case(name), index);
-        if self.take(name, existed) {
-            self.listed_folders.insert(without_case(name), index);
-        }
-    }
-}
-
 struct Target {
     path: PathBuf,
     /// The path that `path` is a free name for, or `path` itself.
@@ -488,12 +360,8 @@ struct Job<'a> {
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
-    /// The folder that receives the entry, then those that the job created or merged into. Empty
-    /// but for the first under `KeepBoth`, which never replaces anything.
-    folders: Vec<Folder>,
-    /// `folders` by device and inode.
-    #[cfg(unix)]
-    folder_inodes: HashMap<(u64, u64), usize>,
+    /// Stays empty under `KeepBoth`, which never replaces anything.
+    arrivals: Arrivals,
     buf: Vec<u8>,
 }
 
@@ -555,50 +423,30 @@ impl Job<'_> {
         folders.flatten().try_for_each(|dir| (self.disk.sync)(&dir))
     }
 
-    /// The folder `name` in `parent`, if the job created it or merged into it, under any spelling.
-    fn known_folder(&self, parent: usize, name: &OsStr, meta: &fs::Metadata) -> Option<usize> {
-        #[cfg(unix)]
-        if let Some(known) = self.folder_inodes.get(&inode_of(meta)) {
-            return Some(*known);
-        }
-        #[cfg(not(unix))]
-        let _ = meta;
-        self.folders[parent].folder(name)
-    }
-
-    /// Gives the index in `folders` of the existing folder `path`, which the job is about to fill.
+    /// Gives the index in `arrivals` of the existing folder `path`, which the job is about to fill.
     fn enter_folder(&mut self, parent: usize, path: &Path, existed: bool) -> usize {
         if self.options.policy == ConflictPolicy::KeepBoth {
-            return 0;
+            return Arrivals::RECEIVER;
         }
-        let index = self.folders.len();
         let name = path.file_name().unwrap_or_default();
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            self.folders.push(Folder::default());
-            return index;
-        };
-        if let Some(known) = self.known_folder(parent, name, &meta) {
+        let entry = Identity::of_entry(path);
+        if let Some(known) = self.arrivals.known_folder(parent, name, entry) {
             return known;
         }
-        self.folders.push(if existed {
-            Folder::of(path)
-        } else {
-            Folder::default()
+        let names = existed.then(|| {
+            let entries = fs::read_dir(path).into_iter().flatten().flatten();
+            entries.map(|entry| entry.file_name()).collect()
         });
-        #[cfg(unix)]
-        self.folder_inodes.insert(inode_of(&meta), index);
-        self.folders[parent].note_folder(name, index, existed);
-        index
+        self.arrivals.add_folder(parent, name, entry, names)
     }
 
     fn note_written(&mut self, parent: usize, path: &Path, existed: bool) {
         if self.options.policy == ConflictPolicy::KeepBoth {
             return;
         }
-        // Others may have taken it away already, which is no reason to undo the job.
-        let meta = fs::symlink_metadata(path).ok();
         let name = path.file_name().unwrap_or_default();
-        self.folders[parent].note_written(name, meta.as_ref(), existed);
+        self.arrivals
+            .note_written(parent, name, Identity::of_entry(path), existed);
     }
 
     /// Copies `src` to `dst`, in the folder that `parent` is the index of. Returns `Ok(false)` when
@@ -668,10 +516,11 @@ impl Job<'_> {
         if src_meta.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
             return Ok(Some(existed));
         }
+        let entry = Identity::of(&existing);
         let is_written = if existing.is_dir() {
-            self.known_folder(parent, name, &existing).is_some()
+            self.arrivals.known_folder(parent, name, entry).is_some()
         } else {
-            self.folders[parent].has_written(name, &existing)
+            self.arrivals.has_written(parent, name, entry)
         };
         if is_written {
             policy = ConflictPolicy::KeepBoth;
@@ -802,20 +651,6 @@ impl Job<'_> {
 mod tests {
     use super::*;
 
-    fn test_dir(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("kwati_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir(&path).unwrap();
-        path
-    }
-
-    fn create(path: &Path, content: &str, modified: SystemTime) -> fs::Metadata {
-        fs::write(path, content).unwrap();
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(modified).unwrap();
-        fs::symlink_metadata(path).unwrap()
-    }
-
     #[cfg(unix)]
     #[test]
     fn only_a_file_system_that_cannot_sync_is_excused() {
@@ -833,80 +668,5 @@ mod tests {
         ] {
             assert!(!excused(code), "{code}");
         }
-    }
-
-    /// Each file shares one thing with the one that was written, which is all that some file
-    /// systems leave to go by.
-    #[test]
-    fn a_written_file_is_known_by_name_inode_or_version() {
-        let dir = test_dir("known_by");
-        let time = |seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-        let written = create(&dir.join("written"), "content", time(1_000));
-        let other = create(&dir.join("other"), "other content", time(2_000));
-        let same_version = create(&dir.join("version"), "CONTENT", time(1_000));
-        #[cfg(unix)]
-        let same_inode = create(&dir.join("written"), "longer content", time(3_000));
-        fs::remove_dir_all(&dir).unwrap();
-        let mut folder = Folder::default();
-        folder.note_written("Name".as_ref(), Some(&written), false);
-
-        assert!(folder.has_written("nAME".as_ref(), &other));
-        assert!(folder.has_written("free".as_ref(), &same_version));
-        #[cfg(unix)]
-        assert!(folder.has_written("free".as_ref(), &same_inode));
-        assert!(!folder.has_written("free".as_ref(), &other));
-    }
-
-    #[test]
-    fn a_listed_name_is_written_only_by_itself_or_under_an_unlisted_one() {
-        let dir = test_dir("listed_names");
-        // They all have one length and time, as on a file system without times.
-        let create = |name| create(&dir.join(name), "", SystemTime::UNIX_EPOCH);
-        let [old, ..] = ["a", "b", "c"].map(create);
-        let mut folder = Folder::of(&dir);
-        let new = create("new");
-        fs::remove_dir_all(&dir).unwrap();
-
-        folder.note_written("new".as_ref(), Some(&new), false);
-        folder.note_written("a".as_ref(), Some(&new), true);
-        assert!(folder.has_written("a".as_ref(), &old));
-        assert!(!folder.has_written("b".as_ref(), &old));
-        assert!(!folder.has_written("B".as_ref(), &old));
-
-        folder.note_written("C".as_ref(), Some(&new), true);
-        assert!(folder.has_written("c".as_ref(), &old));
-        assert!(!folder.has_written("b".as_ref(), &old));
-
-        folder.note_written("another form of b".as_ref(), Some(&new), true);
-        assert!(folder.has_written("b".as_ref(), &old));
-        assert!(folder.has_written("B".as_ref(), &old));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_listed_name_whose_entry_was_deleted_may_lead_to_a_written_file() {
-        let dir = test_dir("deleted_entry");
-        let old = create(&dir.join("a"), "", SystemTime::UNIX_EPOCH);
-        let mut folder = Folder::of(&dir);
-        let new = create(&dir.join("new"), "", SystemTime::UNIX_EPOCH);
-        fs::remove_dir_all(&dir).unwrap();
-
-        folder.note_written("A".as_ref(), Some(&new), false);
-        assert!(folder.has_written("a".as_ref(), &new));
-        assert!(!folder.has_written("a".as_ref(), &old));
-    }
-
-    #[test]
-    fn a_folder_is_known_by_a_name_that_differs_in_case_unless_both_are_listed() {
-        let dir = test_dir("listed_folders");
-        fs::create_dir(dir.join("a")).unwrap();
-        let mut folder = Folder::of(&dir);
-        fs::remove_dir_all(&dir).unwrap();
-
-        folder.note_folder("A".as_ref(), 1, false);
-        assert_eq!(folder.folder("a".as_ref()), None);
-
-        folder.note_folder("A".as_ref(), 1, true);
-        assert_eq!(folder.folder("a".as_ref()), Some(1));
     }
 }

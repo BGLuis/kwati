@@ -677,6 +677,8 @@ struct AliasingBackend {
     denies_id: fn(&Path) -> bool,
     /// As FTP does: `stat` looks for the exact name in the listing of the parent.
     stats_by_listing: bool,
+    /// As Samba does for names that Windows cannot hold, which it gives another name.
+    lists_twice: fn(&Path) -> bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -696,6 +698,7 @@ impl AliasingBackend {
             tells,
             denies_id: |_| false,
             stats_by_listing: false,
+            lists_twice: |_| false,
         }
     }
 
@@ -733,7 +736,11 @@ impl AliasingBackend {
 
 impl Backend for AliasingBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
-        self.files.list(&self.real(location))
+        let mut entries = self.files.list(&self.real(location))?.into_entries();
+        let twins = entries.iter().filter(|e| (self.lists_twice)(e.path()));
+        let twins: Vec<_> = twins.cloned().collect();
+        entries.extend(twins);
+        Ok(Listing::new(entries))
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
@@ -1281,4 +1288,92 @@ fn a_local_folder_that_holds_links_to_folders_is_moved_to_a_server() {
     assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
     assert!(!src.exists());
     assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+}
+
+/// Both are kept, as the user only agreed to replace what was there.
+#[test]
+fn entries_whose_names_are_one_for_the_server_all_arrive() {
+    let entries = [
+        ("/docs", None),
+        ("/docs/A.txt", Some("upper")),
+        ("/docs/a.txt", Some("lower")),
+        ("/docs/Sub", None),
+        ("/docs/Sub/f", Some("in upper")),
+        ("/docs/sub", None),
+        ("/docs/sub/f", Some("in lower")),
+    ];
+    let new = ["upper", "lower", "in upper", "in lower"];
+    for moves in [true, false] {
+        for policy in SKIP_AND_REPLACE {
+            for (old, replaced) in [(false, false), (true, policy == ConflictPolicy::Replace)] {
+                let src = MemBackend::with(&entries);
+                let mut nodes = vec![("/b", None)];
+                if old {
+                    nodes.extend([("/b/docs", None), ("/b/docs/a.txt", Some("old"))]);
+                    nodes.extend([("/b/docs/sub", None), ("/b/docs/sub/f", Some("old"))]);
+                }
+                let dst = AliasingBackend::ignoring_case(&nodes, false);
+                let transfer = if moves { move_between } else { copy_between };
+
+                transfer(
+                    &src,
+                    &remote("/docs"),
+                    &dst,
+                    &remote("/b"),
+                    &options(policy),
+                    &mut |_| {},
+                )
+                .unwrap();
+
+                let case = format!("{moves} {policy:?} {old}");
+                let contents = |nodes: BTreeMap<PathBuf, Option<Vec<u8>>>| {
+                    let files = nodes.into_values().flatten();
+                    let mut files: Vec<_> = files
+                        .map(|content| String::from_utf8(content).unwrap())
+                        .collect();
+                    files.sort();
+                    files
+                };
+                let arrived = contents(dst.nodes());
+                let left = contents(src.tree.lock().unwrap().clone());
+                let mut expected = new.map(String::from).to_vec();
+                expected.sort();
+                if old && !replaced {
+                    assert_eq!(arrived, ["old", "old"], "{case}");
+                    assert_eq!(left, expected, "{case}");
+                } else {
+                    assert_eq!(arrived, expected, "{case}");
+                    assert_eq!(left.is_empty(), moves, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_lists_two_entries_under_one_name_is_refused() {
+    let dir = TestDir::new("listed_twice");
+    for transfer in [move_between, copy_between] {
+        let nodes = [
+            ("/docs", None),
+            ("/docs/sub", None),
+            ("/docs/sub/N~1", Some("n")),
+        ];
+        let mut src = AliasingBackend::new(&nodes, Path::to_path_buf, Tells::Nothing);
+        src.lists_twice = |path| path.ends_with("N~1");
+        let before = src.nodes();
+
+        let result = transfer(
+            &src,
+            &remote("/docs"),
+            &LocalBackend::new(),
+            &Location::Local(dir.path.clone()),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.unwrap_err().to_string().contains("N~1"));
+        assert_eq!(src.nodes(), before);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
+    }
 }

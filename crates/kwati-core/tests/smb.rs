@@ -861,3 +861,78 @@ fn smb_entries_with_names_that_windows_cannot_hold_are_deleted() {
     linked.delete("dest").unwrap();
     assert_eq!(linked.entries("dest*"), "");
 }
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kwati_smb_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn location(&self) -> Location {
+        Location::Local(self.0.clone())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Only a local file system that tells the two names apart has both.
+#[cfg(target_os = "linux")]
+#[test]
+fn smb_names_that_differ_only_in_case_all_arrive() {
+    let s = Server::new();
+    s.backend.create_dir(&s.at("docs")).unwrap();
+    s.put("docs/a.txt", b"old");
+    let local = TempDir::new("case");
+    for folder in ["docs", "docs/Sub", "docs/sub"] {
+        fs::create_dir(local.0.join(folder)).unwrap();
+    }
+    let files = ["docs/A.txt", "docs/Sub/f", "docs/a.txt", "docs/sub/f"];
+    for file in files {
+        fs::write(local.0.join(file), file).unwrap();
+    }
+
+    move_between(
+        &LocalBackend::default(),
+        &local.location().join("docs".as_ref()),
+        &s.backend,
+        &remote(&s.dir),
+        &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let arrived = [
+        "docs/a.txt",
+        "docs/a (1).txt",
+        "docs/sub/f",
+        "docs/sub/f (1)",
+    ];
+    let mut contents = arrived.map(|name| String::from_utf8(s.get(name)).unwrap());
+    contents.sort();
+    assert_eq!(contents, files);
+    assert!(!local.0.join("docs").exists());
+}
+
+/// Samba lists both under one other name.
+#[test]
+fn smb_a_folder_with_two_names_that_windows_cannot_hold_is_kept() {
+    let script =
+        "mkdir -p t/sub dest && printf 1 > 't/sub/Notes: a' && printf 2 > 't/sub/notes: a'";
+    let Some(linked) = Linked::with_script(script) else {
+        return;
+    };
+    let before = linked.entries("t*");
+
+    linked.move_to_dest("t").unwrap_err();
+
+    assert_eq!(linked.entries("t*"), before);
+    assert_eq!(linked.entries("dest*"), "./dest\n");
+}

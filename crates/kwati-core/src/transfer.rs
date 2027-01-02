@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::arrivals::{Arrivals, Identity};
 use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
@@ -164,10 +165,11 @@ fn run(
         created: Vec::new(),
         merged: HashMap::new(),
         moved: HashSet::new(),
+        arrivals: Arrivals::new(),
         buf: Vec::new(),
     };
     job.report();
-    match job.entry(from, &target) {
+    match job.entry(from, &target, Arrivals::RECEIVER) {
         Ok(true) => {
             let done = Done {
                 folders: job.folders,
@@ -425,7 +427,9 @@ fn list_all(backend: &dyn Backend, location: &Location) -> Result<Listing, Backe
     backend.list_with_options(location, &ListOptions::default().show_hidden(true))
 }
 
-/// Adds to `folders` those found on the way, each after the one that holds it.
+/// Adds to `folders` those found on the way, each after the one that holds it. Fails where two
+/// entries have one name, as Samba may give to names that Windows cannot hold: only one of them can
+/// be read, and the other would be lost with its folder.
 fn size_of(
     backend: &dyn Backend,
     location: &Location,
@@ -436,7 +440,12 @@ fn size_of(
         EntryKind::Dir => {
             folders.push(location.clone());
             let mut sum = 0;
-            for entry in list_all(backend, location)?.iter() {
+            let mut names = HashSet::new();
+            let listing = list_all(backend, location)?;
+            for entry in listing.iter() {
+                if !names.insert(entry.name()) {
+                    return Err(listed_twice(&location.join(entry.name())));
+                }
                 sum += size_of(backend, &location.join(entry.name()), folders)?;
             }
             Ok(sum)
@@ -444,6 +453,12 @@ fn size_of(
         EntryKind::File => Ok(meta.len),
         EntryKind::Symlink => Ok(0),
     }
+}
+
+fn listed_twice(location: &Location) -> BackendError {
+    let path = location.path().display();
+    let message = format!("the server lists two entries as {path} and opens only one of them");
+    io::Error::new(io::ErrorKind::InvalidData, message).into()
 }
 
 fn with_file_name(location: &Location, name: OsString) -> Location {
@@ -480,6 +495,14 @@ fn unique_location(backend: &dyn Backend, dst: &Location) -> Result<Location, Ba
     unreachable!("unbounded range")
 }
 
+/// `len` is that of a file on a server.
+fn identity_of(location: &Location, len: Option<u64>) -> Identity {
+    match location {
+        Location::Local(path) => Identity::of_entry(path),
+        Location::Remote { .. } => len.map(Identity::of_length).unwrap_or_default(),
+    }
+}
+
 struct Job<'a> {
     src: &'a dyn Backend,
     dst: &'a dyn Backend,
@@ -497,6 +520,8 @@ struct Job<'a> {
     created: Vec<Location>,
     merged: HashMap<Location, bool>,
     moved: HashSet<Location>,
+    /// Stays empty under `KeepBoth`, which never replaces anything.
+    arrivals: Arrivals,
     buf: Vec<u8>,
 }
 
@@ -527,8 +552,47 @@ impl Job<'_> {
         }
     }
 
-    /// Returns `Ok(false)` when cancelled.
-    fn entry(&mut self, from: &Location, to: &Location) -> Result<bool, BackendError> {
+    /// Gives the index in `arrivals` of the folder `path`, which the job is about to fill.
+    fn enter_folder(
+        &mut self,
+        parent: usize,
+        path: &Location,
+        existed: bool,
+    ) -> Result<usize, BackendError> {
+        if self.options.policy == ConflictPolicy::KeepBoth {
+            return Ok(Arrivals::RECEIVER);
+        }
+        let name = path.file_name().unwrap_or_default();
+        let entry = identity_of(path, None);
+        if let Some(known) = self.arrivals.known_folder(parent, name, entry) {
+            return Ok(known);
+        }
+        let names = if existed {
+            let listing = list_all(self.dst, path)?.into_iter();
+            Some(listing.map(|entry| entry.name).collect())
+        } else {
+            None
+        };
+        Ok(self.arrivals.add_folder(parent, name, entry, names))
+    }
+
+    fn note_written(&mut self, parent: usize, path: &Location, len: u64, existed: bool) {
+        if self.options.policy == ConflictPolicy::KeepBoth {
+            return;
+        }
+        let name = path.file_name().unwrap_or_default();
+        let entry = identity_of(path, Some(len));
+        self.arrivals.note_written(parent, name, entry, existed);
+    }
+
+    /// Copies `from` to `to`, in the folder that `parent` is the index of. Returns `Ok(false)` when
+    /// cancelled.
+    fn entry(
+        &mut self,
+        from: &Location,
+        to: &Location,
+        parent: usize,
+    ) -> Result<bool, BackendError> {
         if self.cancelled() {
             return Ok(false);
         }
@@ -541,7 +605,7 @@ impl Job<'_> {
         if meta.kind == EntryKind::Dir && !self.scanned.contains(from) {
             return Ok(true);
         }
-        let Some(to) = self.resolve_conflict(from, &meta, to)? else {
+        let Some(to) = self.resolve_conflict(from, &meta, to, parent)? else {
             self.done += size_of(self.src, from, &mut Vec::new())?;
             self.report();
             return Ok(true);
@@ -549,25 +613,28 @@ impl Job<'_> {
         self.moved.insert(from.clone());
 
         if meta.kind == EntryKind::Dir {
-            if stat_if_exists(self.dst, &to)?.is_none() {
+            let existed = stat_if_exists(self.dst, &to)?.is_some();
+            if existed {
+                self.merged.insert(to.clone(), false);
+            } else {
                 self.dst.create_dir(&to)?;
                 self.put(&to);
                 self.created.push(to.clone());
-            } else {
-                self.merged.insert(to.clone(), false);
             }
             // Tells later whether the folder is still the one that was copied.
             if self.removes_source {
                 self.ids.get(from)?;
             }
+            let folder = self.enter_folder(parent, &to, existed)?;
             for entry in list_all(self.src, from)?.iter() {
-                if !self.entry(&from.join(entry.name()), &to.join(entry.name()))? {
+                let name = entry.name();
+                if !self.entry(&from.join(name), &to.join(name), folder)? {
                     return Ok(false);
                 }
             }
             Ok(true)
         } else {
-            self.file(from, &to)
+            self.file(from, &to, parent)
         }
     }
 
@@ -577,15 +644,27 @@ impl Job<'_> {
         from: &Location,
         src: &EntryMeta,
         to: &Location,
+        parent: usize,
     ) -> Result<Option<Location>, BackendError> {
         let Some(existing) = stat_if_exists(self.dst, to)? else {
             return Ok(Some(to.clone()));
         };
         let src_is_dir = src.kind == EntryKind::Dir;
         let existing_is_dir = existing.kind == EntryKind::Dir;
-        let policy = self.options.policy;
+        let mut policy = self.options.policy;
         if src_is_dir && existing_is_dir && policy != ConflictPolicy::KeepBoth {
             return Ok(Some(to.clone()));
+        }
+        let name = to.file_name().unwrap_or_default();
+        let is_written = if existing_is_dir {
+            let entry = identity_of(to, None);
+            self.arrivals.known_folder(parent, name, entry).is_some()
+        } else {
+            let entry = identity_of(to, Some(existing.len));
+            self.arrivals.has_written(parent, name, entry)
+        };
+        if is_written {
+            policy = ConflictPolicy::KeepBoth;
         }
         match policy {
             ConflictPolicy::Skip => Ok(None),
@@ -606,7 +685,12 @@ impl Job<'_> {
         }
     }
 
-    fn file(&mut self, from: &Location, to: &Location) -> Result<bool, BackendError> {
+    fn file(
+        &mut self,
+        from: &Location,
+        to: &Location,
+        parent: usize,
+    ) -> Result<bool, BackendError> {
         let existed = stat_if_exists(self.dst, to)?.is_some();
         let partial = partial_location(to);
         let mut reader = self.src.open_read(from)?;
@@ -616,6 +700,7 @@ impl Job<'_> {
         if self.buf.len() < chunk_size {
             self.buf.resize(chunk_size, 0);
         }
+        let mut len = 0;
         loop {
             if self.cancelled() {
                 return Ok(false);
@@ -625,6 +710,7 @@ impl Job<'_> {
                 break;
             }
             writer.write_all(&self.buf[..n])?;
+            len += n as u64;
             self.done += n as u64;
             self.report();
         }
@@ -633,6 +719,7 @@ impl Job<'_> {
         self.dst.rename(&partial, to)?;
         self.created.pop();
         self.put(to);
+        self.note_written(parent, to, len, existed);
         if !existed {
             self.created.push(to.clone());
         }
