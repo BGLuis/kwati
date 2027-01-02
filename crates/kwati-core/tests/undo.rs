@@ -128,6 +128,31 @@ fn undo_move() {
 
 /// `/dev/shm` is a file system of its own, so the move copies.
 #[cfg(target_os = "linux")]
+/// Two spellings of one folder give the two items the same place to go back to, which shows once the
+/// first is there.
+#[cfg(unix)]
+#[test]
+fn undoing_a_move_never_writes_over_what_came_to_the_original_path_meanwhile() {
+    let dir = TestDir::new("undo_move_taken");
+    let (src, alias) = (dir.path.join("src"), dir.path.join("alias"));
+    std::fs::create_dir(&src).unwrap();
+    std::os::unix::fs::symlink(&src, &alias).unwrap();
+    let moved = [("one", src.join("f")), ("two", alias.join("f"))].map(|(name, original)| {
+        let current = dir.path.join(name);
+        std::fs::write(&current, name).unwrap();
+        let snapshot = kwati_core::PathSnapshot::capture(&current).unwrap();
+        (original, current, snapshot)
+    });
+    let mut stack = UndoStack::new();
+    stack.record_move(moved.into());
+
+    let err = stack.undo().unwrap_err().to_string();
+
+    assert!(err.contains("now exists"), "{err}");
+    assert_eq!(std::fs::read(src.join("f")).unwrap(), b"one");
+    assert_eq!(std::fs::read(dir.path.join("two")).unwrap(), b"two");
+}
+
 #[test]
 fn undoing_a_move_across_drives_never_writes_over_what_stayed_behind() {
     let dir = TestDir::new("undo_partial_move");

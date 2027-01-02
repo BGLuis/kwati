@@ -485,7 +485,7 @@ fn undo_rename(from: &Path, to: &Path, snapshot: &PathSnapshot) -> io::Result<()
             ),
         ));
     }
-    fs::rename(to, from)
+    put_back(to, from)
 }
 
 fn undo_create_dir(path: &Path) -> io::Result<()> {
@@ -627,8 +627,23 @@ fn undo_move(entries: &[MovedEntry]) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames to the original path `to`, which others may have taken since it was checked.
+fn put_back(from: &Path, to: &Path) -> io::Result<()> {
+    rename_noreplace(from, to).map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => io::Error::new(
+            err.kind(),
+            format!(
+                "cannot undo: original path {} now exists; {} was kept",
+                to.display(),
+                from.display()
+            ),
+        ),
+        _ => err,
+    })
+}
+
 fn move_path_back(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    match put_back(from, to) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             let parent = to.parent().expect("validated in undo_move");
@@ -637,7 +652,7 @@ fn move_path_back(from: &Path, to: &Path) -> io::Result<()> {
             let options = CopyOptions::new(ConflictPolicy::KeepBoth, cancel);
             let moved = move_entry_tracked(from, parent, &options, &mut |_| {})?;
             match moved.created {
-                Some(path) if path != to => rename_noreplace(&path, to),
+                Some(path) if path != to => put_back(&path, to),
                 _ => Ok(()),
             }
         }
