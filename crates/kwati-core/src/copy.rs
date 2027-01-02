@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::arrivals::{Arrivals, Identity, Target};
+use crate::arrivals::{Arrivals, Found, Identity, Target};
 use crate::delete::remove_file_or_link;
 use crate::rename_noreplace;
 use crate::same_dir::{
@@ -502,7 +502,7 @@ impl Job<'_> {
     }
 
     /// Gives the index in `arrivals` of the existing folder `path`, which the job is about to fill.
-    fn enter_folder(&mut self, parent: usize, path: &Path, existed: bool) -> usize {
+    fn enter_folder(&mut self, parent: usize, path: &Path, found: Found) -> usize {
         if self.options.policy == ConflictPolicy::KeepBoth {
             return Arrivals::RECEIVER;
         }
@@ -511,11 +511,13 @@ impl Job<'_> {
         if let Some(known) = self.arrivals.known_folder(parent, name, entry) {
             return known;
         }
-        let names = existed.then(|| {
+        let names = if found == Found::Folder {
             let entries = fs::read_dir(path).into_iter().flatten().flatten();
             entries.map(|entry| entry.file_name()).collect()
-        });
-        self.arrivals.add_folder(parent, name, entry, names)
+        } else {
+            Vec::new()
+        };
+        self.arrivals.add_folder(parent, name, entry, found, names)
     }
 
     fn note_written(&mut self, parent: usize, path: &Path, existed: bool) {
@@ -557,7 +559,7 @@ impl Job<'_> {
                 self.created.push(dst.clone());
             }
             self.will_write_in(&dst);
-            let folder = self.enter_folder(parent, &dst, target.existed);
+            let folder = self.enter_folder(parent, &dst, target.found);
             for child in fs::read_dir(src)? {
                 let child = child?;
                 if !self.entry(&child.path(), &dst.join(child.file_name()), folder)? {
@@ -567,7 +569,7 @@ impl Job<'_> {
             Ok(true)
         } else {
             #[cfg(unix)]
-            self.symlink(src, &dst, parent, target.existed)?;
+            self.symlink(src, &dst, parent, target.found.existed())?;
             Ok(true)
         }
     }
@@ -587,14 +589,16 @@ impl Job<'_> {
             }
             Err(err) => return Err(err),
         };
-        let existed = Target {
-            existed: true,
-            ..Target::at(dst.to_path_buf())
+        let found = |found| {
+            Some(Target {
+                found,
+                ..Target::at(dst.to_path_buf())
+            })
         };
         let name = dst.file_name().unwrap_or_default();
         let mut policy = self.options.policy;
         if src_meta.is_dir() && existing.is_dir() && policy != ConflictPolicy::KeepBoth {
-            return Ok(Some(existed));
+            return Ok(found(Found::Folder));
         }
         let entry = Identity::of(&existing);
         let is_written = if existing.is_dir() {
@@ -610,10 +614,7 @@ impl Job<'_> {
             ConflictPolicy::Replace => {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
                 if src_meta.is_file() && !existing.is_dir() {
-                    return Ok(Some(Target {
-                        replaces: true,
-                        ..existed
-                    }));
+                    return Ok(found(Found::File));
                 }
                 if existing.is_dir() {
                     refuse_replacing_holder(&src.into(), &dst.into())?;
@@ -621,7 +622,7 @@ impl Job<'_> {
                 } else {
                     remove_file_or_link(dst, existing.file_type())?;
                 }
-                Ok(Some(existed))
+                Ok(found(Found::Removed))
             }
             ConflictPolicy::KeepBoth => Ok(Some(Target {
                 path: unique_name(dst),
@@ -684,10 +685,10 @@ impl Job<'_> {
             return Ok(true);
         };
         self.created.pop();
-        if !target.replaces {
+        if target.found != Found::File {
             self.created.push(dst.clone());
         }
-        self.note_written(parent, &dst, target.existed);
+        self.note_written(parent, &dst, target.found.existed());
         self.note_copied(src, meta);
         Ok(true)
     }
@@ -699,7 +700,7 @@ impl Job<'_> {
         target: &Target<PathBuf>,
     ) -> io::Result<Option<PathBuf>> {
         let mut dst = target.path.clone();
-        if target.replaces {
+        if target.found == Found::File {
             fs::rename(partial, &dst)?;
             return Ok(Some(dst));
         }

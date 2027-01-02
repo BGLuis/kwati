@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::arrivals::{Arrivals, Identity, Target};
+use crate::arrivals::{Arrivals, Found, Identity, Target};
 use crate::copy::{partial_names, Disk, Syncs};
 use crate::folder_ids::FolderIds;
 use crate::same_dir::{
@@ -726,7 +726,7 @@ impl Job<'_> {
         &mut self,
         parent: usize,
         path: &Location,
-        existed: bool,
+        found: Found,
     ) -> Result<usize, BackendError> {
         if self.options.policy == ConflictPolicy::KeepBoth {
             return Ok(Arrivals::RECEIVER);
@@ -736,13 +736,13 @@ impl Job<'_> {
         if let Some(known) = self.arrivals.known_folder(parent, name, entry) {
             return Ok(known);
         }
-        let names = if existed {
+        let names = if found == Found::Folder {
             let listing = list_all(self.dst, path)?.into_iter();
-            Some(listing.map(|entry| entry.name).collect())
+            listing.map(|entry| entry.name).collect()
         } else {
-            None
+            Vec::new()
         };
-        Ok(self.arrivals.add_folder(parent, name, entry, names))
+        Ok(self.arrivals.add_folder(parent, name, entry, found, names))
     }
 
     fn note_written(&mut self, parent: usize, path: &Location, len: u64, existed: bool) {
@@ -786,7 +786,7 @@ impl Job<'_> {
         self.moved.insert(from.clone(), version);
 
         let to = target.path;
-        if target.existed {
+        if target.found == Found::Folder {
             self.merged.insert(to.clone(), false);
         } else {
             self.dst.create_dir(&to)?;
@@ -800,7 +800,7 @@ impl Job<'_> {
         if self.removes_source {
             self.ids.get(from)?;
         }
-        let folder = self.enter_folder(parent, &to, target.existed)?;
+        let folder = self.enter_folder(parent, &to, target.found)?;
         for entry in list_source(self.src, from)?.iter() {
             let name = entry.name();
             if !self.entry(&from.join(name), &in_target(&to, name)?, folder)? {
@@ -821,15 +821,17 @@ impl Job<'_> {
         let Some(existing) = stat_if_exists(self.dst, to)? else {
             return Ok(Some(Target::at(to.clone())));
         };
-        let existed = Target {
-            existed: true,
-            ..Target::at(to.clone())
+        let found = |found| {
+            Some(Target {
+                found,
+                ..Target::at(to.clone())
+            })
         };
         let src_is_dir = src.kind == EntryKind::Dir;
         let existing_is_dir = existing.kind == EntryKind::Dir;
         let mut policy = self.options.policy;
         if src_is_dir && existing_is_dir && policy != ConflictPolicy::KeepBoth {
-            return Ok(Some(existed));
+            return Ok(found(Found::Folder));
         }
         let name = to.file_name().unwrap_or_default();
         let is_written = if existing_is_dir {
@@ -847,10 +849,7 @@ impl Job<'_> {
             ConflictPolicy::Replace => {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
                 if !src_is_dir && !existing_is_dir {
-                    return Ok(Some(Target {
-                        replaces: true,
-                        ..existed
-                    }));
+                    return Ok(found(Found::File));
                 }
                 if existing_is_dir {
                     refuse_replacing_holder(from, to)?;
@@ -858,7 +857,7 @@ impl Job<'_> {
                 }
                 self.dst
                     .delete_permanently(to, Confirmed::user_confirmed())?;
-                Ok(Some(Target::at(to.clone())))
+                Ok(found(Found::Removed))
             }
             ConflictPolicy::KeepBoth => {
                 let mut free = free_locations(self.dst, to);
@@ -936,8 +935,8 @@ impl Job<'_> {
         };
         self.created.pop();
         self.put(&to);
-        self.note_written(parent, &to, len, target.existed);
-        if !target.replaces {
+        self.note_written(parent, &to, len, target.found.existed());
+        if target.found != Found::File {
             self.created.push((to, EntryKind::File));
         }
         self.moved.insert(from.clone(), version);
@@ -952,7 +951,7 @@ impl Job<'_> {
         parent: usize,
     ) -> Result<Option<Location>, BackendError> {
         let mut to = target.path.clone();
-        if target.replaces {
+        if target.found == Found::File {
             self.dst.rename(partial, &to)?;
             return Ok(Some(to));
         }

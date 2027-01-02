@@ -12,10 +12,25 @@ pub(crate) struct Target<P> {
     pub(crate) path: P,
     /// The path that `path` is a free name for, or `path` itself.
     pub(crate) wanted: P,
-    /// Whether something was there, which the job merges into or takes the place of.
-    pub(crate) existed: bool,
-    /// Whether the policy decided to replace the file that is there.
-    pub(crate) replaces: bool,
+    pub(crate) found: Found,
+}
+
+/// What was at the path that an entry goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    Nothing,
+    /// A folder that the job merges into.
+    Folder,
+    /// A file or link that the finished file is to replace.
+    File,
+    /// Something that was deleted to make room for what the job makes there.
+    Removed,
+}
+
+impl Found {
+    pub(crate) fn existed(self) -> bool {
+        self != Found::Nothing
+    }
 }
 
 impl<P: Clone> Target<P> {
@@ -23,8 +38,7 @@ impl<P: Clone> Target<P> {
         Self {
             path: wanted.clone(),
             wanted,
-            existed: false,
-            replaces: false,
+            found: Found::Nothing,
         }
     }
 }
@@ -145,22 +159,22 @@ impl Arrivals {
             || entry.inode.is_none() && (holder.is_unsure || holder.may_have_made(name))
     }
 
-    /// Adds a folder that is not known yet and gives its index. `listed` holds the names in it when
-    /// the job merges into it, which is `None` when the job created it.
+    /// Adds a folder that is not known yet and gives its index. `listed` holds the names in it
+    /// before, if the job merges into it.
     pub(crate) fn add_folder(
         &mut self,
         parent: usize,
         name: &OsStr,
         entry: Identity,
-        listed: Option<Vec<OsString>>,
+        found: Found,
+        listed: Vec<OsString>,
     ) -> usize {
         let index = self.folders.len();
-        let existed = listed.is_some();
         let holder = &mut self.folders[parent];
-        let is_unsure =
-            existed && (holder.is_unsure || entry.inode.is_none() && holder.may_have_made(name));
-        holder.note_folder(name, index, existed);
-        let mut folder = Folder::of(listed.unwrap_or_default());
+        let is_unsure = found == Found::Folder
+            && (holder.is_unsure || entry.inode.is_none() && holder.may_have_made(name));
+        holder.note_folder(name, index, found.existed());
+        let mut folder = Folder::of(listed);
         folder.is_unsure = is_unsure;
         self.folders.push(folder);
         if let Some(inode) = entry.inode {
@@ -393,16 +407,20 @@ mod tests {
     fn an_unknown_folder_without_an_inode_may_be_one_that_was_filled() {
         let mut arrivals = Arrivals::new();
         let none = Identity::default();
-        let names = |names: &[&str]| Some(names.iter().map(OsString::from).collect());
-        let add = |arrivals: &mut Arrivals, parent, name: &str, listed| {
-            arrivals.add_folder(parent, name.as_ref(), none, listed)
+        let add = |arrivals: &mut Arrivals, parent, name: &str, listed: &[&str]| {
+            let found = match listed {
+                [] => Found::Nothing,
+                _ => Found::Folder,
+            };
+            let listed = listed.iter().map(OsString::from).collect();
+            arrivals.add_folder(parent, name.as_ref(), none, found, listed)
         };
         let file = Identity::of_length(1);
-        let root = add(&mut arrivals, 0, "root", names(&["old"]));
-        let first = add(&mut arrivals, root, "other", None);
-        let listed = add(&mut arrivals, root, "OLD", names(&["f", "sub"]));
-        let unlisted = add(&mut arrivals, root, "one form", names(&["f", "sub"]));
-        let inner = add(&mut arrivals, unlisted, "sub", names(&["f"]));
+        let root = add(&mut arrivals, 0, "root", &["old"]);
+        let first = add(&mut arrivals, root, "other", &[]);
+        let listed = add(&mut arrivals, root, "OLD", &["f", "sub"]);
+        let unlisted = add(&mut arrivals, root, "one form", &["f", "sub"]);
+        let inner = add(&mut arrivals, unlisted, "sub", &["f"]);
 
         for (folder, expected) in [
             (first, false),

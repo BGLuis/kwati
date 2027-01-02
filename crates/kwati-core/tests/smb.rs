@@ -25,7 +25,7 @@ use kwati_core::{
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -919,6 +919,73 @@ fn smb_names_that_differ_only_in_case_all_arrive() {
     contents.sort();
     assert_eq!(contents, files);
     assert!(!local.0.join("docs").exists());
+}
+
+/// The server lists the name of what is replaced, in either letter case.
+#[cfg(target_os = "linux")]
+#[test]
+fn smb_what_took_the_place_of_another_kind_is_not_replaced_by_its_second_name() {
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["a/old"], &["A", "a"]),
+        (&["A"], &["a/f", "a/g", "A"]),
+        (&["a"], &["A/f", "a/f"]),
+    ];
+    for (old, new) in cases {
+        let s = Server::new();
+        let local = TempDir::new("kinds");
+        s.backend.create_dir(&s.at("t")).unwrap();
+        for file in old {
+            if let Some((folder, _)) = file.split_once('/') {
+                s.backend.create_dir(&s.at(&format!("t/{folder}"))).unwrap();
+            }
+            s.put(&format!("t/{file}"), b"old");
+        }
+        for file in new {
+            let path = local.0.join("t").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+
+        move_between(
+            &LocalBackend::default(),
+            &local.location().join("t".as_ref()),
+            &s.backend,
+            &remote(&s.dir),
+            &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // Where they are depends on the order in which the local folder is read.
+        let back = TempDir::new("kinds_back");
+        copy_between(
+            &s.backend,
+            &s.at("t"),
+            &LocalBackend::default(),
+            &back.location(),
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut arrived = contents_of(&back.0);
+        arrived.sort();
+        let mut expected: Vec<_> = new.iter().map(|name| name.to_string()).collect();
+        expected.sort();
+        assert_eq!(arrived, expected, "{old:?}");
+    }
+}
+
+/// The contents of all files in `dir` and the folders in it.
+#[cfg(target_os = "linux")]
+fn contents_of(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let inside = entries.map(|path| match path.is_dir() {
+        true => contents_of(&path),
+        false => vec![fs::read_to_string(path).unwrap()],
+    });
+    inside.flatten().collect()
 }
 
 /// Samba lists both under one other name.
