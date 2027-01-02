@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -96,12 +97,13 @@ pub fn copy_entry_tracked(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<Transferred> {
-    copy_entry_with(src, dest_dir, options, on_progress, None, &Disk::REAL)
+    copy_entry_with(src, dest_dir, options, on_progress, None)
 }
 
 pub(crate) type OnEntry<'a> = &'a mut dyn FnMut(&Path, &fs::Metadata);
 
 /// The last steps of writing, where a full disk, a quota or a lost network mount may first show.
+#[derive(Clone, Copy)]
 pub(crate) struct Disk {
     pub(crate) close: fn(fs::File) -> io::Result<()>,
     pub(crate) sync: fn(&fs::File) -> io::Result<()>,
@@ -189,26 +191,44 @@ fn sync_file_system(_file: &fs::File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// Gets what a job writes onto the disk before the source is removed. Syncing a file system once
-/// takes a fraction of the time that syncing each file does.
-pub(crate) struct Syncs<'a> {
-    disk: &'a Disk,
+/// Gets what one or more jobs write onto the disk before the sources are removed. Syncing a file
+/// system once takes a fraction of the time that syncing each file does.
+pub(crate) struct Syncs {
+    disk: Disk,
     each_file: bool,
+    /// Whether [`Syncs::finish`] waits for the last of several jobs.
+    pub(crate) is_shared: bool,
     /// Each file system that is written to, by device, as a folder opened before.
     file_systems: Vec<(u64, fs::File)>,
     /// The folders that files which were synced one by one went to, for the names of those.
-    folders: Vec<PathBuf>,
+    folders: HashSet<PathBuf>,
 }
 
-impl<'a> Syncs<'a> {
-    /// A file `alone` does not have to wait for what others write.
-    pub(crate) fn new(disk: &'a Disk, alone: bool) -> Self {
+impl Syncs {
+    pub(crate) fn new(disk: Disk, is_shared: bool) -> Self {
         Self {
             disk,
-            each_file: alone,
+            each_file: false,
+            is_shared,
             file_systems: Vec::new(),
-            folders: Vec::new(),
+            folders: HashSet::new(),
         }
+    }
+
+    /// Begins a job that writes in `dir`, of one file or more. A file alone does not have to wait
+    /// for what others write.
+    pub(crate) fn start_job(&mut self, dir: &Path, is_file: bool) {
+        if !self.is_shared {
+            self.each_file = is_file;
+        }
+        self.will_write_in(dir);
+    }
+
+    pub(crate) fn finish_job(&self) -> io::Result<()> {
+        if self.is_shared {
+            return Ok(());
+        }
+        self.finish()
     }
 
     /// Prepares [`Syncs::finish`] for what goes into the folder `dir`.
@@ -226,7 +246,7 @@ impl<'a> Syncs<'a> {
             }
         }
         self.each_file = true;
-        self.folders.push(dir.to_path_buf());
+        self.folders.insert(dir.to_path_buf());
     }
 
     /// Syncs a finished file, if [`Syncs::finish`] would not.
@@ -256,17 +276,16 @@ impl<'a> Syncs<'a> {
     }
 }
 
-/// [`copy_entry`] for a caller that removes the source afterwards when it gives `on_entry`. That
+/// [`copy_entry`] for a caller that removes the source afterwards when it gives `moving`. The first
 /// gets each entry of the source that is copied, with the metadata from just before; those skipped
-/// or not seen are left out. The copy is then on the disk when this returns, though on Windows the
-/// new names may not be.
+/// or not seen are left out. The copy is then on the disk once the second finishes, though on Windows
+/// the new names may not be.
 pub(crate) fn copy_entry_with(
     src: &Path,
     dest_dir: &Path,
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
-    on_entry: Option<OnEntry>,
-    disk: &Disk,
+    moving: Option<(OnEntry, &mut Syncs)>,
 ) -> io::Result<Transferred> {
     let name = src
         .file_name()
@@ -284,13 +303,16 @@ pub(crate) fn copy_entry_with(
             Err(err) => Err(err),
         },
     )?;
-    let is_file = fs::symlink_metadata(src)?.is_file();
+    let (on_entry, mut syncs) = moving.unzip();
+    if let Some(syncs) = &mut syncs {
+        syncs.start_job(dest_dir, fs::symlink_metadata(src)?.is_file());
+    }
     let existed = fs::symlink_metadata(&target).is_ok();
     let mut job = Job {
         options,
         on_progress,
-        disk,
-        syncs: on_entry.as_ref().map(|_| Syncs::new(disk, is_file)),
+        disk: syncs.as_ref().map_or(Disk::REAL, |syncs| syncs.disk),
+        syncs,
         on_entry: on_entry.map(|on_entry| on_entry as _),
         done: 0,
         total: size_of(src)?,
@@ -299,12 +321,13 @@ pub(crate) fn copy_entry_with(
         buf: Vec::new(),
     };
     job.report();
-    job.will_write_in(dest_dir);
     let copied = job
         .entry(src, &target, Arrivals::RECEIVER)
         .and_then(|completed| {
             if completed {
-                job.syncs.as_ref().map_or(Ok(()), Syncs::finish)?;
+                job.syncs
+                    .as_ref()
+                    .map_or(Ok(()), |syncs| syncs.finish_job())?;
             }
             Ok(completed)
         });
@@ -435,8 +458,8 @@ struct Job<'a> {
     options: &'a CopyOptions,
     on_progress: &'a mut dyn FnMut(Progress),
     on_entry: Option<OnEntry<'a>>,
-    disk: &'a Disk,
-    syncs: Option<Syncs<'a>>,
+    disk: Disk,
+    syncs: Option<&'a mut Syncs>,
     done: u64,
     total: u64,
     created: Vec<PathBuf>,
@@ -708,11 +731,10 @@ impl Job<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn only_a_file_system_that_cannot_sync_is_excused() {
         let excused = |code| unless_unsupported(Err(io::Error::from_raw_os_error(code))).is_ok();

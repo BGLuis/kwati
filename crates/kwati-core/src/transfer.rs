@@ -32,8 +32,8 @@ pub fn copy_between(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<CopyOutcome, BackendError> {
-    let known = Known::new(src, from, dest_dir, None)?;
-    run(src, from, dst, dest_dir, &known, options, on_progress).map(|(outcome, _)| outcome)
+    let known = &mut Known::new(src, from, dest_dir, None)?;
+    run(src, from, dst, dest_dir, known, options, on_progress).map(|(outcome, _)| outcome)
 }
 
 /// [`copy_between`], then removes the source once the copy completed. Entries skipped by
@@ -62,67 +62,112 @@ fn move_between_on(
     on_progress: &mut dyn FnMut(Progress),
     disk: &Disk,
 ) -> Result<CopyOutcome, BackendError> {
+    let syncs = &mut Syncs::new(*disk, false);
+    let (outcome, copied) = copy_to_move(src, from, dst, dest_dir, options, on_progress, syncs)?;
+    if let Some(copied) = copied {
+        let mut kept = Vec::new();
+        copied.remove_source(&mut kept)?;
+        refuse_changed(&kept)?;
+    }
+    Ok(outcome)
+}
+
+/// All of a move but the removal of the source, which is left to do when this returns what was
+/// copied. `syncs` has to finish before.
+pub(crate) fn copy_to_move<'a>(
+    src: &'a dyn Backend,
+    from: &Location,
+    dst: &dyn Backend,
+    dest_dir: &Location,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    syncs: &mut Syncs,
+) -> Result<(CopyOutcome, Option<Copied<'a>>), BackendError> {
     // Replacing the target with `from` and then removing `from` would delete the only copy.
-    let known = Known::new(src, from, dest_dir, Some(disk))?;
+    let mut known = Known::new(src, from, dest_dir, Some(syncs))?;
     let is_in_dest = match from.parent() {
         _ if is_already_in(&known.real_from, &known.real_dest) => true,
         Some(parent) => known.ids.same_folder(&parent, dest_dir)?,
         None => false,
     };
     if is_in_dest {
-        return Ok(CopyOutcome::Completed);
+        return Ok((CopyOutcome::Completed, None));
     }
-    let (outcome, done) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
-    if outcome == CopyOutcome::Completed && done.moved.contains_key(from) {
-        refuse_removing_written(src, from, dst, dest_dir, &done)?;
-        let is_link = match (from.parent(), from.file_name()) {
-            (Some(dir), Some(name)) if !done.folders.is_empty() => {
-                !src.remove_links(&dir, &[name.to_owned()])?.is_empty()
-            }
-            _ => false,
-        };
-        if !is_link {
-            let mut kept = Vec::new();
-            remove_moved(src, from, &done.moved, &known.ids, &mut kept)?;
-            if let Some(first) = kept.first() {
-                let message = format!(
-                    "{} changed during the move, so it was kept there too ({} in all)",
-                    first.path().display(),
-                    kept.len()
-                );
-                return Err(io::Error::other(message).into());
+    let (outcome, done) = run(src, from, dst, dest_dir, &mut known, options, on_progress)?;
+    if outcome != CopyOutcome::Completed || !done.moved.contains_key(from) {
+        return Ok((outcome, None));
+    }
+    refuse_removing_written(src, from, dst, dest_dir, &done)?;
+    let copied = Copied {
+        src,
+        from: from.clone(),
+        done,
+        ids: known.ids,
+    };
+    Ok((outcome, Some(copied)))
+}
+
+/// The source of a move whose copy is complete.
+pub(crate) struct Copied<'a> {
+    src: &'a dyn Backend,
+    from: Location,
+    done: Done,
+    ids: FolderIds<'a>,
+}
+
+impl Copied<'_> {
+    /// What changed since it was copied stays and goes to `kept`.
+    pub(crate) fn remove_source(&self, kept: &mut Vec<Location>) -> Result<(), BackendError> {
+        if let (Some(dir), Some(name)) = (self.from.parent(), self.from.file_name()) {
+            if !self.done.folders.is_empty()
+                && !self.src.remove_links(&dir, &[name.to_owned()])?.is_empty()
+            {
+                return Ok(());
             }
         }
+        remove_moved(self.src, &self.from, &self.done.moved, &self.ids, kept)
     }
-    Ok(outcome)
+}
+
+/// Fails when a move left something in `kept`.
+pub(crate) fn refuse_changed(kept: &[Location]) -> Result<(), BackendError> {
+    let Some(first) = kept.first() else {
+        return Ok(());
+    };
+    let message = format!(
+        "{} changed during the move, so it was kept there too ({} in all)",
+        first.path().display(),
+        kept.len()
+    );
+    Err(io::Error::other(message).into())
 }
 
 /// How many names are tried, at most, for a file whose name others took meanwhile.
 const MAX_LATE_NAMES: usize = 100;
 
 /// What tells where a transfer leads, however its paths are spelled.
-struct Known<'a> {
+struct Known<'a, 's> {
     /// The source and the destination as [`comparable`] gives them.
     real_from: Location,
     real_dest: Location,
     ids: FolderIds<'a>,
     /// Where the source is to be removed, what gets the copy onto the disk before.
-    disk: Option<&'a Disk>,
+    syncs: Option<&'s mut Syncs>,
 }
 
-impl<'a> Known<'a> {
+impl<'a, 's> Known<'a, 's> {
     fn new(
         src: &'a dyn Backend,
         from: &Location,
         dest_dir: &Location,
-        disk: Option<&'a Disk>,
+        syncs: Option<&'s mut Syncs>,
     ) -> Result<Self, BackendError> {
         let (real_from, real_dest) = comparable(from, dest_dir, src)?;
         Ok(Self {
             real_from,
             real_dest,
             ids: FolderIds::new(src),
-            disk,
+            syncs,
         })
     }
 }
@@ -132,7 +177,7 @@ fn run(
     from: &Location,
     dst: &dyn Backend,
     dest_dir: &Location,
-    known: &Known,
+    known: &mut Known,
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<(CopyOutcome, Done), BackendError> {
@@ -175,16 +220,13 @@ fn run(
         dest_dir,
         &target,
         options.policy,
-        known.disk.is_some(),
+        known.syncs.is_some(),
     )?;
-    let syncs = match (known.disk, dest_dir) {
-        (Some(disk), Location::Local(dir)) => {
-            let mut syncs = Syncs::new(disk, folders.is_empty());
-            syncs.will_write_in(dir);
-            Some(syncs)
-        }
-        _ => None,
-    };
+    let removes_source = known.syncs.is_some();
+    let mut syncs = known.syncs.as_deref_mut();
+    if let (Some(syncs), Location::Local(dir)) = (&mut syncs, dest_dir) {
+        syncs.start_job(dir, folders.is_empty());
+    }
     let mut job = Job {
         src,
         dst,
@@ -193,7 +235,7 @@ fn run(
         done: 0,
         total,
         ids: &known.ids,
-        removes_source: known.disk.is_some(),
+        removes_source,
         syncs,
         root: from,
         scanned: folders.iter().cloned().collect(),
@@ -209,7 +251,9 @@ fn run(
         .entry(from, &target, Arrivals::RECEIVER)
         .and_then(|completed| {
             if completed {
-                job.syncs.as_ref().map_or(Ok(()), Syncs::finish)?;
+                job.syncs
+                    .as_ref()
+                    .map_or(Ok(()), |syncs| syncs.finish_job())?;
             }
             Ok(completed)
         });
@@ -627,7 +671,7 @@ struct Job<'a> {
     total: u64,
     ids: &'a FolderIds<'a>,
     removes_source: bool,
-    syncs: Option<Syncs<'a>>,
+    syncs: Option<&'a mut Syncs>,
     root: &'a Location,
     /// The folder `root` and those in it. Empty when it is a file.
     folders: Vec<Location>,

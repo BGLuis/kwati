@@ -858,6 +858,35 @@ fn test_cut_and_move_cross_device_cancellation_keeps_source() {
     let _ = fs::remove_dir_all(dst_dir);
 }
 
+/// The files of a batch are removed from the source at its end, which an error must not prevent.
+#[test]
+fn what_was_moved_before_an_error_leaves_the_source() {
+    let root = create_temp_test_dir("move_error");
+    let dest = root.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let sources = ["a.txt", "b.txt", "missing.txt"].map(|name| root.join(name));
+    for source in &sources[..2] {
+        fs::write(source, "content").unwrap();
+    }
+    let mut state = AppState::new(Location::Local(root.clone()));
+
+    let outcome = execute_move(
+        &mut state,
+        &sources,
+        &dest,
+        ConflictPolicy::Replace,
+        Arc::new(AtomicBool::new(false)),
+        true, // simulate cross-device
+    );
+
+    assert!(outcome.is_err());
+    for name in ["a.txt", "b.txt"] {
+        assert!(!root.join(name).exists());
+        assert!(dest.join(name).exists());
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
 // =========================================================================
 // Issue #35: Permanent delete with explicit confirmation modal
 // =========================================================================

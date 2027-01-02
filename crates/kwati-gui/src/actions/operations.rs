@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry_tracked, find_trashed, move_between, move_entry_tracked,
-    purge_trash_items_report, restore_conflict, restore_trash_items, AlreadyIn, Backend,
-    BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, ListOptions,
-    LocalBackend, Location, PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport,
-    Transferred, TrashItem, TrashedTarget, UndoAction, UndoStack,
+    copy_between, copy_entry_tracked, find_trashed, purge_trash_items_report, restore_conflict,
+    restore_trash_items, AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
+    CopyOutcome, EntryKind, ListOptions, LocalBackend, Location, MoveBatch, PathSnapshot, Progress,
+    PurgeTrashFailure, PurgeTrashReport, Transferred, TrashItem, TrashedTarget, UndoAction,
+    UndoStack,
 };
 
 use super::replaceable::Replaceable;
@@ -509,6 +509,7 @@ fn run_transfer(
     );
 
     let mut already_in = AlreadyIn::new(&transfer.dest_dir, dst_backend);
+    let mut batch = MoveBatch::new(transfer.sources.len());
 
     for (index, src) in transfer.sources.iter().enumerate() {
         if transfer.cancel.load(Ordering::Relaxed) {
@@ -583,11 +584,11 @@ fn run_transfer(
         } else if let (Location::Local(src_path), Location::Local(dst_path), false) =
             (src, &transfer.dest_dir, transfer.simulate_cross_device)
         {
-            move_entry_tracked(src_path, dst_path, &options, &mut on_progress)
+            batch
+                .move_entry(src_path, dst_path, &options, &mut on_progress)
                 .map(&mut tracked)
-                .map_err(BackendError::from)
         } else {
-            move_between(
+            batch.move_between(
                 src_backend,
                 src,
                 dst_backend,
@@ -627,6 +628,12 @@ fn run_transfer(
                 break;
             }
         }
+    }
+    // Those before an error or a cancel are moved all the same.
+    if let Err(err) = batch.finish() {
+        report
+            .error
+            .get_or_insert_with(|| describe_backend_error(&err));
     }
     report
 }

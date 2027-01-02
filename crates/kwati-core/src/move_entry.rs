@@ -1,5 +1,5 @@
 use crate::copy::{
-    copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress, Transferred,
+    copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress, Syncs, Transferred,
 };
 use crate::delete::remove_dir;
 use crate::rename_noreplace;
@@ -62,6 +62,24 @@ fn move_entry_on(
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
     disk: &Disk,
 ) -> io::Result<Transferred> {
+    let syncs = &mut Syncs::new(*disk, false);
+    let (moved, copied) = copy_to_move(src, dest_dir, options, on_progress, rename, syncs)?;
+    if let Some(copied) = copied {
+        copied.remove_source()?;
+    }
+    Ok(moved)
+}
+
+/// All of a move but the removal of the source, which is left to do when this returns what was
+/// copied. `syncs` has to finish before.
+pub(crate) fn copy_to_move(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    syncs: &mut Syncs,
+) -> io::Result<(Transferred, Option<Copied>)> {
     let completed = |created| Transferred {
         outcome: CopyOutcome::Completed,
         created,
@@ -71,12 +89,12 @@ fn move_entry_on(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     // Replacing the target with `src` and then removing `src` would delete the only copy.
     if is_local_already_in(src, dest_dir) {
-        return Ok(completed(None));
+        return Ok((completed(None), None));
     }
     let target = dest_dir.join(name);
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
-            Ok(()) => return Ok(completed(Some(target))),
+            Ok(()) => return Ok((completed(Some(target)), None)),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -85,16 +103,29 @@ fn move_entry_on(
             Err(err) => return Err(err),
         }
     }
-    let mut copied = HashMap::new();
+    let mut versions = HashMap::new();
     let mut on_entry = |path: &Path, meta: &fs::Metadata| {
-        copied.insert(path.to_path_buf(), Version::of(meta));
+        versions.insert(path.to_path_buf(), Version::of(meta));
     };
-    let on_entry: OnEntry = &mut on_entry;
-    let moved = copy_entry_with(src, dest_dir, options, on_progress, Some(on_entry), disk)?;
-    if moved.outcome == CopyOutcome::Completed {
-        remove_copied(src, &copied)?;
+    let moving: (OnEntry, _) = (&mut on_entry, syncs);
+    let moved = copy_entry_with(src, dest_dir, options, on_progress, Some(moving))?;
+    let copied = (moved.outcome == CopyOutcome::Completed).then(|| Copied {
+        src: src.to_path_buf(),
+        versions,
+    });
+    Ok((moved, copied))
+}
+
+/// The source of a move whose copy is complete.
+pub(crate) struct Copied {
+    src: PathBuf,
+    versions: HashMap<PathBuf, Version>,
+}
+
+impl Copied {
+    pub(crate) fn remove_source(&self) -> io::Result<()> {
+        remove_copied(&self.src, &self.versions).map(drop)
     }
-    Ok(moved)
 }
 
 /// Tells whether an entry is still the one that was copied.

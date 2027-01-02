@@ -1,8 +1,8 @@
 use kwati_core::{
     copy_between, is_trash_browsing_supported, list_trash, move_between, purge_trash_items,
     AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry,
-    EntryKind, EntryMeta, EntryVersion, FolderId, Listing, LocalBackend, Location, Progress,
-    ReconnectingBackend, RetryPolicy, TrashItem,
+    EntryKind, EntryMeta, FolderId, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
+    RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -1613,7 +1613,7 @@ impl Backend for SwappingBackend {
     fn delete_unchanged(
         &self,
         location: &Location,
-        version: &EntryVersion,
+        version: &kwati_core::EntryVersion,
         confirmed: Confirmed,
     ) -> Result<bool, BackendError> {
         self.swap(location);
