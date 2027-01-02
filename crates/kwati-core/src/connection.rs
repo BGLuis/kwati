@@ -158,6 +158,10 @@ impl ReconnectingBackend {
 }
 
 impl Backend for ReconnectingBackend {
+    fn is_connected(&self) -> bool {
+        self.state() == ConnectionState::Connected
+    }
+
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         self.read(|b| b.list(location))
     }

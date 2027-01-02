@@ -1050,6 +1050,12 @@ impl<T: io::Read + io::Seek + Send> ReadSeek for T {}
 /// [`BackendError::Unsupported`], and [`Backend::trash`] to a trash-unavailable error, so a
 /// backend implements what its protocol supports.
 pub trait Backend: Send + Sync {
+    /// Whether the last operation reached the server. Tells an operation that the server refused
+    /// from a new connection that failed, for a backend that opens one by itself.
+    fn is_connected(&self) -> bool {
+        true
+    }
+
     fn list(&self, location: &Location) -> Result<Listing, BackendError>;
 
     fn list_with_options(

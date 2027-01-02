@@ -116,6 +116,10 @@ pub(crate) struct Copied<'a> {
 }
 
 impl Copied<'_> {
+    pub(crate) fn is_connected(&self) -> bool {
+        self.src.is_connected()
+    }
+
     /// What changed since it was copied stays and goes to `kept`.
     pub(crate) fn remove_source(&self, kept: &mut Vec<Location>) -> Result<(), BackendError> {
         if let (Some(dir), Some(name)) = (self.from.parent(), self.from.file_name()) {

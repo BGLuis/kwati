@@ -5,11 +5,12 @@ use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use kwati_core::{
-    Backend, BackendError, Confirmed, ConflictPolicy, Entry, EntryKind, EntryMeta, Listing,
-    Location, ReconnectingBackend, RetryPolicy, TrashUnavailable,
+    Backend, BackendError, Confirmed, ConflictPolicy, CopyOutcome, Entry, EntryKind, EntryMeta,
+    Listing, Location, ReconnectingBackend, RetryPolicy, TrashUnavailable,
 };
 use kwati_gui::actions::operations::{
     cancel_active_job, check_paste_conflict_at, clear_clipboard, copy_locations_to_clipboard,
@@ -41,6 +42,7 @@ struct MemState {
     trash_mode: TrashMode,
     delete_calls: usize,
     on_second_read: Option<ReadHook>,
+    on_delete: Option<Box<dyn FnMut() -> io::Result<()> + Send>>,
 }
 
 impl MemBackend {
@@ -54,6 +56,7 @@ impl MemBackend {
                 trash_mode,
                 delete_calls: 0,
                 on_second_read: None,
+                on_delete: None,
             })),
         }
     }
@@ -289,6 +292,9 @@ impl Backend for MemBackend {
     ) -> Result<(), BackendError> {
         let mut st = self.state.lock().unwrap();
         st.delete_calls += 1;
+        if let Some(on_delete) = &mut st.on_delete {
+            on_delete()?;
+        }
         let p = location.path();
         if st.files.remove(p).is_some() {
             return Ok(());
@@ -1081,4 +1087,76 @@ fn pasting_cut_files_where_they_already_are_says_so_however_the_folder_is_spelle
         Some("Os itens já estão nesta pasta".into())
     );
     assert!(files.has_file("/docs/a.txt"));
+}
+
+/// The files `a`, `b` and `c` of a server, a move of them to `dest`, and where they are after it.
+fn three_to_move(dest: &Path) -> (MemBackend, Transfer) {
+    let files = MemBackend::new(TrashMode::Unavailable);
+    let at = |name| Location::Remote {
+        profile_id: "srv".into(),
+        path: Path::new("/").join(name),
+    };
+    for name in ["a", "b", "c"] {
+        files.insert_file(at(name).path(), vec![0; 1000]);
+    }
+    let transfer = Transfer::moving(
+        ["a", "b", "c"].map(at),
+        Location::Local(dest.to_owned()),
+        ConflictPolicy::Replace,
+    );
+    (files, transfer)
+}
+
+/// Each of them would wait for the server to answer.
+#[test]
+fn a_connection_lost_at_the_end_of_a_move_is_not_opened_again_for_each_source() {
+    let dest = temp_dir("lost_at_the_end");
+    let (files, transfer) = three_to_move(&dest);
+    files.state.lock().unwrap().on_delete = Some(Box::new(|| Err(io::ErrorKind::TimedOut.into())));
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connect = {
+        let (files, connects) = (files.clone(), connects.clone());
+        move || -> Result<Box<dyn Backend>, BackendError> {
+            match connects.fetch_add(1, Ordering::Relaxed) {
+                0 => Ok(Box::new(files.clone())),
+                _ => Err(io::Error::other("the name of the server is not known").into()),
+            }
+        }
+    };
+    let policy = RetryPolicy::new(Duration::ZERO, 1);
+    let backend = Arc::new(ReconnectingBackend::new(connect, policy).unwrap());
+    let transfer = transfer.with_source_backend(Some("srv".into()), backend);
+    let mut state = AppState::new(Location::Local(dest.clone()));
+
+    let err = execute_transfer(&mut state, transfer).unwrap_err();
+
+    assert_eq!(connects.load(Ordering::Relaxed), 1);
+    assert!(err.contains("'a' and 2 more may still be"), "{err}");
+    for name in ["a", "b", "c"] {
+        assert!(files.has_file(Path::new("/").join(name)));
+        assert!(dest.join(name).exists());
+    }
+    let _ = fs::remove_dir_all(dest);
+}
+
+#[test]
+fn a_cancel_at_the_end_of_a_move_tells_what_was_not_removed() {
+    let dest = temp_dir("cancel_at_the_end");
+    let (files, transfer) = three_to_move(&dest);
+    let cancel = transfer.cancel.clone();
+    files.state.lock().unwrap().on_delete = Some(Box::new(move || {
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    }));
+    let transfer = transfer.with_source_backend(Some("srv".into()), Arc::new(files.clone()));
+    let mut state = AppState::new(Location::Local(dest.clone()));
+
+    let outcome = execute_transfer(&mut state, transfer).unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Cancelled);
+    let held = ["a", "b", "c"].map(|name| files.has_file(Path::new("/").join(name)));
+    assert_eq!(held, [false, true, true]);
+    let status = state.status_message.unwrap();
+    assert!(status.contains("cancelled; 'b' and 1 more"), "{status}");
+    let _ = fs::remove_dir_all(dest);
 }

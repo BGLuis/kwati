@@ -412,6 +412,8 @@ struct TransferReport {
     // `None` once that failed for one of them: a batch has all of these entries recorded or none.
     undo: Option<Vec<(PathBuf, PathBuf, PathSnapshot)>>,
     error: Option<String>,
+    /// What [`MoveBatch::left`] gives.
+    left: Vec<Location>,
 }
 
 fn size_of_location(
@@ -483,6 +485,7 @@ fn run_transfer(
         transferred: 0,
         undo: Some(Vec::new()),
         error: None,
+        left: Vec::new(),
     };
 
     if transfer.cancel.load(Ordering::Relaxed) {
@@ -496,8 +499,13 @@ fn run_transfer(
     };
 
     let grand_total = compute_total_size(transfer);
+    // What the progress bar keeps for the end of a move, where the sources are removed.
+    let removal_bytes = match &transfer.dest_dir {
+        Location::Local(_) if transfer.is_move() => grand_total / 10,
+        _ => 0,
+    };
     if grand_total > 0 {
-        bytes_total.store(grand_total, Ordering::Relaxed);
+        bytes_total.store(grand_total + removal_bytes, Ordering::Relaxed);
     }
 
     let mut finished_bytes = 0u64;
@@ -629,13 +637,34 @@ fn run_transfer(
             }
         }
     }
-    // Those before an error or a cancel are moved all the same.
-    if let Err(err) = batch.finish() {
-        report
-            .error
-            .get_or_insert_with(|| describe_backend_error(&err));
+    // Those before an error are moved all the same. After a cancel they stay in both places.
+    let finished = batch.finish(&transfer.cancel, &mut |removed, of| {
+        let share = removal_bytes as f64 * removed as f64 / of as f64;
+        bytes_done.store(finished_bytes + share as u64, Ordering::Relaxed);
+    });
+    match finished {
+        Ok(CopyOutcome::Cancelled) => report.outcome = CopyOutcome::Cancelled,
+        Ok(CopyOutcome::Completed) => {}
+        Err(err) => {
+            report
+                .error
+                .get_or_insert_with(|| describe_backend_error(&err));
+        }
     }
+    report.left = batch.left().to_vec();
     report
+}
+
+/// The end of the message of a move that did not remove all it copied.
+fn describe_left(left: &[Location]) -> String {
+    let Some(first) = left.first() else {
+        return String::new();
+    };
+    let name = location_display_name(first);
+    match left.len() - 1 {
+        0 => format!("; '{name}' may still be where it was too"),
+        others => format!("; '{name}' and {others} more may still be where they were too"),
+    }
 }
 
 fn finish_transfer(
@@ -654,13 +683,14 @@ fn finish_transfer(
 
     if let Some(err) = report.error {
         state.remove_job(job_id);
-        let msg = format!("{noun} failed: {err}");
+        let msg = format!("{noun} failed: {err}{}", describe_left(&report.left));
         state.set_error(msg.clone());
         return Err(msg);
     }
     if report.outcome == CopyOutcome::Cancelled {
         state.remove_job(job_id);
-        state.set_status(format!("{noun} operation cancelled"));
+        let left = describe_left(&report.left);
+        state.set_status(format!("{noun} operation cancelled{left}"));
         return Ok(report.outcome);
     }
 
@@ -1520,6 +1550,7 @@ pub fn execute_undo(state: &mut AppState) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kwati_core::{EntryMeta, Listing};
 
     #[test]
     fn the_progress_of_a_transfer_counts_hidden_files() {
@@ -1544,5 +1575,59 @@ mod tests {
         assert!(report.error.is_none());
         assert_eq!(done.into_inner(), 7);
         assert_eq!(total.into_inner(), 7);
+    }
+
+    /// Local files, with the progress that the job has when each is deleted.
+    struct Watched {
+        bytes: Arc<[AtomicU64; 2]>,
+        seen: Mutex<Vec<[u64; 2]>>,
+    }
+
+    impl Backend for Watched {
+        fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+            LocalBackend::new().list(location)
+        }
+
+        fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+            LocalBackend::new().stat(location)
+        }
+
+        fn open_read(&self, at: &Location) -> Result<Box<dyn io::Read + Send>, BackendError> {
+            LocalBackend::new().open_read(at)
+        }
+
+        fn delete_permanently(&self, at: &Location, sure: Confirmed) -> Result<(), BackendError> {
+            let bytes = [0, 1].map(|n| self.bytes[n].load(Ordering::Relaxed));
+            self.seen.lock().unwrap().push(bytes);
+            LocalBackend::new().delete_permanently(at, sure)
+        }
+    }
+
+    /// The bar would otherwise be full, and the job would look stuck, while a server removes them.
+    #[test]
+    fn the_progress_of_a_move_goes_on_while_its_sources_are_removed() {
+        let dir = std::env::temp_dir().join(format!("kwati_removal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        let sources = ["a", "b"].map(|name| dir.join(name));
+        for source in &sources {
+            std::fs::write(source, [0; 50]).unwrap();
+        }
+        let bytes = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let watched = Arc::new(Watched {
+            bytes: bytes.clone(),
+            seen: Default::default(),
+        });
+        let mut transfer = Transfer::moving(sources, dir.join("dest"), ConflictPolicy::Replace)
+            .with_source_backend(None, watched.clone())
+            .with_dest_backend(Arc::new(LocalBackend::new()));
+        transfer.simulate_cross_device = true;
+
+        let report = run_transfer(&transfer, &bytes[0], &bytes[1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(report.error, None);
+        assert_eq!(*watched.seen.lock().unwrap(), [[100, 110], [105, 110]]);
+        assert_eq!(bytes[0].load(Ordering::Relaxed), 110);
     }
 }
