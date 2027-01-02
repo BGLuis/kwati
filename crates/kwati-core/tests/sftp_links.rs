@@ -33,6 +33,7 @@ enum Swap {
 struct Answers {
     lstat_follows: bool,
     listing_follows: bool,
+    listing_has_no_kinds: bool,
     real_path_resolves: bool,
     has_lsetstat: bool,
     /// The top folder can be used, but not listed.
@@ -44,6 +45,7 @@ struct Answers {
 const PROFTPD: Answers = Answers {
     lstat_follows: true,
     listing_follows: false,
+    listing_has_no_kinds: false,
     real_path_resolves: true,
     has_lsetstat: false,
     top_is_unlisted: false,
@@ -184,7 +186,12 @@ impl russh_sftp::server::Handler for Disk {
             }
             .map_err(status)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            files.push(File::new(name, attributes(&meta)));
+            let attrs = if self.ssh.answers.listing_has_no_kinds {
+                FileAttributes::empty()
+            } else {
+                attributes(&meta)
+            };
+            files.push(File::new(name, attrs));
         }
         if path == "/" {
             self.swap_at(Swap::AfterTopListing).map_err(status)?;
@@ -442,6 +449,21 @@ fn nothing_is_lost_behind_a_link_that_only_the_listing_calls_a_folder() {
 }
 
 #[test]
+fn nothing_is_deleted_where_no_answer_tells_a_link_from_a_folder() {
+    let s = Server::new(Answers {
+        listing_has_no_kinds: true,
+        ..PROFTPD
+    });
+    for path in ["lk", "t"] {
+        let refused = s.delete(path);
+        s.assert_keep_is_whole();
+        let err = refused.unwrap_err().to_string();
+        assert!(err.contains("does not tell whether"), "{err}");
+    }
+    assert!(s.has("lk") && s.has("t/s/f"));
+}
+
+#[test]
 fn a_folder_is_deleted_without_a_listing_of_its_parent_only_if_lstat_is_right() {
     let mut answers = Answers {
         top_is_unlisted: true,
@@ -493,8 +515,12 @@ fn a_delete_notices_a_link_in_the_place_of_the_chosen_folder_after_it_was_listed
         swap: Some(Swap::AfterTopListing),
         ..PROFTPD
     });
+    // The check before each folder would notice it too.
+    for folder in ["t/s", "keep/s"] {
+        fs::remove_dir_all(s.root.join("server").join(folder)).unwrap();
+    }
     let stopped = s.delete("t");
-    s.assert_keep_is_whole();
+    assert!(s.has("keep/f"), "keep/f was lost");
     let err = stopped.unwrap_err().to_string();
     assert!(err.contains("was replaced meanwhile"), "{err}");
 }
