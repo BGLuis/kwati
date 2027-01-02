@@ -1,12 +1,12 @@
-use crate::copy::{copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress};
+use crate::copy::{copy_entry_tracked, ConflictPolicy, CopyOptions, CopyOutcome, Progress};
 use crate::delete::{delete_permanently, Confirmed};
-use crate::move_entry::move_entry;
-use crate::rename_entry;
+use crate::move_entry::move_entry_tracked;
 use crate::trash::{
     is_trash_browsing_supported, is_trash_unavailable, list_trash, restore_trash_items, trash,
     trash_with, TrashItem,
 };
 use crate::volume::{volume_kind, VolumeKind};
+use crate::{rename_entry, rename_noreplace};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -315,25 +315,11 @@ impl UndoStack {
     ) -> io::Result<CopyOutcome> {
         let mut created = Vec::with_capacity(sources.len());
         for src in sources {
-            let name = src.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "source has no file name")
-            })?;
-            let before_names = if options.policy == ConflictPolicy::KeepBoth {
-                Some(dir_entry_names(dest_dir)?)
-            } else {
-                None
-            };
-            let candidate = dest_dir.join(name);
-            let existed_before = candidate.symlink_metadata().is_ok();
-
-            let outcome = copy_entry(src, dest_dir, options, on_progress)?;
-            if outcome == CopyOutcome::Cancelled {
+            let transferred = copy_entry_tracked(src, dest_dir, options, on_progress)?;
+            if transferred.outcome == CopyOutcome::Cancelled {
                 return Ok(CopyOutcome::Cancelled);
             }
-
-            if let Some(dest_path) =
-                resolve_created_dest(dest_dir, &candidate, existed_before, before_names, options)
-            {
+            if let Some(dest_path) = transferred.created {
                 created.push(CopiedEntry {
                     source_path: src.clone(),
                     snapshot: PathSnapshot::capture(&dest_path)?,
@@ -373,25 +359,11 @@ impl UndoStack {
     ) -> io::Result<CopyOutcome> {
         let mut moved = Vec::with_capacity(sources.len());
         for src in sources {
-            let name = src.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "source has no file name")
-            })?;
-            let before_names = if options.policy == ConflictPolicy::KeepBoth {
-                Some(dir_entry_names(dest_dir)?)
-            } else {
-                None
-            };
-            let candidate = dest_dir.join(name);
-            let existed_before = candidate.symlink_metadata().is_ok();
-
-            let outcome = move_entry(src, dest_dir, options, on_progress)?;
-            if outcome == CopyOutcome::Cancelled {
+            let transferred = move_entry_tracked(src, dest_dir, options, on_progress)?;
+            if transferred.outcome == CopyOutcome::Cancelled {
                 return Ok(CopyOutcome::Cancelled);
             }
-
-            if let Some(dest_path) =
-                resolve_created_dest(dest_dir, &candidate, existed_before, before_names, options)
-            {
+            if let Some(dest_path) = transferred.created {
                 moved.push(MovedEntry {
                     original_path: src.clone(),
                     snapshot: PathSnapshot::capture(&dest_path)?,
@@ -513,7 +485,7 @@ fn undo_rename(from: &Path, to: &Path, snapshot: &PathSnapshot) -> io::Result<()
             ),
         ));
     }
-    fs::rename(to, from)
+    put_back(to, from)
 }
 
 fn undo_create_dir(path: &Path) -> io::Result<()> {
@@ -655,20 +627,34 @@ fn undo_move(entries: &[MovedEntry]) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames to the original path `to`, which others may have taken since it was checked.
+fn put_back(from: &Path, to: &Path) -> io::Result<()> {
+    rename_noreplace(from, to).map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => io::Error::new(
+            err.kind(),
+            format!(
+                "cannot undo: original path {} now exists; {} was kept",
+                to.display(),
+                from.display()
+            ),
+        ),
+        _ => err,
+    })
+}
+
 fn move_path_back(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
+    match put_back(from, to) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             let parent = to.parent().expect("validated in undo_move");
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let options = CopyOptions::new(ConflictPolicy::Skip, cancel);
-            let _ = move_entry(from, parent, &options, &mut |_| {})?;
-            // Preserve the exact original filename when moving across filesystems.
-            let expected = parent.join(from.file_name().unwrap_or_default());
-            if expected != to {
-                fs::rename(expected, to)?;
+            // Others may have put something there under the name that `from` has now.
+            let options = CopyOptions::new(ConflictPolicy::KeepBoth, cancel);
+            let moved = move_entry_tracked(from, parent, &options, &mut |_| {})?;
+            match moved.created {
+                Some(path) if path != to => put_back(&path, to),
+                _ => Ok(()),
             }
-            Ok(())
         }
         Err(err) => Err(err),
     }
@@ -725,42 +711,6 @@ fn resolve_rename_target(from: &Path, new_name: &Path) -> io::Result<PathBuf> {
         Ok(new_name.to_path_buf())
     } else {
         Ok(parent.join(new_name))
-    }
-}
-
-fn dir_entry_names(dir: &Path) -> io::Result<HashSet<OsString>> {
-    let mut names = HashSet::new();
-    for entry in fs::read_dir(dir)? {
-        names.insert(entry?.file_name());
-    }
-    Ok(names)
-}
-
-fn resolve_created_dest(
-    dest_dir: &Path,
-    candidate: &Path,
-    existed_before: bool,
-    before_names: Option<HashSet<OsString>>,
-    options: &CopyOptions,
-) -> Option<PathBuf> {
-    if !existed_before {
-        return candidate
-            .symlink_metadata()
-            .is_ok()
-            .then(|| candidate.to_path_buf());
-    }
-    match options.policy {
-        ConflictPolicy::Skip | ConflictPolicy::Replace => None,
-        ConflictPolicy::KeepBoth => {
-            let before = before_names?;
-            let entries = fs::read_dir(dest_dir).ok()?;
-            for entry in entries.flatten() {
-                if !before.contains(&entry.file_name()) {
-                    return Some(entry.path());
-                }
-            }
-            None
-        }
     }
 }
 

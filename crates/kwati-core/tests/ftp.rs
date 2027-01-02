@@ -583,3 +583,58 @@ fn ftp_deletes_what_was_chosen_behind_a_link() {
     }
     assert_eq!(linked.entries("keep"), "keep\n");
 }
+
+/// The server itself refuses it, or is asked first where the protocol has no such request.
+#[test]
+fn ftp_a_name_in_use_is_neither_written_nor_renamed_onto() {
+    let s = Server::new();
+    s.put("a", b"mine");
+    s.put("b", b"theirs");
+    s.backend.create_dir(&s.at("d")).unwrap();
+    let is_taken = |result| matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists);
+
+    assert!(is_taken(s.backend.create_write(&s.at("b")).map(drop)));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("b"))));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("d"))));
+    assert_eq!((s.get("a"), s.get("b")), (b"mine".into(), b"theirs".into()));
+
+    s.backend.rename_new(&s.at("a"), &s.at("c")).unwrap();
+    let mut file = s.backend.create_write(&s.at("a")).unwrap();
+    file.write_all(b"new").unwrap();
+    file.flush().unwrap();
+    drop(file);
+    assert_eq!((s.get("a"), s.get("c")), (b"new".into(), b"mine".into()));
+}
+
+#[test]
+fn ftp_a_file_that_changed_during_a_move_stays() {
+    let s = Server::new();
+    let local = TempDir::new();
+    let other = Server::new();
+    s.backend.create_dir(&s.at("t")).unwrap();
+    s.put("t/a", b"one");
+    s.put("t/b", b"two");
+
+    let moved = move_between(
+        &s.backend,
+        &s.at("t"),
+        &LocalBackend::default(),
+        &Location::Local(local.0.clone()),
+        &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+        &mut |progress| {
+            if progress.bytes_done == 6 {
+                let mut file = other.backend.open_write(&s.at("t/a")).unwrap();
+                file.write_all(b"changed").unwrap();
+                file.flush().unwrap();
+            }
+        },
+    );
+
+    let err = moved.unwrap_err().to_string();
+    assert!(err.contains("t/a changed during the move"), "{err}");
+    assert_eq!(s.get("t/a"), b"changed");
+    assert!(s.backend.stat(&s.at("t/b")).is_err());
+    for (name, content) in [("t/a", b"one"), ("t/b", b"two")] {
+        assert_eq!(fs::read(local.0.join(name)).unwrap(), content);
+    }
+}

@@ -11,7 +11,8 @@ use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCe
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, ReadDir};
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode, Version};
+use russh_sftp::extensions::HardlinkExtension;
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, Packet, StatusCode, Version};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
@@ -19,8 +20,10 @@ use tokio::task::JoinSet;
 use crate::chunking::split_range;
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
+    already_exists, check_written, is_changed, is_plain_name, is_single_name, not_plain,
     AuthMethod, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry,
-    EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    EntryKind, EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, ReadSeek,
+    Secrets,
 };
 
 const SFTP_MAX_READ_CHUNK: u32 = 256 * 1024 - 4096;
@@ -316,7 +319,7 @@ fn check_profile(profile: &ConnectionProfile) -> io::Result<()> {
 pub struct SftpBackend {
     profile_id: String,
     sftp: SftpSession,
-    lstat_tells_links: OnceLock<bool>,
+    raw: OnceLock<Option<(RawSftpSession, Version)>>,
     _session: Handle<HostKeyHandler>,
     rt: Arc<Runtime>,
 }
@@ -364,7 +367,7 @@ impl SftpBackend {
         Ok(Self {
             profile_id: profile.id.clone(),
             sftp,
-            lstat_tells_links: OnceLock::new(),
+            raw: OnceLock::new(),
             _session: session,
             rt,
         })
@@ -405,7 +408,12 @@ impl SftpBackend {
         entries: ReadDir,
         real: Option<String>,
     ) -> Result<(), BackendError> {
-        for (n, entry) in entries.enumerate() {
+        let entries: Vec<_> = entries.collect();
+        let names = entries.iter().map(|entry| entry.file_name());
+        if let Some(name) = names.into_iter().find(|name| !is_single_name(name)) {
+            return Err(not_plain(&name).into());
+        }
+        for (n, entry) in entries.iter().enumerate() {
             let is_dir = entry.file_type() == FileType::Dir;
             // Without resolved real paths, a folder of this name would pass where a link leads.
             let is_due = n > 0 && n % FILES_PER_CHECK == 0 || is_dir;
@@ -413,9 +421,6 @@ impl SftpBackend {
                 return Err(replaced(path));
             }
             let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
             let child = format!("{}/{name}", path.trim_end_matches('/'));
             if is_dir {
                 self.delete_tree(&child, real.as_deref())?;
@@ -455,14 +460,49 @@ impl SftpBackend {
     /// are right. `lsetstat@openssh.com` has no use but to tell the two apart, so a server that
     /// offers it does so.
     fn lstat_tells_links(&self) -> bool {
-        *self.lstat_tells_links.get_or_init(|| {
-            self.rt
-                .block_on(self.raw_session())
-                .is_ok_and(|(_, version)| version.extensions.contains_key("lsetstat@openssh.com"))
-        })
+        self.with_extension("lsetstat@openssh.com").is_some()
     }
 
-    /// A second session, which the methods of [`SftpSession`] do not reach.
+    /// A session for what the methods of [`SftpSession`] do not reach, when the server offers the
+    /// extension `name`.
+    fn with_extension(&self, name: &str) -> Option<&RawSftpSession> {
+        let opened = self
+            .raw
+            .get_or_init(|| self.rt.block_on(self.raw_session()).ok());
+        let (raw, version) = opened.as_ref()?;
+        version.extensions.contains_key(name).then_some(raw)
+    }
+
+    /// Renames onto what has the name `to` in one step. `None` when the server cannot.
+    fn rename_over(&self, from: &str, to: &str) -> Option<Result<(), BackendError>> {
+        const POSIX_RENAME: &str = "posix-rename@openssh.com";
+        let raw = self.with_extension(POSIX_RENAME)?;
+        // It takes two paths as well.
+        let paths = HardlinkExtension {
+            oldpath: from.to_owned(),
+            newpath: to.to_owned(),
+        };
+        Some(self.block(async {
+            match raw.extended(POSIX_RENAME, paths.try_into()?).await? {
+                Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+                Packet::Status(status) => Err(SftpError::Status(status)),
+                _ => Err(SftpError::UnexpectedPacket),
+            }
+        }))
+    }
+
+    /// Version 3 of the protocol has no status for a name that is taken.
+    fn or_taken<T>(&self, done: Result<T, BackendError>, path: &str) -> Result<T, BackendError> {
+        match done {
+            Err(BackendError::Io(err))
+                if err.kind() == io::ErrorKind::Other && self.exists(path)?.is_some() =>
+            {
+                Err(already_exists().into())
+            }
+            done => done,
+        }
+    }
+
     async fn raw_session(&self) -> io::Result<(RawSftpSession, Version)> {
         let channel = self
             ._session
@@ -561,9 +601,11 @@ impl Backend for SftpBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         let dir = self.path(location)?;
         let mut entries = Vec::new();
+        let mut left_out = None;
         for item in self.block(self.sftp.read_dir(dir.as_str()))? {
             let name = item.file_name();
-            if name == "." || name == ".." {
+            if !is_single_name(&name) || !is_plain_name(&name) {
+                left_out = Some(name);
                 continue;
             }
             let path = location.path().join(&name);
@@ -577,10 +619,17 @@ impl Backend for SftpBackend {
             };
             entries.push(Entry::new(name.into(), path, is_dir));
         }
-        Ok(Listing::new(entries))
+        Ok(Listing {
+            left_out,
+            ..Listing::new(entries)
+        })
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let meta = self.block(self.sftp.symlink_metadata(self.path(location)?))?;
         let kind = match meta.file_type() {
             FileType::Dir => EntryKind::Dir,
@@ -592,7 +641,10 @@ impl Backend for SftpBackend {
         } else {
             0
         };
-        Ok(EntryMeta { kind, len })
+        Ok(EntryVersion {
+            meta: EntryMeta { kind, len },
+            modified: meta.modified().ok(),
+        })
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -629,8 +681,7 @@ impl Backend for SftpBackend {
         &self,
         location: &Location,
     ) -> Result<Option<std::time::SystemTime>, BackendError> {
-        let meta = self.block(self.sftp.symlink_metadata(self.path(location)?))?;
-        Ok(meta.modified().ok())
+        self.version(location).map(|version| version.modified)
     }
 
     fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
@@ -649,22 +700,42 @@ impl Backend for SftpBackend {
         Ok(Box::new(BlockingFile::new(&self.rt, file)))
     }
 
-    /// SFTP version 3 refuses to rename onto an existing name, so an existing file or symlink at
-    /// `to` is removed first. That is not atomic: if the rename then fails, `to` is already gone.
+    fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        let path = self.path(location)?;
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        let created = self.block(self.sftp.open_with_flags(path.as_str(), flags));
+        let file = self.or_taken(created, &path)?;
+        Ok(Box::new(BlockingFile::new(&self.rt, file)))
+    }
+
+    /// SFTP version 3 refuses to rename onto an existing name. Where the server has no extension
+    /// for it, an existing file or symlink at `to` is removed first. That is not atomic: if the
+    /// rename then fails, `to` is already gone.
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         let (from, to) = (self.path(from)?, self.path(to)?);
+        if let Some(renamed) = self.rename_over(&from, &to) {
+            return renamed;
+        }
         if matches!(self.exists(&to)?, Some(kind) if kind != FileType::Dir) {
             self.block(self.sftp.remove_file(to.as_str()))?;
         }
         self.block(self.sftp.rename(from, to))
     }
 
+    /// Some servers replace `to` in spite of the protocol, so it is looked for first.
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        let (from, to) = (self.path(from)?, self.path(to)?);
+        if self.exists(&to)?.is_some() {
+            return Err(already_exists().into());
+        }
+        let renamed = self.block(self.sftp.rename(from, to.as_str()));
+        self.or_taken(renamed, &to)
+    }
+
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         let path = self.path(location)?;
         if self.exists(&path)?.is_some() {
-            return Err(
-                io::Error::new(io::ErrorKind::AlreadyExists, "target already exists").into(),
-            );
+            return Err(already_exists().into());
         }
         self.block(self.sftp.create_dir(path))
     }
@@ -731,12 +802,26 @@ impl Backend for SftpBackend {
         }
         self.delete_listed(&path, entries, real)
     }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.block(self.sftp.remove_file(self.path(location)?))?;
+        Ok(true)
+    }
 }
 
 /// An open remote file as a blocking `Read` or `Write`.
 struct BlockingFile {
     rt: Arc<Runtime>,
     file: Option<File>,
+    written: u64,
 }
 
 impl BlockingFile {
@@ -744,37 +829,47 @@ impl BlockingFile {
         Self {
             rt: rt.clone(),
             file: Some(file),
+            written: 0,
         }
     }
 
-    fn file(&mut self) -> &mut File {
-        self.file.as_mut().expect("the file is open until dropped")
+    fn file(&mut self) -> io::Result<&mut File> {
+        Ok(self.file.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
     }
 }
 
 impl Read for BlockingFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().read(buf))
+        rt.block_on(self.file()?.read(buf))
     }
 }
 
 impl Seek for BlockingFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().seek(pos))
+        rt.block_on(self.file()?.seek(pos))
     }
 }
 
 impl Write for BlockingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let rt = self.rt.clone();
-        rt.block_on(self.file().write(buf))
+        let written = rt.block_on(self.file()?.write(buf))?;
+        self.written += written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let rt = self.rt.clone();
-        rt.block_on(self.file().flush())
+        let Some(mut file) = self.file.take() else {
+            return Ok(());
+        };
+        self.rt.block_on(async {
+            file.flush().await?;
+            let held = file.metadata().await.ok().and_then(|meta| meta.size);
+            file.shutdown().await?;
+            check_written(self.written, held)
+        })
     }
 }
 

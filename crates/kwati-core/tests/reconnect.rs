@@ -211,6 +211,29 @@ fn reconnect_write_while_disconnected_reconnects_first() {
     assert_eq!(backend.state(), ConnectionState::Connected);
 }
 
+/// The error of a new connection may be any, such as that of a name that is not found.
+#[test]
+fn reconnect_tells_a_write_that_the_server_refused_from_one_that_did_not_reach_it() {
+    let (backend, _) = setup(1, Failure::NotFound, 1);
+    assert!(backend.create_dir(&root()).is_err());
+    assert!(backend.is_connected());
+
+    let counters = Arc::new(Counters::default());
+    counters.failures_left.store(1, Ordering::SeqCst);
+    let connect = move || match counters.connects.fetch_add(1, Ordering::SeqCst) {
+        0 => Ok(Box::new(FlakyBackend {
+            counters: counters.clone(),
+            failure: dropped,
+        }) as Box<dyn Backend>),
+        _ => Err(missing().into()),
+    };
+    let backend = ReconnectingBackend::new(connect, RetryPolicy::new(Duration::ZERO, 1)).unwrap();
+    assert!(backend.create_dir(&root()).is_err());
+    let err = backend.create_dir(&root()).unwrap_err();
+    assert!(!is_dropped_connection(&err));
+    assert!(!backend.is_connected());
+}
+
 #[test]
 fn reconnect_does_not_retry_ordinary_errors() {
     let (backend, counters) = setup(5, Failure::NotFound, 5);

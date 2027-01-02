@@ -27,6 +27,15 @@ enum Links {
     ListOnly,
 }
 
+/// How the server loses the second half of what it is sent or sends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Loses {
+    Stored,
+    Sent,
+    /// Without an error but in the last reply.
+    SentAndTold,
+}
+
 struct Swap {
     after: &'static str,
     folder: &'static str,
@@ -41,6 +50,13 @@ struct Server {
     kind: Links,
     /// The folder that someone replaces with a link to another once an entry is removed.
     swap: Arc<Mutex<Option<Swap>>>,
+    tells_sizes: bool,
+    loses: Option<Loses>,
+    /// A file in the listing of `/t` with MLSD, and a link in that with LIST.
+    lists_in_t: Option<&'static str>,
+    /// MLSD also gives the folder itself and the one that holds it, by their full paths.
+    lists_itself: bool,
+    links_in_t: Option<&'static str>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -62,6 +78,11 @@ impl Server {
             links: Arc::default(),
             kind: Links::Told,
             swap: Arc::default(),
+            tells_sizes: true,
+            loses: None,
+            lists_in_t: None,
+            lists_itself: false,
+            links_in_t: None,
             resolve,
             pwd,
         }
@@ -164,6 +185,13 @@ impl Server {
                         }
                         _ => self.list(Path::new(dir), all),
                     };
+                    let mut listed = listed;
+                    if let Some(name) = self
+                        .links_in_t
+                        .filter(|_| Path::new(dir) == Path::new("/t"))
+                    {
+                        listed += &format!("lrwxrwxrwx 1 u g 1 Jan 01 10:00 {name} -> x\r\n");
+                    }
                     let _ = say("150 data");
                     let _ = accept(&mut data).write_all(listed.as_bytes());
                     say("226 done")
@@ -177,19 +205,38 @@ impl Server {
                     say(&format!("227 (127,0,0,1,{},{})", port / 256, port % 256))
                 }
                 ("MLSD", Some(None)) => {
+                    let mut listed = self.mlsd(&path);
+                    if self.lists_itself {
+                        let parent = path.parent().unwrap_or(&path).display();
+                        listed += &format!("type=cdir; {}\r\n", path.display());
+                        listed += &format!("Type=PDir; {parent}\r\n");
+                    }
+                    if let Some(name) = self.lists_in_t.filter(|_| typed == Path::new("/t")) {
+                        listed += &format!("type=file;size=1; {name}\r\n");
+                    }
                     let _ = say("150 data");
-                    let _ = accept(&mut data).write_all(self.mlsd(&path).as_bytes());
+                    let _ = accept(&mut data).write_all(listed.as_bytes());
                     say("226 done")
                 }
                 ("RETR", Some(Some(content))) => {
                     let _ = say("150 data");
-                    let _ = accept(&mut data).write_all(&content);
-                    say("226 done")
+                    let len = match self.loses {
+                        Some(Loses::Sent | Loses::SentAndTold) => content.len() / 2,
+                        _ => content.len(),
+                    };
+                    let _ = accept(&mut data).write_all(&content[..len]);
+                    match self.loses {
+                        Some(Loses::SentAndTold) => say("426 broken"),
+                        _ => say("226 done"),
+                    }
                 }
                 ("STOR", None | Some(Some(_))) => {
                     let _ = say("150 data");
                     let mut content = Vec::new();
                     let _ = accept(&mut data).read_to_end(&mut content);
+                    if self.loses == Some(Loses::Stored) {
+                        content.truncate(content.len() / 2);
+                    }
                     self.tree.lock().unwrap().insert(path, Some(content));
                     say("226 done")
                 }
@@ -222,6 +269,8 @@ impl Server {
                     say("250 done")
                 }
                 ("PWD", _) => say(&format!("257 {}", (self.pwd)(&folder))),
+                ("SIZE", _) if !self.tells_sizes => say("502 no"),
+                ("SIZE", Some(Some(content))) => say(&format!("213 {}", content.len())),
                 ("AUTH", _) => say("502 no"),
                 _ => say("550 no such entry"),
             };
@@ -656,6 +705,131 @@ fn a_moved_folder_or_link_does_not_empty_what_a_link_leads_to() {
             assert_eq!(moved, removes, "{kind:?} {from}");
             assert_eq!(kept(&server), 3, "{kind:?} {from}");
             assert_eq!(server.links().is_empty(), removes, "{kind:?} {from}");
+        }
+    }
+}
+
+/// The protocol has no command that refuses a name in use, so the backend looks for it first.
+#[test]
+fn a_name_in_use_is_neither_written_nor_renamed_onto() {
+    for tells_sizes in [true, false] {
+        let nodes = [("/a", Some("mine")), ("/b", Some("theirs")), ("/d", None)];
+        let mut server = Server::with_links(Links::Told, &nodes, &[]);
+        server.tells_sizes = tells_sizes;
+        let backend = server.connect();
+        let before = server.nodes();
+
+        let written = backend.create_write(&remote("/b")).map(drop);
+        assert!(is_taken(written), "{tells_sizes}");
+        for taken in ["/b", "/d"] {
+            let renamed = backend.rename_new(&remote("/a"), &remote(taken));
+            assert!(is_taken(renamed), "{taken}, {tells_sizes}");
+        }
+        assert_eq!(server.nodes(), before);
+
+        backend.rename_new(&remote("/a"), &remote("/c")).unwrap();
+        let mut file = backend.create_write(&remote("/a")).unwrap();
+        file.write_all(b"new").unwrap();
+        file.flush().unwrap();
+        let content = |path: &str| server.nodes()[Path::new(path)].clone().unwrap();
+        assert_eq!(
+            (content("/a"), content("/c")),
+            (b"new".into(), b"mine".into())
+        );
+    }
+}
+
+fn is_taken(result: Result<(), BackendError>) -> bool {
+    matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+#[test]
+fn a_listed_name_that_leads_out_of_its_folder_is_not_followed() {
+    let nodes = [
+        ("/t", None),
+        ("/t/f", Some("f")),
+        ("/keep", None),
+        ("/keep/f", Some("kept")),
+        ("/dest", None),
+    ];
+    let mut server = Server::with_links(Links::Told, &nodes, &[]);
+    server.lists_in_t = Some("../keep/f");
+    let backend = server.connect();
+    let before = server.nodes();
+
+    let listing = backend.list(&remote("/t")).unwrap();
+    assert_eq!(listing.len(), 1);
+    let deleted = backend.delete_permanently(&remote("/t"), Confirmed::user_confirmed());
+    let err = deleted.unwrap_err().to_string();
+    assert!(err.contains("is not the name of an entry"), "{err}");
+    for moves in [true, false] {
+        assert!(!transfer(&server, moves, "/t", "/dest"));
+    }
+    assert_eq!(server.nodes(), before);
+}
+
+#[test]
+fn a_listing_may_name_the_folder_itself_by_its_full_path() {
+    let nodes = [
+        ("/t", None),
+        ("/t/sub", None),
+        ("/t/sub/f", Some("f")),
+        ("/copied", None),
+        ("/moved", None),
+    ];
+    let mut server = Server::with_links(Links::Told, &nodes, &[]);
+    server.lists_itself = true;
+
+    let listing = server.connect().list(&remote("/t")).unwrap();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing.left_out, None);
+
+    assert!(transfer(&server, false, "/t", "/copied"));
+    assert!(transfer(&server, true, "/t", "/moved"));
+    delete(&server, "/copied").unwrap();
+    let left = ["/", "/moved", "/moved/t", "/moved/t/sub", "/moved/t/sub/f"];
+    assert!(server.nodes().keys().eq(left.map(Path::new)));
+}
+
+/// MLSD leaves out what is then looked for with LIST.
+#[test]
+fn a_link_that_list_shows_out_of_its_folder_is_not_removed() {
+    for name in ["../keep/f", "/keep/f", "..", "a\rb"] {
+        let nodes = [("/t", None), ("/keep", None), ("/keep/f", Some("kept"))];
+        let mut server = Server::with_links(Links::Told, &nodes, &[("/t/broken", "/gone")]);
+        server.links_in_t = Some(name);
+
+        let deleted = delete(&server, "/t");
+
+        assert!(
+            server.nodes().contains_key(Path::new("/keep/f")),
+            "{name:?}"
+        );
+        if name != ".." {
+            let err = deleted.unwrap_err().to_string();
+            assert!(err.contains("is not the name of an entry"), "{err}");
+            assert_eq!(server.links(), ["/t/broken"]);
+        }
+    }
+}
+
+#[test]
+fn a_file_that_arrives_in_part_fails_the_transfer_and_stays() {
+    for loses in [Loses::Stored, Loses::Sent, Loses::SentAndTold] {
+        for moves in [true, false] {
+            let nodes = [
+                ("/t", None),
+                ("/t/f", Some("a whole file")),
+                ("/dest", None),
+                ("/dest/t", None),
+                ("/dest/t/f", Some("old")),
+            ];
+            let mut server = Server::with_links(Links::Told, &nodes, &[]);
+            server.loses = Some(loses);
+            let before = server.nodes();
+
+            assert!(!transfer(&server, moves, "/t", "/dest"), "{loses:?}");
+            assert_eq!(server.nodes(), before, "{loses:?}");
         }
     }
 }

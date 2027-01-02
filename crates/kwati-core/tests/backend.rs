@@ -88,6 +88,10 @@ impl MemBackend {
         backend
     }
 
+    fn nodes(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        self.tree.lock().unwrap().clone()
+    }
+
     fn get(&self, path: &str) -> Option<Option<Vec<u8>>> {
         self.tree.lock().unwrap().get(Path::new(path)).cloned()
     }
@@ -677,6 +681,10 @@ struct AliasingBackend {
     denies_id: fn(&Path) -> bool,
     /// As FTP does: `stat` looks for the exact name in the listing of the parent.
     stats_by_listing: bool,
+    /// As Samba does for names that Windows cannot hold, which it gives another name.
+    lists_twice: fn(&Path) -> bool,
+    /// A file that the folder `docs` lists, under a name that is none.
+    lists_in_docs: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -696,6 +704,8 @@ impl AliasingBackend {
             tells,
             denies_id: |_| false,
             stats_by_listing: false,
+            lists_twice: |_| false,
+            lists_in_docs: None,
         }
     }
 
@@ -733,7 +743,15 @@ impl AliasingBackend {
 
 impl Backend for AliasingBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
-        self.files.list(&self.real(location))
+        let mut entries = self.files.list(&self.real(location))?.into_entries();
+        let twins = entries.iter().filter(|e| (self.lists_twice)(e.path()));
+        let twins: Vec<_> = twins.cloned().collect();
+        entries.extend(twins);
+        if location.path().ends_with("docs") {
+            let named = |name: &str| Entry::new(name.into(), location.path().join(name), false);
+            entries.extend(self.lists_in_docs.map(named));
+        }
+        Ok(Listing::new(entries))
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
@@ -1281,4 +1299,398 @@ fn a_local_folder_that_holds_links_to_folders_is_moved_to_a_server() {
     assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
     assert!(!src.exists());
     assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
+}
+
+/// Both are kept, as the user only agreed to replace what was there.
+#[test]
+fn entries_whose_names_are_one_for_the_server_all_arrive() {
+    let entries = [
+        ("/docs", None),
+        ("/docs/A.txt", Some("upper")),
+        ("/docs/a.txt", Some("lower")),
+        ("/docs/Sub", None),
+        ("/docs/Sub/f", Some("in upper")),
+        ("/docs/sub", None),
+        ("/docs/sub/f", Some("in lower")),
+    ];
+    let new = ["upper", "lower", "in upper", "in lower"];
+    for moves in [true, false] {
+        for policy in SKIP_AND_REPLACE {
+            for (old, replaced) in [(false, false), (true, policy == ConflictPolicy::Replace)] {
+                let src = MemBackend::with(&entries);
+                let mut nodes = vec![("/b", None)];
+                if old {
+                    nodes.extend([("/b/docs", None), ("/b/docs/a.txt", Some("old"))]);
+                    nodes.extend([("/b/docs/sub", None), ("/b/docs/sub/f", Some("old"))]);
+                }
+                let dst = AliasingBackend::ignoring_case(&nodes, false);
+                let transfer = if moves { move_between } else { copy_between };
+
+                transfer(
+                    &src,
+                    &remote("/docs"),
+                    &dst,
+                    &remote("/b"),
+                    &options(policy),
+                    &mut |_| {},
+                )
+                .unwrap();
+
+                let case = format!("{moves} {policy:?} {old}");
+                let contents = |nodes: BTreeMap<PathBuf, Option<Vec<u8>>>| {
+                    let files = nodes.into_values().flatten();
+                    let mut files: Vec<_> = files
+                        .map(|content| String::from_utf8(content).unwrap())
+                        .collect();
+                    files.sort();
+                    files
+                };
+                let arrived = contents(dst.nodes());
+                let left = contents(src.tree.lock().unwrap().clone());
+                let mut expected = new.map(String::from).to_vec();
+                expected.sort();
+                if old && !replaced {
+                    assert_eq!(arrived, ["old", "old"], "{case}");
+                    assert_eq!(left, expected, "{case}");
+                } else {
+                    assert_eq!(arrived, expected, "{case}");
+                    assert_eq!(left.is_empty(), moves, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_lists_two_entries_under_one_name_is_refused() {
+    let dir = TestDir::new("listed_twice");
+    for transfer in [move_between, copy_between] {
+        let nodes = [
+            ("/docs", None),
+            ("/docs/sub", None),
+            ("/docs/sub/N~1", Some("n")),
+        ];
+        let mut src = AliasingBackend::new(&nodes, Path::to_path_buf, Tells::Nothing);
+        src.lists_twice = |path| path.ends_with("N~1");
+        let before = src.nodes();
+
+        let result = transfer(
+            &src,
+            &remote("/docs"),
+            &LocalBackend::new(),
+            &Location::Local(dir.path.clone()),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.unwrap_err().to_string().contains("N~1"));
+        assert_eq!(src.nodes(), before);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
+    }
+}
+
+/// Only what was there when the user chose to replace may go.
+#[test]
+fn what_others_put_in_the_target_meanwhile_is_kept() {
+    for moves in [true, false] {
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::Replace,
+            ConflictPolicy::KeepBoth,
+        ] {
+            let src = MemBackend::with(&[("/a.txt", Some("mine"))]);
+            let partial = ("/b/.a.txt.kwati-partial", Some("other copy"));
+            let dst = MemBackend::with(&[("/b", None), partial]);
+            let transfer = if moves { move_between } else { copy_between };
+
+            transfer(
+                &src,
+                &remote("/a.txt"),
+                &dst,
+                &remote("/b"),
+                &options(policy),
+                &mut |progress| {
+                    if progress.bytes_done > 0 {
+                        let mut tree = dst.tree.lock().unwrap();
+                        tree.insert("/b/a.txt".into(), Some(b"theirs".to_vec()));
+                    }
+                },
+            )
+            .unwrap();
+
+            let case = format!("{moves} {policy:?}");
+            let content = |path: &str| dst.get(path).map(|node| node.unwrap());
+            let skips = policy == ConflictPolicy::Skip;
+            let arrived = (!skips).then(|| b"mine".to_vec());
+            assert_eq!(content("/b/a.txt"), Some(b"theirs".into()), "{case}");
+            assert_eq!(content(partial.0), Some(b"other copy".into()), "{case}");
+            assert_eq!(content("/b/a (1).txt"), arrived, "{case}");
+            assert_eq!(src.get("/a.txt").is_some(), !moves || skips, "{case}");
+            assert_eq!(dst.nodes().len(), if skips { 4 } else { 5 }, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_transfer_keeps_what_others_put_in_its_folders() {
+    let src = MemBackend::with(&[("/d", None), ("/d/f", Some("mine"))]);
+    let dst = MemBackend::with(&[("/b", None)]);
+    let options = options(ConflictPolicy::Skip);
+
+    let outcome = copy_between(
+        &src,
+        &remote("/d"),
+        &dst,
+        &remote("/b"),
+        &options,
+        &mut |progress| {
+            if progress.bytes_done > 0 {
+                let mut tree = dst.tree.lock().unwrap();
+                tree.insert("/b/d/theirs".into(), Some(b"theirs".to_vec()));
+                options.cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Cancelled);
+    assert!(dst.get("/b/d/theirs").is_some());
+    assert_eq!(dst.nodes().len(), 4);
+}
+
+/// The server may take two names for one that differ in more than letter case, as the two forms of
+/// an accented letter.
+#[test]
+fn a_folder_of_the_job_is_known_under_another_form_of_its_name() {
+    const COMPOSED: &str = "caf\u{e9}";
+    const DECOMPOSED: &str = "cafe\u{301}";
+    let composed = |path: &Path| {
+        let path = path.to_string_lossy();
+        path.replace(DECOMPOSED, COMPOSED).into()
+    };
+    for is_folder in [false, true] {
+        for existed in [false, true] {
+            for (first, second) in [(COMPOSED, DECOMPOSED), (DECOMPOSED, COMPOSED)] {
+                let [first, second] = [first, second].map(|name| format!("/docs/{name}"));
+                let [in_first, in_second] = [&first, &second].map(|dir| format!("{dir}/f"));
+                let mut nodes = vec![("/docs", None), (&first, None), (&in_first, Some("first"))];
+                if is_folder {
+                    nodes.extend([(second.as_str(), None), (&in_second, Some("second"))]);
+                } else {
+                    nodes.push((&second, Some("second")));
+                }
+                let src = MemBackend::with(&nodes);
+                let old = format!("/b/docs/{COMPOSED}");
+                let mut nodes = vec![("/b", None)];
+                if existed {
+                    nodes.extend([("/b/docs", None), (&old, None)]);
+                }
+                let dst = AliasingBackend::new(&nodes, composed, Tells::Nothing);
+
+                move_between(
+                    &src,
+                    &remote("/docs"),
+                    &dst,
+                    &remote("/b"),
+                    &options(ConflictPolicy::Replace),
+                    &mut |_| {},
+                )
+                .unwrap();
+
+                let mut arrived: Vec<_> = dst.nodes().into_values().flatten().collect();
+                arrived.sort();
+                assert_eq!(
+                    arrived,
+                    [b"first".to_vec(), b"second".to_vec()],
+                    "{first:?} {existed} {is_folder}"
+                );
+            }
+        }
+    }
+}
+
+/// Whatever a backend lets through.
+#[test]
+fn nothing_is_written_out_of_the_local_target() {
+    let nodes = [
+        ("/docs", None),
+        ("/docs/../planted", Some("p")),
+        ("/planted", Some("p")),
+    ];
+    let mut src = AliasingBackend::new(&nodes, Path::to_path_buf, Tells::Nothing);
+    for name in ["../planted", "/planted"] {
+        src.lists_in_docs = Some(name);
+        let dir = TestDir::new("planted");
+
+        let result = copy_between(
+            &src,
+            &remote("/docs"),
+            &LocalBackend::new(),
+            &Location::Local(dir.path.clone()),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.unwrap_err().to_string().contains(name));
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0, "{name}");
+    }
+}
+
+/// With the same size, only the time tells.
+#[test]
+fn a_move_keeps_a_file_that_changed_after_it_was_copied() {
+    let dir = TestDir::new("changed");
+    let docs = dir.path.join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("a"), "old").unwrap();
+    fs::write(docs.join("b"), "b").unwrap();
+    let dst = MemBackend::with(&[("/b", None)]);
+    let change = |progress: Progress| {
+        if progress.bytes_done == progress.bytes_total {
+            fs::write(docs.join("a"), "new").unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(docs.join("a"))
+                .unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+                .unwrap();
+        }
+    };
+
+    let result = move_between(
+        &LocalBackend::new(),
+        &Location::Local(docs.clone()),
+        &dst,
+        &remote("/b"),
+        &options(ConflictPolicy::Skip),
+        &mut { change },
+    );
+
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("changed during the move"), "{err}");
+    assert_eq!(fs::read(docs.join("a")).unwrap(), b"new");
+    assert!(!docs.join("b").exists());
+    assert_eq!(dst.get("/b/docs/a"), Some(Some(b"old".to_vec())));
+}
+
+/// Someone puts the folder `gone` in the place of the link `l` when it is about to be removed.
+#[cfg(unix)]
+struct SwappingBackend(LocalBackend);
+
+#[cfg(unix)]
+impl SwappingBackend {
+    fn swap(&self, location: &Location) {
+        if location.path().ends_with("l") {
+            fs::remove_file(location.path()).unwrap();
+            fs::create_dir(location.path()).unwrap();
+            fs::write(location.path().join("new"), "new").unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Backend for SwappingBackend {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        self.0.list(location)
+    }
+
+    fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.0.stat(location)
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
+        self.0.open_read(location)
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.0.remove_dir(location)
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &kwati_core::EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.swap(location);
+        self.0.delete_unchanged(location, version, confirmed)
+    }
+
+    fn delete_permanently(
+        &self,
+        location: &Location,
+        confirmed: Confirmed,
+    ) -> Result<(), BackendError> {
+        self.swap(location);
+        self.0.delete_permanently(location, confirmed)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_keeps_a_folder_put_in_the_place_of_a_link() {
+    for from in ["t", "t/l"] {
+        let dir = TestDir::new("swapped_link");
+        let t = dir.path.join("t");
+        fs::create_dir(&t).unwrap();
+        fs::write(t.join("f"), "f").unwrap();
+        std::os::unix::fs::symlink("f", t.join("l")).unwrap();
+        let dst = MemBackend::with(&[("/b", None)]);
+
+        let moved = move_between(
+            &SwappingBackend(LocalBackend::new()),
+            &Location::Local(dir.path.join(from)),
+            &dst,
+            &remote("/b"),
+            &options(ConflictPolicy::Skip),
+            &mut |_| {},
+        );
+
+        assert_eq!(fs::read(t.join("l/new")).unwrap(), b"new", "{from}");
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("changed during the move"), "{err}");
+    }
+}
+
+/// The server may run on Windows, which the client cannot tell.
+#[cfg(unix)]
+#[test]
+fn a_name_that_windows_takes_for_a_way_out_is_not_written_to_a_server() {
+    for (name, is_allowed) in [
+        ("..\\..\\keep\\f", false),
+        ("a\\..\\..\\f", false),
+        ("..\\f", false),
+        ("a\\..", false),
+        ("\\f", false),
+        (".\\f", false),
+        (".\\sub\\f", false),
+        ("a\\.\\f", false),
+        ("\\\\host\\share\\f", false),
+        ("C:\\f", false),
+        ("a\\b", true),
+        ("a..\\b", true),
+        ("a:b", true),
+        ("..f", true),
+    ] {
+        let file = format!("/t/{name}");
+        let src = MemBackend::with(&[("/t", None), (&file, Some("f"))]);
+        let dst = MemBackend::with(&[("/b", None)]);
+
+        let moved = move_between(
+            &src,
+            &remote("/t"),
+            &dst,
+            &remote("/b"),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert_eq!(moved.is_ok(), is_allowed, "{name}");
+        assert_eq!(src.get(&file).is_some(), !is_allowed, "{name}");
+        assert_eq!(dst.nodes().len(), if is_allowed { 4 } else { 2 }, "{name}");
+    }
 }

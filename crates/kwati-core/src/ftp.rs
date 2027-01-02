@@ -20,8 +20,9 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
+    already_exists, check_written, is_changed, is_plain_name, is_single_name, not_plain,
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
+    EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -194,10 +195,20 @@ fn wire_path(path: &Path) -> io::Result<String> {
     if !text.starts_with('/') {
         return Err(invalid("remote paths must be absolute"));
     }
+    if text.contains(['\r', '\n']) {
+        return Err(invalid(&format!(
+            "{text:?} has a line break, which FTP cannot hold"
+        )));
+    }
     Ok(match text.trim_end_matches('/') {
         "" => "/".to_owned(),
         trimmed => trimmed.to_owned(),
     })
+}
+
+/// A line break would end the command that the name goes in, and start another.
+fn is_entry_name(name: &str) -> bool {
+    is_single_name(name) && !name.contains(['\r', '\n'])
 }
 
 /// `text` up to the first quote that is not doubled, with the doubled ones as one.
@@ -238,13 +249,26 @@ struct Remote {
     modified: Option<SystemTime>,
 }
 
+impl Remote {
+    fn version(&self) -> EntryVersion {
+        EntryVersion {
+            meta: EntryMeta {
+                kind: self.kind,
+                len: self.len,
+            },
+            modified: self.modified,
+        }
+    }
+}
+
 /// Turns the lines of an `MLSD` or `LIST` reply into entries. `LIST` has no standard format, so
 /// each line is tried as Unix style, then as DOS style; lines in neither (a `total` line, a
 /// server's banner) and the `.` and `..` entries are dropped. `pads` is whether the server may put
 /// more than one space before every name, which ends with the first name that has none.
 fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
     if mlsd {
-        let files = lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok());
+        let lines = lines.iter().filter(|line| !is_folder_or_parent(line));
+        let files = lines.filter_map(|l| ListParser::parse_mlsd(l).ok());
         return files.filter_map(remote_entry).collect();
     }
     let raw: Vec<_> = lines.iter().map(|line| listed_kind(line)).collect();
@@ -261,9 +285,21 @@ fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
     lines.iter().zip(raw).filter_map(entry).collect()
 }
 
+/// Whether a line of an `MLSD` reply is for the listed folder or for its parent, which may go by any
+/// name, such as their full paths. The parser takes them for folders like the others.
+fn is_folder_or_parent(line: &str) -> bool {
+    let facts = line.split_once("; ").map_or("", |(facts, _)| facts);
+    facts.split(';').any(|fact| {
+        fact.split_once('=').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("type")
+                && matches!(&*value.to_ascii_lowercase(), "cdir" | "pdir")
+        })
+    })
+}
+
 fn remote_entry(file: File) -> Option<Remote> {
     let name = file.name();
-    if matches!(name, "." | "..") || name.contains('/') {
+    if matches!(name, "." | "..") {
         return None;
     }
     let kind = if file.is_directory() {
@@ -427,6 +463,10 @@ impl Session {
         session!(self, s => s.rmdir(path))
     }
 
+    fn size(&mut self, path: &str) -> FtpResult<usize> {
+        session!(self, s => s.size(path))
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> FtpResult<()> {
         session!(self, s => s.rename(from, to))
     }
@@ -503,8 +543,24 @@ impl Inner {
         }
     }
 
+    /// Whether a file has the name `path`. Unlike a listing, `SIZE` also finds hidden names and those
+    /// in another letter case.
+    fn is_taken(&mut self, path: &str) -> io::Result<bool> {
+        match self.session.size(path) {
+            Ok(_) => Ok(true),
+            Err(err) if is_refusal(&err) => match ftp_error(err) {
+                err if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                _ => Ok(self.exists(path)?.is_some()),
+            },
+            Err(err) => Err(ftp_error(err)),
+        }
+    }
+
     fn delete_tree(&mut self, path: &str) -> io::Result<()> {
         let entries = self.read_dir(path)?;
+        if let Some(entry) = entries.iter().find(|entry| !is_entry_name(&entry.name)) {
+            return Err(not_plain(&entry.name));
+        }
         let (folders, others): (Vec<_>, Vec<_>) = entries
             .into_iter()
             .partition(|entry| entry.kind == EntryKind::Dir);
@@ -608,7 +664,12 @@ impl Inner {
             Err(err) if is_refusal(&err) => Vec::new(),
             lines => lines.map_err(ftp_error)?,
         };
-        Ok(listed_kinds(&lines))
+        let mut kinds = listed_kinds(&lines);
+        kinds.retain(|name, _| name != "." && name != "..");
+        match kinds.keys().find(|name| !is_entry_name(name)) {
+            Some(name) => Err(not_plain(name)),
+            None => Ok(kinds),
+        }
     }
 }
 
@@ -766,6 +827,17 @@ impl FtpBackend {
             })),
             transferring: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn upload(&self, inner: &mut Inner, path: &str) -> io::Result<Box<dyn Write + Send>> {
+        let data = inner.session.upload(path, &self.transferring);
+        Ok(Box::new(Upload {
+            data: data.map_err(ftp_error)?,
+            path: path.to_owned(),
+            written: 0,
+            inner: Arc::clone(&self.inner),
+            transferring: Arc::clone(&self.transferring),
+        }))
     }
 
     fn with<T>(
@@ -1039,26 +1111,26 @@ fn sanitized_banner_line(bytes: &[u8]) -> String {
 impl Backend for FtpBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         self.with(location, |inner, dir| {
-            let entries = inner
-                .read_dir(dir)?
-                .into_iter()
-                .map(|entry| {
-                    let path = location.path().join(&entry.name);
-                    Entry::new(entry.name.into(), path, entry.kind == EntryKind::Dir)
-                })
-                .collect();
-            Ok(Listing::new(entries))
+            let entries = inner.read_dir(dir)?.into_iter();
+            let (plain, others): (Vec<_>, Vec<_>) =
+                entries.partition(|entry| is_entry_name(&entry.name) && is_plain_name(&entry.name));
+            let entries = plain.into_iter().map(|entry| {
+                let path = location.path().join(&entry.name);
+                Entry::new(entry.name.into(), path, entry.kind == EntryKind::Dir)
+            });
+            Ok(Listing {
+                left_out: others.into_iter().next().map(|entry| entry.name),
+                ..Listing::new(entries.collect())
+            })
         })
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
-        self.with(location, |inner, path| {
-            let entry = inner.stat(path)?;
-            Ok(EntryMeta {
-                kind: entry.kind,
-                len: entry.len,
-            })
-        })
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        self.with(location, |inner, path| Ok(inner.stat(path)?.version()))
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -1084,7 +1156,7 @@ impl Backend for FtpBackend {
     }
 
     fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
-        self.with(location, |inner, path| Ok(inner.stat(path)?.modified))
+        self.version(location).map(|version| version.modified)
     }
 
     /// Only for folders. Servers that keep the path as it was typed give that back.
@@ -1105,11 +1177,16 @@ impl Backend for FtpBackend {
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        self.with(location, |inner, path| self.upload(inner, path))
+    }
+
+    /// The server has no command for this. Another program may take the name just after the check.
+    fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
         self.with(location, |inner, path| {
-            inner
-                .session
-                .upload(path, &self.transferring)
-                .map_err(ftp_error)
+            if inner.is_taken(path)? {
+                return Err(already_exists());
+            }
+            self.upload(inner, path)
         })
     }
 
@@ -1131,13 +1208,27 @@ impl Backend for FtpBackend {
         })
     }
 
+    /// Most servers replace `to` without a word. Another program may take the name between the check
+    /// and the rename that follows it.
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        let to = wire_path(remote_path(&self.profile_id, to)?)?;
+        self.with(from, |inner, from| {
+            if inner.is_taken(&to)? {
+                return Err(already_exists());
+            }
+            match inner.session.rename(from, &to) {
+                Err(err) if is_refusal(&err) && inner.exists(&to)?.is_some() => {
+                    Err(already_exists())
+                }
+                renamed => renamed.map_err(ftp_error),
+            }
+        })
+    }
+
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.with(location, |inner, path| {
             if inner.exists(path)?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "target already exists",
-                ));
+                return Err(already_exists());
             }
             inner.session.mkdir(path).map_err(ftp_error)
         })
@@ -1188,6 +1279,22 @@ impl Backend for FtpBackend {
             inner.delete_tree(path)
         })
     }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.with(location, |inner, path| {
+            let removed = inner.session.rm(path);
+            removed.map_err(|err| not_deleted(path, err))?;
+            Ok(true)
+        })
+    }
 }
 
 /// An open data connection as a blocking `Read` or `Write`. It owns the right to use the control
@@ -1206,34 +1313,38 @@ impl<T: TlsStream> Transfer<T> {
         }
     }
 
-    fn stream(&mut self) -> io::Result<&mut TransferStream<T>> {
-        self.stream.as_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "the transfer is already finished",
-            )
-        })
-    }
-
     fn finish(&mut self) -> io::Result<()> {
-        let result = self
-            .stream
-            .take()
-            .map_or(Ok(()), |stream| stream.finish().map_err(ftp_error));
+        // Another transfer may run by then.
+        let Some(stream) = self.stream.take() else {
+            return Ok(());
+        };
+        let result = stream.finish().map_err(ftp_error);
         self.transferring.store(false, Ordering::SeqCst);
         result
     }
 }
 
 impl<T: TlsStream> Read for Transfer<T> {
+    /// The server tells only after the data whether that was all of it.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream()?.read(buf)
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(0);
+        };
+        let read = stream.read(buf)?;
+        if read == 0 && !buf.is_empty() {
+            self.finish()?;
+        }
+        Ok(read)
     }
 }
 
 impl<T: TlsStream> Write for Transfer<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream()?.write(buf)
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            let message = "the transfer is already finished";
+            io::Error::new(io::ErrorKind::BrokenPipe, message)
+        })?;
+        stream.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1247,6 +1358,36 @@ impl<T: TlsStream> Write for Transfer<T> {
 impl<T: TlsStream> Drop for Transfer<T> {
     fn drop(&mut self) {
         let _ = self.finish();
+    }
+}
+
+/// A file that is sent, and whose size is asked for once it was.
+struct Upload {
+    data: Box<dyn Write + Send>,
+    path: String,
+    written: u64,
+    inner: Arc<Mutex<Inner>>,
+    transferring: Arc<AtomicBool>,
+}
+
+impl Write for Upload {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.data.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.data.flush()?;
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.transferring.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match inner.session.size(&self.path) {
+            Ok(held) => check_written(self.written, Some(held as u64)),
+            Err(err) if is_refusal(&err) => Ok(()),
+            Err(err) => Err(ftp_error(err)),
+        }
     }
 }
 
@@ -1442,6 +1583,9 @@ mod tests {
         assert_eq!(wire_path(Path::new("//")).unwrap(), "/");
         assert!(wire_path(Path::new("relative/dir")).is_err());
         assert!(wire_path(Path::new("")).is_err());
+        for name in ["/a\r\nDELE b", "/a\nDELE b", "/a\rb"] {
+            assert!(wire_path(Path::new(name)).is_err(), "{name:?}");
+        }
     }
 
     #[test]
@@ -1610,6 +1754,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The first two are from the examples in RFC 3659.
+    #[test]
+    fn mlsd_lines_of_the_folder_itself_and_its_parent_are_skipped_by_any_name() {
+        let entries = parse_listing(
+            &lines(&[
+                "Type=cdir;Modify=19981107085215;Perm=el; /tmp",
+                "Type=pdir;Modify=19990112030508;Perm=el; /",
+                "modify=19990112030508;TYPE=CDIR; tmp",
+                "type=dir;perm=el; /etc",
+                "type=file;size=1; type=cdir; a",
+            ]),
+            true,
+            &mut true,
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["/etc", "type=cdir; a"]);
     }
 
     #[test]

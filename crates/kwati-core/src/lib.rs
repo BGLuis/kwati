@@ -1,5 +1,6 @@
 mod access;
 pub mod archive;
+mod arrivals;
 mod bounded;
 pub mod chunking;
 mod connection;
@@ -15,6 +16,7 @@ mod ftp;
 pub mod grouping;
 pub mod icons;
 mod memory;
+mod move_batch;
 mod move_entry;
 pub mod open_with;
 pub mod places;
@@ -57,7 +59,8 @@ pub use bounded::{
 };
 pub use connection::{is_dropped_connection, ConnectionState, ReconnectingBackend, RetryPolicy};
 pub use copy::{
-    copy_entry, ConflictPolicy, CopyOptions, CopyOutcome, Progress, DEFAULT_CHUNK_SIZE,
+    copy_entry, copy_entry_tracked, ConflictPolicy, CopyOptions, CopyOutcome, Progress,
+    Transferred, DEFAULT_CHUNK_SIZE,
 };
 pub use delete::{delete_permanently, Confirmed};
 pub use drive_health::{
@@ -82,7 +85,8 @@ pub use icons::{
     ResolvedIcon, ICON_TYPE_SPECS,
 };
 pub use memory::release_freed_memory;
-pub use move_entry::{move_entry, move_entry_with};
+pub use move_batch::MoveBatch;
+pub use move_entry::{move_entry, move_entry_tracked, move_entry_with};
 pub use open_with::{
     add_association, all_applications, applications_for, applications_for_mime,
     clear_default_application, create_custom_desktop_entry, detect_mime_for_path, executable_kind,
@@ -159,7 +163,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub mod selection;
 pub use selection::Selection;
@@ -450,6 +454,9 @@ pub struct Listing {
     /// time later means that they changed since. `None` when that cannot be told, as for a remote
     /// folder.
     pub folder_modified: Option<std::time::SystemTime>,
+    /// A name that the server gave and that is not in `entries`, because it leads out of the folder
+    /// or to nothing in it. The folder is then not as empty, nor as complete, as it looks.
+    pub left_out: Option<String>,
 }
 
 impl Listing {
@@ -458,6 +465,7 @@ impl Listing {
         Self {
             entries,
             folder_modified: None,
+            left_out: None,
         }
     }
 
@@ -572,6 +580,7 @@ pub fn list_dir_with_options(path: &Path, options: &ListOptions) -> io::Result<L
     Ok(Listing {
         entries,
         folder_modified,
+        left_out: None,
     })
 }
 
@@ -652,10 +661,7 @@ fn rename_noreplace(from: &Path, target: &Path) -> io::Result<()> {
 
     from.symlink_metadata()?;
     if target.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "target already exists",
-        ));
+        return Err(already_exists());
     }
     fs::rename(from, target)
 }
@@ -955,8 +961,102 @@ pub enum EntryKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryMeta {
     pub kind: EntryKind,
-    /// Size in bytes for files; 0 for the other kinds.
+    /// Size in bytes for files; 0 for the other kinds, but a local link has the length of its path.
     pub len: u64,
+}
+
+/// What tells that an entry changed, as far as the server tells it: some give the time to the minute
+/// or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryVersion {
+    pub meta: EntryMeta,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl EntryVersion {
+    fn of(meta: &fs::Metadata) -> Self {
+        let (kind, len) = if meta.is_dir() {
+            (EntryKind::Dir, 0)
+        } else if meta.is_file() {
+            (EntryKind::File, meta.len())
+        } else {
+            (EntryKind::Symlink, meta.len())
+        };
+        Self {
+            meta: EntryMeta { kind, len },
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Fails when a server holds another size than what was `written` to the file, if it tells.
+fn check_written(written: u64, held: Option<u64>) -> io::Result<()> {
+    match held {
+        Some(held) if held != written => Err(io::Error::other(format!(
+            "the server holds {held} of the {written} bytes that were written"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// A local file to write, whose errors on closing are not lost after a flush.
+struct LocalFile(Option<fs::File>);
+
+impl io::Write for LocalFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let file = self.0.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.take().map_or(Ok(()), copy::close)
+    }
+}
+
+/// Whether the file is not as `version` says. One that is not found is a link, if it can be deleted:
+/// what it led to may have gone first in the same move.
+fn is_changed(
+    now: Result<EntryVersion, BackendError>,
+    version: &EntryVersion,
+) -> Result<bool, BackendError> {
+    match now {
+        Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        now => Ok(now? != *version),
+    }
+}
+
+/// Whether `name`, as a server lists it, leads to an entry of the listed folder and not elsewhere,
+/// where a path is parted at the slashes.
+fn is_single_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
+/// [`is_single_name`] for a path of this system.
+fn is_plain_name(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref();
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
+}
+
+fn not_plain(name: &str) -> io::Error {
+    let message = format!("the server lists {name:?}, which is not the name of an entry");
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn already_exists() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists")
+}
+
+fn refuse_existing(found: Result<EntryMeta, BackendError>) -> Result<(), BackendError> {
+    match found {
+        Ok(_) => Err(already_exists().into()),
+        Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(BackendError::Unsupported) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// A readable and seekable stream returned by [`Backend::open_read_seek`].
@@ -967,6 +1067,12 @@ impl<T: io::Read + io::Seek + Send> ReadSeek for T {}
 /// [`BackendError::Unsupported`], and [`Backend::trash`] to a trash-unavailable error, so a
 /// backend implements what its protocol supports.
 pub trait Backend: Send + Sync {
+    /// Whether the last operation reached the server. Tells an operation that the server refused
+    /// from a new connection that failed, for a backend that opens one by itself.
+    fn is_connected(&self) -> bool {
+        true
+    }
+
     fn list(&self, location: &Location) -> Result<Listing, BackendError>;
 
     fn list_with_options(
@@ -977,7 +1083,11 @@ pub trait Backend: Send + Sync {
         match location {
             Location::Local(path) => Ok(list_dir_with_options(path, options)?),
             Location::Remote { .. } => {
-                let mut entries = self.list(location)?.into_entries();
+                let Listing {
+                    mut entries,
+                    left_out,
+                    ..
+                } = self.list(location)?;
                 entries.retain(|entry| options.show_hidden || !entry.is_hidden);
                 sort_entries_with(
                     &mut entries,
@@ -989,6 +1099,7 @@ pub trait Backend: Send + Sync {
                 Ok(Listing {
                     entries,
                     folder_modified: None,
+                    left_out,
                 })
             }
         }
@@ -1023,6 +1134,14 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// [`Backend::stat`] and [`Backend::stat_modified`] in one, for no more than the first costs.
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        Ok(EntryVersion {
+            meta: self.stat(location)?,
+            modified: self.stat_modified(location)?,
+        })
+    }
+
     /// The path the server itself gives to the existing `location`, with the symlinks on the way
     /// resolved when the protocol can tell.
     fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
@@ -1036,14 +1155,28 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
-    /// Creates the file, or truncates it if it exists.
+    /// Creates the file, or truncates it if it exists. Only a flush tells whether the file was
+    /// stored: it finishes the file, and nothing can be written after it.
     fn open_write(&self, _location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         Err(BackendError::Unsupported)
+    }
+
+    /// Creates the file. Fails with [`io::ErrorKind::AlreadyExists`] when something has the name.
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        refuse_existing(self.stat(location))?;
+        self.open_write(location)
     }
 
     /// Renames within this backend, replacing `to` when it is an existing file.
     fn rename(&self, _from: &Location, _to: &Location) -> Result<(), BackendError> {
         Err(BackendError::Unsupported)
+    }
+
+    /// Renames within this backend. Fails with [`io::ErrorKind::AlreadyExists`] when something has
+    /// the name `to`, and leaves it as it is.
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        refuse_existing(self.stat(to))?;
+        self.rename(from, to)
     }
 
     fn create_dir(&self, _location: &Location) -> Result<(), BackendError> {
@@ -1052,17 +1185,7 @@ pub trait Backend: Send + Sync {
 
     /// Creates a new empty file, refusing to overwrite an existing entry.
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
-        match self.stat(location) {
-            Ok(_) => {
-                return Err(
-                    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists").into(),
-                );
-            }
-            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(BackendError::Unsupported) => {}
-            Err(err) => return Err(err),
-        }
-        let mut file = self.open_write(location)?;
+        let mut file = self.create_write(location)?;
         file.flush()?;
         Ok(())
     }
@@ -1104,6 +1227,21 @@ pub trait Backend: Send + Sync {
             },
         )
         .into())
+    }
+
+    /// Deletes the file or link at `location` unless it is no longer as `version` says, and returns
+    /// whether it did. What changes just before the delete may go unnoticed, so a backend that
+    /// deletes folders with their contents must not do it here.
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.delete_permanently(location, confirmed).map(|()| true)
     }
 }
 
@@ -1176,20 +1314,12 @@ impl Backend for LocalBackend {
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let meta = fs::symlink_metadata(local_path(location)?)?;
-        let kind = if meta.is_dir() {
-            EntryKind::Dir
-        } else if meta.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Symlink
-        };
-        let len = if kind == EntryKind::File {
-            meta.len()
-        } else {
-            0
-        };
-        Ok(EntryMeta { kind, len })
+        Ok(EntryVersion::of(&meta))
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn io::Read + Send>, BackendError> {
@@ -1208,11 +1338,21 @@ impl Backend for LocalBackend {
     }
 
     fn open_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
-        Ok(Box::new(fs::File::create(local_path(location)?)?))
+        let file = fs::File::create(local_path(location)?)?;
+        Ok(Box::new(LocalFile(Some(file))))
+    }
+
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        let file = fs::File::create_new(local_path(location)?)?;
+        Ok(Box::new(LocalFile(Some(file))))
     }
 
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         Ok(fs::rename(local_path(from)?, local_path(to)?)?)
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        Ok(rename_noreplace(local_path(from)?, local_path(to)?)?)
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
@@ -1229,6 +1369,20 @@ impl Backend for LocalBackend {
 
     fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
         Ok(Vec::new())
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        let path = local_path(location)?;
+        delete::remove_file_or_link(path, fs::symlink_metadata(path)?.file_type())?;
+        Ok(true)
     }
 
     fn delete_permanently(

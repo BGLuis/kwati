@@ -126,6 +126,31 @@ fn undo_move() {
     assert_eq!(std::fs::read(&second).unwrap(), b"beta");
 }
 
+/// Two spellings of one folder give the two items the same place to go back to, which shows once the
+/// first is there.
+#[cfg(unix)]
+#[test]
+fn undoing_a_move_never_writes_over_what_came_to_the_original_path_meanwhile() {
+    let dir = TestDir::new("undo_move_taken");
+    let (src, alias) = (dir.path.join("src"), dir.path.join("alias"));
+    std::fs::create_dir(&src).unwrap();
+    std::os::unix::fs::symlink(&src, &alias).unwrap();
+    let moved = [("one", src.join("f")), ("two", alias.join("f"))].map(|(name, original)| {
+        let current = dir.path.join(name);
+        std::fs::write(&current, name).unwrap();
+        let snapshot = kwati_core::PathSnapshot::capture(&current).unwrap();
+        (original, current, snapshot)
+    });
+    let mut stack = UndoStack::new();
+    stack.record_move(moved.into());
+
+    let err = stack.undo().unwrap_err().to_string();
+
+    assert!(err.contains("now exists"), "{err}");
+    assert_eq!(std::fs::read(src.join("f")).unwrap(), b"one");
+    assert_eq!(std::fs::read(dir.path.join("two")).unwrap(), b"two");
+}
+
 /// `/dev/shm` is a file system of its own, so the move copies.
 #[cfg(target_os = "linux")]
 #[test]
@@ -611,4 +636,70 @@ fn create_file_and_undo_only_removes_empty_regular_file() {
     ));
     assert!(!created.exists());
     assert!(stack.is_empty());
+}
+
+#[test]
+fn undo_leaves_what_took_the_name_during_a_copy() {
+    for (policy, arrived) in [
+        (ConflictPolicy::Replace, Some("f (1).txt")),
+        (ConflictPolicy::Skip, None),
+    ] {
+        let dir = TestDir::new("undo_late_name");
+        let (src, dest) = (dir.path.join("f.txt"), dir.path.join("dest"));
+        std::fs::write(&src, "mine").unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        let theirs = dest.join("f.txt");
+        let mut stack = UndoStack::new();
+
+        stack
+            .copy_and_record(
+                std::slice::from_ref(&src),
+                &dest,
+                &CopyOptions::new(policy, Arc::new(AtomicBool::new(false))),
+                &mut |progress| {
+                    if progress.bytes_done > 0 {
+                        std::fs::write(&theirs, "theirs").unwrap();
+                    }
+                },
+            )
+            .unwrap();
+
+        let recorded = stack.peek().map(|action| match action {
+            UndoAction::Copy { entries } => entries[0].destination_path.clone(),
+            action => panic!("{action:?}"),
+        });
+        assert_eq!(recorded, arrived.map(|name| dest.join(name)), "{policy:?}");
+    }
+}
+
+/// `/dev/shm` is a file system of its own, so the way back copies under the name that the file has
+/// there.
+#[cfg(target_os = "linux")]
+#[test]
+fn undoing_a_move_across_drives_leaves_others_under_the_new_name() {
+    let dir = TestDir::new("undo_new_name");
+    let other = format!("/dev/shm/kwati_undo_new_name_{}", std::process::id());
+    let dest = TestDir { path: other.into() };
+    std::fs::create_dir_all(&dest.path).unwrap();
+    std::fs::write(dest.path.join("f"), "there before").unwrap();
+    let (src, theirs) = (dir.path.join("f"), dir.path.join("f (1)"));
+    std::fs::write(&src, "mine").unwrap();
+    let mut stack = UndoStack::new();
+    let options = CopyOptions::new(ConflictPolicy::KeepBoth, Arc::default());
+    stack
+        .move_and_record(
+            std::slice::from_ref(&src),
+            &dest.path,
+            &options,
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(dest.path.join("f (1)").exists());
+    std::fs::write(&theirs, "theirs").unwrap();
+
+    stack.undo().unwrap();
+
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+    assert_eq!(std::fs::read_dir(&dest.path).unwrap().count(), 1);
 }

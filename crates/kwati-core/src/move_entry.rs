@@ -1,12 +1,13 @@
-use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress};
+use crate::copy::{
+    copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress, Syncs, Transferred,
+};
 use crate::delete::remove_dir;
-use crate::rename_noreplace;
 use crate::same_dir::is_local_already_in;
+use crate::{rename_noreplace, EntryVersion};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// Moves `src` into `dest_dir` under its own name.
 ///
@@ -25,7 +26,18 @@ pub fn move_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
-    move_entry_with(src, dest_dir, options, on_progress, &rename_noreplace)
+    move_entry_tracked(src, dest_dir, options, on_progress).map(|moved| moved.outcome)
+}
+
+/// [`move_entry`] for a caller that needs to know where the entry went.
+pub fn move_entry_tracked(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+) -> io::Result<Transferred> {
+    let rename = &rename_noreplace;
+    move_entry_on(src, dest_dir, options, on_progress, rename, &Disk::REAL)
 }
 
 /// [`move_entry`] with the rename operation supplied, so callers can simulate a failure.
@@ -38,6 +50,7 @@ pub fn move_entry_with(
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<CopyOutcome> {
     move_entry_on(src, dest_dir, options, on_progress, rename, &Disk::REAL)
+        .map(|moved| moved.outcome)
 }
 
 fn move_entry_on(
@@ -47,18 +60,40 @@ fn move_entry_on(
     on_progress: &mut dyn FnMut(Progress),
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
     disk: &Disk,
-) -> io::Result<CopyOutcome> {
+) -> io::Result<Transferred> {
+    let syncs = &mut Syncs::new(*disk, false);
+    let (moved, copied) = copy_to_move(src, dest_dir, options, on_progress, rename, syncs)?;
+    if let Some(copied) = copied {
+        copied.remove_source()?;
+    }
+    Ok(moved)
+}
+
+/// All of a move but the removal of the source, which is left to do when this returns what was
+/// copied. `syncs` has to finish before.
+pub(crate) fn copy_to_move(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    syncs: &mut Syncs,
+) -> io::Result<(Transferred, Option<Copied>)> {
+    let completed = |created| Transferred {
+        outcome: CopyOutcome::Completed,
+        created,
+    };
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no file name"))?;
     // Replacing the target with `src` and then removing `src` would delete the only copy.
     if is_local_already_in(src, dest_dir) {
-        return Ok(CopyOutcome::Completed);
+        return Ok((completed(None), None));
     }
     let target = dest_dir.join(name);
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
-            Ok(()) => return Ok(CopyOutcome::Completed),
+            Ok(()) => return Ok((completed(Some(target)), None)),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -67,43 +102,46 @@ fn move_entry_on(
             Err(err) => return Err(err),
         }
     }
-    let mut copied = HashMap::new();
+    let mut versions = HashMap::new();
     let mut on_entry = |path: &Path, meta: &fs::Metadata| {
-        copied.insert(path.to_path_buf(), Version::of(meta));
+        versions.insert(path.to_path_buf(), EntryVersion::of(meta));
     };
-    let on_entry: OnEntry = &mut on_entry;
-    let outcome = copy_entry_with(src, dest_dir, options, on_progress, Some(on_entry), disk)?;
-    if outcome == CopyOutcome::Completed {
-        remove_copied(src, &copied)?;
-    }
-    Ok(outcome)
+    let moving: (OnEntry, _) = (&mut on_entry, syncs);
+    let moved = copy_entry_with(src, dest_dir, options, on_progress, Some(moving))?;
+    let copied = (moved.outcome == CopyOutcome::Completed).then(|| Copied {
+        src: src.to_path_buf(),
+        versions,
+    });
+    Ok((moved, copied))
 }
 
-/// Tells whether an entry is still the one that was copied.
-#[derive(PartialEq)]
-struct Version {
-    file_type: fs::FileType,
-    /// Length and modification time. `None` for a folder, which changes as it is emptied.
-    content: Option<(u64, Option<SystemTime>)>,
+/// The source of a move whose copy is complete.
+pub(crate) struct Copied {
+    src: PathBuf,
+    versions: HashMap<PathBuf, EntryVersion>,
 }
 
-impl Version {
-    fn of(meta: &fs::Metadata) -> Self {
-        Self {
-            file_type: meta.file_type(),
-            content: (!meta.is_dir()).then(|| (meta.len(), meta.modified().ok())),
-        }
+impl Copied {
+    pub(crate) fn remove_source(&self) -> io::Result<()> {
+        remove_copied(&self.src, &self.versions).map(drop)
     }
 }
 
 /// Removes what is in `copied` and did not change since, then the folders left empty, bottom-up.
 /// Returns whether `path` was removed.
-fn remove_copied(path: &Path, copied: &HashMap<PathBuf, Version>) -> io::Result<bool> {
+fn remove_copied(path: &Path, copied: &HashMap<PathBuf, EntryVersion>) -> io::Result<bool> {
     let Some(version) = copied.get(path) else {
         return Ok(false);
     };
     let meta = fs::symlink_metadata(path)?;
-    if Version::of(&meta) != *version {
+    let now = EntryVersion::of(&meta);
+    // A folder gets another time as it is emptied.
+    let is_same = if meta.is_dir() {
+        now.meta == version.meta
+    } else {
+        now == *version
+    };
+    if !is_same {
         return Ok(false);
     }
     if !meta.is_dir() {
@@ -234,5 +272,43 @@ mod tests {
         disk.sync = full;
         disk.sync_file_system = full;
         move_to_failing_disk("sync_full", &disk);
+    }
+
+    /// As `rsync -a` or `cp -a` do with a link that they update.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_after_it_was_copied_stays_even_with_its_old_time() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("kwati_moved_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let link = src.join("link");
+        let set_link = |target: &str| {
+            let _ = fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let touch = ["-h", "-t", "202401010000"];
+            let status = std::process::Command::new("touch")
+                .args(touch)
+                .arg(&link)
+                .status();
+            assert!(status.unwrap().success());
+        };
+        set_link("old");
+        let syncs = &mut Syncs::new(Disk::REAL, false);
+        let crosses = |_: &Path, _: &Path| Err(io::ErrorKind::CrossesDevices.into());
+        let options = CopyOptions::new(ConflictPolicy::Replace, Default::default());
+
+        let (_, copied) =
+            copy_to_move(&src, &dest, &options, &mut |_| {}, &crosses, syncs).unwrap();
+        set_link("another");
+        copied.unwrap().remove_source().unwrap();
+
+        let left = fs::read_link(&link);
+        let arrived = fs::read_link(dest.join("src/link"));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(left.unwrap(), Path::new("another"));
+        assert_eq!(arrived.unwrap(), Path::new("old"));
     }
 }

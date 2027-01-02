@@ -25,7 +25,7 @@ use kwati_core::{
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -860,4 +860,266 @@ fn smb_entries_with_names_that_windows_cannot_hold_are_deleted() {
     assert_eq!(linked.entries("t*"), "");
     linked.delete("dest").unwrap();
     assert_eq!(linked.entries("dest*"), "");
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kwati_smb_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn location(&self) -> Location {
+        Location::Local(self.0.clone())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Only a local file system that tells the two names apart has both.
+#[cfg(target_os = "linux")]
+#[test]
+fn smb_names_that_differ_only_in_case_all_arrive() {
+    let s = Server::new();
+    s.backend.create_dir(&s.at("docs")).unwrap();
+    s.put("docs/a.txt", b"old");
+    let local = TempDir::new("case");
+    for folder in ["docs", "docs/Sub", "docs/sub"] {
+        fs::create_dir(local.0.join(folder)).unwrap();
+    }
+    let files = ["docs/A.txt", "docs/Sub/f", "docs/a.txt", "docs/sub/f"];
+    for file in files {
+        fs::write(local.0.join(file), file).unwrap();
+    }
+
+    move_between(
+        &LocalBackend::default(),
+        &local.location().join("docs".as_ref()),
+        &s.backend,
+        &remote(&s.dir),
+        &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let arrived = [
+        "docs/a.txt",
+        "docs/a (1).txt",
+        "docs/sub/f",
+        "docs/sub/f (1)",
+    ];
+    let mut contents = arrived.map(|name| String::from_utf8(s.get(name)).unwrap());
+    contents.sort();
+    assert_eq!(contents, files);
+    assert!(!local.0.join("docs").exists());
+}
+
+/// The server lists the name of what is replaced, in either letter case.
+#[cfg(target_os = "linux")]
+#[test]
+fn smb_what_took_the_place_of_another_kind_is_not_replaced_by_its_second_name() {
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["a/old"], &["A", "a"]),
+        (&["A"], &["a/f", "a/g", "A"]),
+        (&["a"], &["A/f", "a/f"]),
+    ];
+    for (old, new) in cases {
+        let s = Server::new();
+        let local = TempDir::new("kinds");
+        s.backend.create_dir(&s.at("t")).unwrap();
+        for file in old {
+            if let Some((folder, _)) = file.split_once('/') {
+                s.backend.create_dir(&s.at(&format!("t/{folder}"))).unwrap();
+            }
+            s.put(&format!("t/{file}"), b"old");
+        }
+        for file in new {
+            let path = local.0.join("t").join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+
+        move_between(
+            &LocalBackend::default(),
+            &local.location().join("t".as_ref()),
+            &s.backend,
+            &remote(&s.dir),
+            &CopyOptions::new(ConflictPolicy::Replace, Default::default()),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // Where they are depends on the order in which the local folder is read.
+        let back = TempDir::new("kinds_back");
+        copy_between(
+            &s.backend,
+            &s.at("t"),
+            &LocalBackend::default(),
+            &back.location(),
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut arrived = contents_of(&back.0);
+        arrived.sort();
+        let mut expected: Vec<_> = new.iter().map(|name| name.to_string()).collect();
+        expected.sort();
+        assert_eq!(arrived, expected, "{old:?}");
+    }
+}
+
+/// The contents of all files in `dir` and the folders in it.
+#[cfg(target_os = "linux")]
+fn contents_of(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let inside = entries.map(|path| match path.is_dir() {
+        true => contents_of(&path),
+        false => vec![fs::read_to_string(path).unwrap()],
+    });
+    inside.flatten().collect()
+}
+
+/// Samba lists both under one other name.
+#[test]
+fn smb_a_folder_with_two_names_that_windows_cannot_hold_is_kept() {
+    let script =
+        "mkdir -p t/sub dest && printf 1 > 't/sub/Notes: a' && printf 2 > 't/sub/notes: a'";
+    let Some(linked) = Linked::with_script(script) else {
+        return;
+    };
+    let before = linked.entries("t*");
+
+    linked.move_to_dest("t").unwrap_err();
+
+    assert_eq!(linked.entries("t*"), before);
+    assert_eq!(linked.entries("dest*"), "./dest\n");
+}
+
+/// The server itself refuses it, or is asked first where the protocol has no such request.
+#[test]
+fn smb_a_name_in_use_is_neither_written_nor_renamed_onto() {
+    let s = Server::new();
+    s.put("a", b"mine");
+    s.put("b", b"theirs");
+    s.backend.create_dir(&s.at("d")).unwrap();
+    let is_taken = |result| matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists);
+
+    assert!(is_taken(s.backend.create_write(&s.at("b")).map(drop)));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("b"))));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("d"))));
+    assert_eq!((s.get("a"), s.get("b")), (b"mine".into(), b"theirs".into()));
+
+    s.backend.rename_new(&s.at("a"), &s.at("c")).unwrap();
+    let mut file = s.backend.create_write(&s.at("a")).unwrap();
+    file.write_all(b"new").unwrap();
+    file.flush().unwrap();
+    drop(file);
+    assert_eq!((s.get("a"), s.get("c")), (b"new".into(), b"mine".into()));
+}
+
+#[test]
+fn smb_a_file_that_changed_during_a_move_stays() {
+    let s = Server::new();
+    let local = TempDir::new("changed");
+    s.backend.create_dir(&s.at("t")).unwrap();
+    s.put("t/a", b"one");
+    s.put("t/b", b"two");
+
+    let moved = move_between(
+        &s.backend,
+        &s.at("t"),
+        &LocalBackend::default(),
+        &Location::Local(local.0.clone()),
+        &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+        &mut |progress| {
+            if progress.bytes_done == 6 {
+                let mut file = s.backend.open_write(&s.at("t/a")).unwrap();
+                file.write_all(b"changed").unwrap();
+                file.flush().unwrap();
+            }
+        },
+    );
+
+    let err = moved.unwrap_err().to_string();
+    assert!(err.contains("t/a changed during the move"), "{err}");
+    assert_eq!(s.get("t/a"), b"changed");
+    assert!(s.backend.stat(&s.at("t/b")).is_err());
+    for (name, content) in [("t/a", b"one"), ("t/b", b"two")] {
+        assert_eq!(fs::read(local.0.join(name)).unwrap(), content);
+    }
+}
+
+#[test]
+fn smb_a_moved_link_to_a_file_that_moves_with_it_goes_too() {
+    let script = "mkdir -p t/a t/b dest && printf f > t/a/f && ln -s ../a/f t/b/link";
+    let Some(linked) = Linked::with_script(script) else {
+        return;
+    };
+    if !linked.removes_links() {
+        return;
+    }
+
+    linked.move_to_dest("t").unwrap();
+
+    assert_eq!(linked.entries("t*"), "");
+    assert_eq!(linked.server.get("dest/t/b/link"), b"f");
+}
+
+/// A backslash is a letter like any other in a name of this system, and parts a path of the server.
+#[cfg(unix)]
+#[test]
+fn smb_a_name_with_backslashes_stays_in_the_chosen_folder() {
+    let s = Server::new();
+    for folder in ["keep", "dest"] {
+        s.backend.create_dir(&s.at(folder)).unwrap();
+    }
+    s.put("keep/f", b"kept");
+    let folder = ["..\\..\\keep", "..\\..\\keep/f"];
+    for entries in [&folder[..], &["..\\..\\keep\\f"], &["a\\b"]] {
+        for policy in [ConflictPolicy::Replace, ConflictPolicy::KeepBoth] {
+            let local = TempDir::new("backslash");
+            let t = local.0.join("t");
+            fs::create_dir(&t).unwrap();
+            let (file, folders) = entries.split_last().unwrap();
+            for folder in folders {
+                fs::create_dir(t.join(folder)).unwrap();
+            }
+            fs::write(t.join(file), "mine").unwrap();
+
+            let moved = move_between(
+                &LocalBackend::default(),
+                &Location::Local(t.clone()),
+                &s.backend,
+                &s.at("dest"),
+                &CopyOptions::new(policy, Default::default()),
+                &mut |_| {},
+            );
+
+            assert_eq!(s.get("keep/f"), b"kept", "{entries:?}");
+            assert_eq!(s.backend.list(&s.at("keep")).unwrap().len(), 1);
+            let err = moved.unwrap_err().to_string();
+            assert!(err.contains(&format!("{:?}", entries[0])), "{err}");
+            assert_eq!(fs::read(t.join(file)).unwrap(), b"mine");
+        }
+    }
+    let names = [
+        s.at("dest").join("..\\keep\\f".as_ref()),
+        s.at("dest/../keep/f"),
+    ];
+    for name in names {
+        let confirmed = Confirmed::user_confirmed();
+        s.backend.delete_permanently(&name, confirmed).unwrap_err();
+        s.backend.rename(&s.at("keep/f"), &name).unwrap_err();
+        s.backend.create_dir(&name).unwrap_err();
+    }
+    assert_eq!(s.get("keep/f"), b"kept");
 }

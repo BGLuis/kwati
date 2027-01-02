@@ -16,8 +16,9 @@ use smb::{
 use crate::chunking::split_range;
 use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    check_written, is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed,
+    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
+    FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -157,14 +158,19 @@ impl SmbBackend {
         Ok(value)
     }
 
-    fn list_dir(&self, location: &Location) -> Result<Vec<Entry>, BackendError> {
+    fn list_dir(&self, location: &Location) -> Result<Listing, BackendError> {
         let mut entries = Vec::new();
+        let mut left_out = None;
         for item in self
             .query_dir(location, DirAccessMask::new(), |_| Ok(()))?
             .0
         {
             let name = item.file_name.to_string();
             if name == "." || name == ".." {
+                continue;
+            }
+            if !is_entry_name(&name) {
+                left_out = Some(name);
                 continue;
             }
             let attributes = item.file_attributes;
@@ -184,7 +190,10 @@ impl SmbBackend {
             }
             entries.push(entry);
         }
-        Ok(entries)
+        Ok(Listing {
+            left_out,
+            ..Listing::new(entries)
+        })
     }
 
     /// `None` when `location` is not a folder.
@@ -221,6 +230,7 @@ impl SmbBackend {
             match item.file_name.to_string() {
                 name if name == "." => folder.id = id,
                 name if name == ".." => folder.holder = id,
+                name if !is_entry_name(&name) => return Err(not_plain(&name).into()),
                 name => folder.items.push(Item {
                     name,
                     is_dir: item.file_attributes.directory(),
@@ -461,6 +471,19 @@ impl SmbBackend {
         is_link: bool,
         is_entry: impl FnOnce(&Opened) -> Result<bool, BackendError>,
     ) -> Result<(), BackendError> {
+        self.delete_if(location, options, is_link, is_entry, |_| Ok(true))
+            .map(drop)
+    }
+
+    /// Returns whether `is_due` let it be deleted.
+    fn delete_if(
+        &self,
+        location: &Location,
+        options: CreateOptions,
+        is_link: bool,
+        is_entry: impl FnOnce(&Opened) -> Result<bool, BackendError>,
+        is_due: impl FnOnce(&Handle) -> Result<bool, BackendError>,
+    ) -> Result<bool, BackendError> {
         let dir = location.parent().ok_or(BackendError::Unsupported)?;
         let deleted = (|| {
             let access = FileAccessMask::new()
@@ -471,6 +494,9 @@ impl SmbBackend {
                 ..FileCreateArgs::make_open_existing(access)
             };
             let handle = self.open(location, &args)?;
+            if !is_due(&handle)? {
+                return Ok(Ok(false));
+            }
             if !self.shows_links(&dir)? {
                 let opened = opened(handle_of(handle.resource())).map_err(smb_error)?;
                 if !is_entry(&opened)? {
@@ -482,7 +508,7 @@ impl SmbBackend {
             handle.with(|resource| {
                 handle_of(resource).set_info(FileDispositionInformation::default())
             })?;
-            Ok(Ok(()))
+            Ok(Ok(true))
         })();
         match deleted {
             Ok(done) => done,
@@ -556,6 +582,32 @@ impl SmbBackend {
             ..FileCreateArgs::make_open_existing(access)
         };
         self.open(location, &args)
+    }
+
+    /// The server tells whether `to` exists as part of the rename.
+    fn rename_over(
+        &self,
+        from: &Location,
+        to: &Location,
+        replaces: bool,
+    ) -> Result<(), BackendError> {
+        let (from_unc, _) = self.unc(from)?;
+        let (to_unc, to_inner) = self.unc(to)?;
+        if from_unc.share() != to_unc.share() || to_inner.is_empty() {
+            return Err(BackendError::Unsupported);
+        }
+        let access = FileAccessMask::new()
+            .with_delete(true)
+            .with_file_read_attributes(true)
+            .with_synchronize(true);
+        let handle = self.open(from, &FileCreateArgs::make_open_existing(access))?;
+        handle.with(|resource| {
+            handle_of(resource).set_info(FileRenameInformation {
+                replace_if_exists: replaces.into(),
+                root_directory: 0,
+                file_name: to_inner.as_str().into(),
+            })
+        })
     }
 
     fn opened_at(&self, location: &Location) -> Result<Opened, BackendError> {
@@ -749,6 +801,20 @@ fn opened(handle: &ResourceHandle) -> smb::Result<Opened> {
     })
 }
 
+/// From what the server told when it opened `resource`, without another request.
+fn version_of(resource: &Resource) -> smb::Result<EntryVersion> {
+    let (kind, len) = match resource {
+        Resource::File(file) => (EntryKind::File, file.get_len()?),
+        _ => (EntryKind::Dir, 0),
+    };
+    let modified = handle_of(resource).modified();
+    // A server without the time sends zero, which is in this year.
+    Ok(EntryVersion {
+        meta: EntryMeta { kind, len },
+        modified: (modified.year() > 1601).then(|| modified.assume_utc().into()),
+    })
+}
+
 /// An open file or folder that is closed when dropped: the `smb` client only closes handles on
 /// request in its blocking mode, and a handle left open keeps the file locked on the server.
 struct Handle(Option<Resource>);
@@ -804,35 +870,53 @@ impl Drop for Handle {
     }
 }
 
-/// An open remote file as a blocking `Read` or `Write`, closed when dropped.
-struct SmbFile(Option<smb::File>);
+/// An open remote file as a blocking `Read` or `Write`, closed by a flush or when dropped.
+struct SmbFile {
+    file: Option<smb::File>,
+    written: u64,
+}
 
 impl SmbFile {
-    fn file(&mut self) -> &mut smb::File {
-        self.0.as_mut().expect("open until dropped")
+    fn new(file: smb::File) -> Self {
+        Self {
+            file: Some(file),
+            written: 0,
+        }
+    }
+
+    fn file(&mut self) -> io::Result<&mut smb::File> {
+        Ok(self.file.as_mut().ok_or(io::ErrorKind::BrokenPipe)?)
     }
 }
 
 impl Read for SmbFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.file().read(buf)
+        self.file()?.read(buf)
     }
 }
 
 impl Write for SmbFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file().write(buf)
+        let written = self.file()?.write(buf)?;
+        self.written += written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file().flush()
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let flushed = file.flush();
+        let info = file.query_info::<FileStandardInformation>();
+        let closed = file.close().map_err(smb_io_error);
+        flushed.and(closed)?;
+        check_written(self.written, info.ok().map(|info| info.end_of_file))
     }
 }
 
 impl Drop for SmbFile {
     fn drop(&mut self) {
-        if let Some(file) = self.0.take() {
-            let _ = file.flush();
+        if let Some(file) = self.file.take() {
             let _ = file.close();
         }
     }
@@ -1007,25 +1091,17 @@ impl Drop for SmbRangeSource {
 
 impl Backend for SmbBackend {
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
-        Ok(Listing::new(self.list_dir(location)?))
+        self.list_dir(location)
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let access = FileAccessMask::new().with_file_read_attributes(true);
-        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
-        let info =
-            handle.with(|resource| handle_of(resource).query_info::<FileStandardInformation>())?;
-        Ok(if bool::from(info.directory) {
-            EntryMeta {
-                kind: EntryKind::Dir,
-                len: 0,
-            }
-        } else {
-            EntryMeta {
-                kind: EntryKind::File,
-                len: info.end_of_file,
-            }
-        })
+        self.open(location, &FileCreateArgs::make_open_existing(access))?
+            .with(version_of)
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -1033,7 +1109,7 @@ impl Backend for SmbBackend {
         let file = self
             .open(location, &FileCreateArgs::make_open_existing(access))?
             .into_file()?;
-        Ok(Box::new(SmbFile(Some(file))))
+        Ok(Box::new(SmbFile::new(file)))
     }
 
     fn open_read_seek(&self, location: &Location) -> Result<Box<dyn ReadSeek>, BackendError> {
@@ -1062,11 +1138,7 @@ impl Backend for SmbBackend {
     }
 
     fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
-        let access = FileAccessMask::new().with_file_read_attributes(true);
-        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
-        let info =
-            handle.with(|resource| handle_of(resource).query_info::<FileBasicInformation>())?;
-        Ok((!info.last_write_time.is_zero()).then(|| SystemTime::from(info.last_write_time)))
+        self.version(location).map(|version| version.modified)
     }
 
     /// The server resolves the symlinks on the way, so the id is that of the folder they lead to.
@@ -1095,28 +1167,25 @@ impl Backend for SmbBackend {
             CreateOptions::new().with_non_directory_file(true),
         );
         let file = self.open(location, &args)?.into_file()?;
-        Ok(Box::new(SmbFile(Some(file))))
+        Ok(Box::new(SmbFile::new(file)))
+    }
+
+    fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        let args = FileCreateArgs::make_create_new(
+            FileAttributes::new(),
+            CreateOptions::new().with_non_directory_file(true),
+        );
+        let file = self.open(location, &args)?.into_file()?;
+        Ok(Box::new(SmbFile::new(file)))
     }
 
     /// Renames within one share, replacing `to` when it is an existing file.
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
-        let (from_unc, _) = self.unc(from)?;
-        let (to_unc, to_inner) = self.unc(to)?;
-        if from_unc.share() != to_unc.share() || to_inner.is_empty() {
-            return Err(BackendError::Unsupported);
-        }
-        let access = FileAccessMask::new()
-            .with_delete(true)
-            .with_file_read_attributes(true)
-            .with_synchronize(true);
-        let handle = self.open(from, &FileCreateArgs::make_open_existing(access))?;
-        handle.with(|resource| {
-            handle_of(resource).set_info(FileRenameInformation {
-                replace_if_exists: true.into(),
-                root_directory: 0,
-                file_name: to_inner.as_str().into(),
-            })
-        })
+        self.rename_over(from, to, true)
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.rename_over(from, to, false)
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
@@ -1191,6 +1260,30 @@ impl Backend for SmbBackend {
         let is_link = matches!(node, Node::Link);
         self.delete_chosen(&location, CreateOptions::new(), is_link)
     }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.delete_if(
+            location,
+            CreateOptions::new(),
+            false,
+            |opened| self.is_entry(opened, location),
+            |handle| {
+                let now = version_of(handle.resource()).map_err(smb_error)?;
+                // A link that is opened itself has another size and time than what was copied.
+                Ok(now == *version || !is_changed(self.version(location), version)?)
+            },
+        )
+    }
+}
+
+/// Every server of the protocol parts a path at the backslash.
+fn is_entry_name(name: &str) -> bool {
+    is_single_name(name) && is_plain_name(name) && !name.contains('\\')
 }
 
 fn share_of(path: &Path) -> Option<&str> {
@@ -1200,16 +1293,20 @@ fn share_of(path: &Path) -> Option<&str> {
     })
 }
 
-/// The normal components of a remote path, as UTF-8 (SMB names are UTF-16 on the wire).
+/// The names in a remote path, as UTF-8 (SMB names are UTF-16 on the wire). Fails at one that the
+/// server would take for more than a name, as a Unix system or server may give.
 fn components(path: &Path) -> io::Result<Vec<String>> {
     path.components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(
-                name.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("remote paths must be valid UTF-8")),
-            ),
-            _ => None,
+        .filter(|part| !matches!(part, Component::Prefix(_) | Component::RootDir))
+        .map(|part| {
+            let name = part.as_os_str().to_str();
+            let name = name.ok_or_else(|| invalid("remote paths must be valid UTF-8"))?;
+            // What follows a colon names a stream in the file, which no listing shows.
+            if !is_entry_name(name) || name.contains(':') {
+                let message = format!("{name:?} cannot be a name on an SMB server");
+                return Err(invalid(&message));
+            }
+            Ok(name.to_owned())
         })
         .collect()
 }
@@ -1253,6 +1350,10 @@ fn status_of(err: &smb::Error) -> Option<u32> {
 /// Maps `smb` failures to the [`io::ErrorKind`]s the rest of the crate reasons about, so a lost
 /// connection is seen by [`is_dropped_connection`](crate::is_dropped_connection).
 fn smb_error(err: smb::Error) -> BackendError {
+    smb_io_error(err).into()
+}
+
+fn smb_io_error(err: smb::Error) -> io::Error {
     use io::ErrorKind::*;
     let kind = match &err {
         smb::Error::IoError(io) => io.kind(),
@@ -1285,12 +1386,40 @@ fn smb_error(err: smb::Error) -> BackendError {
             _ => Other,
         },
     };
-    io::Error::new(kind, err.to_string()).into()
+    io::Error::new(kind, err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_holds_only_names_that_stay_in_their_folder() {
+        assert_eq!(
+            components(Path::new("/s/a b/f")).unwrap(),
+            ["s", "a b", "f"]
+        );
+        assert!(components(Path::new("/")).unwrap().is_empty());
+        for path in ["/s/../keep", "/s/t/..", "/s/a:b"] {
+            let err = components(Path::new(path)).unwrap_err().to_string();
+            assert!(err.contains("cannot be a name on an SMB server"), "{err}");
+        }
+        #[cfg(unix)]
+        for name in ["..\\..\\keep\\f", "a\\b", "\\f"] {
+            let err = components(&Path::new("/s").join(name)).unwrap_err();
+            assert!(err.to_string().contains(&format!("{name:?}")), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_listed_name_with_a_separator_is_no_entry() {
+        for name in ["..\\..\\f", "\\f", "a\\f", "../f", "/f", "a/", "..", ""] {
+            assert!(!is_entry_name(name), "{name}");
+        }
+        for name in ["f", "...", ".f", "a b.txt", "N0TES~1"] {
+            assert!(is_entry_name(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_listed_name_is_told_from_the_name_of_something_else() {

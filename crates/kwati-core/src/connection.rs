@@ -1,5 +1,6 @@
 use crate::{
-    Backend, BackendError, Confirmed, EntryMeta, FolderId, Listing, Location, RangeSource, ReadSeek,
+    Backend, BackendError, Confirmed, EntryMeta, EntryVersion, FolderId, Listing, Location,
+    RangeSource, ReadSeek,
 };
 use std::ffi::OsString;
 use std::io;
@@ -157,6 +158,10 @@ impl ReconnectingBackend {
 }
 
 impl Backend for ReconnectingBackend {
+    fn is_connected(&self) -> bool {
+        self.state() == ConnectionState::Connected
+    }
+
     fn list(&self, location: &Location) -> Result<Listing, BackendError> {
         self.read(|b| b.list(location))
     }
@@ -184,6 +189,10 @@ impl Backend for ReconnectingBackend {
         self.read(|b| b.stat_modified(location))
     }
 
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        self.read(|b| b.version(location))
+    }
+
     fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
         self.read(|b| b.canonicalize(location))
     }
@@ -196,8 +205,16 @@ impl Backend for ReconnectingBackend {
         self.write(|b| b.open_write(location))
     }
 
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        self.write(|b| b.create_write(location))
+    }
+
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         self.write(|b| b.rename(from, to))
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.write(|b| b.rename_new(from, to))
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
@@ -226,6 +243,15 @@ impl Backend for ReconnectingBackend {
         confirmed: Confirmed,
     ) -> Result<(), BackendError> {
         self.write(|b| b.delete_permanently(location, confirmed))
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.write(|b| b.delete_unchanged(location, version, confirmed))
     }
 
     fn trash(&self, location: &Location) -> Result<(), BackendError> {
