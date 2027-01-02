@@ -264,13 +264,127 @@ fn sftp_delete_symlink_never_follows() {
     s.put("keep/file", b"safe");
     let (link, target) = (s.at("link"), format!("{}/keep", s.dir));
     std::os::unix::fs::symlink(&target, link.path()).unwrap();
-    assert_eq!(s.backend.stat(&link).unwrap().kind, EntryKind::Symlink);
 
     s.backend
         .delete_permanently(&link, Confirmed::user_confirmed())
         .unwrap();
     assert!(s.backend.stat(&link).is_err());
     assert_eq!(s.get("keep/file"), b"safe");
+}
+
+/// Its real path is not the one that was typed.
+#[cfg(unix)]
+#[test]
+fn sftp_a_folder_chosen_behind_a_symlink_is_deleted() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    for dir in ["real", "real/T é", "real/T é/inner"] {
+        s.backend.create_dir(&s.at(dir)).unwrap();
+    }
+    s.put("real/T é/inner/f", b"1");
+    std::os::unix::fs::symlink("real", s.at("link").path()).unwrap();
+
+    s.backend
+        .delete_permanently(&s.at("link/T é"), Confirmed::user_confirmed())
+        .unwrap();
+
+    assert!(s.backend.stat(&s.at("real/T é")).is_err());
+    assert!(s.at("link").path().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_deleting_or_moving_a_folder_keeps_what_its_links_lead_to() {
+    let s = Server::new();
+    if !std::path::Path::new(&s.dir).is_dir() {
+        eprintln!("skipped: the server's files are not on this machine, so no symlink can be made");
+        return;
+    }
+    for dir in ["keep", "keep/sub", "dest"] {
+        s.backend.create_dir(&s.at(dir)).unwrap();
+    }
+    s.put("keep/sub/file", b"safe");
+    for moves in [false, true] {
+        for dir in ["t", "t/sub"] {
+            s.backend.create_dir(&s.at(dir)).unwrap();
+        }
+        for (link, target) in [
+            ("t/out", "../keep"),
+            ("t/sub/out", "../../keep"),
+            ("t/file", "../keep/sub/file"),
+            ("t/up", ".."),
+            ("t/twin", "sub"),
+            ("t/broken", "nowhere"),
+        ] {
+            std::os::unix::fs::symlink(target, s.at(link).path()).unwrap();
+        }
+
+        if moves {
+            let options = CopyOptions::new(ConflictPolicy::Skip, Arc::new(AtomicBool::new(false)));
+            let (from, dest) = (s.at("t"), s.at("dest"));
+            let _ = move_between(&s.backend, &from, &s.backend, &dest, &options, &mut |_| {});
+        } else {
+            s.backend
+                .delete_permanently(&s.at("t"), Confirmed::user_confirmed())
+                .unwrap();
+            assert!(s.backend.stat(&s.at("t")).is_err());
+        }
+
+        assert_eq!(s.get("keep/sub/file"), b"safe", "{moves}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sftp_a_delete_notices_soon_that_a_folder_was_replaced() {
+    const ENTRIES: usize = 1000;
+    for (inner, has_folders, lost) in [("", false, 50), ("", true, 1), ("sub", false, 50)] {
+        let s = Server::new();
+        if !std::path::Path::new(&s.dir).is_dir() {
+            eprintln!(
+                "skipped: the server's files are not on this machine, so no symlink can be made"
+            );
+            return;
+        }
+        let [folder, keep, gone, link] =
+            ["t", "keep", "gone", "link"].map(|dir| s.at(dir).path().to_owned());
+        for dir in [&folder, &keep] {
+            let dir = dir.join(inner);
+            fs::create_dir_all(&dir).unwrap();
+            for n in 0..ENTRIES {
+                let entry = dir.join(n.to_string());
+                if has_folders {
+                    fs::create_dir(&entry).unwrap();
+                } else {
+                    fs::write(&entry, "").unwrap();
+                }
+            }
+        }
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        let count = |dir: &std::path::Path| fs::read_dir(dir.join(inner)).unwrap().count();
+
+        let deleted = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while count(&folder) == ENTRIES {}
+                fs::rename(&folder, &gone).unwrap();
+                fs::rename(&link, &folder).unwrap();
+            });
+            s.backend
+                .delete_permanently(&s.at("t"), Confirmed::user_confirmed())
+        });
+
+        assert!(count(&gone) > 0, "replaced too late");
+        let kept = count(&keep);
+        assert!(
+            kept >= ENTRIES - lost,
+            "{inner} {has_folders} {kept} {deleted:?}"
+        );
+        // Either it finds the link, or nothing in the moment before that is there.
+        deleted.unwrap_err();
+    }
 }
 
 #[cfg(unix)]

@@ -8,6 +8,7 @@ use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
     refuse_merging_into_source, refuse_replacing_holder, remote_path_below, replaces_holder,
+    FILES_PER_CHECK,
 };
 use crate::{
     Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind,
@@ -59,7 +60,15 @@ pub fn move_between(
     let (outcome, done) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
     if outcome == CopyOutcome::Completed && done.moved.contains(from) {
         refuse_removing_written(src, from, dst, dest_dir, &done)?;
-        remove_moved(src, from, &done.moved)?;
+        let is_link = match (from.parent(), from.file_name()) {
+            (Some(dir), Some(name)) if !done.folders.is_empty() => {
+                !src.remove_links(&dir, &[name.to_owned()])?.is_empty()
+            }
+            _ => false,
+        };
+        if !is_link {
+            remove_moved(src, from, &done.moved, &known.ids)?;
+        }
     }
     Ok(outcome)
 }
@@ -148,6 +157,7 @@ fn run(
         done: 0,
         total,
         ids: &known.ids,
+        removes_source: known.removes_source,
         root: from,
         scanned: folders.iter().cloned().collect(),
         folders,
@@ -275,40 +285,119 @@ fn refuse_removing_written(
 }
 
 /// Removes only what is in `moved`: a symlink that led nowhere before the move may now show what
-/// has just arrived, and others may add to the source. Returns whether `location` was removed.
+/// has just arrived, and others may add to the source. `location` is no link to a folder unless the
+/// server tells so.
 fn remove_moved(
     src: &dyn Backend,
     location: &Location,
     moved: &HashSet<Location>,
-) -> Result<bool, BackendError> {
-    if !moved.contains(location) {
-        return Ok(false);
-    }
-    // A listing shows a symlink to a folder as a folder.
+    ids: &FolderIds,
+) -> Result<(), BackendError> {
     if src.stat(location)?.kind != EntryKind::Dir {
-        src.delete_permanently(location, Confirmed::user_confirmed())?;
-        return Ok(true);
+        return src.delete_permanently(location, Confirmed::user_confirmed());
     }
-    let mut emptied = true;
-    for entry in list_all(src, location)?.iter() {
-        let child = location.join(entry.name());
-        if entry.is_dir() {
-            emptied &= remove_moved(src, &child, moved)?;
-        } else if moved.contains(&child) {
-            src.delete_permanently(&child, Confirmed::user_confirmed())?;
-        } else {
-            emptied = false;
+    let folder = MovedFolder::survey(src, location, moved, ids)?;
+    folder.remove(src, ids).map(drop)
+}
+
+/// A folder of the source, with what the move takes from it.
+struct MovedFolder {
+    location: Location,
+    files: Vec<Location>,
+    folders: Vec<MovedFolder>,
+    goes: bool,
+}
+
+impl MovedFolder {
+    /// Removes the links to folders on the way, before what they lead to is gone: a server may not
+    /// list them after that.
+    fn survey(
+        src: &dyn Backend,
+        location: &Location,
+        moved: &HashSet<Location>,
+        ids: &FolderIds,
+    ) -> Result<Self, BackendError> {
+        let entries = list_all(src, location)?;
+        let folders: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
+            .map(|entry| entry.name.clone())
+            .collect();
+        let links = match folders.as_slice() {
+            [] => Vec::new(),
+            folders => {
+                refuse_replaced(src, location, ids)?;
+                src.remove_links(location, folders)?
+            }
+        };
+        let mut folder = Self {
+            location: location.clone(),
+            files: Vec::new(),
+            folders: Vec::new(),
+            goes: true,
+        };
+        for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
+            let child = location.join(entry.name());
+            if !moved.contains(&child) {
+                folder.goes = false;
+            // A listing shows a symlink to a folder as a folder.
+            } else if entry.is_dir() && src.stat(&child)?.kind == EntryKind::Dir {
+                folder.folders.push(Self::survey(src, &child, moved, ids)?);
+            } else {
+                folder.files.push(child);
+            }
+        }
+        Ok(folder)
+    }
+
+    /// Returns whether the folder itself was removed too.
+    fn remove(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
+        if !self.files.is_empty() || !self.folders.is_empty() {
+            refuse_replaced(src, &self.location, ids)?;
+        }
+        for (n, file) in (1..).zip(&self.files) {
+            src.delete_permanently(file, Confirmed::user_confirmed())?;
+            if n % FILES_PER_CHECK == 0 {
+                refuse_replaced(src, &self.location, ids)?;
+            }
+        }
+        let mut emptied = self.goes;
+        for folder in &self.folders {
+            emptied &= folder.remove(src, ids)?;
+        }
+        if !emptied {
+            return Ok(false);
+        }
+        match src.remove_dir(&self.location) {
+            Ok(()) => Ok(true),
+            // Not every server says why it refuses.
+            Err(_) if list_all(src, &self.location).is_ok_and(|left| !left.is_empty()) => Ok(false),
+            Err(err) => Err(err),
         }
     }
-    if !emptied {
-        return Ok(false);
+}
+
+/// Fails when `folder`, which was copied, is another one now: someone may have put a link in its
+/// place. Where the server gives no ids, a link further up is not noticed.
+fn refuse_replaced(
+    src: &dyn Backend,
+    folder: &Location,
+    ids: &FolderIds,
+) -> Result<(), BackendError> {
+    let is_same = match ids.is_unchanged(folder)? {
+        Some(is_same) => is_same,
+        None if src.stat(folder)?.kind != EntryKind::Dir => false,
+        None => match (folder.parent(), folder.file_name()) {
+            (Some(dir), Some(name)) => src.remove_links(&dir, &[name.to_owned()])?.is_empty(),
+            _ => true,
+        },
+    };
+    if is_same {
+        return Ok(());
     }
-    match src.remove_dir(location) {
-        Ok(()) => Ok(true),
-        // Not every server says why it refuses.
-        Err(_) if list_all(src, location).is_ok_and(|left| !left.is_empty()) => Ok(false),
-        Err(err) => Err(err),
-    }
+    let path = folder.path().display();
+    let message = format!("{path} was replaced during the move, so what is there was kept");
+    Err(io::Error::other(message).into())
 }
 
 fn is_denied(err: &BackendError) -> bool {
@@ -399,6 +488,7 @@ struct Job<'a> {
     done: u64,
     total: u64,
     ids: &'a FolderIds<'a>,
+    removes_source: bool,
     root: &'a Location,
     /// The folder `root` and those in it. Empty when it is a file.
     folders: Vec<Location>,
@@ -465,6 +555,10 @@ impl Job<'_> {
                 self.created.push(to.clone());
             } else {
                 self.merged.insert(to.clone(), false);
+            }
+            // Tells later whether the folder is still the one that was copied.
+            if self.removes_source {
+                self.ids.get(from)?;
             }
             for entry in list_all(self.src, from)?.iter() {
                 if !self.entry(&from.join(entry.name()), &to.join(entry.name()))? {

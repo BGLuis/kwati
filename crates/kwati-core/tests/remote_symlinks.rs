@@ -1,6 +1,7 @@
 //! Transfers within a server whose tree has symlinks that lead into the source.
 #![cfg(unix)]
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -34,13 +35,17 @@ enum Marks {
     Stuck,
 }
 
+type Late = Box<dyn FnOnce() + Send>;
+
 /// A server that keeps its tree in a temporary folder.
 struct Server {
     root: PathBuf,
     kind: Kind,
     marks: Marks,
-    /// A file that someone else creates when the first entry is deleted.
-    late: Mutex<Option<PathBuf>>,
+    /// What someone else does when the first entry is deleted.
+    late: Mutex<Option<Late>>,
+    /// What someone else does when the links among the folders of `/a/x` were removed.
+    after_links: Mutex<Option<Late>>,
 }
 
 impl Server {
@@ -66,6 +71,7 @@ impl Server {
             kind,
             marks: Marks::Normal,
             late: Mutex::new(None),
+            after_links: Mutex::new(None),
         }
     }
 
@@ -214,6 +220,27 @@ impl Backend for Server {
         Ok(fs::create_dir(self.path(location))?)
     }
 
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        let mut removed = Vec::new();
+        for name in names {
+            let path = self.path(folder).join(name);
+            if path.is_symlink() {
+                fs::remove_file(path)?;
+                removed.push(name.clone());
+            }
+        }
+        if folder.path() == Path::new("/a/x") {
+            if let Some(late) = self.after_links.lock().unwrap().take() {
+                late();
+            }
+        }
+        Ok(removed)
+    }
+
     fn delete_permanently(&self, location: &Location, _: Confirmed) -> Result<(), BackendError> {
         let path = self.path(location);
         if self.marks_as(Marks::Stuck, &path) {
@@ -222,7 +249,7 @@ impl Backend for Server {
         self.stat(location)?;
         if !self.marks_as(Marks::Normal, &path) {
             if let Some(late) = self.late.lock().unwrap().take() {
-                fs::write(late, "late")?;
+                late();
             }
         }
         Ok(self.delete(&path)?)
@@ -465,6 +492,43 @@ fn a_move_keeps_what_appears_in_the_source_meanwhile() {
     }
 }
 
+#[test]
+fn a_move_keeps_what_the_symlinks_in_the_source_lead_to() {
+    let nodes = [
+        ("keep", None),
+        ("keep/f", Some("f")),
+        ("keep/sub", None),
+        ("keep/sub/g", Some("g")),
+        ("a", None),
+        ("a/x", None),
+        ("a/x/h", Some("h")),
+        ("a/x/sub", None),
+        ("a/x/link", Some("-> keep")),
+        ("a/x/sub/link", Some("-> keep/sub")),
+        ("b", None),
+    ];
+    for kind in KINDS {
+        for from in ["a/x", "a/x/link"] {
+            let server = Server::new(kind, &nodes);
+            let is_kept = |(path, _): &(PathBuf, String)| path.starts_with("keep");
+            let mut before = server.tree();
+            before.retain(is_kept);
+
+            let skip = ConflictPolicy::Skip;
+            let moved = server.transfer(true, &format!("/{from}"), "/b", skip);
+
+            let mut after = server.tree();
+            after.retain(is_kept);
+            assert_eq!(after, before, "{kind:?} {from} {moved:?}");
+            if kind != Kind::Sftp {
+                moved.unwrap();
+                assert!(!server.root.join(from).is_symlink());
+                assert!(!server.root.join(from).exists());
+            }
+        }
+    }
+}
+
 /// Removing a large folder takes a while, and its contents are known from before.
 #[test]
 fn a_move_keeps_what_appears_while_it_removes_the_source() {
@@ -479,7 +543,9 @@ fn a_move_keeps_what_appears_while_it_removes_the_source() {
     for kind in KINDS {
         for late in ["a/x/late", "a/x/sub/late"] {
             let server = Server::new(kind, &nodes);
-            *server.late.lock().unwrap() = Some(server.root.join(late));
+            let path = server.root.join(late);
+            let write = move || fs::write(path, "late").unwrap();
+            *server.late.lock().unwrap() = Some(Box::new(write));
 
             let skip = ConflictPolicy::Skip;
             server.transfer(true, "/a/x", "/b", skip).unwrap();
@@ -492,6 +558,115 @@ fn a_move_keeps_what_appears_while_it_removes_the_source() {
                 assert_eq!(arrived.unwrap(), content);
             }
         }
+    }
+}
+
+#[test]
+fn a_move_keeps_what_a_folder_was_replaced_with_while_it_removes_the_source() {
+    let nodes = [
+        ("a", None),
+        ("a/x", None),
+        ("a/x/f", Some("f")),
+        ("a/x/sub", None),
+        ("a/x/sub/deep", None),
+        ("a/x/sub/deep/g", Some("g")),
+        ("b", None),
+        ("keep", None),
+        ("keep/deep", None),
+        ("keep/deep/g", Some("other")),
+    ];
+    for kind in KINDS {
+        let server = Server::new(kind, &nodes);
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x/sub"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x/sub")).unwrap();
+        };
+        *server.late.lock().unwrap() = Some(Box::new(swap));
+
+        let moved = server.transfer(true, "/a/x", "/b", ConflictPolicy::Skip);
+
+        for (file, content) in [
+            ("keep/deep/g", "other"),
+            ("gone/deep/g", "g"),
+            ("b/x/sub/deep/g", "g"),
+        ] {
+            let kept = fs::read_to_string(server.root.join(file));
+            let kept = kept.unwrap_or_default();
+            assert_eq!(kept, content, "{kind:?} {file} {moved:?}");
+        }
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x/sub was replaced"), "{kind:?} {err}");
+    }
+}
+
+/// It takes long to delete many files, and nothing looks at their folder for each.
+#[test]
+fn a_move_notices_soon_that_a_folder_of_many_files_was_replaced() {
+    let files: Vec<_> = (0..100).map(|n| format!("{n}")).collect();
+    for kind in KINDS {
+        let server = Server::new(
+            kind,
+            &[("a", None), ("a/x", None), ("b", None), ("keep", None)],
+        );
+        for file in &files {
+            fs::write(server.root.join("a/x").join(file), "moved").unwrap();
+            fs::write(server.root.join("keep").join(file), "other").unwrap();
+        }
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x")).unwrap();
+        };
+        *server.late.lock().unwrap() = Some(Box::new(swap));
+
+        let moved = server.transfer(true, "/a/x", "/b", ConflictPolicy::Skip);
+
+        let kept = fs::read_dir(server.root.join("keep")).unwrap().count();
+        assert!(kept >= 50, "{kind:?} {kept} {moved:?}");
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x was replaced"), "{kind:?} {err}");
+    }
+}
+
+/// What the folder is known by is from before it was copied.
+#[test]
+fn a_move_to_another_server_keeps_what_a_copied_folder_was_replaced_with() {
+    let nodes = [
+        ("a", None),
+        ("a/x", None),
+        ("a/x/sub", None),
+        ("a/x/sub/g", Some("g")),
+        ("keep", None),
+        ("keep/g", Some("other")),
+    ];
+    for kind in [Kind::Smb, Kind::Silent] {
+        let server = Server::new(kind, &nodes);
+        let other = Server::new(kind, &[("b", None)]);
+        let root = server.root.clone();
+        let swap = move || {
+            fs::rename(root.join("a/x/sub"), root.join("gone")).unwrap();
+            symlink(root.join("keep"), root.join("a/x/sub")).unwrap();
+        };
+        *server.after_links.lock().unwrap() = Some(Box::new(swap));
+        let dest = Location::Remote {
+            profile_id: "other".into(),
+            path: "/b".into(),
+        };
+
+        let moved = move_between(
+            &server,
+            &remote("/a/x"),
+            &other,
+            &dest,
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        );
+
+        let kept = fs::read_to_string(server.root.join("keep/g")).unwrap_or_default();
+        assert_eq!(kept, "other", "{kind:?} {moved:?}");
+        let err = moved.unwrap_err().to_string();
+        assert!(err.contains("/a/x/sub was replaced"), "{kind:?} {err}");
     }
 }
 

@@ -12,7 +12,10 @@
 //! it. Set `KWATI_SMB_TEST_SMB1_PORT` to the port of a server limited to SMB1
 //! (`server max protocol = NT1`) to also run `smb_refuses_smb1`. Set `KWATI_SMB_TEST_LINK` to the
 //! name of a symlink in the root of the share that leads to `kwati-linked/` and that same name,
-//! which need not exist, to also run `smb_transfers_recognise_a_folder_behind_a_symlink`.
+//! which need not exist, to also run `smb_transfers_recognise_a_folder_behind_a_symlink`. Set
+//! `KWATI_SMB_TEST_SHELL` to a command that runs its last argument in a shell on the server, such
+//! as `docker exec samba sh -c`, to also run the tests with other symlinks. The share is expected
+//! at `/share` there.
 
 use kwati_core::{
     copy_between, move_between, AuthMethod, Backend, BackendError, Confirmed, ConflictPolicy,
@@ -432,4 +435,429 @@ fn smb_remove_dir_refuses_a_folder_that_holds_something() {
         .unwrap();
     s.backend.remove_dir(&s.at("d")).unwrap();
     assert!(s.backend.stat(&s.at("d")).is_err());
+}
+
+/// A folder with what links lead to beside `t`, which is to be deleted or moved.
+struct Linked {
+    server: Server,
+}
+
+const LINKS: [(&str, &str); 10] = [
+    ("t/out", "../keep"),
+    ("t/real/out", "../../keep"),
+    ("t/empty", "../empty"),
+    ("t/file", "../keep/k.txt"),
+    ("t/k.txt", "../keep/k.txt"),
+    ("t/up", ".."),
+    ("t/self", "."),
+    ("t/sibling", "real"),
+    ("t/broken", "nowhere"),
+    ("t/real/cousin", "../other"),
+];
+
+const FILES: [&str; 5] = [
+    "t/f.txt",
+    "t/real/r.txt",
+    "t/other/o.txt",
+    "keep/k.txt",
+    "keep/sub/s.txt",
+];
+
+/// Runs `test` with each link in a tree of its own.
+fn for_each_link(test: impl Fn(Linked, (&str, &str)) + Sync) {
+    std::thread::scope(|scope| {
+        for link in LINKS {
+            let test = &test;
+            scope.spawn(move || {
+                if let Some(linked) = Linked::new(&[link]) {
+                    test(linked, link);
+                }
+            });
+        }
+    });
+}
+
+/// A copy follows these as far as the server does.
+fn is_endless(link: (&str, &str)) -> bool {
+    [".", ".."].contains(&link.1)
+}
+
+impl Linked {
+    fn new(links: &[(&str, &str)]) -> Option<Self> {
+        let mut script = String::from("mkdir -p t/real t/other keep/sub empty dest");
+        for file in FILES {
+            script += &format!(" && printf {file} > {file}");
+        }
+        for (link, target) in links {
+            script += &format!(" && ln -s {target} {link}");
+        }
+        Self::with_script(&script)
+    }
+
+    fn with_script(script: &str) -> Option<Self> {
+        if std::env::var("KWATI_SMB_TEST_SHELL").is_err() {
+            eprintln!("KWATI_SMB_TEST_SHELL is not set; skipping");
+            return None;
+        }
+        let linked = Self {
+            server: Server::new(),
+        };
+        linked.shell(&format!("{script} && chown -hR $(stat -c %u:%g .) ."));
+        Some(linked)
+    }
+
+    /// Whether the server removes a link to a folder that holds something, as Samba 4.22 does.
+    fn removes_links(&self) -> bool {
+        self.shell("mkdir full && touch full/f && ln -s full probe && chown -hR $(stat -c %u:%g .) full probe");
+        self.delete("probe").is_ok()
+    }
+
+    /// Those that lead nowhere are not listed.
+    fn must_remove(&self, link: (&str, &str)) -> bool {
+        link.0 != "t/broken" && self.removes_links()
+    }
+
+    fn listed(&self, path: &str) -> Vec<String> {
+        let listing = self.server.backend.list(&self.server.at(path)).unwrap();
+        let names = listing.iter().map(|entry| entry.name().to_str().unwrap());
+        names.map(str::to_owned).collect()
+    }
+
+    fn shell(&self, script: &str) -> String {
+        let shell = env("KWATI_SMB_TEST_SHELL");
+        let mut shell = shell.split_whitespace();
+        let dir =
+            self.server
+                .dir
+                .replacen(&format!("/{}", env("KWATI_SMB_TEST_SHARE")), "/share", 1);
+        let output = std::process::Command::new(shell.next().unwrap())
+            .args(shell)
+            .arg(format!("cd {dir} && {script}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The entries whose path matches, as they are on the disk of the server.
+    fn entries(&self, pattern: &str) -> String {
+        self.shell(&format!("find . -path './{pattern}' | sort"))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), BackendError> {
+        let path = self.server.at(path);
+        self.server
+            .backend
+            .delete_permanently(&path, Confirmed::user_confirmed())
+    }
+
+    fn move_to_dest(&self, path: &str) -> Result<CopyOutcome, BackendError> {
+        move_between(
+            &self.server.backend,
+            &self.server.at(path),
+            &self.server.backend,
+            &self.server.at("dest"),
+            &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+            &mut |_| {},
+        )
+    }
+
+    fn assert_targets_kept(&self, step: &str) {
+        let keep = "./keep\n./keep/k.txt\n./keep/sub\n./keep/sub/s.txt\n";
+        assert_eq!(self.entries("keep*"), keep, "{step}");
+        assert_eq!(self.entries("empty*"), "./empty\n", "{step}");
+        assert_eq!(self.server.get("keep/k.txt"), b"keep/k.txt", "{step}");
+    }
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        // What the server does not let be deleted would stay in the share.
+        self.shell("rm -rf t dest");
+    }
+}
+
+#[test]
+fn smb_deleting_a_folder_keeps_what_its_links_lead_to() {
+    for_each_link(|linked, link| {
+        let must_work = linked.must_remove(link);
+        let deleted = linked.delete("t");
+
+        linked.assert_targets_kept(link.0);
+        let left = linked.entries("t*");
+        match deleted {
+            Ok(()) => assert_eq!(left, "", "{link:?}"),
+            Err(err) => {
+                let err = err.to_string();
+                println!("{link:?}: {err}");
+                assert!(!must_work, "{link:?}: {err}");
+                assert!(err.contains(&format!("{}/t", linked.server.dir)), "{err}");
+                assert!(left.contains(link.0), "{link:?}: {err}");
+            }
+        }
+    });
+}
+
+#[test]
+fn smb_deleting_a_link_keeps_what_it_leads_to() {
+    for_each_link(|linked, link| check_chosen(&linked, link, || linked.delete(link.0)));
+}
+
+#[test]
+fn smb_moving_a_link_keeps_what_it_leads_to() {
+    for_each_link(|linked, link| {
+        if !is_endless(link) {
+            check_chosen(&linked, link, || linked.move_to_dest(link.0).map(drop));
+        }
+    });
+}
+
+fn check_chosen(linked: &Linked, link: (&str, &str), run: impl Fn() -> Result<(), BackendError>) {
+    if link.0 == "t/broken" {
+        return; // It is not listed.
+    }
+    let must_work = linked.must_remove(link);
+    let mut expected = linked.entries("t*");
+
+    let result = run();
+
+    linked.assert_targets_kept(link.0);
+    match result {
+        Ok(()) => expected = expected.replace(&format!("./{}\n", link.0), ""),
+        Err(err) => {
+            let err = err.to_string();
+            println!("{link:?} chosen: {err}");
+            assert!(!must_work, "{link:?}: {err}");
+            let path = format!("{}/{}", linked.server.dir, link.0);
+            assert!(err.contains(&path), "{err}");
+        }
+    }
+    assert_eq!(linked.entries("t*"), expected, "{link:?}");
+}
+
+#[test]
+fn smb_moving_a_folder_keeps_what_its_links_lead_to() {
+    for_each_link(|linked, link| {
+        if is_endless(link) {
+            return;
+        }
+
+        let must_work = linked.must_remove(link);
+        let moved = linked.move_to_dest("t");
+
+        linked.assert_targets_kept(link.0);
+        match moved {
+            Ok(_) => assert_eq!(linked.entries("t*"), "", "{link:?}"),
+            Err(err) => {
+                let err = err.to_string();
+                println!("{link:?} in a moved folder: {err}");
+                assert!(!must_work, "{link:?}: {err}");
+                assert!(err.contains(&format!("{}/t", linked.server.dir)), "{err}");
+            }
+        }
+        for file in ["f.txt", "real/r.txt", "other/o.txt"] {
+            let is_kept = ["t", "dest/t"]
+                .iter()
+                .any(|dir| !linked.entries(&format!("{dir}/{file}")).is_empty());
+            assert!(is_kept, "{link:?} {file}");
+        }
+    });
+}
+
+#[test]
+fn smb_deletes_what_was_chosen_behind_a_link() {
+    let Some(linked) = Linked::new(&[("t/out", "../keep"), ("t/twin", "real")]) else {
+        return;
+    };
+
+    linked.delete("t/out/k.txt").unwrap();
+    linked.delete("t/out/sub").unwrap();
+    assert_eq!(linked.entries("keep*"), "./keep\n");
+}
+
+/// What the link leads to holds links too, whose real paths end like its own.
+#[test]
+fn smb_a_link_to_a_folder_of_links_is_told_from_it() {
+    let script = "mkdir -p shared/current/app/a d/v2 dest && printf a > shared/current/app/a/f && \
+         for l in la lb lc; do ln -s ../../shared/current/app d/v2/$l; done && \
+         printf data > d/v2/data.txt && ln -s v2 d/current && \
+         ln -s d/current twice";
+    let check = |run: &str| {
+        let Some(linked) = Linked::with_script(script) else {
+            return;
+        };
+        let must_work = linked.removes_links();
+        let shared = linked.entries("shared*");
+        let v2 = linked.entries("d/v2*");
+
+        let (action, path) = run.split_once(' ').unwrap();
+        let done = match action {
+            "move" => linked.move_to_dest(path).map(drop),
+            _ => linked.delete(path),
+        };
+
+        println!("{run}: {done:?}");
+        assert_eq!(linked.entries("shared*"), shared, "{run}");
+        if matches!(path, "d/current" | "twice") {
+            assert_eq!(linked.entries("d/v2*"), v2, "{run}");
+        }
+        match done {
+            Ok(()) => assert_eq!(linked.entries(path), "", "{run}"),
+            Err(err) => {
+                assert!(!must_work, "{run}: {err}");
+                let path = linked.server.at(path).path().display().to_string();
+                assert!(err.to_string().contains(&path), "{err}");
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for run in [
+            "move d/current",
+            "move twice",
+            "delete d/current",
+            "delete twice",
+            "delete d/v2",
+            "delete d",
+        ] {
+            scope.spawn(move || check(run));
+        }
+    });
+}
+
+/// Someone replaces `t/sub` once the first of the files next to it is gone.
+#[test]
+fn smb_a_folder_replaced_with_a_link_meanwhile_is_not_followed() {
+    let script = "mkdir -p t/sub keep dest && touch t/1 t/2 t/3 t/4 t/5 && \
+                  printf old > t/sub/f && printf k > keep/f";
+    for moves in [false, true] {
+        let Some(linked) = Linked::with_script(script) else {
+            return;
+        };
+
+        let done = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                linked.shell(
+                    "while [ -e t/1 ] && [ -e t/2 ] && [ -e t/3 ] && [ -e t/4 ] && [ -e t/5 ]; \
+                     do :; done; mv t/sub gone && ln -s ../keep t/sub",
+                )
+            });
+            match moves {
+                true => linked.move_to_dest("t").map(drop),
+                false => linked.delete("t"),
+            }
+        });
+
+        println!("{moves}: {done:?}");
+        assert_eq!(linked.entries("keep*"), "./keep\n./keep/f\n", "{done:?}");
+        assert_eq!(linked.entries("gone*"), "./gone\n./gone/f\n", "{done:?}");
+        let err = done.unwrap_err().to_string();
+        let path = format!("{}/t/sub", linked.server.dir);
+        assert!(err.contains(&path), "{err}");
+    }
+}
+
+/// Someone acts on `t/sub` once the first of the files next to it is gone.
+#[test]
+fn smb_what_others_delete_or_add_meanwhile_is_passed_over_or_kept() {
+    let script = "mkdir -p t/sub/deep && touch t/1 t/2 t/3 t/4 t/5 t/sub/f t/sub/g";
+    for act in [
+        "rm t/sub/f",
+        "rm -r t/sub/deep",
+        "rm -r t/sub",
+        "touch t/sub/new",
+    ] {
+        let Some(linked) = Linked::with_script(script) else {
+            return;
+        };
+
+        let deleted = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                linked.shell(&format!(
+                    "while [ -e t/1 ] && [ -e t/2 ] && [ -e t/3 ] && [ -e t/4 ] && [ -e t/5 ]; \
+                     do :; done; {act}"
+                ))
+            });
+            linked.delete("t")
+        });
+
+        println!("{act}: {deleted:?}");
+        if act == "touch t/sub/new" {
+            assert_eq!(linked.entries("t*"), "./t\n./t/sub\n./t/sub/new\n");
+            let err = deleted.unwrap_err().to_string();
+            let path = format!("{}/t/sub was not deleted", linked.server.dir);
+            assert!(err.contains(&path) && err.contains("a new entry"), "{err}");
+        } else {
+            deleted.unwrap();
+            assert_eq!(linked.entries("t*"), "", "{act}");
+        }
+    }
+}
+
+/// With `hide unreadable`, the link is all there is to see.
+#[test]
+fn smb_a_link_to_what_is_not_listed_is_not_followed() {
+    for target in ["report", "'a:b'", "dot."] {
+        for link in ["l", "'c:d'"] {
+            let script = format!(
+                "mkdir -p t && printf 1 > t/{target} && ln -s {target} t/{link} && chmod 000 t/{target}"
+            );
+            let Some(linked) = Linked::with_script(&script) else {
+                return;
+            };
+            let listed = linked.listed("t");
+            let name = listed.iter().find(|name| name.starts_with(['l', 'C', 'c']));
+
+            let deleted = linked.delete(&format!("t/{}", name.unwrap()));
+
+            println!("{link} -> {target}: {deleted:?}");
+            let left = linked.entries("t/*");
+            let has = |name: &str| left.contains(&format!("./t/{}\n", name.trim_matches('\'')));
+            assert!(has(target), "{link} -> {target}: {deleted:?}");
+            assert_eq!(
+                has(link),
+                deleted.is_err(),
+                "{link} -> {target}: {deleted:?}"
+            );
+        }
+    }
+}
+
+/// Samba lists these under another name.
+#[test]
+fn smb_entries_with_names_that_windows_cannot_hold_are_deleted() {
+    const NAMES: [&str; 9] = [
+        "Notes: 2024",
+        "what?",
+        "dot.",
+        "space ",
+        "aux",
+        "é: .txt",
+        "Poșta S.R.L.",
+        "Φάκελος Α.Ε.",
+        "საბუთი ა.",
+    ];
+    let mut script = String::from("mkdir t dest");
+    for name in NAMES {
+        script += &format!(" && mkdir -p 't/{name}/{name}' && printf 1 | tee 't/{name}/plain.txt' > 't/{name}/{name}/{name}'");
+    }
+    let Some(linked) = Linked::with_script(&script) else {
+        return;
+    };
+    for name in linked.listed("t") {
+        linked.delete(&format!("t/{name}/plain.txt")).unwrap();
+    }
+    assert!(!linked.entries("t*").contains("plain.txt"));
+    // Samba does not let a copy have this one.
+    let listed = linked.listed("t");
+    let what = listed
+        .iter()
+        .find(|name| name.starts_with(['W', 'w']))
+        .unwrap();
+    linked.delete(&format!("t/{what}")).unwrap();
+    assert_eq!(linked.listed("t").len(), NAMES.len() - 1);
+
+    linked.move_to_dest("t").unwrap();
+    assert_eq!(linked.entries("t*"), "");
+    linked.delete("dest").unwrap();
+    assert_eq!(linked.entries("dest*"), "");
 }

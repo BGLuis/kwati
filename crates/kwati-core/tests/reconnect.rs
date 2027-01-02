@@ -2,6 +2,7 @@ use kwati_core::{
     is_dropped_connection, Backend, BackendError, Confirmed, ConnectionState, EntryMeta, Listing,
     Location, ReconnectingBackend, RetryPolicy,
 };
+use std::ffi::OsString;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -60,6 +61,16 @@ impl Backend for FlakyBackend {
     fn remove_dir(&self, _: &Location) -> Result<(), BackendError> {
         self.counters.writes.fetch_add(1, Ordering::SeqCst);
         self.fail()
+    }
+
+    fn remove_links(
+        &self,
+        _: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        self.counters.writes.fetch_add(1, Ordering::SeqCst);
+        self.fail()?;
+        Ok(names.to_vec())
     }
 
     fn delete_permanently(&self, _: &Location, _: Confirmed) -> Result<(), BackendError> {
@@ -147,6 +158,20 @@ fn reconnect_removes_an_empty_folder_without_retrying() {
     assert!(is_dropped_connection(
         &backend.remove_dir(&root()).unwrap_err()
     ));
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Repeated after a dropped connection, it could meet what came in the place of a removed link.
+#[test]
+fn reconnect_removes_links_without_retrying() {
+    let names = [OsString::from("link")];
+    let (backend, counters) = setup(0, Failure::Dropped, 5);
+    assert_eq!(backend.remove_links(&root(), &names).unwrap(), names);
+    assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
+
+    let (backend, counters) = setup(1, Failure::Dropped, 5);
+    let err = backend.remove_links(&root(), &names).unwrap_err();
+    assert!(is_dropped_connection(&err));
     assert_eq!(counters.writes.load(Ordering::SeqCst), 1);
 }
 

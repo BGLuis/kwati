@@ -36,13 +36,25 @@ impl<'a> FolderIds<'a> {
         }
     }
 
-    fn get(&self, folder: &Location) -> Result<Option<FolderId>, BackendError> {
+    pub(crate) fn get(&self, folder: &Location) -> Result<Option<FolderId>, BackendError> {
         if let Some(known) = self.known.borrow().get(folder) {
             return Ok(known.clone());
         }
         let id = self.backend.folder_id(folder)?;
         self.known.borrow_mut().insert(folder.clone(), id.clone());
         Ok(id)
+    }
+
+    /// Whether `folder` leads to the same folder as when its id was first read. `None` when it had
+    /// none.
+    pub(crate) fn is_unchanged(&self, folder: &Location) -> Result<Option<bool>, BackendError> {
+        let Some(known) = self.get(folder)? else {
+            return Ok(None);
+        };
+        // Some servers make up the time of creation from others, which change as entries go.
+        let now = self.backend.folder_id(folder)?;
+        let is_same = |now: FolderId| now.share == known.share && now.index == known.index;
+        Ok(Some(now.is_some_and(is_same)))
     }
 
     /// Whether `folder` is one of `ids`, which were all read in this transfer. The server denies

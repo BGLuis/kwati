@@ -1071,7 +1071,22 @@ pub trait Backend: Send + Sync {
         Err(BackendError::Unsupported)
     }
 
-    /// Deletes a file, a symlink (never followed) or a folder with its contents.
+    /// Removes those of `names`, which [`Backend::list`] shows as folders in `folder`, that are
+    /// links to one, and returns them. What they lead to stays as it is. Fails when the server does
+    /// not tell or refuses.
+    ///
+    /// A move calls this before it empties a folder, and enters what is not returned. Return
+    /// nothing only when [`Backend::stat`] calls every link [`EntryKind::Symlink`].
+    fn remove_links(
+        &self,
+        _folder: &Location,
+        _names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Deletes a file, a symlink (never followed) or a folder with its contents. Fails, naming it,
+    /// at a link that the server does not let be removed or does not tell from a folder.
     fn delete_permanently(
         &self,
         _location: &Location,
@@ -1209,6 +1224,10 @@ impl Backend for LocalBackend {
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
         Ok(delete::remove_dir(local_path(location)?)?)
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(
