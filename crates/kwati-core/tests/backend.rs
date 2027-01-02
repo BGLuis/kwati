@@ -1454,27 +1454,50 @@ fn a_cancelled_transfer_keeps_what_others_put_in_its_folders() {
 /// The server may take two names for one that differ in more than letter case, as the two forms of
 /// an accented letter.
 #[test]
-fn a_file_does_not_replace_a_folder_of_the_job_under_another_name() {
-    let src = MemBackend::with(&[
-        ("/docs", None),
-        ("/docs/caf\u{e9}", None),
-        ("/docs/caf\u{e9}/f", Some("in folder")),
-        ("/docs/cafe\u{301}", Some("file")),
-    ]);
-    let composed = |path: &Path| path.to_string_lossy().replace("e\u{301}", "\u{e9}").into();
-    let dst = AliasingBackend::new(&[("/b", None)], composed, Tells::Nothing);
+fn a_folder_of_the_job_is_known_under_another_form_of_its_name() {
+    const COMPOSED: &str = "caf\u{e9}";
+    const DECOMPOSED: &str = "cafe\u{301}";
+    let composed = |path: &Path| {
+        let path = path.to_string_lossy();
+        path.replace(DECOMPOSED, COMPOSED).into()
+    };
+    for is_folder in [false, true] {
+        for existed in [false, true] {
+            for (first, second) in [(COMPOSED, DECOMPOSED), (DECOMPOSED, COMPOSED)] {
+                let [first, second] = [first, second].map(|name| format!("/docs/{name}"));
+                let [in_first, in_second] = [&first, &second].map(|dir| format!("{dir}/f"));
+                let mut nodes = vec![("/docs", None), (&first, None), (&in_first, Some("first"))];
+                if is_folder {
+                    nodes.extend([(second.as_str(), None), (&in_second, Some("second"))]);
+                } else {
+                    nodes.push((&second, Some("second")));
+                }
+                let src = MemBackend::with(&nodes);
+                let old = format!("/b/docs/{COMPOSED}");
+                let mut nodes = vec![("/b", None)];
+                if existed {
+                    nodes.extend([("/b/docs", None), (&old, None)]);
+                }
+                let dst = AliasingBackend::new(&nodes, composed, Tells::Nothing);
 
-    move_between(
-        &src,
-        &remote("/docs"),
-        &dst,
-        &remote("/b"),
-        &options(ConflictPolicy::Replace),
-        &mut |_| {},
-    )
-    .unwrap();
+                move_between(
+                    &src,
+                    &remote("/docs"),
+                    &dst,
+                    &remote("/b"),
+                    &options(ConflictPolicy::Replace),
+                    &mut |_| {},
+                )
+                .unwrap();
 
-    let content = |path: &str| dst.files.get(path).flatten();
-    assert_eq!(content("/b/docs/caf\u{e9}/f"), Some(b"in folder".to_vec()));
-    assert_eq!(content("/b/docs/caf\u{e9} (1)"), Some(b"file".to_vec()));
+                let mut arrived: Vec<_> = dst.nodes().into_values().flatten().collect();
+                arrived.sort();
+                assert_eq!(
+                    arrived,
+                    [b"first".to_vec(), b"second".to_vec()],
+                    "{first:?} {existed} {is_folder}"
+                );
+            }
+        }
+    }
 }

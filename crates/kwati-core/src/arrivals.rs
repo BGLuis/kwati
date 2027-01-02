@@ -210,9 +210,14 @@ impl Folder {
         alike.is_some_and(|alike| !alike.is_empty())
     }
 
-    /// Whether the folder that exists as `name` may be one of those in `folders`.
+    /// Whether the folder that exists as `name` may be one of those in `folders`. One that was
+    /// listed can only be if the job merged into a folder that it did not find in the listing.
     fn may_have_made(&self, name: &OsStr) -> bool {
-        !self.folders.is_empty() && !self.lists_alike(name)
+        if self.lists_alike(name) {
+            !self.listed_folders.is_empty()
+        } else {
+            !self.folders.is_empty()
+        }
     }
 
     /// Notes that the job takes the place of what `name` led to, if that `existed`. Returns whether
@@ -370,6 +375,20 @@ mod tests {
         folder.note_folder("A".as_ref(), 1, true);
         assert_eq!(folder.folder("a".as_ref()), Some(1));
     }
+
+    #[test]
+    fn a_listed_folder_is_in_doubt_only_after_a_merge_into_one_that_is_not_listed() {
+        let mut folder = folder_of(&["a", "b", "c"]);
+
+        folder.note_folder("a".as_ref(), 1, true);
+        folder.note_folder("B".as_ref(), 2, true);
+        folder.note_folder("new".as_ref(), 3, false);
+        assert!(!folder.may_have_made("c".as_ref()));
+
+        folder.note_folder("another form of c".as_ref(), 4, true);
+        assert!(folder.may_have_made("c".as_ref()));
+    }
+
     #[test]
     fn an_unknown_folder_without_an_inode_may_be_one_that_was_filled() {
         let mut arrivals = Arrivals::new();
