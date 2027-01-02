@@ -16,9 +16,9 @@ use smb::{
 use crate::chunking::split_range;
 use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    is_changed, is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError, Confirmed,
-    ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion, FolderId, Listing, Location,
-    Protocol, RangeSource, ReadSeek, Secrets,
+    is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed, Backend,
+    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
+    FolderId, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -1265,7 +1265,7 @@ impl Backend for SmbBackend {
 
 /// Every server of the protocol parts a path at the backslash.
 fn is_entry_name(name: &str) -> bool {
-    is_plain_name(name) && !name.contains('\\')
+    is_single_name(name) && is_plain_name(name) && !name.contains('\\')
 }
 
 fn share_of(path: &Path) -> Option<&str> {
@@ -1275,16 +1275,20 @@ fn share_of(path: &Path) -> Option<&str> {
     })
 }
 
-/// The normal components of a remote path, as UTF-8 (SMB names are UTF-16 on the wire).
+/// The names in a remote path, as UTF-8 (SMB names are UTF-16 on the wire). Fails at one that the
+/// server would take for more than a name, as a Unix system or server may give.
 fn components(path: &Path) -> io::Result<Vec<String>> {
     path.components()
-        .filter_map(|part| match part {
-            Component::Normal(name) => Some(
-                name.to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("remote paths must be valid UTF-8")),
-            ),
-            _ => None,
+        .filter(|part| !matches!(part, Component::Prefix(_) | Component::RootDir))
+        .map(|part| {
+            let name = part.as_os_str().to_str();
+            let name = name.ok_or_else(|| invalid("remote paths must be valid UTF-8"))?;
+            // What follows a colon names a stream in the file, which no listing shows.
+            if !is_entry_name(name) || name.contains(':') {
+                let message = format!("{name:?} cannot be a name on an SMB server");
+                return Err(invalid(&message));
+            }
+            Ok(name.to_owned())
         })
         .collect()
 }
@@ -1366,6 +1370,24 @@ fn smb_error(err: smb::Error) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_holds_only_names_that_stay_in_their_folder() {
+        assert_eq!(
+            components(Path::new("/s/a b/f")).unwrap(),
+            ["s", "a b", "f"]
+        );
+        assert!(components(Path::new("/")).unwrap().is_empty());
+        for path in ["/s/../keep", "/s/t/..", "/s/a:b"] {
+            let err = components(Path::new(path)).unwrap_err().to_string();
+            assert!(err.contains("cannot be a name on an SMB server"), "{err}");
+        }
+        #[cfg(unix)]
+        for name in ["..\\..\\keep\\f", "a\\b", "\\f"] {
+            let err = components(&Path::new("/s").join(name)).unwrap_err();
+            assert!(err.to_string().contains(&format!("{name:?}")), "{err}");
+        }
+    }
 
     #[test]
     fn a_listed_name_with_a_separator_is_no_entry() {

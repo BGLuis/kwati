@@ -1006,3 +1006,53 @@ fn smb_a_moved_link_to_a_file_that_moves_with_it_goes_too() {
     assert_eq!(linked.entries("t*"), "");
     assert_eq!(linked.server.get("dest/t/b/link"), b"f");
 }
+
+/// A backslash is a letter like any other in a name of this system, and parts a path of the server.
+#[cfg(unix)]
+#[test]
+fn smb_a_name_with_backslashes_stays_in_the_chosen_folder() {
+    let s = Server::new();
+    for folder in ["keep", "dest"] {
+        s.backend.create_dir(&s.at(folder)).unwrap();
+    }
+    s.put("keep/f", b"kept");
+    let folder = ["..\\..\\keep", "..\\..\\keep/f"];
+    for entries in [&folder[..], &["..\\..\\keep\\f"], &["a\\b"]] {
+        for policy in [ConflictPolicy::Replace, ConflictPolicy::KeepBoth] {
+            let local = TempDir::new("backslash");
+            let t = local.0.join("t");
+            fs::create_dir(&t).unwrap();
+            let (file, folders) = entries.split_last().unwrap();
+            for folder in folders {
+                fs::create_dir(t.join(folder)).unwrap();
+            }
+            fs::write(t.join(file), "mine").unwrap();
+
+            let moved = move_between(
+                &LocalBackend::default(),
+                &Location::Local(t.clone()),
+                &s.backend,
+                &s.at("dest"),
+                &CopyOptions::new(policy, Default::default()),
+                &mut |_| {},
+            );
+
+            assert_eq!(s.get("keep/f"), b"kept", "{entries:?}");
+            assert_eq!(s.backend.list(&s.at("keep")).unwrap().len(), 1);
+            let err = moved.unwrap_err().to_string();
+            assert!(err.contains(&format!("{:?}", entries[0])), "{err}");
+            assert_eq!(fs::read(t.join(file)).unwrap(), b"mine");
+        }
+    }
+    let names = [
+        s.at("dest").join("..\\keep\\f".as_ref()),
+        s.at("dest/../keep/f"),
+    ];
+    for name in names {
+        let confirmed = Confirmed::user_confirmed();
+        s.backend.delete_permanently(&name, confirmed).unwrap_err();
+        s.backend.rename(&s.at("keep/f"), &name).unwrap_err();
+        s.backend.create_dir(&name).unwrap_err();
+    }
+    assert_eq!(s.get("keep/f"), b"kept");
+}

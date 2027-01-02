@@ -981,7 +981,13 @@ fn is_changed(
     }
 }
 
-/// Whether `name`, as a server lists it, leads to an entry of the listed folder and not elsewhere.
+/// Whether `name`, as a server lists it, leads to an entry of the listed folder and not elsewhere,
+/// where a path is parted at the slashes.
+fn is_single_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
+/// [`is_single_name`] for a path of this system.
 fn is_plain_name(name: impl AsRef<OsStr>) -> bool {
     let name = name.as_ref();
     let mut parts = Path::new(name).components();

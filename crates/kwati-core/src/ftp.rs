@@ -20,9 +20,9 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_changed, is_plain_name, not_plain, AuthenticationFailed, Backend,
-    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion, Listing,
-    Location, Protocol, RangeSource, Secrets,
+    already_exists, is_changed, is_plain_name, is_single_name, not_plain, AuthenticationFailed,
+    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
+    Listing, Location, Protocol, RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -195,10 +195,20 @@ fn wire_path(path: &Path) -> io::Result<String> {
     if !text.starts_with('/') {
         return Err(invalid("remote paths must be absolute"));
     }
+    if text.contains(['\r', '\n']) {
+        return Err(invalid(&format!(
+            "{text:?} has a line break, which FTP cannot hold"
+        )));
+    }
     Ok(match text.trim_end_matches('/') {
         "" => "/".to_owned(),
         trimmed => trimmed.to_owned(),
     })
+}
+
+/// A line break would end the command that the name goes in, and start another.
+fn is_entry_name(name: &str) -> bool {
+    is_single_name(name) && !name.contains(['\r', '\n'])
 }
 
 /// `text` up to the first quote that is not doubled, with the doubled ones as one.
@@ -535,7 +545,7 @@ impl Inner {
 
     fn delete_tree(&mut self, path: &str) -> io::Result<()> {
         let entries = self.read_dir(path)?;
-        if let Some(entry) = entries.iter().find(|entry| !is_plain_name(&entry.name)) {
+        if let Some(entry) = entries.iter().find(|entry| !is_entry_name(&entry.name)) {
             return Err(not_plain(&entry.name));
         }
         let (folders, others): (Vec<_>, Vec<_>) = entries
@@ -641,7 +651,12 @@ impl Inner {
             Err(err) if is_refusal(&err) => Vec::new(),
             lines => lines.map_err(ftp_error)?,
         };
-        Ok(listed_kinds(&lines))
+        let mut kinds = listed_kinds(&lines);
+        kinds.retain(|name, _| name != "." && name != "..");
+        match kinds.keys().find(|name| !is_entry_name(name)) {
+            Some(name) => Err(not_plain(name)),
+            None => Ok(kinds),
+        }
     }
 }
 
@@ -1074,7 +1089,7 @@ impl Backend for FtpBackend {
         self.with(location, |inner, dir| {
             let entries = inner.read_dir(dir)?.into_iter();
             let (plain, others): (Vec<_>, Vec<_>) =
-                entries.partition(|entry| is_plain_name(&entry.name));
+                entries.partition(|entry| is_entry_name(&entry.name) && is_plain_name(&entry.name));
             let entries = plain.into_iter().map(|entry| {
                 let path = location.path().join(&entry.name);
                 Entry::new(entry.name.into(), path, entry.kind == EntryKind::Dir)
@@ -1516,6 +1531,9 @@ mod tests {
         assert_eq!(wire_path(Path::new("//")).unwrap(), "/");
         assert!(wire_path(Path::new("relative/dir")).is_err());
         assert!(wire_path(Path::new("")).is_err());
+        for name in ["/a\r\nDELE b", "/a\nDELE b", "/a\rb"] {
+            assert!(wire_path(Path::new(name)).is_err(), "{name:?}");
+        }
     }
 
     #[test]

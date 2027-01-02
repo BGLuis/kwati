@@ -42,8 +42,9 @@ struct Server {
     /// The folder that someone replaces with a link to another once an entry is removed.
     swap: Arc<Mutex<Option<Swap>>>,
     tells_sizes: bool,
-    /// A file in the listing of `/t`.
+    /// A file in the listing of `/t` with MLSD, and a link in that with LIST.
     lists_in_t: Option<&'static str>,
+    links_in_t: Option<&'static str>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -67,6 +68,7 @@ impl Server {
             swap: Arc::default(),
             tells_sizes: true,
             lists_in_t: None,
+            links_in_t: None,
             resolve,
             pwd,
         }
@@ -169,6 +171,13 @@ impl Server {
                         }
                         _ => self.list(Path::new(dir), all),
                     };
+                    let mut listed = listed;
+                    if let Some(name) = self
+                        .links_in_t
+                        .filter(|_| Path::new(dir) == Path::new("/t"))
+                    {
+                        listed += &format!("lrwxrwxrwx 1 u g 1 Jan 01 10:00 {name} -> x\r\n");
+                    }
                     let _ = say("150 data");
                     let _ = accept(&mut data).write_all(listed.as_bytes());
                     say("226 done")
@@ -728,4 +737,26 @@ fn a_listed_name_that_leads_out_of_its_folder_is_not_followed() {
         assert!(!transfer(&server, moves, "/t", "/dest"));
     }
     assert_eq!(server.nodes(), before);
+}
+
+/// MLSD leaves out what is then looked for with LIST.
+#[test]
+fn a_link_that_list_shows_out_of_its_folder_is_not_removed() {
+    for name in ["../keep/f", "/keep/f", "..", "a\rb"] {
+        let nodes = [("/t", None), ("/keep", None), ("/keep/f", Some("kept"))];
+        let mut server = Server::with_links(Links::Told, &nodes, &[("/t/broken", "/gone")]);
+        server.links_in_t = Some(name);
+
+        let deleted = delete(&server, "/t");
+
+        assert!(
+            server.nodes().contains_key(Path::new("/keep/f")),
+            "{name:?}"
+        );
+        if name != ".." {
+            let err = deleted.unwrap_err().to_string();
+            assert!(err.contains("is not the name of an entry"), "{err}");
+            assert_eq!(server.links(), ["/t/broken"]);
+        }
+    }
 }

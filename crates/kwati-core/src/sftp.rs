@@ -20,9 +20,9 @@ use tokio::task::JoinSet;
 use crate::chunking::split_range;
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_changed, is_plain_name, not_plain, AuthMethod, AuthenticationFailed,
-    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
-    Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
+    already_exists, is_changed, is_plain_name, is_single_name, not_plain, AuthMethod,
+    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
+    EntryMeta, EntryVersion, Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const SFTP_MAX_READ_CHUNK: u32 = 256 * 1024 - 4096;
@@ -409,7 +409,7 @@ impl SftpBackend {
     ) -> Result<(), BackendError> {
         let entries: Vec<_> = entries.collect();
         let names = entries.iter().map(|entry| entry.file_name());
-        if let Some(name) = names.into_iter().find(|name| !is_plain_name(name)) {
+        if let Some(name) = names.into_iter().find(|name| !is_single_name(name)) {
             return Err(not_plain(&name).into());
         }
         for (n, entry) in entries.iter().enumerate() {
@@ -603,7 +603,7 @@ impl Backend for SftpBackend {
         let mut left_out = None;
         for item in self.block(self.sftp.read_dir(dir.as_str()))? {
             let name = item.file_name();
-            if !is_plain_name(&name) {
+            if !is_single_name(&name) || !is_plain_name(&name) {
                 left_out = Some(name);
                 continue;
             }
