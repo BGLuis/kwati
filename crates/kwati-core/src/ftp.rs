@@ -20,8 +20,8 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
-    EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
+    already_exists, AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile,
+    Entry, EntryKind, EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -427,6 +427,10 @@ impl Session {
         session!(self, s => s.rmdir(path))
     }
 
+    fn size(&mut self, path: &str) -> FtpResult<usize> {
+        session!(self, s => s.size(path))
+    }
+
     fn rename(&mut self, from: &str, to: &str) -> FtpResult<()> {
         session!(self, s => s.rename(from, to))
     }
@@ -500,6 +504,19 @@ impl Inner {
             Ok(entry) => Ok(Some(entry)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Whether a file has the name `path`. Unlike a listing, `SIZE` also finds hidden names and those
+    /// in another letter case.
+    fn is_taken(&mut self, path: &str) -> io::Result<bool> {
+        match self.session.size(path) {
+            Ok(_) => Ok(true),
+            Err(err) if is_refusal(&err) => match ftp_error(err) {
+                err if err.kind() == io::ErrorKind::NotFound => Ok(false),
+                _ => Ok(self.exists(path)?.is_some()),
+            },
+            Err(err) => Err(ftp_error(err)),
         }
     }
 
@@ -1113,6 +1130,17 @@ impl Backend for FtpBackend {
         })
     }
 
+    /// The server has no command for this. Another program may take the name just after the check.
+    fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        self.with(location, |inner, path| {
+            if inner.is_taken(path)? {
+                return Err(already_exists());
+            }
+            let upload = inner.session.upload(path, &self.transferring);
+            upload.map_err(ftp_error)
+        })
+    }
+
     /// Renames onto an existing file by removing it when the server refuses to replace it. That
     /// is not atomic: if the rename then fails, the file at `to` is already gone.
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
@@ -1131,13 +1159,27 @@ impl Backend for FtpBackend {
         })
     }
 
+    /// Most servers replace `to` without a word. Another program may take the name between the check
+    /// and the rename that follows it.
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        let to = wire_path(remote_path(&self.profile_id, to)?)?;
+        self.with(from, |inner, from| {
+            if inner.is_taken(&to)? {
+                return Err(already_exists());
+            }
+            match inner.session.rename(from, &to) {
+                Err(err) if is_refusal(&err) && inner.exists(&to)?.is_some() => {
+                    Err(already_exists())
+                }
+                renamed => renamed.map_err(ftp_error),
+            }
+        })
+    }
+
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
         self.with(location, |inner, path| {
             if inner.exists(path)?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "target already exists",
-                ));
+                return Err(already_exists());
             }
             inner.session.mkdir(path).map_err(ftp_error)
         })

@@ -1,11 +1,11 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::arrivals::{Arrivals, Identity};
+use crate::arrivals::{Arrivals, Identity, Target};
 use crate::delete::remove_file_or_link;
 use crate::rename_noreplace;
 use crate::same_dir::{
@@ -262,12 +262,12 @@ fn unique_name(path: &Path) -> PathBuf {
         .expect("unbounded range")
 }
 
-fn create_partial_file(dst: &Path) -> io::Result<(PathBuf, fs::File)> {
+/// Names for the file that gets the name `file_name` once it is complete. The first may be left from
+/// a copy that was interrupted, or belong to one that runs now.
+pub(crate) fn partial_names(file_name: &OsStr) -> impl Iterator<Item = OsString> + '_ {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-    let file_name = dst.file_name().unwrap_or_default();
-    let mut attempt = 0u32;
-    loop {
+    (0..=64).map(move |attempt| {
         let mut name = OsString::from(".");
         name.push(file_name);
         if attempt > 0 {
@@ -275,6 +275,13 @@ fn create_partial_file(dst: &Path) -> io::Result<(PathBuf, fs::File)> {
             name.push(format!(".{}-{id}", std::process::id()));
         }
         name.push(".kwati-partial");
+        name
+    })
+}
+
+fn create_partial_file(dst: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let mut taken = io::Error::from(io::ErrorKind::AlreadyExists);
+    for name in partial_names(dst.file_name().unwrap_or_default()) {
         let path = dst.with_file_name(name);
 
         let mut opts = fs::OpenOptions::new();
@@ -287,12 +294,11 @@ fn create_partial_file(dst: &Path) -> io::Result<(PathBuf, fs::File)> {
 
         match opts.open(&path) {
             Ok(file) => return Ok((path, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 64 => {
-                attempt += 1;
-            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => taken = err,
             Err(err) => return Err(err),
         }
     }
+    Err(taken)
 }
 
 #[cfg(target_os = "linux")]
@@ -324,27 +330,6 @@ fn copy_range_step(
         return Ok(None);
     }
     Err(err)
-}
-
-struct Target {
-    path: PathBuf,
-    /// The path that `path` is a free name for, or `path` itself.
-    wanted: PathBuf,
-    /// Whether something was there, which the job merges into or takes the place of.
-    existed: bool,
-    /// Whether the policy decided to replace the file that is there.
-    replaces: bool,
-}
-
-impl Target {
-    fn at(wanted: &Path) -> Self {
-        Self {
-            path: wanted.to_path_buf(),
-            wanted: wanted.to_path_buf(),
-            existed: false,
-            replaces: false,
-        }
-    }
 }
 
 struct Job<'a> {
@@ -501,15 +486,17 @@ impl Job<'_> {
         src_meta: &fs::Metadata,
         dst: &Path,
         parent: usize,
-    ) -> io::Result<Option<Target>> {
+    ) -> io::Result<Option<Target<PathBuf>>> {
         let existing = match fs::symlink_metadata(dst) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Some(Target::at(dst))),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some(Target::at(dst.to_path_buf())))
+            }
             Err(err) => return Err(err),
         };
         let existed = Target {
             existed: true,
-            ..Target::at(dst)
+            ..Target::at(dst.to_path_buf())
         };
         let name = dst.file_name().unwrap_or_default();
         let mut policy = self.options.policy;
@@ -545,7 +532,7 @@ impl Job<'_> {
             }
             ConflictPolicy::KeepBoth => Ok(Some(Target {
                 path: unique_name(dst),
-                ..Target::at(dst)
+                ..Target::at(dst.to_path_buf())
             })),
         }
     }
@@ -554,7 +541,7 @@ impl Job<'_> {
     fn file(
         &mut self,
         src: &Path,
-        target: &Target,
+        target: &Target<PathBuf>,
         meta: &fs::Metadata,
         parent: usize,
     ) -> io::Result<bool> {
@@ -613,7 +600,11 @@ impl Job<'_> {
     }
 
     /// Gives the finished `partial` its name and returns it, or `None` when it is skipped.
-    fn put_in_place(&self, partial: &Path, target: &Target) -> io::Result<Option<PathBuf>> {
+    fn put_in_place(
+        &self,
+        partial: &Path,
+        target: &Target<PathBuf>,
+    ) -> io::Result<Option<PathBuf>> {
         let mut dst = target.path.clone();
         if target.replaces {
             fs::rename(partial, &dst)?;

@@ -7,6 +7,28 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
+/// Where an entry goes.
+pub(crate) struct Target<P> {
+    pub(crate) path: P,
+    /// The path that `path` is a free name for, or `path` itself.
+    pub(crate) wanted: P,
+    /// Whether something was there, which the job merges into or takes the place of.
+    pub(crate) existed: bool,
+    /// Whether the policy decided to replace the file that is there.
+    pub(crate) replaces: bool,
+}
+
+impl<P: Clone> Target<P> {
+    pub(crate) fn at(wanted: P) -> Self {
+        Self {
+            path: wanted.clone(),
+            wanted,
+            existed: false,
+            replaces: false,
+        }
+    }
+}
+
 /// What is known of an entry besides its name.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Identity {

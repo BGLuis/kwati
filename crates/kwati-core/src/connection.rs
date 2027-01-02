@@ -196,8 +196,16 @@ impl Backend for ReconnectingBackend {
         self.write(|b| b.open_write(location))
     }
 
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        self.write(|b| b.create_write(location))
+    }
+
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         self.write(|b| b.rename(from, to))
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.write(|b| b.rename_new(from, to))
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {

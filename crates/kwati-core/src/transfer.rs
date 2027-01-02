@@ -4,7 +4,8 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::arrivals::{Arrivals, Identity};
+use crate::arrivals::{Arrivals, Identity, Target};
+use crate::copy::partial_names;
 use crate::folder_ids::FolderIds;
 use crate::same_dir::{
     comparable, is_already_in, moved_onto_itself, path_below, refuse_into_itself,
@@ -73,6 +74,9 @@ pub fn move_between(
     }
     Ok(outcome)
 }
+
+/// How many names are tried, at most, for a file whose name others took meanwhile.
+const MAX_LATE_NAMES: usize = 100;
 
 /// What tells where a transfer leads, however its paths are spelled.
 struct Known<'a> {
@@ -406,6 +410,10 @@ fn is_denied(err: &BackendError) -> bool {
     matches!(err, BackendError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied)
 }
 
+fn is_taken(err: &BackendError) -> bool {
+    matches!(err, BackendError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists)
+}
+
 fn is_not_found(err: &BackendError) -> bool {
     matches!(err, BackendError::Io(e) if e.kind() == io::ErrorKind::NotFound)
 }
@@ -471,28 +479,26 @@ fn with_file_name(location: &Location, name: OsString) -> Location {
     }
 }
 
-fn partial_location(dst: &Location) -> Location {
-    let mut name = OsString::from(".");
-    name.push(dst.file_name().unwrap_or_default());
-    name.push(".kwati-partial");
-    with_file_name(dst, name)
-}
-
-fn unique_location(backend: &dyn Backend, dst: &Location) -> Result<Location, BackendError> {
+/// As [`ConflictPolicy::KeepBoth`] names them.
+fn free_locations<'a>(
+    backend: &'a dyn Backend,
+    dst: &'a Location,
+) -> impl Iterator<Item = Result<Location, BackendError>> + 'a {
     let path = dst.path();
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().map(|e| e.to_string_lossy());
-    for n in 1.. {
+    (1..).filter_map(move |n| {
         let name = match &ext {
             Some(ext) => format!("{stem} ({n}).{ext}"),
             None => format!("{stem} ({n})"),
         };
         let candidate = with_file_name(dst, name.into());
-        if stat_if_exists(backend, &candidate)?.is_none() {
-            return Ok(candidate);
+        match stat_if_exists(backend, &candidate) {
+            Ok(None) => Some(Ok(candidate)),
+            Ok(Some(_)) => None,
+            Err(err) => Some(Err(err)),
         }
-    }
-    unreachable!("unbounded range")
+    })
 }
 
 /// `len` is that of a file on a server.
@@ -517,7 +523,7 @@ struct Job<'a> {
     folders: Vec<Location>,
     /// `folders`, to look one up.
     scanned: HashSet<Location>,
-    created: Vec<Location>,
+    created: Vec<(Location, EntryKind)>,
     merged: HashMap<Location, bool>,
     moved: HashSet<Location>,
     /// Stays empty under `KeepBoth`, which never replaces anything.
@@ -539,10 +545,15 @@ impl Job<'_> {
 
     fn rollback(&self) {
         // Everything listed was created by this job, so no user confirmation is involved.
-        for location in self.created.iter().rev() {
-            let _ = self
-                .dst
-                .delete_permanently(location, Confirmed::user_confirmed());
+        for (location, kind) in self.created.iter().rev() {
+            let _ = match kind {
+                // Others may have put something in it since.
+                EntryKind::Dir => self.dst.remove_dir(location),
+                _ => {
+                    let confirmed = Confirmed::user_confirmed();
+                    self.dst.delete_permanently(location, confirmed)
+                }
+            };
         }
     }
 
@@ -605,37 +616,36 @@ impl Job<'_> {
         if meta.kind == EntryKind::Dir && !self.scanned.contains(from) {
             return Ok(true);
         }
-        let Some(to) = self.resolve_conflict(from, &meta, to, parent)? else {
+        let Some(target) = self.resolve_conflict(from, &meta, to, parent)? else {
             self.done += size_of(self.src, from, &mut Vec::new())?;
             self.report();
             return Ok(true);
         };
+        if meta.kind != EntryKind::Dir {
+            return self.file(from, &target, parent);
+        }
         self.moved.insert(from.clone());
 
-        if meta.kind == EntryKind::Dir {
-            let existed = stat_if_exists(self.dst, &to)?.is_some();
-            if existed {
-                self.merged.insert(to.clone(), false);
-            } else {
-                self.dst.create_dir(&to)?;
-                self.put(&to);
-                self.created.push(to.clone());
-            }
-            // Tells later whether the folder is still the one that was copied.
-            if self.removes_source {
-                self.ids.get(from)?;
-            }
-            let folder = self.enter_folder(parent, &to, existed)?;
-            for entry in list_all(self.src, from)?.iter() {
-                let name = entry.name();
-                if !self.entry(&from.join(name), &to.join(name), folder)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        let to = target.path;
+        if target.existed {
+            self.merged.insert(to.clone(), false);
         } else {
-            self.file(from, &to, parent)
+            self.dst.create_dir(&to)?;
+            self.put(&to);
+            self.created.push((to.clone(), EntryKind::Dir));
         }
+        // Tells later whether the folder is still the one that was copied.
+        if self.removes_source {
+            self.ids.get(from)?;
+        }
+        let folder = self.enter_folder(parent, &to, target.existed)?;
+        for entry in list_all(self.src, from)?.iter() {
+            let name = entry.name();
+            if !self.entry(&from.join(name), &to.join(name), folder)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `None` means skip. Folders merge into an existing folder unless the policy is KeepBoth.
@@ -645,15 +655,19 @@ impl Job<'_> {
         src: &EntryMeta,
         to: &Location,
         parent: usize,
-    ) -> Result<Option<Location>, BackendError> {
+    ) -> Result<Option<Target<Location>>, BackendError> {
         let Some(existing) = stat_if_exists(self.dst, to)? else {
-            return Ok(Some(to.clone()));
+            return Ok(Some(Target::at(to.clone())));
+        };
+        let existed = Target {
+            existed: true,
+            ..Target::at(to.clone())
         };
         let src_is_dir = src.kind == EntryKind::Dir;
         let existing_is_dir = existing.kind == EntryKind::Dir;
         let mut policy = self.options.policy;
         if src_is_dir && existing_is_dir && policy != ConflictPolicy::KeepBoth {
-            return Ok(Some(to.clone()));
+            return Ok(Some(existed));
         }
         let name = to.file_name().unwrap_or_default();
         let is_written = if existing_is_dir {
@@ -671,7 +685,10 @@ impl Job<'_> {
             ConflictPolicy::Replace => {
                 // A finished file is renamed over the old one, which keeps the original on cancel.
                 if !src_is_dir && !existing_is_dir {
-                    return Ok(Some(to.clone()));
+                    return Ok(Some(Target {
+                        replaces: true,
+                        ..existed
+                    }));
                 }
                 if existing_is_dir {
                     refuse_replacing_holder(from, to)?;
@@ -679,23 +696,44 @@ impl Job<'_> {
                 }
                 self.dst
                     .delete_permanently(to, Confirmed::user_confirmed())?;
-                Ok(Some(to.clone()))
+                Ok(Some(Target::at(to.clone())))
             }
-            ConflictPolicy::KeepBoth => unique_location(self.dst, to).map(Some),
+            ConflictPolicy::KeepBoth => {
+                let mut free = free_locations(self.dst, to);
+                Ok(Some(Target {
+                    path: free.next().expect("unbounded range")?,
+                    ..Target::at(to.clone())
+                }))
+            }
         }
     }
 
+    fn create_partial(
+        &self,
+        to: &Location,
+    ) -> Result<(Location, Box<dyn Write + Send>), BackendError> {
+        let mut taken = BackendError::from(io::Error::from(io::ErrorKind::AlreadyExists));
+        for name in partial_names(to.file_name().unwrap_or_default()) {
+            let partial = with_file_name(to, name);
+            match self.dst.create_write(&partial) {
+                Ok(writer) => return Ok((partial, writer)),
+                Err(err) if is_taken(&err) => taken = err,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(taken)
+    }
+
+    /// Returns `Ok(false)` when cancelled.
     fn file(
         &mut self,
         from: &Location,
-        to: &Location,
+        target: &Target<Location>,
         parent: usize,
     ) -> Result<bool, BackendError> {
-        let existed = stat_if_exists(self.dst, to)?.is_some();
-        let partial = partial_location(to);
         let mut reader = self.src.open_read(from)?;
-        let mut writer = self.dst.open_write(&partial)?;
-        self.created.push(partial.clone());
+        let (partial, mut writer) = self.create_partial(&target.path)?;
+        self.created.push((partial.clone(), EntryKind::File));
         let chunk_size = self.options.chunk_size.max(1);
         if self.buf.len() < chunk_size {
             self.buf.resize(chunk_size, 0);
@@ -716,13 +754,51 @@ impl Job<'_> {
         }
         writer.flush()?;
         drop(writer);
-        self.dst.rename(&partial, to)?;
+        let Some(to) = self.put_in_place(&partial, target, parent)? else {
+            let confirmed = Confirmed::user_confirmed();
+            self.dst.delete_permanently(&partial, confirmed)?;
+            self.created.pop();
+            return Ok(true);
+        };
         self.created.pop();
-        self.put(to);
-        self.note_written(parent, to, len, existed);
-        if !existed {
-            self.created.push(to.clone());
+        self.put(&to);
+        self.note_written(parent, &to, len, target.existed);
+        if !target.replaces {
+            self.created.push((to, EntryKind::File));
         }
+        self.moved.insert(from.clone());
         Ok(true)
+    }
+
+    /// Gives the finished `partial` its name and returns it, or `None` when it is skipped.
+    fn put_in_place(
+        &self,
+        partial: &Location,
+        target: &Target<Location>,
+        parent: usize,
+    ) -> Result<Option<Location>, BackendError> {
+        let mut to = target.path.clone();
+        if target.replaces {
+            self.dst.rename(partial, &to)?;
+            return Ok(Some(to));
+        }
+        let mut free = free_locations(self.dst, &target.wanted).take(MAX_LATE_NAMES);
+        loop {
+            let taken = match self.dst.rename_new(partial, &to) {
+                Ok(()) => return Ok(Some(to)),
+                Err(err) if is_taken(&err) => err,
+                Err(err) => return Err(err),
+            };
+            // A server may list a file in one letter case and find it in any.
+            let name = to.file_name().unwrap_or_default();
+            let is_own = || {
+                let unknown = Identity::default();
+                self.arrivals.has_written(parent, name, unknown)
+            };
+            if self.options.policy == ConflictPolicy::Skip && !is_own() {
+                return Ok(None);
+            }
+            to = free.next().ok_or(taken)??;
+        }
     }
 }

@@ -652,10 +652,7 @@ fn rename_noreplace(from: &Path, target: &Path) -> io::Result<()> {
 
     from.symlink_metadata()?;
     if target.symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "target already exists",
-        ));
+        return Err(already_exists());
     }
     fs::rename(from, target)
 }
@@ -959,6 +956,19 @@ pub struct EntryMeta {
     pub len: u64,
 }
 
+fn already_exists() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists")
+}
+
+fn refuse_existing(found: Result<EntryMeta, BackendError>) -> Result<(), BackendError> {
+    match found {
+        Ok(_) => Err(already_exists().into()),
+        Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(BackendError::Unsupported) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// A readable and seekable stream returned by [`Backend::open_read_seek`].
 pub trait ReadSeek: io::Read + io::Seek + Send {}
 impl<T: io::Read + io::Seek + Send> ReadSeek for T {}
@@ -1041,9 +1051,22 @@ pub trait Backend: Send + Sync {
         Err(BackendError::Unsupported)
     }
 
+    /// Creates the file. Fails with [`io::ErrorKind::AlreadyExists`] when something has the name.
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        refuse_existing(self.stat(location))?;
+        self.open_write(location)
+    }
+
     /// Renames within this backend, replacing `to` when it is an existing file.
     fn rename(&self, _from: &Location, _to: &Location) -> Result<(), BackendError> {
         Err(BackendError::Unsupported)
+    }
+
+    /// Renames within this backend. Fails with [`io::ErrorKind::AlreadyExists`] when something has
+    /// the name `to`, and leaves it as it is.
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        refuse_existing(self.stat(to))?;
+        self.rename(from, to)
     }
 
     fn create_dir(&self, _location: &Location) -> Result<(), BackendError> {
@@ -1052,17 +1075,7 @@ pub trait Backend: Send + Sync {
 
     /// Creates a new empty file, refusing to overwrite an existing entry.
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
-        match self.stat(location) {
-            Ok(_) => {
-                return Err(
-                    io::Error::new(io::ErrorKind::AlreadyExists, "target already exists").into(),
-                );
-            }
-            Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(BackendError::Unsupported) => {}
-            Err(err) => return Err(err),
-        }
-        let mut file = self.open_write(location)?;
+        let mut file = self.create_write(location)?;
         file.flush()?;
         Ok(())
     }
@@ -1211,8 +1224,16 @@ impl Backend for LocalBackend {
         Ok(Box::new(fs::File::create(local_path(location)?)?))
     }
 
+    fn create_write(&self, location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
+        Ok(Box::new(fs::File::create_new(local_path(location)?)?))
+    }
+
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         Ok(fs::rename(local_path(from)?, local_path(to)?)?)
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        Ok(rename_noreplace(local_path(from)?, local_path(to)?)?)
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {

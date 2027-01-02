@@ -936,3 +936,25 @@ fn smb_a_folder_with_two_names_that_windows_cannot_hold_is_kept() {
     assert_eq!(linked.entries("t*"), before);
     assert_eq!(linked.entries("dest*"), "./dest\n");
 }
+
+/// The server itself refuses it, or is asked first where the protocol has no such request.
+#[test]
+fn smb_a_name_in_use_is_neither_written_nor_renamed_onto() {
+    let s = Server::new();
+    s.put("a", b"mine");
+    s.put("b", b"theirs");
+    s.backend.create_dir(&s.at("d")).unwrap();
+    let is_taken = |result| matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists);
+
+    assert!(is_taken(s.backend.create_write(&s.at("b")).map(drop)));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("b"))));
+    assert!(is_taken(s.backend.rename_new(&s.at("a"), &s.at("d"))));
+    assert_eq!((s.get("a"), s.get("b")), (b"mine".into(), b"theirs".into()));
+
+    s.backend.rename_new(&s.at("a"), &s.at("c")).unwrap();
+    let mut file = s.backend.create_write(&s.at("a")).unwrap();
+    file.write_all(b"new").unwrap();
+    file.flush().unwrap();
+    drop(file);
+    assert_eq!((s.get("a"), s.get("c")), (b"new".into(), b"mine".into()));
+}

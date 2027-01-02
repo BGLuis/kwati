@@ -88,6 +88,10 @@ impl MemBackend {
         backend
     }
 
+    fn nodes(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        self.tree.lock().unwrap().clone()
+    }
+
     fn get(&self, path: &str) -> Option<Option<Vec<u8>>> {
         self.tree.lock().unwrap().get(Path::new(path)).cloned()
     }
@@ -1376,4 +1380,73 @@ fn a_folder_that_lists_two_entries_under_one_name_is_refused() {
         assert_eq!(src.nodes(), before);
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0);
     }
+}
+
+/// Only what was there when the user chose to replace may go.
+#[test]
+fn what_others_put_in_the_target_meanwhile_is_kept() {
+    for moves in [true, false] {
+        for policy in [
+            ConflictPolicy::Skip,
+            ConflictPolicy::Replace,
+            ConflictPolicy::KeepBoth,
+        ] {
+            let src = MemBackend::with(&[("/a.txt", Some("mine"))]);
+            let partial = ("/b/.a.txt.kwati-partial", Some("other copy"));
+            let dst = MemBackend::with(&[("/b", None), partial]);
+            let transfer = if moves { move_between } else { copy_between };
+
+            transfer(
+                &src,
+                &remote("/a.txt"),
+                &dst,
+                &remote("/b"),
+                &options(policy),
+                &mut |progress| {
+                    if progress.bytes_done > 0 {
+                        let mut tree = dst.tree.lock().unwrap();
+                        tree.insert("/b/a.txt".into(), Some(b"theirs".to_vec()));
+                    }
+                },
+            )
+            .unwrap();
+
+            let case = format!("{moves} {policy:?}");
+            let content = |path: &str| dst.get(path).map(|node| node.unwrap());
+            let skips = policy == ConflictPolicy::Skip;
+            let arrived = (!skips).then(|| b"mine".to_vec());
+            assert_eq!(content("/b/a.txt"), Some(b"theirs".into()), "{case}");
+            assert_eq!(content(partial.0), Some(b"other copy".into()), "{case}");
+            assert_eq!(content("/b/a (1).txt"), arrived, "{case}");
+            assert_eq!(src.get("/a.txt").is_some(), !moves || skips, "{case}");
+            assert_eq!(dst.nodes().len(), if skips { 4 } else { 5 }, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_transfer_keeps_what_others_put_in_its_folders() {
+    let src = MemBackend::with(&[("/d", None), ("/d/f", Some("mine"))]);
+    let dst = MemBackend::with(&[("/b", None)]);
+    let options = options(ConflictPolicy::Skip);
+
+    let outcome = copy_between(
+        &src,
+        &remote("/d"),
+        &dst,
+        &remote("/b"),
+        &options,
+        &mut |progress| {
+            if progress.bytes_done > 0 {
+                let mut tree = dst.tree.lock().unwrap();
+                tree.insert("/b/d/theirs".into(), Some(b"theirs".to_vec()));
+                options.cancel.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Cancelled);
+    assert!(dst.get("/b/d/theirs").is_some());
+    assert_eq!(dst.nodes().len(), 4);
 }

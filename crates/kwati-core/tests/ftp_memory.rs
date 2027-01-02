@@ -41,6 +41,7 @@ struct Server {
     kind: Links,
     /// The folder that someone replaces with a link to another once an entry is removed.
     swap: Arc<Mutex<Option<Swap>>>,
+    tells_sizes: bool,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
     /// The text of the reply to PWD in the folder given as it was typed.
@@ -62,6 +63,7 @@ impl Server {
             links: Arc::default(),
             kind: Links::Told,
             swap: Arc::default(),
+            tells_sizes: true,
             resolve,
             pwd,
         }
@@ -222,6 +224,8 @@ impl Server {
                     say("250 done")
                 }
                 ("PWD", _) => say(&format!("257 {}", (self.pwd)(&folder))),
+                ("SIZE", _) if !self.tells_sizes => say("502 no"),
+                ("SIZE", Some(Some(content))) => say(&format!("213 {}", content.len())),
                 ("AUTH", _) => say("502 no"),
                 _ => say("550 no such entry"),
             };
@@ -658,4 +662,38 @@ fn a_moved_folder_or_link_does_not_empty_what_a_link_leads_to() {
             assert_eq!(server.links().is_empty(), removes, "{kind:?} {from}");
         }
     }
+}
+
+/// The protocol has no command that refuses a name in use, so the backend looks for it first.
+#[test]
+fn a_name_in_use_is_neither_written_nor_renamed_onto() {
+    for tells_sizes in [true, false] {
+        let nodes = [("/a", Some("mine")), ("/b", Some("theirs")), ("/d", None)];
+        let mut server = Server::with_links(Links::Told, &nodes, &[]);
+        server.tells_sizes = tells_sizes;
+        let backend = server.connect();
+        let before = server.nodes();
+
+        let written = backend.create_write(&remote("/b")).map(drop);
+        assert!(is_taken(written), "{tells_sizes}");
+        for taken in ["/b", "/d"] {
+            let renamed = backend.rename_new(&remote("/a"), &remote(taken));
+            assert!(is_taken(renamed), "{taken}, {tells_sizes}");
+        }
+        assert_eq!(server.nodes(), before);
+
+        backend.rename_new(&remote("/a"), &remote("/c")).unwrap();
+        let mut file = backend.create_write(&remote("/a")).unwrap();
+        file.write_all(b"new").unwrap();
+        file.flush().unwrap();
+        let content = |path: &str| server.nodes()[Path::new(path)].clone().unwrap();
+        assert_eq!(
+            (content("/a"), content("/c")),
+            (b"new".into(), b"mine".into())
+        );
+    }
+}
+
+fn is_taken(result: Result<(), BackendError>) -> bool {
+    matches!(result, Err(BackendError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists)
 }

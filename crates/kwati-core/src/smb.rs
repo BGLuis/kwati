@@ -558,6 +558,32 @@ impl SmbBackend {
         self.open(location, &args)
     }
 
+    /// The server tells whether `to` exists as part of the rename.
+    fn rename_over(
+        &self,
+        from: &Location,
+        to: &Location,
+        replaces: bool,
+    ) -> Result<(), BackendError> {
+        let (from_unc, _) = self.unc(from)?;
+        let (to_unc, to_inner) = self.unc(to)?;
+        if from_unc.share() != to_unc.share() || to_inner.is_empty() {
+            return Err(BackendError::Unsupported);
+        }
+        let access = FileAccessMask::new()
+            .with_delete(true)
+            .with_file_read_attributes(true)
+            .with_synchronize(true);
+        let handle = self.open(from, &FileCreateArgs::make_open_existing(access))?;
+        handle.with(|resource| {
+            handle_of(resource).set_info(FileRenameInformation {
+                replace_if_exists: replaces.into(),
+                root_directory: 0,
+                file_name: to_inner.as_str().into(),
+            })
+        })
+    }
+
     fn opened_at(&self, location: &Location) -> Result<Opened, BackendError> {
         let access = FileAccessMask::new().with_file_read_attributes(true);
         self.open(location, &FileCreateArgs::make_open_existing(access))?
@@ -1098,25 +1124,22 @@ impl Backend for SmbBackend {
         Ok(Box::new(SmbFile(Some(file))))
     }
 
+    fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        let args = FileCreateArgs::make_create_new(
+            FileAttributes::new(),
+            CreateOptions::new().with_non_directory_file(true),
+        );
+        let file = self.open(location, &args)?.into_file()?;
+        Ok(Box::new(SmbFile(Some(file))))
+    }
+
     /// Renames within one share, replacing `to` when it is an existing file.
     fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
-        let (from_unc, _) = self.unc(from)?;
-        let (to_unc, to_inner) = self.unc(to)?;
-        if from_unc.share() != to_unc.share() || to_inner.is_empty() {
-            return Err(BackendError::Unsupported);
-        }
-        let access = FileAccessMask::new()
-            .with_delete(true)
-            .with_file_read_attributes(true)
-            .with_synchronize(true);
-        let handle = self.open(from, &FileCreateArgs::make_open_existing(access))?;
-        handle.with(|resource| {
-            handle_of(resource).set_info(FileRenameInformation {
-                replace_if_exists: true.into(),
-                root_directory: 0,
-                file_name: to_inner.as_str().into(),
-            })
-        })
+        self.rename_over(from, to, true)
+    }
+
+    fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.rename_over(from, to, false)
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
