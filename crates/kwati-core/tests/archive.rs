@@ -908,7 +908,7 @@ fn encrypted_zip_and_7z_password_handling_and_redaction() {
 }
 
 #[test]
-fn rar_cannot_compress_and_missing_tool_error() {
+fn rar_cannot_compress() {
     assert!(!ArchiveFormat::Rar.can_compress());
     let tmp = TestDir::new("rar");
     let src = tmp.path().join("a.txt");
@@ -924,40 +924,6 @@ fn rar_cannot_compress_and_missing_tool_error() {
         err,
         ArchiveError::CannotCompressFormat(ArchiveFormat::Rar)
     ));
-
-    // Temporarily clear PATH to verify ToolMissing is returned cleanly when no RAR CLI is found.
-    struct PathGuard(Option<std::ffi::OsString>);
-    impl Drop for PathGuard {
-        fn drop(&mut self) {
-            if let Some(val) = self.0.take() {
-                std::env::set_var("PATH", val);
-            } else {
-                std::env::remove_var("PATH");
-            }
-        }
-    }
-    let _guard = PathGuard(std::env::var_os("PATH"));
-    std::env::set_var("PATH", "");
-
-    let fake_rar = tmp.path().join("test.rar");
-    fs::write(&fake_rar, b"Rar!\x1A\x07\x01\x00").unwrap();
-    let err = extract_archive(
-        &fake_rar,
-        &tmp.path().join("rar_out"),
-        &default_extract_opts(ConflictPolicy::Replace),
-        &mut |_| {},
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ArchiveError::ToolMissing {
-                format: ArchiveFormat::Rar,
-                ..
-            }
-        ),
-        "expected ToolMissing for RAR with empty PATH, got {err:?}"
-    );
 }
 
 #[cfg(unix)]

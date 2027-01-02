@@ -187,6 +187,7 @@ pub enum PreviewKind {
         name: String,
         summary: Option<kwati_core::FolderPreviewSummary>,
     },
+    Archive(Arc<kwati_core::ArchiveListing>),
     Loading,
     /// The file cannot be read here, with the reason to show.
     Unavailable(String),

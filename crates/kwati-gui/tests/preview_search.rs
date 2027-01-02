@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
@@ -10,13 +11,16 @@ use gpui::{
     point, px, size, AppContext as _, Entity, Modifiers, ScrollDelta, ScrollWheelEvent,
     TestAppContext, VisualTestContext,
 };
-use kwati_core::{Entry, FileAccess, FixedOffset, Local, Location, MotionPreference};
+use kwati_core::{
+    compress_entries, ArchiveFormat, ArchiveListing, ArchiveListingRow, CompressOptions, Entry,
+    FileAccess, FixedOffset, Local, Location, MotionPreference,
+};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::{AppState, PreviewKind};
 use kwati_gui::views::preview_info::{information_rows, SelectionTotals};
 use kwati_gui::views::preview_view::{
-    file_kind_label, format_folder_preview_count, generate_preview_for,
+    archive_listing_summary, file_kind_label, format_folder_preview_count, generate_preview_for,
     generate_preview_for_with_options, is_image_path, prepare_preview_lines, prepare_preview_text,
     MetadataSummary, MAX_PREVIEW_LINES, MAX_PREVIEW_TEXT_BYTES,
 };
@@ -2542,6 +2546,105 @@ fn the_search_builds_only_visible_rows(cx: &mut TestAppContext) {
         cx.debug_bounds("search-result-12").unwrap().bottom(),
         last.bottom()
     );
+}
+
+#[test]
+fn archive_summary_says_what_the_list_leaves_out() {
+    let row = ArchiveListingRow {
+        name: "a.txt".into(),
+        depth: 0,
+        is_dir: false,
+        size: 5,
+    };
+    let whole = ArchiveListing {
+        rows: vec![row.clone()],
+        file_count: 1,
+        total_size: 5,
+        ..ArchiveListing::default()
+    };
+    assert_eq!(
+        archive_listing_summary(&whole),
+        ("1 arquivo, 0 pastas · 5 B".into(), None)
+    );
+
+    let cut = ArchiveListing {
+        rows: vec![row],
+        file_count: 1200,
+        dir_count: 1,
+        total_size: 5,
+        encrypted: true,
+        incomplete: true,
+    };
+    assert_eq!(
+        archive_listing_summary(&cut),
+        (
+            "1.200 arquivos, 1 pasta · 5 B".into(),
+            Some("Listagem parcial · Mostrando 1 de 1.201 itens · Protegido por senha".into())
+        )
+    );
+}
+
+#[gpui::test]
+fn selecting_an_archive_lists_it_and_leaving_it_stops_the_work(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("kwati_preview_archive_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("projeto")).unwrap();
+    // Windows does not allow control characters in names, which the list must leave out.
+    let name = if cfg!(windows) { "a.txt" } else { "a\u{7}.txt" };
+    fs::write(dir.join("projeto").join(name), "hello").unwrap();
+    fs::write(dir.join("notas.txt"), "texto compactado").unwrap();
+    for (source, name, format) in [
+        ("projeto", "a.zip", ArchiveFormat::Zip),
+        ("notas.txt", "b.gz", ArchiveFormat::Gz),
+    ] {
+        compress_entries(
+            &[dir.join(source)],
+            &dir.join(name),
+            &CompressOptions::new(format, Arc::new(AtomicBool::new(false))),
+            &mut |_| {},
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("c.7z"), [0xAB; 64]).unwrap();
+    let entries =
+        ["a.zip", "b.gz", "c.7z"].map(|name| Entry::new(name.into(), dir.join(name), false));
+    let (main, state, cx) = window_listing(cx, dir.clone(), entries.to_vec());
+    let load = |cx: &mut VisualTestContext, ix: usize| {
+        select(&state, cx, ix);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let kind = state.read_with(cx, |state, _| state.preview_state.clone().unwrap().kind);
+            if !matches!(kind, PreviewKind::Loading) {
+                return kind;
+            }
+            assert!(std::time::Instant::now() < deadline, "preview never loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let PreviewKind::Archive(listing) = load(cx, 0) else {
+        panic!("expected the contents of the archive");
+    };
+    let names: Vec<_> = listing.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["projeto", "a.txt"]);
+    assert!(cx.debug_bounds("preview-archive-list").is_some());
+    assert!(cx.debug_bounds("preview-archive-summary").is_some());
+
+    let cancel = main.read_with(cx, |main, cx| {
+        Arc::clone(&main.preview.read(cx).archive_cancel)
+    });
+    assert!(!cancel.load(Ordering::Relaxed));
+    assert_eq!(load(cx, 1), PreviewKind::Text("texto compactado".into()));
+    assert!(cancel.load(Ordering::Relaxed));
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.preview.read(cx).cached_text_line_count(), 1);
+    });
+
+    assert!(matches!(load(cx, 2), PreviewKind::Unavailable(_)));
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A platform hands text to the input handler it took out of the window, and the window can be
