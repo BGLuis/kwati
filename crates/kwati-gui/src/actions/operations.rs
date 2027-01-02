@@ -637,7 +637,7 @@ fn run_transfer(
             }
         }
     }
-    // Those before an error are moved all the same. After a cancel they stay in both places.
+    // Those before an error or a cancel are moved all the same.
     let finished = batch.finish(&transfer.cancel, &mut |removed, of| {
         let share = removal_bytes as f64 * removed as f64 / of as f64;
         bytes_done.store(finished_bytes + share as u64, Ordering::Relaxed);
@@ -693,6 +693,11 @@ fn finish_transfer(
         state.remove_job(job_id);
         let left = describe_left(&report.left);
         state.set_status(format!("{noun} operation cancelled{left}"));
+        if let Some(mut moved) = report.undo.filter(|_| transfer.is_move()) {
+            let left: HashSet<_> = report.left.iter().map(Location::path).collect();
+            moved.retain(|(from, _, _)| !left.contains(from.as_path()));
+            state.undo_stack.record_move(moved);
+        }
         return Ok(report.outcome);
     }
 
@@ -1631,5 +1636,38 @@ mod tests {
         assert_eq!(report.error, None);
         assert_eq!(*watched.seen.lock().unwrap(), [[100, 110], [105, 110]]);
         assert_eq!(bytes[0].load(Ordering::Relaxed), 110);
+    }
+
+    #[test]
+    fn a_cancelled_move_can_be_undone_for_what_it_moved() {
+        let dir = std::env::temp_dir().join(format!("kwati_part_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        let sources = ["a", "b", "c"].map(|name| dir.join(name));
+        for name in ["b", "c", "dest/a", "dest/b"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let arrived = ["a", "b"].map(|name| {
+            let to = dir.join("dest").join(name);
+            let snapshot = PathSnapshot::capture(&to).unwrap();
+            (dir.join(name), to, snapshot)
+        });
+        let transfer = Transfer::moving(sources, dir.join("dest"), ConflictPolicy::Replace);
+        let report = TransferReport {
+            outcome: CopyOutcome::Cancelled,
+            transferred: 2,
+            undo: Some(arrived.into()),
+            error: None,
+            left: vec![dir.join("b").into()],
+        };
+        let mut state = AppState::new(Location::Local(dir.clone()));
+
+        finish_transfer(&mut state, 0, &transfer, report).unwrap();
+        let undone = execute_undo(&mut state);
+
+        let there = ["a", "b", "c", "dest/a", "dest/b"].map(|name| dir.join(name).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(undone.is_ok(), "{undone:?}");
+        assert_eq!(there, [true, true, true, false, true]);
     }
 }

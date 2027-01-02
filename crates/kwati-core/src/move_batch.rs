@@ -12,8 +12,8 @@ use crate::{
 /// Moves of several entries, which are put on the disk together before the first source is removed.
 /// To sync each of many small files takes most of the time of moving them.
 ///
-/// The sources stay until [`MoveBatch::finish`], which is also needed after an error, for the
-/// entries before. Without it they are left in both places.
+/// The sources stay until [`MoveBatch::finish`], which is also needed after an error or a cancel,
+/// for the entries before. Without it they are left in both places.
 pub struct MoveBatch<'a> {
     syncs: Syncs,
     copied: Vec<(Location, Copied<'a>)>,
@@ -115,7 +115,8 @@ impl<'a> MoveBatch<'a> {
 
     /// Syncs the copies and removes the sources, and tells `on_removed` how many of how many it is
     /// done with. When the disk reports an error, all of them stay, and so do the copies. A source
-    /// that cannot be removed does not stop the others, but a cancel or a lost connection does.
+    /// that cannot be removed does not stop the others, but a lost connection does, and so does a
+    /// cancel that comes meanwhile. What was copied before an earlier cancel counts as moved.
     pub fn finish(
         &mut self,
         cancel: &AtomicBool,
@@ -124,8 +125,11 @@ impl<'a> MoveBatch<'a> {
         self.entries.clear();
         self.holders.clear();
         let copied = std::mem::take(&mut self.copied);
-        let is_cancelled = || cancel.load(Ordering::Relaxed);
-        if self.syncs.is_shared && !copied.is_empty() && !is_cancelled() {
+        if copied.is_empty() {
+            return Ok(CopyOutcome::Completed);
+        }
+        let was_cancelled = cancel.load(Ordering::Relaxed);
+        if self.syncs.is_shared {
             if let Err(err) = self.syncs.finish() {
                 self.left.extend(copied.into_iter().map(|(from, _)| from));
                 return Err(err.into());
@@ -135,9 +139,13 @@ impl<'a> MoveBatch<'a> {
         let mut copied = copied.into_iter().enumerate();
         let mut kept = Vec::new();
         let mut result = Ok(());
-        let mut outcome = CopyOutcome::Completed;
+        let mut outcome = if was_cancelled {
+            CopyOutcome::Cancelled
+        } else {
+            CopyOutcome::Completed
+        };
         while let Some((index, (from, source))) = copied.next() {
-            let mut stops = is_cancelled();
+            let mut stops = !was_cancelled && cancel.load(Ordering::Relaxed);
             if stops {
                 outcome = CopyOutcome::Cancelled;
                 self.left.push(from);
@@ -406,13 +414,13 @@ mod tests {
 
     #[test]
     fn a_cancel_keeps_the_sources_that_follow() {
-        for (cancelled_after, left) in [(0, 3), (1, 2), (3, 0)] {
+        for (cancelled_after, left) in [(1, 2), (3, 0)] {
             let folders = Folders::new("batch_cancel");
             let mut batch = MoveBatch::on(3, Disk::REAL);
             for name in ["a", "b", "t"] {
                 folders.add(&mut batch, name);
             }
-            let cancel = AtomicBool::new(cancelled_after == 0);
+            let cancel = AtomicBool::new(false);
             let mut on_removed = |done, of| {
                 assert_eq!(of, 3);
                 cancel.store(done == cancelled_after, Ordering::Relaxed);
@@ -429,5 +437,23 @@ mod tests {
             let stays = |at| at >= 3 - left;
             assert_eq!(folders.has(&names), [stays(0), stays(1), stays(2)]);
         }
+    }
+
+    /// Otherwise the next attempt would ask about each of them.
+    #[test]
+    fn what_was_copied_before_a_cancel_is_moved() {
+        let folders = Folders::new("batch_cancelled");
+        let mut batch = MoveBatch::on(2, Disk::REAL);
+        folders.add(&mut batch, "a");
+        folders.add(&mut batch, "b");
+
+        let outcome = batch
+            .finish(&AtomicBool::new(true), &mut |_, _| {})
+            .unwrap();
+
+        assert_eq!(outcome, CopyOutcome::Cancelled);
+        assert_eq!(batch.left(), []);
+        assert_eq!(folders.has(&["a", "b"]), [false; 2]);
+        assert_eq!(folders.has(&["dest/a", "dest/b"]), [true; 2]);
     }
 }
