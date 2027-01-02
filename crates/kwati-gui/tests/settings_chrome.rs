@@ -5,11 +5,13 @@ use gpui::{
     TestAppContext, VisualTestContext,
 };
 use kwati_core::{
-    group_for_type_key, AuthMethod, ConnectionProfile, ExecutableOpenPolicy, FolderSettingsScope,
-    IconConfig, IconGroup, IconSource, ListDensity, Location, MotionPreference, PlaceEntry,
-    Protocol, SearchHit, Settings, SortColumn, SortDirection, SortOrder, ThemePreference,
-    ICON_TYPE_SPECS,
+    group_for_type_key, AuthMethod, Bookmark, ConnectionProfile, ExecutableOpenPolicy,
+    FolderSettingsScope, IconConfig, IconGroup, IconSource, ListDensity, Location,
+    MotionPreference, PlaceEntry, Protocol, SearchHit, Settings, SortColumn, SortDirection,
+    SortOrder, ThemePreference, ViewMode, ICON_TYPE_SPECS,
 };
+use kwati_gui::actions::OpenSettings;
+use kwati_gui::motion::MOUNT_INDETERMINATE_DELAY;
 use kwati_gui::state::{AppState, NetworkMountStatus};
 use kwati_gui::theme::Theme;
 use kwati_gui::views::header_view::{
@@ -19,6 +21,7 @@ use kwati_gui::views::network_view::NetworkView;
 use kwati_gui::views::settings_view::{SettingKey, SettingsSectionId, SettingsView};
 use kwati_gui::views::sidebar_view::{server_items, ServerConnectionStatus, SidebarView};
 use kwati_gui::views::{ContextMenuAction, ContextMenuEntry, DialogKind, MainView};
+use kwati_gui::windows::WindowRegistry;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("kwati_gui_{name}_{}", std::process::id()));
@@ -37,8 +40,6 @@ fn settings_view_applies_and_persists_changes(cx: &mut TestAppContext) {
     let view = cx.new(|cx| SettingsView::new(state.clone(), cx));
 
     view.update(cx, |view, cx| {
-        view.open(cx);
-        assert!(view.is_open(cx));
         view.toggle_bool_setting(SettingKey::ShowHidden, cx)
             .unwrap();
         view.set_sort_column(SortColumn::Size, cx).unwrap();
@@ -271,6 +272,99 @@ fn settings_view_reset_to_defaults_restores_all_and_persists(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn settings_reset_button_keeps_places_bookmarks_and_folder_views(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_reset_keeps_data");
+    let settings_file = dir.join("settings.toml");
+    let here = Location::Local(dir.clone());
+    let elsewhere = Location::Local(dir.join("elsewhere"));
+
+    let mut kept = Settings::default();
+    kept.places = Some(vec![
+        PlaceEntry::folder("Renomeado", dir.join("b")),
+        PlaceEntry::Trash,
+        PlaceEntry::folder("Projeto", dir.join("a")),
+    ]);
+    kept.add_bookmark(Bookmark::new("Segundo", dir.join("2")));
+    kept.add_bookmark(Bookmark::new("Primeiro", dir.join("1")));
+    kept.set_folder_view_mode(&here, ViewMode::Grid);
+    kept.set_folder_sort(&elsewhere, SortColumn::Size, SortDirection::Descending);
+
+    let mut changed = kept.clone();
+    changed.show_hidden = true;
+    changed.view_mode = ViewMode::CompactList;
+    changed.default_sort = SortOrder::new(SortColumn::Date, SortDirection::Descending);
+    changed.folder_settings_scope = FolderSettingsScope::AllFolders;
+    changed.list_timeout_secs = 30;
+    changed.motion_preference = MotionPreference::Reduced;
+    changed.save_to(&settings_file).unwrap();
+
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let state = cx.new(|cx| {
+            let mut state = AppState::new(here.clone());
+            state.load_settings_from(&settings_file).unwrap();
+            state.attach(cx);
+            state
+        });
+        MainView::new(state, window, cx)
+    });
+    cx.simulate_resize(size(px(1200.), px(720.)));
+    let (_view, mut settings_cx) = open_settings(cx);
+
+    let reset = settings_cx
+        .debug_bounds("settings-reset")
+        .expect("reset button bounds")
+        .center();
+    settings_cx.simulate_click(reset, Modifiers::none());
+    cx.run_until_parked();
+
+    main.read_with(cx, |main, cx| {
+        let state = main.app_state.read(cx);
+        assert_eq!(state.settings, kept);
+        assert_eq!(
+            state.view_mode,
+            ViewMode::Grid,
+            "the open folder is still shown in its own view"
+        );
+        let shown: Vec<_> = main
+            .sidebar
+            .read(cx)
+            .places
+            .iter()
+            .filter(|place| !place.is_trash())
+            .map(|place| place.name.to_string())
+            .collect();
+        assert_eq!(shown, ["Renomeado", "Projeto"]);
+    });
+    let (disk, warnings) = Settings::load_from(&settings_file).unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(disk, kept);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_reset_keeps_what_a_newer_version_saved() {
+    let dir = temp_dir("settings_reset_newer_file");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(
+        &settings_file,
+        "version = 7\nlist_timeout_secs = 30\nfuture_data = \"x\"\n",
+    )
+    .unwrap();
+
+    let mut state = AppState::new(Location::Local(dir.clone()));
+    state.load_settings_from(&settings_file).unwrap();
+    state.reset_settings().unwrap();
+
+    assert_eq!(state.settings.list_timeout_secs, 10);
+    let saved = std::fs::read_to_string(&settings_file).unwrap();
+    assert!(saved.contains("future_data = \"x\""), "{saved}");
+    assert!(saved.contains("version = 7"), "{saved}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
 fn settings_show_sidebar_toggle_hides_it_and_persists(cx: &mut TestAppContext) {
     let dir = temp_dir("settings_show_sidebar");
     let settings_file = dir.join("settings.toml");
@@ -311,6 +405,18 @@ fn open_main_with_settings<'a>(
     (main, cx)
 }
 
+fn open_settings(cx: &mut VisualTestContext) -> (gpui::Entity<SettingsView>, VisualTestContext) {
+    cx.dispatch_action(OpenSettings);
+    cx.run_until_parked();
+    let window = cx
+        .update(|_, cx| WindowRegistry::settings(cx))
+        .expect("the Settings window is open");
+    (
+        window.root(cx).unwrap(),
+        VisualTestContext::from_window(window.into(), cx),
+    )
+}
+
 fn painted_row_height(
     main: &gpui::Entity<MainView>,
     cx: &mut gpui::VisualTestContext,
@@ -335,7 +441,7 @@ fn list_density_changes_open_rows_and_survives_a_restart(cx: &mut TestAppContext
     let (main, window) = open_main_with_settings(cx, &dir, &settings_file);
     assert_eq!(painted_row_height(&main, window), px(24.));
     main.update(window, |main, cx| {
-        main.settings
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
             .update(cx, |view, cx| {
                 view.set_list_density(ListDensity::Comfortable, cx)
             })
@@ -357,7 +463,9 @@ fn theme_choice_changes_the_open_window_and_survives_a_restart(cx: &mut TestAppC
     let settings_file = dir.join("settings.toml");
     std::fs::write(&settings_file, "version = 1\n").unwrap();
     let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
-    let settings = main.read_with(cx, |main, _| main.settings.clone());
+    let settings = main.update(cx, |main, cx| {
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
+    });
     let choose = |cx: &mut gpui::VisualTestContext, theme| {
         settings.update(cx, |view, cx| view.set_theme(theme, cx).unwrap());
         cx.run_until_parked();
@@ -450,7 +558,7 @@ fn switching_density_keeps_the_first_visible_search_result(cx: &mut TestAppConte
 
     for density in [ListDensity::Comfortable, ListDensity::Compact] {
         main.update(cx, |main, cx| {
-            main.settings
+            cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
                 .update(cx, |view, cx| view.set_list_density(density, cx))
                 .unwrap()
         });
@@ -478,7 +586,7 @@ fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
         (ListDensity::Comfortable, px(28.)),
     ] {
         main.update(cx, |main, cx| {
-            main.settings
+            cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
                 .update(cx, |view, cx| view.set_list_density(density, cx))
                 .unwrap()
         });
@@ -492,23 +600,155 @@ fn list_density_applies_to_search_results(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn open_windows(cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| cx.windows().len())
+}
+
+/// Buttons answer to the press, and there may be no window left to take the release.
+fn press(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"));
+    cx.simulate_mouse_down(bounds.center(), MouseButton::Left, Modifiers::none());
+}
+
 #[gpui::test]
-fn settings_view_escape_closes_modal(cx: &mut TestAppContext) {
-    let dir = temp_dir("settings_escape");
-    let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
-    let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state.clone(), cx));
+fn setting_label_keeps_its_room_at_the_minimum_window_width(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_label_width");
+    let (_main, cx) = open_main_with_settings(cx, &dir, &dir.join("settings.toml"));
+    let (_view, mut settings_cx) = open_settings(cx);
+    settings_cx.simulate_resize(size(px(520.), px(420.)));
+    settings_cx.run_until_parked();
 
-    view.update_in(cx, |view, window, cx| {
-        view.open(cx);
-        view.focus(window, cx);
-        assert!(view.is_open(cx));
+    // Its many choices would take the whole row.
+    let label = settings_cx
+        .debug_bounds("setting-label-DefaultSortColumn")
+        .expect("the label is drawn");
+    assert!(label.size.width >= px(120.), "{:?}", label.size);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_open_in_one_window_beside_the_explorer(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_window_single");
+    let (_main, cx) = open_main_with_settings(cx, &dir, &dir.join("settings.toml"));
+    let explorer = cx.update(|window, _| window.window_handle());
+
+    let (view, mut settings_cx) = open_settings(cx);
+    assert_eq!(open_windows(cx), 2);
+    assert_eq!(settings_cx.window_title().as_deref(), Some("Configurações"));
+
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| cx.active_window()) == Some(explorer));
+
+    let (same_view, mut settings_cx) = open_settings(cx);
+    assert_eq!(same_view, view);
+    assert_eq!(open_windows(cx), 2);
+    let settings = settings_cx.update(|window, _| window.window_handle());
+    assert!(cx.update(|_, cx| cx.active_window()) == Some(settings));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_close_by_key_button_and_system_and_open_again(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_window_close");
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (_main, cx) = open_main_with_settings(cx, &dir, &dir.join("settings.toml"));
+
+    type Close = fn(&mut VisualTestContext);
+    let ways: [(&str, Close); 5] = [
+        ("Escape", |cx| cx.simulate_keystrokes("escape")),
+        ("Enter on the first control", |cx| {
+            cx.simulate_keystrokes("tab enter")
+        }),
+        ("the header button", |cx| press(cx, "settings-header-close")),
+        ("the footer button", |cx| press(cx, "settings-close")),
+        // What gpui does when the system asks for it.
+        ("the system", |cx| {
+            cx.update(|window, _| window.remove_window())
+        }),
+    ];
+    for (way, close) in ways {
+        let (_, mut settings_cx) = open_settings(cx);
+        assert_eq!(open_windows(cx), 2, "{way}");
+        close(&mut settings_cx);
+        cx.run_until_parked();
+        assert_eq!(open_windows(cx), 1, "{way}");
+        assert!(
+            cx.update(|_, cx| WindowRegistry::settings(cx).is_none()),
+            "{way}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The application ends with its last window, so Settings left behind would keep it running.
+#[gpui::test]
+fn settings_close_with_the_last_explorer(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_window_last_explorer");
+    let settings_file = dir.join("settings.toml");
+    let (_main, first) = open_main_with_settings(cx, &dir, &settings_file);
+    let first = first.update(|window, _| window.window_handle());
+    let (_other, second) = open_main_with_settings(cx, &dir, &settings_file);
+    let (_, mut settings_cx) = open_settings(second);
+
+    first
+        .update(second, |_, window, _| window.remove_window())
+        .unwrap();
+    second.run_until_parked();
+    assert_eq!(open_windows(second), 2, "one explorer is still open");
+
+    // From inside an update of Settings, which can only be closed once that ends.
+    let second = second.update(|window, _| window.window_handle());
+    settings_cx.update(|_, cx| {
+        second
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap()
+    });
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn settings_window_leaves_the_explorer_usable_and_changes_it_at_once(cx: &mut TestAppContext) {
+    let dir = temp_dir("settings_window_live");
+    let settings_file = dir.join("settings.toml");
+    std::fs::write(&settings_file, "motion_preference = \"reduced\"\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    cx.update(kwati_gui::actions::register_keybindings);
+    let (main, cx) = open_main_with_settings(cx, &dir, &settings_file);
+    let (view, _settings_cx) = open_settings(cx);
+
+    cx.simulate_keystrokes("down");
+    main.read_with(cx, |main, cx| {
+        assert_eq!(main.app_state.read(cx).selection.len(), 1)
     });
 
-    cx.simulate_keystrokes("escape");
-
-    state.read_with(cx, |state, _| {
-        assert!(!state.settings_open);
+    view.update(cx, |view, cx| {
+        view.set_list_density(ListDensity::Comfortable, cx).unwrap()
     });
+    cx.run_until_parked();
+    assert_eq!(painted_row_height(&main, cx), px(28.));
+
+    let icon = dir.join("icon.svg");
+    std::fs::write(
+        &icon,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#,
+    )
+    .unwrap();
+    let built_in = cx.painted();
+    view.update(cx, |view, cx| {
+        view.set_icon_group_override(IconGroup::Documents, Some(IconSource::Image(icon)), cx)
+            .unwrap()
+    });
+    cx.run_until_parked();
+    assert!(cx.painted() != built_in, "the explorer kept its old icons");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -765,14 +1005,14 @@ fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-g");
     assert_follows("the grouping button", cx);
 
+    let without_settings = cx.painted();
     cx.simulate_keystrokes("ctrl-,");
-    state.read_with(cx, |state, _| assert!(state.settings_open));
-    // The dialog fades in over the header, which stays as it was drawn.
-    std::thread::sleep(kwati_gui::motion::SETTLE);
-    main.update(cx, |_, cx| cx.notify());
+    let settings = cx.update(|_, cx| WindowRegistry::settings(cx)).unwrap();
+    assert!(without_settings != cx.painted());
     assert_follows("the settings button", cx);
-    cx.simulate_keystrokes("escape");
-    state.read_with(cx, |state, _| assert!(!state.settings_open));
+    VisualTestContext::from_window(settings.into(), cx).simulate_keystrokes("escape");
+    cx.update(|_, cx| assert!(WindowRegistry::settings(cx).is_none()));
+    assert!(without_settings == cx.painted());
     assert_follows("the settings button after closing them", cx);
 
     state.update(cx, |state, cx| {
@@ -782,6 +1022,10 @@ fn the_header_follows_what_it_draws(cx: &mut TestAppContext) {
         };
         state.connecting = Some("srv".into());
         state.set_network_status(NetworkMountStatus::Connecting);
+        // The progress bar appears after a delay, which could end between the two drawings.
+        state.connecting_since = state
+            .connecting_since
+            .and_then(|start| start.checked_sub(MOUNT_INDETERMINATE_DELAY));
         cx.notify();
     });
     assert_follows("a connection in progress", cx);
@@ -890,9 +1134,8 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
     let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state.clone(), cx));
 
     view.update_in(cx, |view, window, cx| {
-        view.open(cx);
         view.set_installed_themes_for_test(Vec::new(), cx);
-        view.focus(window, cx);
+        view.focus_handle.focus(window);
 
         // Base + group + type overrides
         view.set_icon_base(IconSource::Theme("Breeze".into()), cx)
@@ -960,9 +1203,8 @@ fn settings_view_icons_overrides_presets_and_reset_keep_saved_presets(cx: &mut T
     });
     cx.simulate_keystrokes("tab");
     cx.simulate_keystrokes("escape");
-    state.read_with(cx, |state, _| {
-        assert!(!state.settings_open);
-    });
+    drop(view);
+    assert!(cx.windows().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1250,9 +1492,8 @@ fn settings_view_section_navigation_and_keyboard_toggle(cx: &mut TestAppContext)
     let state = cx.new(|_| AppState::new(Location::Local(dir.clone())));
     let (view, cx) = cx.add_window_view(|_, cx| SettingsView::new(state.clone(), cx));
 
-    view.update_in(cx, |view, window, cx| {
-        view.open(cx);
-        view.focus(window, cx);
+    view.update_in(cx, |view, window, _| {
+        view.focus_handle.focus(window);
         assert_eq!(view.active_section(), SettingsSectionId::General);
     });
     cx.run_until_parked();
@@ -1357,9 +1598,8 @@ fn frame_background_invalid_missing_and_oversized_fall_back_to_solid_with_one_wa
     cx.run_until_parked();
 
     let state = main.read_with(cx, |main, _| main.app_state.clone());
-    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
-    settings_view.update(cx, |view, cx| view.open(cx));
-    cx.run_until_parked();
+    let (settings_view, mut settings_cx) = open_settings(cx);
+    let settings_cx = &mut settings_cx;
 
     for bad_path in [&missing_path, &invalid_path, &oversized_path] {
         settings_view.update(cx, |view, cx| {
@@ -1387,7 +1627,9 @@ fn frame_background_invalid_missing_and_oversized_fall_back_to_solid_with_one_wa
         });
         assert!(cx.debug_bounds("frame-background-image").is_none());
         assert!(cx.debug_bounds("frame-background-overlay").is_none());
-        assert!(cx.debug_bounds("settings-frame-bg-warning").is_some());
+        assert!(settings_cx
+            .debug_bounds("settings-frame-bg-warning")
+            .is_some());
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1423,7 +1665,9 @@ fn frame_background_replace_remove_and_stale_generation_drop_old_images(cx: &mut
     cx.run_until_parked();
 
     let state = main.read_with(cx, |main, _| main.app_state.clone());
-    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    let settings_view = main.update(cx, |main, cx| {
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
+    });
 
     // 1. Load image A.
     settings_view.update(cx, |view, cx| {
@@ -1503,10 +1747,10 @@ fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
     cx.run_until_parked();
 
     let state = main.read_with(cx, |main, _| main.app_state.clone());
-    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    let (settings_view, mut settings_cx) = open_settings(cx);
+    let settings_cx = &mut settings_cx;
 
     settings_view.update(cx, |view, cx| {
-        view.open(cx);
         view.set_background_image(Some(black_img.clone()), None, cx)
             .unwrap();
     });
@@ -1556,24 +1800,24 @@ fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
     // Clicking `+`, `−`, and `Mínimo` in Settings UI exercises the rendered buttons.
     settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
     cx.run_until_parked();
-    let inc_center = cx
+    let inc_center = settings_cx
         .debug_bounds("settings-frame-bg-opacity-inc")
         .expect("opacity + button bounds")
         .center();
-    cx.simulate_mouse_move(inc_center, None, Modifiers::none());
-    cx.simulate_mouse_down(inc_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(inc_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(inc_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(inc_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(inc_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
     let after_inc = state.read_with(cx, |s, _| s.effective_frame_overlay_opacity(&theme));
     assert!(after_inc > min_safe + 0.01);
 
-    let min_center = cx
+    let min_center = settings_cx
         .debug_bounds("settings-frame-bg-opacity-min")
         .expect("opacity minimum pill bounds")
         .center();
-    cx.simulate_mouse_move(min_center, None, Modifiers::none());
-    cx.simulate_mouse_down(min_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(min_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(min_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(min_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(min_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert!((s.effective_frame_overlay_opacity(&theme) - min_safe).abs() < 1e-4);
@@ -1581,13 +1825,13 @@ fn frame_background_opacity_clamps_to_safe_minimum_and_persists_across_reload(
     });
 
     // Clicking `Remover` clears the image and drops the texture.
-    let remove_center = cx
+    let remove_center = settings_cx
         .debug_bounds("settings-frame-bg-remove")
         .expect("remove background image button bounds")
         .center();
-    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
-    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert!(s.settings.background_image.is_none());
@@ -1648,11 +1892,11 @@ fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestA
     cx.run_until_parked();
 
     let state = main.read_with(cx, |main, _| main.app_state.clone());
-    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    let (settings_view, mut settings_cx) = open_settings(cx);
+    let settings_cx = &mut settings_cx;
 
     // 1. Load image A and verify it is cached in the active window's sprite atlas.
     settings_view.update(cx, |view, cx| {
-        view.open(cx);
         view.set_background_image(Some(img_a.clone()), None, cx)
             .unwrap();
     });
@@ -1674,13 +1918,13 @@ fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestA
     // 2. Click `Remover` via UI event dispatch (window popped from cx.windows): must drop A from atlas.
     settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
     cx.run_until_parked();
-    let remove_center = cx
+    let remove_center = settings_cx
         .debug_bounds("settings-frame-bg-remove")
         .expect("remove button bounds")
         .center();
-    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
-    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
 
     assert!(
@@ -1708,7 +1952,7 @@ fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestA
         "image B must be cached in the active window sprite atlas after paint"
     );
 
-    cx.update(|window, cx| {
+    settings_cx.update(|window, cx| {
         settings_view.update(cx, |view, cx| {
             view.set_background_image(Some(img_c.clone()), Some(window), cx)
                 .unwrap();
@@ -1734,13 +1978,13 @@ fn frame_background_drops_active_window_atlas_on_remove_and_reset(cx: &mut TestA
     );
 
     // 4. Click `Restaurar padrões` via UI event dispatch (window popped from cx.windows): must drop C.
-    let reset_center = cx
+    let reset_center = settings_cx
         .debug_bounds("settings-reset")
         .expect("reset button bounds")
         .center();
-    cx.simulate_mouse_move(reset_center, None, Modifiers::none());
-    cx.simulate_mouse_down(reset_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(reset_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(reset_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(reset_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(reset_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
 
     assert!(
@@ -1785,13 +2029,10 @@ fn frame_background_remove_clears_stale_opacity_warning(cx: &mut TestAppContext)
     cx.run_until_parked();
 
     let state = main.read_with(cx, |main, _| main.app_state.clone());
-    let settings_view = main.read_with(cx, |main, _| main.settings.clone());
+    let (settings_view, mut settings_cx) = open_settings(cx);
+    let settings_cx = &mut settings_cx;
     wait_frame_background_idle(&state, cx);
 
-    settings_view.update(cx, |view, cx| {
-        view.open(cx);
-    });
-    cx.run_until_parked();
     settings_view.update(cx, |view, cx| {
         view.scroll_to_bottom(cx);
     });
@@ -1806,15 +2047,17 @@ fn frame_background_remove_clears_stale_opacity_warning(cx: &mut TestAppContext)
     settings_view.read_with(cx, |view, cx| {
         assert!(view.frame_background_warning(cx).is_some());
     });
-    assert!(cx.debug_bounds("settings-frame-bg-warning").is_some());
+    assert!(settings_cx
+        .debug_bounds("settings-frame-bg-warning")
+        .is_some());
 
-    let remove_center = cx
+    let remove_center = settings_cx
         .debug_bounds("settings-frame-bg-remove")
         .expect("remove button bounds")
         .center();
-    cx.simulate_mouse_move(remove_center, None, Modifiers::none());
-    cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_move(remove_center, None, Modifiers::none());
+    settings_cx.simulate_mouse_down(remove_center, MouseButton::Left, Modifiers::none());
+    settings_cx.simulate_mouse_up(remove_center, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
 
     state.read_with(cx, |s, _| {
@@ -1832,7 +2075,9 @@ fn frame_background_remove_clears_stale_opacity_warning(cx: &mut TestAppContext)
     settings_view.read_with(cx, |view, cx| {
         assert!(view.frame_background_warning(cx).is_none());
     });
-    assert!(cx.debug_bounds("settings-frame-bg-warning").is_none());
+    assert!(settings_cx
+        .debug_bounds("settings-frame-bg-warning")
+        .is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1943,9 +2188,9 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     cx.simulate_resize(size(px(1200.), px(720.)));
     cx.run_until_parked();
 
-    let (state, settings_view) = main.read_with(cx, |main, _| {
-        (main.app_state.clone(), main.settings.clone())
-    });
+    let state = main.read_with(cx, |main, _| main.app_state.clone());
+    let (settings_view, mut settings_cx) = open_settings(cx);
+    let settings_cx = &mut settings_cx;
     wait_frame_background_idle(&state, cx);
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
@@ -1953,7 +2198,6 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     });
 
     settings_view.update(cx, |view, cx| {
-        view.open(cx);
         view.select_section(SettingsSectionId::General, cx);
     });
     cx.run_until_parked();
@@ -1964,10 +2208,10 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     state.read_with(cx, |s, _| {
         assert!(!s.settings.window_transparency);
     });
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-transparency-opacity-dec")
         .is_none());
-    assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
+    assert!(settings_cx.debug_bounds("settings-frame-bg-pick").is_some());
 
     let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
         let center = cx
@@ -1980,7 +2224,7 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         cx.run_until_parked();
     };
 
-    click(cx, "settings-window-transparency-on");
+    click(settings_cx, "settings-window-transparency-on");
     state.read_with(cx, |s, _| {
         assert!(s.settings.window_transparency);
         assert!(!s.settings.window_sheet_transparency);
@@ -1991,38 +2235,46 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
         assert_eq!(s.frame_background_drops, 1);
         assert!(s.settings.background_image.is_some());
     });
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-transparency-scope-both")
         .is_some());
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-transparency-opacity-dec")
         .is_some());
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-sheet-transparency-opacity-dec")
         .is_none());
     assert!(
-        cx.debug_bounds("settings-frame-bg-pick").is_none(),
+        settings_cx.debug_bounds("settings-frame-bg-pick").is_none(),
         "frame background image controls must be hidden while real window transparency is active"
     );
 
-    click(cx, "settings-window-transparency-opacity-dec");
+    settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
+    cx.run_until_parked();
+    click(settings_cx, "settings-window-transparency-opacity-dec");
     state.read_with(cx, |s, _| {
         assert!(s.settings.window_transparency);
         assert!((s.settings.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
     });
 
-    click(cx, "settings-window-transparency-scope-both");
+    click(settings_cx, "settings-window-transparency-scope-both");
     settings_view.update(cx, |view, cx| view.scroll_to_bottom(cx));
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert!(s.settings.window_sheet_transparency);
     });
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-sheet-transparency-opacity-dec")
         .is_some());
 
-    click(cx, "settings-window-sheet-transparency-opacity-dec");
-    click(cx, "settings-window-sheet-transparency-opacity-dec");
+    click(
+        settings_cx,
+        "settings-window-sheet-transparency-opacity-dec",
+    );
+    click(
+        settings_cx,
+        "settings-window-sheet-transparency-opacity-dec",
+    );
     state.read_with(cx, |s, _| {
         assert!((s.settings.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
         assert!((s.settings.effective_window_sheet_transparency_opacity() - 0.65).abs() < 1e-4);
@@ -2035,22 +2287,25 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
     assert!((loaded.effective_window_transparency_opacity() - 0.70).abs() < 1e-4);
     assert!((loaded.effective_window_sheet_transparency_opacity() - 0.65).abs() < 1e-4);
 
-    click(cx, "settings-window-sheet-transparency-opacity-default");
-    click(cx, "settings-window-transparency-opacity-default");
+    click(
+        settings_cx,
+        "settings-window-sheet-transparency-opacity-default",
+    );
+    click(settings_cx, "settings-window-transparency-opacity-default");
     state.read_with(cx, |s, _| {
         assert_eq!(s.settings.window_transparency_opacity, None);
         assert_eq!(s.settings.window_sheet_transparency_opacity, None);
     });
 
-    click(cx, "settings-window-transparency-scope-frame");
+    click(settings_cx, "settings-window-transparency-scope-frame");
     state.read_with(cx, |s, _| {
         assert!(!s.settings.window_sheet_transparency);
     });
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-sheet-transparency-opacity-dec")
         .is_none());
 
-    click(cx, "settings-window-transparency-off");
+    click(settings_cx, "settings-window-transparency-off");
     wait_frame_background_idle(&state, cx);
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
@@ -2060,16 +2315,16 @@ fn window_transparency_controls_switch_mode_adjust_opacity_and_persist(cx: &mut 
             "frame background texture must reload after disabling real window transparency"
         );
     });
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-transparency-scope-both")
         .is_none());
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-transparency-opacity-dec")
         .is_none());
-    assert!(cx
+    assert!(settings_cx
         .debug_bounds("settings-window-sheet-transparency-opacity-dec")
         .is_none());
-    assert!(cx.debug_bounds("settings-frame-bg-pick").is_some());
+    assert!(settings_cx.debug_bounds("settings-frame-bg-pick").is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2153,7 +2408,6 @@ fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppConte
     };
 
     view.update(cx, |view, cx| {
-        view.open(cx);
         view.select_section(SettingsSectionId::DefaultApps, cx);
         assert_eq!(view.active_section(), SettingsSectionId::DefaultApps);
     });
@@ -2190,6 +2444,25 @@ fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppConte
         assert!(plain.candidate_count >= 2);
     });
 
+    // Escape takes the picker away and leaves the window.
+    view.update_in(cx, |view, window, cx| {
+        view.focus_handle.focus(window);
+        view.open_mime_picker("application/json".to_string(), cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(cx.windows().len(), 1);
+
+    // An explorer shows the outcome, which it draws only when told that the state changed.
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let shown_by_explorer = shown.clone();
+    cx.update(|_, cx| {
+        cx.observe(&state, move |state, cx| {
+            *shown_by_explorer.borrow_mut() = state.read(cx).status_message.clone()
+        })
+        .detach()
+    });
+
     // Assign valid replacement for application/json.
     view.update(cx, |view, cx| {
         view.open_mime_picker("application/json".to_string(), cx);
@@ -2210,6 +2483,10 @@ fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppConte
         assert!(!json.missing);
         assert_eq!(json.desktop_id, "editor-a.desktop");
     });
+    assert_eq!(
+        shown.take().as_deref(),
+        Some("Padrão de application/json definido como Editor A.")
+    );
 
     // Remove association for application/json.
     view.update(cx, |view, cx| {
@@ -2224,13 +2501,19 @@ fn settings_view_default_apps_policy_and_mime_associations(cx: &mut TestAppConte
             "application/json should be gone after clear"
         );
     });
+    assert_eq!(
+        shown.take().as_deref(),
+        Some("Associação padrão removida para application/json.")
+    );
 
     // Closing Settings drops in-flight tasks without panic.
     view.update(cx, |view, cx| {
         view.set_executable_open_policy(ExecutableOpenPolicy::OpenWithDefault, cx)
             .unwrap();
-        view.close(cx);
+        view.reload_mime_associations(cx);
     });
+    cx.update(|window, _| window.remove_window());
+    drop(view);
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert_eq!(

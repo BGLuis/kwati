@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     point, px, size, AppContext as _, Bounds, Entity, Modifiers, MouseButton, Pixels, Point,
@@ -18,12 +18,15 @@ use kwati_core::{
     RetryPolicy, Settings, SortColumn, SortDirection, SortOrder, ViewMode, VolumeKind,
     DEFAULT_MAX_ABANDONED,
 };
+#[cfg(target_os = "linux")]
+use kwati_gui::actions::operations::get_location_clipboard;
 use kwati_gui::actions::operations::{clear_clipboard, execute_rename};
 use kwati_gui::actions::register_keybindings;
 use kwati_gui::components::register_text_input_keybindings;
 use kwati_gui::state::AppState;
 use kwati_gui::views::{
     menu_action_icon, ContextMenuAction, ContextMenuEntry, ContextMenuEvent, DialogKind, MainView,
+    SettingsView,
 };
 
 fn clipboard() -> MutexGuard<'static, ()> {
@@ -1466,10 +1469,11 @@ fn settings_scope_all_folders_applies_context_menu_changes_globally(cx: &mut Tes
         main.app_state.update(cx, |state, _| {
             state.set_settings_path(Some(settings_file.clone()));
         });
-        main.settings.update(cx, |sv, cx| {
-            sv.set_folder_settings_scope(FolderSettingsScope::AllFolders, cx)
-                .unwrap();
-        });
+        cx.new(|cx| SettingsView::new(main.app_state.clone(), cx))
+            .update(cx, |sv, cx| {
+                sv.set_folder_settings_scope(FolderSettingsScope::AllFolders, cx)
+                    .unwrap();
+            });
     });
 
     let empty = point(px(500.), px(400.));
@@ -1943,17 +1947,18 @@ fn open_with_submenu_launches_desktop_script_and_reports_missing_executable(
     let good_subitem = menu_item_bounds(cx, "context-menu-subitem-0");
     left_click(cx, good_subitem, Modifiers::none());
 
-    // Wait briefly for the spawned script to write the marker file.
-    let mut recorded = String::new();
-    for _ in 0..100 {
-        if let Ok(content) = fs::read_to_string(&marker) {
-            if !content.is_empty() {
-                recorded = content;
-                break;
-            }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let recorded = loop {
+        let content = fs::read_to_string(&marker).unwrap_or_default();
+        if !content.is_empty() {
+            break content;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the script to write the marker file"
+        );
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     assert_eq!(recorded, target.display().to_string());
 
     // Launch broken .desktop entry and verify error surfaces in state.status_message.
@@ -2644,6 +2649,280 @@ fn the_menu_ungroups_a_grid_whose_groups_are_not_ready(cx: &mut TestAppContext) 
         assert_eq!(state.view_mode, ViewMode::Grid);
         assert!(!state.group_items);
     });
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A folder whose `run_me.sh` and `alpha.txt` open with one application, which does not exist.
+#[cfg(target_os = "linux")]
+fn fixture_with_an_application(name: &str) -> (PathBuf, XdgEnvGuard) {
+    let root = fixture(name);
+    let data_home = root.join("sub/xdg_data");
+    let empty = root.join("sub/xdg_empty");
+    fs::create_dir_all(data_home.join("mime")).unwrap();
+    fs::create_dir_all(data_home.join("applications")).unwrap();
+    fs::create_dir_all(&empty).unwrap();
+    let env = XdgEnvGuard::isolate(&data_home, &empty, &empty, &empty);
+    fs::write(
+        data_home.join("mime/globs2"),
+        "50:application/x-kwatimenu:*.sh\n50:application/x-kwatimenu:*.txt\n",
+    )
+    .unwrap();
+    add_application(&root, "first");
+    write_executable_script(&root.join("run_me.sh"), &root.join("sub/ran.txt"));
+    (root, env)
+}
+
+#[cfg(target_os = "linux")]
+fn add_application(root: &Path, name: &str) {
+    fs::write(
+        root.join(format!("sub/xdg_data/applications/{name}.desktop")),
+        format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/nonexistent/kwati/{name} %f\nMimeType=application/x-kwatimenu;\n"),
+    )
+    .unwrap();
+}
+
+/// Selects `name` and opens its menu on a volume that answers once the sender is dropped.
+#[cfg(target_os = "linux")]
+fn open_menu_on_a_slow_volume(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    name: &str,
+    height: f32,
+) -> mpsc::Sender<()> {
+    let ix = row_of(main, cx, name);
+    let row = row_center(main, cx, ix);
+    left_click(cx, row, Modifiers::none());
+    assert_eq!(selected_names(main, cx), [name]);
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    main.update(cx, |main, cx| {
+        main.app_state.update(cx, |state, _| {
+            state.settings.motion_preference = MotionPreference::Reduced;
+            state.set_volume_query_for_test(Arc::new(move |_: &Path| {
+                let _ = gate.lock().unwrap().recv();
+                VolumeKind::Local
+            }));
+        });
+    });
+    cx.simulate_resize(size(px(1024.), px(height)));
+    open_menu_at(main, cx, 300., 10.);
+    assert!(!menu_actions(main, cx).contains(&ContextMenuAction::RunExecutable));
+    release
+}
+
+#[cfg(target_os = "linux")]
+fn let_the_volume_answer(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    release: mpsc::Sender<()>,
+) {
+    drop(release);
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if main.read_with(cx, |main, cx| {
+            !main.context_menu.read(cx).open_with_apps().is_empty()
+        }) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the menu never got its answer");
+}
+
+#[cfg(target_os = "linux")]
+fn row_of_action(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+    wanted: ContextMenuAction,
+) -> usize {
+    main.read_with(cx, |main, cx| {
+        let mut entries = main.context_menu.read(cx).entries().iter();
+        entries.position(
+            |entry| matches!(entry, ContextMenuEntry::Item { action, .. } if *action == wanted),
+        )
+    })
+    .unwrap_or_else(|| panic!("no row for {wanted:?}"))
+}
+
+/// Collects the actions the menu runs from now on.
+#[cfg(target_os = "linux")]
+fn record_actions(
+    main: &Entity<MainView>,
+    cx: &mut VisualTestContext,
+) -> Arc<Mutex<Vec<ContextMenuAction>>> {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let menu = main.read_with(cx, |main, _| main.context_menu.clone());
+    let record = ran.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&menu, move |_, event, _| {
+            if let ContextMenuEvent::Execute(action) = event {
+                record.lock().unwrap().push(*action);
+            }
+        })
+        .detach();
+    });
+    ran
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn the_focus_stays_on_open_with_when_the_run_actions_arrive(cx: &mut TestAppContext) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let (root, _env) = fixture_with_an_application("focus_submenu_row");
+    let (main, cx) = open_window(cx, &root);
+    let ran = record_actions(&main, cx);
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "run_me.sh", 720.);
+    cx.simulate_keystrokes("down down");
+    let before = submenu_rows(&main, cx)[0];
+    let_the_volume_answer(&main, cx, release);
+    let after = submenu_rows(&main, cx)[0];
+    assert_eq!(
+        row_of_action(&main, cx, ContextMenuAction::RunExecutable),
+        before
+    );
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(*ran.lock().unwrap(), []);
+    assert_eq!(open_submenu(&main, cx), Some(after));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn enter_copies_the_file_when_copy_had_the_focus_before_the_run_actions_arrive(
+    cx: &mut TestAppContext,
+) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let (root, _env) = fixture_with_an_application("focus_copy");
+    let (main, cx) = open_window(cx, &root);
+    let ran = record_actions(&main, cx);
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "run_me.sh", 720.);
+    cx.simulate_keystrokes("down down down down");
+    let_the_volume_answer(&main, cx, release);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert_eq!(*ran.lock().unwrap(), [ContextMenuAction::Copy]);
+    let copied = get_location_clipboard().expect("nothing was copied");
+    assert_eq!(copied.sources, [Location::Local(root.join("run_me.sh"))]);
+    assert!(!copied.is_cut);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// The rows of the menu move for the script only, and those of the submenu for both files.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn an_open_submenu_keeps_its_focus_when_the_applications_arrive(cx: &mut TestAppContext) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let (root, _env) = fixture_with_an_application("focus_in_submenu");
+    let (main, cx) = open_window(cx, &root);
+    let ran = record_actions(&main, cx);
+
+    for name in ["run_me.sh", "alpha.txt"] {
+        let release = open_menu_on_a_slow_volume(&main, cx, name, 720.);
+        cx.simulate_keystrokes("down down right");
+        let_the_volume_answer(&main, cx, release);
+
+        let parent = submenu_rows(&main, cx)[0];
+        assert_eq!(open_submenu(&main, cx), Some(parent), "{name}");
+        assert_submenu_beside(cx, parent);
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let ran = std::mem::take(&mut *ran.lock().unwrap());
+        assert_eq!(ran, [ContextMenuAction::OpenWithDialog], "{name}");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// The pointer gets no event when the rows move under it: a hover kept there would leave the
+// submenu of "Abrir com" open while the pointer is on "Executar".
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn rows_that_move_under_the_pointer_drop_the_hover(cx: &mut TestAppContext) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let (root, _env) = fixture_with_an_application("hover_moves");
+    let (main, cx) = open_window(cx, &root);
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "run_me.sh", 720.);
+    let ix = hover_submenu_row(&main, cx);
+    let pointer = menu_item_bounds(cx, &format!("context-menu-item-{ix}"));
+    let_the_volume_answer(&main, cx, release);
+    let parent = submenu_rows(&main, cx)[0];
+    assert_eq!(hovered_rows(&main, cx), (None, None));
+    assert_eq!(open_submenu(&main, cx), Some(parent));
+    hover(cx, pointer + point(px(1.), px(0.)));
+    assert_eq!(hovered_rows(&main, cx), (Some(ix), None));
+    assert_eq!(open_submenu(&main, cx), None);
+    cx.simulate_keystrokes("escape");
+
+    // Nothing moves in the menu of a file that cannot be run, only in its submenu.
+    let release = open_menu_on_a_slow_volume(&main, cx, "alpha.txt", 720.);
+    let ix = hover_submenu_row(&main, cx);
+    let_the_volume_answer(&main, cx, release);
+    assert_eq!(hovered_rows(&main, cx), (Some(ix), None));
+    assert_eq!(open_submenu(&main, cx), Some(ix));
+    cx.simulate_keystrokes("escape");
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "alpha.txt", 720.);
+    hover_submenu_row(&main, cx);
+    let first = menu_item_bounds(cx, "context-menu-subitem-0");
+    hover(cx, first);
+    assert_eq!(hovered_rows(&main, cx), (None, Some(0)));
+    let_the_volume_answer(&main, cx, release);
+    assert_eq!(hovered_rows(&main, cx), (None, None));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn the_focused_row_stays_in_view_when_rows_arrive_above_it(cx: &mut TestAppContext) {
+    let _xdg_lock = xdg_env_lock();
+    let _clipboard = clipboard();
+    let (root, _env) = fixture_with_an_application("focus_in_view");
+    for ix in 0..12 {
+        add_application(&root, &format!("app{ix}"));
+    }
+    let (main, cx) = open_window(cx, &root);
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "run_me.sh", 200.);
+    cx.simulate_keystrokes("up");
+    let_the_volume_answer(&main, cx, release);
+    let last = row_of_action(&main, cx, ContextMenuAction::Properties);
+    assert_in_card(
+        cx,
+        "context-menu-card",
+        &format!("context-menu-item-{last}"),
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let release = open_menu_on_a_slow_volume(&main, cx, "run_me.sh", 130.);
+    cx.simulate_keystrokes("down down right");
+    let_the_volume_answer(&main, cx, release);
+    let parent = submenu_rows(&main, cx)[0];
+    assert_eq!(open_submenu(&main, cx), Some(parent));
+    assert_in_card(
+        cx,
+        "context-menu-card",
+        &format!("context-menu-item-{parent}"),
+    );
+    // The 13 applications and the separator come first.
+    assert_in_card(cx, "context-submenu-card", "context-menu-subitem-14");
 
     let _ = fs::remove_dir_all(&root);
 }

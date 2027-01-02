@@ -204,3 +204,32 @@ fn copy_does_not_follow_existing_partial_symlink() {
         .file_type()
         .is_symlink());
 }
+
+/// Another program may take each file as soon as it arrives, as one that watches the folder does.
+#[cfg(unix)]
+#[test]
+fn a_file_taken_away_as_it_arrives_does_not_fail_the_copy() {
+    let t = TestDir::new("copy_taken_away");
+    let src = t.path().join("f");
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    fs::write(&src, b"content").unwrap();
+    let arrived = dest.join("f");
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&arrived);
+            }
+        });
+        let options = options(ConflictPolicy::Replace);
+        let results: Vec<_> = (0..500)
+            .map(|_| copy_entry(&src, &dest, &options, &mut |_| {}))
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        for result in results {
+            assert_eq!(result.unwrap(), CopyOutcome::Completed);
+        }
+    });
+}

@@ -127,6 +127,7 @@ opt-level = 2
 # panic stays "unwind": thumbnail.rs relies on catch_unwind to survive corrupt image/PDF files.
 [profile.dist]
 inherits = "release"
-strip = true
+# Without the symbol table, every frame of a backtrace in the log reads `<unknown>`.
+strip = "debuginfo"
 lto = "fat"
 codegen-units = 1

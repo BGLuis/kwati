@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{actions, file_clipboard::paths_as_text, App, ClipboardItem};
 use kwati_core::{
-    copy_between, copy_entry, find_trashed, is_already_in, move_between, move_entry,
-    purge_trash_items_report, restore_conflict, restore_trash_items, Backend, BackendError,
-    Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, LocalBackend, Location,
+    copy_between, copy_entry, find_trashed, move_between, move_entry, purge_trash_items_report,
+    restore_conflict, restore_trash_items, AlreadyIn, Backend, BackendError, Confirmed,
+    ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, ListOptions, LocalBackend, Location,
     PathSnapshot, Progress, PurgeTrashFailure, PurgeTrashReport, TrashItem, TrashedTarget,
     UndoAction, UndoStack,
 };
@@ -427,7 +427,8 @@ fn size_of_location(
         EntryKind::File => Some(meta.len),
         EntryKind::Symlink => Some(0),
         EntryKind::Dir => {
-            let listing = backend.list(location).ok()?;
+            let options = ListOptions::default().show_hidden(true);
+            let listing = backend.list_with_options(location, &options).ok()?;
             let mut sum = 0u64;
             for entry in listing.iter() {
                 sum = sum.saturating_add(size_of_location(
@@ -507,13 +508,22 @@ fn run_transfer(
         &transfer.cancel,
     );
 
+    let mut already_in = AlreadyIn::new(&transfer.dest_dir, dst_backend);
+
     for (index, src) in transfer.sources.iter().enumerate() {
         if transfer.cancel.load(Ordering::Relaxed) {
             report.outcome = CopyOutcome::Cancelled;
             break;
         }
-        if transfer.is_move() && is_already_in(src, &transfer.dest_dir) {
-            continue;
+        if transfer.is_move() {
+            match already_in.holds(src) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    report.error = Some(describe_backend_error(&err));
+                    break;
+                }
+            }
         }
 
         let Some(src_backend) = transfer.src_backends.get(&backend_key(src)).map(|b| &**b) else {
@@ -630,7 +640,7 @@ fn finish_transfer(
     if let Some(err) = report.error {
         state.remove_job(job_id);
         let msg = format!("{noun} failed: {err}");
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         return Err(msg);
     }
     if report.outcome == CopyOutcome::Cancelled {
@@ -688,7 +698,7 @@ pub fn start_transfer(state: &mut AppState, mut transfer: Transfer) {
         return;
     }
     if let Err(err) = transfer.resolve_backends(state) {
-        state.set_status(err);
+        state.set_error(err);
         return;
     }
     let job_id = begin_transfer(state, &transfer);
@@ -704,8 +714,8 @@ pub fn start_transfer(state: &mut AppState, mut transfer: Transfer) {
     let tick = {
         let bytes_done = bytes_done.clone();
         let bytes_total = bytes_total.clone();
-        move |state: &mut AppState| {
-            if let Some(job) = state.active_jobs.iter_mut().find(|j| j.id == job_id) {
+        move |jobs: &mut [JobStatus]| {
+            if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
                 let total = bytes_total.load(Ordering::Relaxed);
                 if total > 0 {
                     job.bytes_total = total;
@@ -737,7 +747,7 @@ pub fn execute_transfer_unfinished(
     mut transfer: Transfer,
 ) -> Result<impl FnOnce(&mut AppState) -> Result<CopyOutcome, String>, String> {
     if let Err(err) = transfer.resolve_backends(state) {
-        state.set_status(err.clone());
+        state.set_error(err.clone());
         return Err(err);
     }
     let job_id = begin_transfer(state, &transfer);
@@ -1056,7 +1066,7 @@ pub fn apply_trash_report(state: &mut AppState, report: TrashReport) -> TrashOut
 
     if let Some(err) = report.error {
         let msg = format!("Failed to move to trash: {}", err);
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         return TrashOutcome::Failed(msg);
     }
 
@@ -1078,7 +1088,7 @@ pub fn execute_trash_locations(state: &mut AppState, locations: &[Location]) -> 
     for loc in locations {
         let Some(backend) = state.backend_for(loc) else {
             let msg = "Failed to move to trash: server is not connected".to_string();
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             return TrashOutcome::Failed(msg);
         };
         items.push((loc.clone(), backend));
@@ -1101,7 +1111,7 @@ pub fn execute_trash(state: &mut AppState, paths: &[PathBuf]) -> Result<usize, S
                     .map(location_display_name)
                     .unwrap_or_default()
             );
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             Err(msg)
         }
         TrashOutcome::Failed(msg) => Err(msg),
@@ -1151,7 +1161,7 @@ pub fn apply_delete_report(state: &mut AppState, report: DeleteReport) -> Result
 
     if let Some(err) = report.error {
         let msg = format!("Failed to delete permanently: {}", err);
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         Err(msg)
     } else {
         state.set_completion_status(format!(
@@ -1175,7 +1185,7 @@ pub fn execute_permanent_delete_locations(
     for loc in locations {
         let Some(backend) = state.backend_for(loc) else {
             let msg = "Failed to delete permanently: server is not connected".to_string();
-            state.set_status(msg.clone());
+            state.set_error(msg.clone());
             return Err(msg);
         };
         items.push((loc.clone(), backend));
@@ -1261,7 +1271,7 @@ pub fn apply_restore_trash_outcome(
             state.set_status(format_restore_conflict_message(item_name, destination));
         }
         RestoreTrashOutcome::Failed(err) => {
-            state.set_status(format!("Failed to restore: {err}"));
+            state.set_error(format!("Failed to restore: {err}"));
         }
     }
 }
@@ -1323,7 +1333,7 @@ pub fn apply_empty_trash_result(
         } else {
             format!("Failed to empty trash ({names}): {reason}")
         };
-        state.set_status(msg.clone());
+        state.set_error(msg.clone());
         Err(msg)
     }
 }
@@ -1473,7 +1483,7 @@ pub fn apply_undo_result(
         }
         Err(err) => {
             let reason = format_undo_error(&err);
-            state.set_status(&reason);
+            state.set_error(&reason);
             Err(reason)
         }
     }
@@ -1490,4 +1500,34 @@ pub fn execute_undo(state: &mut AppState) -> Result<String, String> {
 
     let res = state.undo_stack.undo();
     apply_undo_result(state, None, res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_progress_of_a_transfer_counts_hidden_files() {
+        let dir = std::env::temp_dir().join(format!("kwati_hidden_total_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/docs")).unwrap();
+        std::fs::create_dir(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/docs/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("src/docs/.env"), "hidden").unwrap();
+        let mut transfer = Transfer::copy(
+            [dir.join("src/docs")],
+            dir.join("dest"),
+            ConflictPolicy::Replace,
+        );
+        let state = AppState::new(Location::Local(dir.clone()));
+        transfer.resolve_backends(&state).unwrap();
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+
+        let report = run_transfer(&transfer, &done, &total);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.error.is_none());
+        assert_eq!(done.into_inner(), 7);
+        assert_eq!(total.into_inner(), 7);
+    }
 }

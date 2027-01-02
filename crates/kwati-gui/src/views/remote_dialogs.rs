@@ -832,7 +832,7 @@ impl RemoteDialogsView {
         let res = self.app_state.update(cx, |state, cx| {
             let res = state.remote.remove_profile(profile_id);
             if let Err(ref err) = res {
-                state.set_status(err.clone());
+                state.set_error(err.clone());
             }
             cx.notify();
             res

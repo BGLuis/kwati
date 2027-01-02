@@ -124,10 +124,15 @@ fn format_compress_error(err: &ArchiveError) -> String {
     }
 }
 
-fn sync_job_progress(state: &mut AppState, job_id: u64, processed: &AtomicU64, total: &AtomicU64) {
+fn sync_job_progress(
+    jobs: &mut [JobStatus],
+    job_id: u64,
+    processed: &AtomicU64,
+    total: &AtomicU64,
+) {
     let bytes_processed = processed.load(Ordering::Relaxed);
     let bytes_total = total.load(Ordering::Relaxed);
-    if let Some(job) = state.active_jobs.iter_mut().find(|j| j.id == job_id) {
+    if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
         if bytes_total > 0 {
             job.bytes_total = bytes_total;
         }
@@ -150,12 +155,12 @@ fn finish_extract(
     let outcome = match result {
         None => {
             state.remove_job(job_id);
-            state.set_status("Falha ao extrair: a tarefa foi interrompida inesperadamente.");
+            state.set_error("Falha ao extrair: a tarefa foi interrompida inesperadamente.");
             return;
         }
         Some(Err(panic_msg)) => {
             state.remove_job(job_id);
-            state.set_status(format!("Falha ao extrair: {panic_msg}"));
+            state.set_error(format!("Falha ao extrair: {panic_msg}"));
             return;
         }
         Some(Ok(Err(err))) if err.is_password_error() => {
@@ -171,7 +176,7 @@ fn finish_extract(
         }
         Some(Ok(Err(err))) => {
             state.remove_job(job_id);
-            state.set_status(format_extract_error(&err));
+            state.set_error(format_extract_error(&err));
             return;
         }
         Some(Ok(Ok(outcome))) => outcome,
@@ -212,17 +217,17 @@ fn finish_compress(
     let outcome = match result {
         None => {
             state.remove_job(job_id);
-            state.set_status("Falha ao compactar: a tarefa foi interrompida inesperadamente.");
+            state.set_error("Falha ao compactar: a tarefa foi interrompida inesperadamente.");
             return;
         }
         Some(Err(panic_msg)) => {
             state.remove_job(job_id);
-            state.set_status(format!("Falha ao compactar: {panic_msg}"));
+            state.set_error(format!("Falha ao compactar: {panic_msg}"));
             return;
         }
         Some(Ok(Err(err))) => {
             state.remove_job(job_id);
-            state.set_status(format_compress_error(&err));
+            state.set_error(format_compress_error(&err));
             return;
         }
         Some(Ok(Ok(outcome))) => outcome,
@@ -299,7 +304,7 @@ pub fn start_extract(
     let rx = global_archive_pool().submit(run);
     state.track_job(
         rx,
-        move |state| sync_job_progress(state, job_id, &bytes_processed, &bytes_total),
+        move |jobs| sync_job_progress(jobs, job_id, &bytes_processed, &bytes_total),
         move |state, result| {
             finish_extract(
                 state,
@@ -357,7 +362,7 @@ pub fn start_compress(
     let rx = global_archive_pool().submit(run);
     state.track_job(
         rx,
-        move |state| sync_job_progress(state, job_id, &bytes_processed, &bytes_total),
+        move |jobs| sync_job_progress(jobs, job_id, &bytes_processed, &bytes_total),
         move |state, result| finish_compress(state, job_id, output_path, result),
     );
     job_id

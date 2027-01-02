@@ -1,10 +1,13 @@
 use kwati_core::{
     copy_between, is_trash_browsing_supported, list_trash, move_between, purge_trash_items,
-    Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry, EntryKind,
-    EntryMeta, Listing, LocalBackend, Location, Progress, TrashItem,
+    AlreadyIn, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions, CopyOutcome, Entry,
+    EntryKind, EntryMeta, FolderId, Listing, LocalBackend, Location, Progress, ReconnectingBackend,
+    RetryPolicy, TrashItem,
 };
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +187,17 @@ impl Backend for MemBackend {
             .unwrap()
             .insert(location.path().to_path_buf(), None);
         Ok(())
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        if !self.list(location)?.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::DirectoryNotEmpty).into());
+        }
+        self.delete_permanently(location, Confirmed::user_confirmed())
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(
@@ -513,4 +527,758 @@ fn moving_a_remote_entry_onto_itself_keeps_it() {
     .unwrap();
 
     assert_eq!(server.get("/docs/a.txt"), Some(Some(b"a".to_vec())));
+}
+
+/// Moving or copying `a/x/x` into `a` merges it into `a/x`, where its own `x` lands on the source.
+#[test]
+fn a_merge_between_backends_that_reaches_its_own_source_is_refused() {
+    let files = [
+        ("a/x/x/f", "outer"),
+        ("a/x/x/x/f", "inner"),
+        ("a/x/x/x/g", "only"),
+    ];
+    for policy in [ConflictPolicy::Skip, ConflictPolicy::Replace] {
+        for transfer in [move_between, copy_between] {
+            let dir = TestDir::new("merge_reaches_source");
+            fs::create_dir_all(dir.path.join("a/x/x/x")).unwrap();
+            for (path, content) in files {
+                fs::write(dir.path.join(path), content).unwrap();
+            }
+            let local = LocalBackend::new();
+
+            let result = transfer(
+                &local,
+                &Location::Local(dir.path.join("a/x/x")),
+                &local,
+                &Location::Local(dir.path.join("a")),
+                &options(policy),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{policy:?}");
+            for (path, content) in files {
+                let kept = fs::read_to_string(dir.path.join(path)).unwrap();
+                assert_eq!(kept, content, "{path}");
+            }
+            assert!(!dir.path.join("a/x/x/g").exists());
+            assert!(!dir.path.join("a/x/f").exists());
+
+            let server = MemBackend::with(&[
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/x", None),
+                ("/a/x/x/x", None),
+                ("/a/x/x/f", Some("outer")),
+                ("/a/x/x/x/f", Some("inner")),
+                ("/a/x/x/x/g", Some("only")),
+            ]);
+            let before = server.tree.lock().unwrap().clone();
+
+            let result = transfer(
+                &server,
+                &remote("/a/x/x"),
+                &server,
+                &remote("/a"),
+                &options(policy),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{policy:?}");
+            assert_eq!(*server.tree.lock().unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn a_remote_folder_still_merges_into_the_one_that_holds_it() {
+    let server = MemBackend::with(&[
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/x", None),
+        ("/a/x/x/f", Some("f")),
+    ]);
+
+    move_between(
+        &server,
+        &remote("/a/x/x"),
+        &server,
+        &remote("/a"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/a/x/f"), Some(Some(b"f".to_vec())));
+    assert_eq!(server.get("/a/x/x"), None);
+}
+
+/// Replacing the folder that holds the source with a file is refused before the other entries
+/// replace anything. The names sort before `x`, so without that they would be replaced first.
+#[test]
+fn a_file_facing_the_folder_that_holds_the_source_is_refused_up_front_between_backends() {
+    let nodes = [
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/d", None),
+        ("/a/x/d/old", Some("old")),
+        ("/a/x/k", Some("old")),
+        ("/a/x/x", None),
+        ("/a/x/x/d", Some("new")),
+        ("/a/x/x/k", Some("new")),
+        ("/a/x/x/x", Some("file")),
+    ];
+    for transfer in [move_between, copy_between] {
+        let server = MemBackend::with(&nodes);
+        let before = server.tree.lock().unwrap().clone();
+
+        let result = transfer(
+            &server,
+            &remote("/a/x/x"),
+            &server,
+            &remote("/a"),
+            &options(ConflictPolicy::Replace),
+            &mut |_| {},
+        );
+
+        assert!(result.is_err());
+        assert_eq!(*server.tree.lock().unwrap(), before);
+    }
+}
+
+/// Symlinks are not copied between backends, so one never faces the folder in the target.
+#[cfg(unix)]
+#[test]
+fn a_symlink_facing_the_source_does_not_stop_a_copy_between_backends() {
+    let dir = TestDir::new("symlink_faces_source");
+    let src = dir.path.join("x/x");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), "f").unwrap();
+    std::os::unix::fs::symlink("f", src.join("x")).unwrap();
+
+    copy_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &LocalBackend::new(),
+        &Location::Local(dir.path.clone()),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(dir.path.join("x/f")).unwrap(), "f");
+    assert!(src.join("x").is_symlink());
+}
+
+/// A server that opens one entry by several paths: `resolve` gives the path the entry is kept at.
+struct AliasingBackend {
+    files: MemBackend,
+    resolve: fn(&Path) -> PathBuf,
+    tells: Tells,
+    denies_id: fn(&Path) -> bool,
+    /// As FTP does: `stat` looks for the exact name in the listing of the parent.
+    stats_by_listing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tells {
+    Nothing,
+    RealPath,
+    FolderId,
+}
+
+const TELLING: [Tells; 2] = [Tells::RealPath, Tells::FolderId];
+
+impl AliasingBackend {
+    fn new(nodes: &[(&str, Option<&str>)], resolve: fn(&Path) -> PathBuf, tells: Tells) -> Self {
+        Self {
+            files: MemBackend::with(nodes),
+            resolve,
+            tells,
+            denies_id: |_| false,
+            stats_by_listing: false,
+        }
+    }
+
+    fn ignoring_case(nodes: &[(&str, Option<&str>)], stats_by_listing: bool) -> Self {
+        let resolve = |path: &Path| path.to_string_lossy().to_lowercase().into();
+        Self {
+            stats_by_listing,
+            ..Self::new(nodes, resolve, Tells::Nothing)
+        }
+    }
+
+    /// `/link` is a symlink to `/a/x`.
+    fn with_link(nodes: &[(&str, Option<&str>)], tells: Tells) -> Self {
+        let resolve = |path: &Path| match path.strip_prefix("/link") {
+            Ok(rest) => {
+                let target = PathBuf::from("/a/x");
+                rest.iter().fold(target, |dir, name| dir.join(name))
+            }
+            Err(_) => path.to_path_buf(),
+        };
+        Self::new(nodes, resolve, tells)
+    }
+
+    fn real(&self, location: &Location) -> Location {
+        Location::Remote {
+            profile_id: "mem".into(),
+            path: (self.resolve)(location.path()),
+        }
+    }
+
+    fn nodes(&self) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        self.files.tree.lock().unwrap().clone()
+    }
+}
+
+impl Backend for AliasingBackend {
+    fn list(&self, location: &Location) -> Result<Listing, BackendError> {
+        self.files.list(&self.real(location))
+    }
+
+    fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        if let (true, Some(parent)) = (self.stats_by_listing, location.parent()) {
+            let listing = self.list(&parent)?;
+            if !listing
+                .iter()
+                .any(|e| Some(e.name()) == location.file_name())
+            {
+                return Err(not_found());
+            }
+        }
+        self.files.stat(&self.real(location))
+    }
+
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        if self.tells != Tells::RealPath {
+            return Err(BackendError::Unsupported);
+        }
+        let real = self.real(location);
+        self.files.stat(&real).map(|_| real)
+    }
+
+    fn folder_id(&self, location: &Location) -> Result<Option<FolderId>, BackendError> {
+        let real = self.real(location);
+        if self.tells != Tells::FolderId || self.files.stat(&real)?.kind != EntryKind::Dir {
+            return Ok(None);
+        }
+        if (self.denies_id)(location.path()) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
+        let mut hasher = DefaultHasher::new();
+        real.hash(&mut hasher);
+        Ok(Some(FolderId {
+            share: "mem".into(),
+            index: hasher.finish(),
+            created: None,
+        }))
+    }
+
+    fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
+        self.files.open_read(&self.real(location))
+    }
+
+    fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
+        self.files.open_write(&self.real(location))
+    }
+
+    fn rename(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
+        self.files.rename(&self.real(from), &self.real(to))
+    }
+
+    fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.create_dir(&self.real(location))
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.files.remove_dir(&self.real(location))
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    fn delete_permanently(
+        &self,
+        location: &Location,
+        confirmed: Confirmed,
+    ) -> Result<(), BackendError> {
+        self.files
+            .delete_permanently(&self.real(location), confirmed)
+    }
+}
+
+/// Runs each `(from, dest_dir)` as a move and as a copy, on a fresh server each time, and expects
+/// it to be refused with nothing changed.
+fn assert_refused(
+    server: impl Fn() -> AliasingBackend,
+    policies: &[ConflictPolicy],
+    cases: &[(&str, &str)],
+) {
+    for (from, dest_dir) in cases {
+        for policy in policies {
+            for transfer in [move_between, copy_between] {
+                let server = server();
+                let before = server.nodes();
+
+                let result = transfer(
+                    &server,
+                    &remote(from),
+                    &server,
+                    &remote(dest_dir),
+                    &options(*policy),
+                    &mut |_| {},
+                );
+
+                assert!(result.is_err(), "{from} to {dest_dir}, {policy:?}");
+                assert_eq!(server.nodes(), before, "{from} to {dest_dir}, {policy:?}");
+            }
+        }
+    }
+}
+
+const SKIP_AND_REPLACE: [ConflictPolicy; 2] = [ConflictPolicy::Skip, ConflictPolicy::Replace];
+
+#[test]
+fn a_folder_does_not_go_into_itself_on_a_server_that_ignores_case() {
+    for stats_by_listing in [false, true] {
+        let server = || {
+            let nodes = [
+                ("/docs", None),
+                ("/docs/a.txt", Some("a")),
+                ("/docs/sub", None),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(
+            server,
+            &SKIP_AND_REPLACE,
+            &[("/docs", "/Docs/sub"), ("/docs", "/Docs")],
+        );
+    }
+}
+
+/// Moving `a/App/app` into `a` lands on `a/App`, which holds it.
+#[test]
+fn the_folder_that_holds_the_source_is_kept_on_a_server_that_ignores_case() {
+    let cases = [
+        ("/a/App/app", "/a"),
+        ("/a/app/app", "/A"),
+        ("/A/APP/app", "/a"),
+    ];
+    for stats_by_listing in [false, true] {
+        let folder = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", None),
+                ("/a/app/app/app", None),
+                ("/a/app/app/app/g", Some("only")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(folder, &SKIP_AND_REPLACE, &cases);
+
+        let holding_a_file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", None),
+                ("/a/app/app/app", Some("binary")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(holding_a_file, &[ConflictPolicy::Replace], &cases);
+
+        let file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/app", None),
+                ("/a/app/app", Some("binary")),
+            ];
+            AliasingBackend::ignoring_case(&nodes, stats_by_listing)
+        };
+        assert_refused(file, &[ConflictPolicy::Replace], &cases);
+    }
+}
+
+#[test]
+fn a_path_that_goes_up_is_refused_when_the_server_does_not_resolve_it() {
+    let server = || {
+        let resolve = |path: &Path| {
+            let mut real = PathBuf::new();
+            for name in path {
+                if name == ".." {
+                    real.pop();
+                } else {
+                    real.push(name);
+                }
+            }
+            real
+        };
+        let nodes = [
+            ("/app", None),
+            ("/app/app", Some("binary")),
+            ("/app/f", Some("f")),
+        ];
+        AliasingBackend::new(&nodes, resolve, Tells::Nothing)
+    };
+    assert_refused(
+        server,
+        &SKIP_AND_REPLACE,
+        &[
+            ("/app/app", "/app/.."),
+            ("/app/f", "/app/../app"),
+            ("/app/../app/f", "/app"),
+        ],
+    );
+}
+
+#[test]
+fn a_folder_reached_through_a_symlink_on_the_server_is_recognised() {
+    for tells in TELLING {
+        let server = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/x", None),
+                ("/a/x/x/f", Some("f")),
+                ("/a/x/x/x", None),
+                ("/a/x/x/x/g", Some("only")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(
+            server,
+            &SKIP_AND_REPLACE,
+            &[("/link/x", "/a"), ("/a/x", "/link/x"), ("/a", "/link")],
+        );
+
+        for (from, dest_dir) in [("/link/x", "/a/x"), ("/a/x/x", "/link")] {
+            let server = server();
+            let before = server.nodes();
+            let tree = server.files.tree.clone();
+            let session = Mutex::new(Some(server));
+            let connection = ReconnectingBackend::new(
+                move || Ok(Box::new(session.lock().unwrap().take().unwrap())),
+                RetryPolicy::default(),
+            )
+            .unwrap();
+            let dest = remote(dest_dir);
+            assert!(AlreadyIn::new(&dest, &connection)
+                .holds(&remote(from))
+                .unwrap());
+            move_between(
+                &connection,
+                &remote(from),
+                &connection,
+                &dest,
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(*tree.lock().unwrap(), before, "{from} to {dest_dir}");
+        }
+    }
+}
+
+/// `/link/y/x` is `/a/x/y/x`, so none of the folders above it as typed is the target `/a/x`.
+#[test]
+fn a_symlink_below_the_target_does_not_hide_the_source() {
+    for tells in TELLING {
+        let folder = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/y", None),
+                ("/a/x/y/x", None),
+                ("/a/x/y/x/y", None),
+                ("/a/x/y/x/y/x", None),
+                ("/a/x/y/x/y/x/g", Some("only")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(folder, &SKIP_AND_REPLACE, &[("/link/y/x", "/a")]);
+
+        let file = || {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/y", None),
+                ("/a/x/y/x", Some("binary")),
+            ];
+            AliasingBackend::with_link(&nodes, tells)
+        };
+        assert_refused(file, &[ConflictPolicy::Replace], &[("/link/y/x", "/a")]);
+    }
+}
+
+#[test]
+fn nothing_is_replaced_when_the_id_of_a_folder_cannot_be_read() {
+    let nodes = [
+        ("/a", None),
+        ("/a/x", None),
+        ("/a/x/f", Some("f")),
+        ("/a/x/x", Some("binary")),
+    ];
+    let denied: [fn(&Path) -> bool; 2] = [
+        |path| path == Path::new("/link"),
+        |path| path == Path::new("/a/x"),
+    ];
+    for denies_id in denied {
+        for (from, dest_dir) in [("/link/f", "/a/x"), ("/link/x", "/a")] {
+            let server = AliasingBackend {
+                denies_id,
+                ..AliasingBackend::with_link(&nodes, Tells::FolderId)
+            };
+            let before = server.nodes();
+
+            let result = move_between(
+                &server,
+                &remote(from),
+                &server,
+                &remote(dest_dir),
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            );
+
+            assert!(result.is_err(), "{from} to {dest_dir}");
+            assert_eq!(server.nodes(), before, "{from} to {dest_dir}");
+        }
+    }
+}
+
+#[test]
+fn a_root_that_cannot_be_opened_does_not_stop_the_transfers_below_it() {
+    for from in ["/a/x", "/a/f"] {
+        for transfer in [move_between, copy_between] {
+            let nodes = [
+                ("/a", None),
+                ("/a/x", None),
+                ("/a/x/g", Some("g")),
+                ("/a/f", Some("f")),
+                ("/b", None),
+                ("/b/x", None),
+            ];
+            let server = AliasingBackend {
+                denies_id: |path| path == Path::new("/"),
+                ..AliasingBackend::with_link(&nodes, Tells::FolderId)
+            };
+
+            transfer(
+                &server,
+                &remote(from),
+                &server,
+                &remote("/b"),
+                &options(ConflictPolicy::Replace),
+                &mut |_| {},
+            )
+            .unwrap();
+
+            let arrived = if from == "/a/x" { "/b/x/g" } else { "/b/f" };
+            assert!(server.files.get(arrived).is_some());
+        }
+    }
+}
+
+#[test]
+fn folders_that_differ_only_in_case_are_told_apart() {
+    let server = MemBackend::with(&[
+        ("/docs", None),
+        ("/docs/a.txt", Some("a")),
+        ("/Docs", None),
+        ("/Docs/sub", None),
+    ]);
+    copy_between(
+        &server,
+        &remote("/docs"),
+        &server,
+        &remote("/Docs/sub"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        server.get("/Docs/sub/docs/a.txt"),
+        Some(Some(b"a".to_vec()))
+    );
+
+    // `/a/app` is a new folder beside `/a/App`.
+    let server = MemBackend::with(&[
+        ("/a", None),
+        ("/a/App", None),
+        ("/a/App/app", None),
+        ("/a/App/app/app", None),
+        ("/a/App/app/app/g", Some("only")),
+    ]);
+    move_between(
+        &server,
+        &remote("/a/App/app"),
+        &server,
+        &remote("/a"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(server.get("/a/app/app/g"), Some(Some(b"only".to_vec())));
+    assert_eq!(server.get("/a/App"), Some(None));
+    assert_eq!(server.get("/a/App/app"), None);
+}
+
+#[test]
+fn hidden_entries_of_a_local_folder_go_with_the_rest() {
+    let transfers = [copy_between, move_between];
+    for (transfer, removes_source) in transfers.into_iter().zip([false, true]) {
+        let dir = TestDir::new("transfer_hidden");
+        let src = dir.path.join("docs");
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join(".env"), "only copy").unwrap();
+        fs::write(src.join(".git/config"), "config").unwrap();
+        let server = MemBackend::with(&[("/dest", None)]);
+        let mut total = 0;
+
+        let outcome = transfer(
+            &LocalBackend::new(),
+            &Location::Local(src.clone()),
+            &server,
+            &remote("/dest"),
+            &options(ConflictPolicy::Replace),
+            &mut |progress| total = progress.bytes_total,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, CopyOutcome::Completed);
+        for (path, content) in [
+            ("/dest/docs/a.txt", "a"),
+            ("/dest/docs/.env", "only copy"),
+            ("/dest/docs/.git/config", "config"),
+        ] {
+            assert_eq!(server.get(path), Some(Some(content.into())), "{path}");
+        }
+        assert_eq!(total, "aonly copyconfig".len() as u64);
+        assert_eq!(src.exists(), !removes_source);
+    }
+}
+
+#[test]
+fn a_move_keeps_the_hidden_files_that_it_did_not_copy() {
+    let dir = TestDir::new("keep_hidden");
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join(".env"), "new").unwrap();
+    let server = MemBackend::with(&[
+        ("/dest", None),
+        ("/dest/docs", None),
+        ("/dest/docs/.env", Some("old")),
+    ]);
+
+    let outcome = move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Skip),
+        &mut |progress| {
+            if progress.bytes_done == progress.bytes_total {
+                fs::write(src.join(".late"), "late").unwrap();
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome, CopyOutcome::Completed);
+    assert_eq!(server.get("/dest/docs/.env"), Some(Some("old".into())));
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some("a".into())));
+    assert_eq!(fs::read_to_string(src.join(".env")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(src.join(".late")).unwrap(), "late");
+    assert!(!src.join("a.txt").exists());
+}
+
+/// Explorer sets the attribute on every folder with an icon of its own.
+#[cfg(windows)]
+#[test]
+fn a_read_only_local_folder_is_moved_to_a_server() {
+    let dir = TestDir::new("move_read_only");
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join("desktop.ini"), "icon").unwrap();
+    let hidden = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(src.join("desktop.ini"))
+        .status()
+        .unwrap();
+    assert!(hidden.success());
+    kwati_core::apply_windows_readonly(&src, true).unwrap();
+    let server = MemBackend::with(&[("/dest", None)]);
+
+    move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
+    assert_eq!(
+        server.get("/dest/docs/desktop.ini"),
+        Some(Some(b"icon".to_vec()))
+    );
+    assert!(!src.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_only_folder_that_holds_something_stays_as_it_was() {
+    let dir = TestDir::new("remove_read_only");
+    let folder = dir.path.join("docs");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.txt"), "a").unwrap();
+    kwati_core::apply_windows_readonly(&folder, true).unwrap();
+
+    let removed = LocalBackend::new().remove_dir(&Location::Local(folder.clone()));
+
+    assert!(removed.is_err());
+    assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "a");
+    assert!(fs::metadata(&folder).unwrap().permissions().readonly());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_local_folder_that_holds_links_to_folders_is_moved_to_a_server() {
+    let dir = TestDir::new("move_dir_links");
+    let target = dir.path.join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep.txt"), "keep").unwrap();
+    let src = dir.path.join("docs");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    std::os::windows::fs::symlink_dir(&target, src.join("symlink")).unwrap();
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(src.join("junction"))
+        .arg(&target)
+        .status()
+        .unwrap();
+    assert!(junction.success());
+    let server = MemBackend::with(&[("/dest", None)]);
+
+    move_between(
+        &LocalBackend::new(),
+        &Location::Local(src.clone()),
+        &server,
+        &remote("/dest"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(server.get("/dest/docs/a.txt"), Some(Some(b"a".to_vec())));
+    assert!(!src.exists());
+    assert_eq!(fs::read_to_string(target.join("keep.txt")).unwrap(), "keep");
 }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -16,6 +18,7 @@ use suppaftp::{
     TransferStream,
 };
 
+use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
     AuthenticationFailed, Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind,
     EntryMeta, Listing, Location, Protocol, RangeSource, Secrets,
@@ -197,6 +200,19 @@ fn wire_path(path: &Path) -> io::Result<String> {
     })
 }
 
+/// `text` up to the first quote that is not doubled, with the doubled ones as one.
+fn up_to_lone_quote(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut read = String::new();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next_if_eq(&'"').is_none() {
+            break;
+        }
+        read.push(c);
+    }
+    read
+}
+
 fn split_parent(path: &str) -> Option<(&str, &str)> {
     let (parent, name) = path.rsplit_once('/')?;
     (!name.is_empty()).then_some((if parent.is_empty() { "/" } else { parent }, name))
@@ -224,19 +240,25 @@ struct Remote {
 
 /// Turns the lines of an `MLSD` or `LIST` reply into entries. `LIST` has no standard format, so
 /// each line is tried as Unix style, then as DOS style; lines in neither (a `total` line, a
-/// server's banner) and the `.` and `..` entries are dropped.
-fn parse_listing(lines: &[String], mlsd: bool) -> Vec<Remote> {
-    lines
-        .iter()
-        .filter_map(|line| {
-            let parsed = if mlsd {
-                ListParser::parse_mlsd(line)
-            } else {
-                ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line))
-            };
-            parsed.ok().and_then(remote_entry)
-        })
-        .collect()
+/// server's banner) and the `.` and `..` entries are dropped. `pads` is whether the server may put
+/// more than one space before every name, which ends with the first name that has none.
+fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
+    if mlsd {
+        let files = lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok());
+        return files.filter_map(remote_entry).collect();
+    }
+    let raw: Vec<_> = lines.iter().map(|line| listed_kind(line)).collect();
+    // The parser strips the spaces, and would give a file called ` a` for the one called `a`.
+    *pads &= raw.iter().flatten().all(|(name, _)| name.starts_with(' '));
+    let entry = |(line, raw): (&String, Option<(String, EntryKind)>)| {
+        let parsed = ListParser::parse_posix(line).or_else(|_| ListParser::parse_dos(line));
+        let mut entry = parsed.ok().and_then(remote_entry)?;
+        if let Some((name, _)) = raw.filter(|(name, _)| !*pads && name.trim_start() == entry.name) {
+            entry.name = name;
+        }
+        Some(entry)
+    };
+    lines.iter().zip(raw).filter_map(entry).collect()
 }
 
 fn remote_entry(file: File) -> Option<Remote> {
@@ -348,6 +370,51 @@ impl Session {
         session!(self, s => s.list(Some(path)))
     }
 
+    /// As [`Session::list`], without sending the path along with the command.
+    fn list_from(&mut self, dir: &str, flags: &str) -> FtpResult<Vec<String>> {
+        let flags = (!flags.is_empty()).then_some(flags);
+        session!(self, s => {
+            s.cwd(dir)?;
+            let lines = s.list(flags);
+            // Some servers do not remove the folder that they are in.
+            let _ = s.cwd("/");
+            lines
+        })
+    }
+
+    /// The text that the server quotes for the folder `path`, or `None` when it quotes nothing.
+    fn pwd_of(&mut self, path: &str) -> io::Result<Option<String>> {
+        let reply = session!(self, s => s.cwd(path).and_then(|()| s.pwd()));
+        match reply {
+            Ok(reply) => Ok(Some(reply)),
+            Err(FtpError::UnexpectedResponse(reply)) if reply.status == Status::PathCreated => {
+                Ok(None)
+            }
+            Err(err) => Err(ftp_error(err)),
+        }
+    }
+
+    /// The path that the server gives to the folder `path`, or `None` when it gives none.
+    fn real_path(&mut self, path: &str) -> io::Result<Option<String>> {
+        let Some(reply) = self.pwd_of(path)? else {
+            return Ok(None);
+        };
+        if !reply.contains('"') {
+            return Ok(Some(reply));
+        }
+        // `reply` ends at the last quote of the line. RFC 959 doubles those in the path, but not
+        // every server does, so a reading only counts when it leads back to the same reply.
+        for path in [up_to_lone_quote(&reply), reply.clone()] {
+            if matches!(self.pwd_of(&path), Ok(Some(same)) if same == reply) {
+                return Ok(Some(path));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server gives the path of the folder in a form that cannot be read",
+        ))
+    }
+
     fn mkdir(&mut self, path: &str) -> FtpResult<()> {
         session!(self, s => s.mkdir(path))
     }
@@ -396,6 +463,8 @@ impl Session {
 struct Inner {
     session: Session,
     mlsd: bool,
+    /// As [`parse_listing`] has seen it in this session.
+    pads: bool,
 }
 
 impl Inner {
@@ -405,7 +474,8 @@ impl Inner {
         } else {
             self.session.list(path)
         };
-        Ok(parse_listing(&lines.map_err(ftp_error)?, self.mlsd))
+        let lines = lines.map_err(ftp_error)?;
+        Ok(parse_listing(&lines, self.mlsd, &mut self.pads))
     }
 
     fn stat(&mut self, path: &str) -> io::Result<Remote> {
@@ -434,17 +504,179 @@ impl Inner {
     }
 
     fn delete_tree(&mut self, path: &str) -> io::Result<()> {
-        for entry in self.read_dir(path)? {
-            let path = child(path, &entry.name);
-            match entry.kind {
-                EntryKind::Dir => self.delete_tree(&path)?,
-                EntryKind::File | EntryKind::Symlink => {
-                    self.session.rm(&path).map_err(ftp_error)?
-                }
+        let entries = self.read_dir(path)?;
+        let (folders, others): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| entry.kind == EntryKind::Dir);
+        for (n, entry) in (1..).zip(others) {
+            let file = child(path, &entry.name);
+            self.session
+                .rm(&file)
+                .map_err(|err| not_deleted(&file, err))?;
+            if n % FILES_PER_CHECK == 0 && self.remove_new_link(path)? {
+                return Ok(());
             }
         }
-        self.session.rmdir(path).map_err(ftp_error)
+        let mut folders: Vec<_> = folders.into_iter().map(|entry| entry.name).collect();
+        let links = self.remove_links(path, &folders)?;
+        folders.retain(|name| !links.contains(name));
+        for name in folders {
+            // Where a link leads, a folder of this name would pass its own check.
+            if self.remove_new_link(path)? {
+                return Ok(());
+            }
+            let path = child(path, &name);
+            if !self.remove_new_link(&path)? {
+                self.delete_tree(&path)?;
+            }
+        }
+        let mut removed = self.session.rmdir(path);
+        if self.mlsd
+            && removed.as_ref().is_err_and(is_refusal)
+            && self.remove_unlisted_links(path)?
+        {
+            removed = self.session.rmdir(path);
+        }
+        removed.map_err(|err| not_deleted(path, err))
     }
+
+    /// Removes the link that someone may have put in the place of the folder `path` since it was
+    /// listed. Returns whether there was one that the server lets be removed.
+    fn remove_new_link(&mut self, path: &str) -> io::Result<bool> {
+        match self.session.rm(path) {
+            Ok(()) => Ok(true),
+            Err(err) if is_refusal(&err) => Ok(false),
+            Err(err) => Err(not_deleted(path, err)),
+        }
+    }
+
+    /// Removes those of `names`, listed as folders in `dir`, that are links, and returns them. To
+    /// delete a name is refused for a folder but not for a link to one. Since a server may refuse
+    /// the link too, what `MLSD` calls a folder has to be one in `LIST`, which does not follow it.
+    fn remove_links(&mut self, dir: &str, names: &[String]) -> io::Result<Vec<String>> {
+        let mut removed = Vec::new();
+        let mut refused = Vec::new();
+        for name in names {
+            match self.session.rm(&child(dir, name)) {
+                Ok(()) => removed.push(name.clone()),
+                Err(err) if is_refusal(&err) => refused.push((name, err)),
+                Err(err) => return Err(not_deleted(&child(dir, name), err)),
+            }
+        }
+        if !self.mlsd || refused.is_empty() {
+            return Ok(removed);
+        }
+        let mut kinds = self.kinds(dir, "")?;
+        if refused.iter().any(|(name, _)| !kinds.contains_key(*name)) {
+            kinds.extend(self.kinds(dir, "-a ")?);
+        }
+        for (name, err) in refused {
+            let path = child(dir, name);
+            match kinds.get(name) {
+                Some(EntryKind::Dir) => {}
+                Some(_) => return Err(link_kept(Path::new(&path), ftp_error(err))),
+                None => return Err(link_unknown(Path::new(&path))),
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Removes the links in `dir` that `MLSD` left out. Returns whether there were any.
+    fn remove_unlisted_links(&mut self, dir: &str) -> io::Result<bool> {
+        let mut kinds = self.kinds(dir, "")?;
+        kinds.extend(self.kinds(dir, "-a ")?);
+        kinds.retain(|_, kind| *kind == EntryKind::Symlink);
+        for name in kinds.keys() {
+            let path = child(dir, name);
+            self.session
+                .rm(&path)
+                .map_err(|err| link_kept(Path::new(&path), ftp_error(err)))?;
+        }
+        Ok(!kinds.is_empty())
+    }
+
+    /// What `LIST` tells about the entries of `dir`, which is nothing when the server refuses it.
+    fn kinds(&mut self, dir: &str, flags: &str) -> io::Result<HashMap<String, EntryKind>> {
+        // Servers take these for a pattern or for the end of the path, and then list something else.
+        let is_pattern = dir.contains(['*', '?', '[', '{', '\\', ' ']);
+        let lines = if is_pattern {
+            self.session.list_from(dir, flags.trim_end())
+        } else {
+            self.session.list(&format!("{flags}{dir}"))
+        };
+        let lines = match lines {
+            Err(err) if is_refusal(&err) => Vec::new(),
+            lines => lines.map_err(ftp_error)?,
+        };
+        Ok(listed_kinds(&lines))
+    }
+}
+
+fn not_deleted(path: &str, err: FtpError) -> io::Error {
+    let err = ftp_error(err);
+    io::Error::new(err.kind(), format!("{path} was not deleted: {err}"))
+}
+
+/// A name that two lines give two kinds counts as a link, which is not entered: one of them may be
+/// the start of a link that is called `a -> b`.
+fn listed_kinds(lines: &[String]) -> HashMap<String, EntryKind> {
+    let mut kinds = HashMap::new();
+    for (name, kind) in lines.iter().filter_map(|line| listed_kind(line)) {
+        let known = kinds.entry(name).or_insert(kind);
+        if *known != kind {
+            *known = EntryKind::Symlink;
+        }
+    }
+    kinds
+}
+
+/// The name and the kind in a line of `LIST`. Unlike [`parse_listing`], takes a name as it is, and
+/// any user and group, which may hold spaces: the name starts one space after the date.
+fn listed_kind(line: &str) -> Option<(String, EntryKind)> {
+    let kind = match line.chars().next()? {
+        'd' => EntryKind::Dir,
+        'l' => EntryKind::Symlink,
+        '-' => EntryKind::File,
+        _ => {
+            let entry = remote_entry(ListParser::parse_dos(line).ok()?)?;
+            return Some((entry.name, entry.kind));
+        }
+    };
+    const MONTHS: &str = "jan feb mar apr may jun jul aug sep oct nov dec";
+    let is_month = |word: &str| {
+        let mut months = MONTHS.split(' ');
+        months.any(|month| month.eq_ignore_ascii_case(word))
+    };
+    let is_day = |word: &str| word.parse().is_ok_and(|day: u8| (1..=31).contains(&day));
+    let is_year_or_time = |word: &str| {
+        matches!(word.len(), 4 | 5) && word.chars().all(|c| c.is_ascii_digit() || c == ':')
+    };
+    let (_, mut rest) = next_word(line)?;
+    let name = loop {
+        let (month, after) = next_word(rest)?;
+        if is_month(month) {
+            let (day, time) = next_word(after)?;
+            let (time, name) = next_word(time)?;
+            if is_day(day) && is_year_or_time(time) {
+                break name;
+            }
+        }
+        rest = after;
+    };
+    let name = match kind {
+        EntryKind::Symlink => name.split_once(" -> ")?.0,
+        _ => name,
+    };
+    Some((name.to_owned(), kind))
+}
+
+fn next_word(text: &str) -> Option<(&str, &str)> {
+    text.trim_start_matches(' ').split_once(' ')
+}
+
+/// Whether the server answered that it does not do it, and goes on.
+fn is_refusal(err: &FtpError) -> bool {
+    matches!(err, FtpError::UnexpectedResponse(reply) if reply.status.code() != 421)
 }
 
 /// An FTP or FTPS server, browsed and changed through the [`Backend`] trait.
@@ -527,7 +759,11 @@ impl FtpBackend {
         session.clear_timeouts();
         Ok(Self {
             profile_id: profile.id.clone(),
-            inner: Arc::new(Mutex::new(Inner { session, mlsd })),
+            inner: Arc::new(Mutex::new(Inner {
+                session,
+                mlsd,
+                pads: true,
+            })),
             transferring: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -851,6 +1087,23 @@ impl Backend for FtpBackend {
         self.with(location, |inner, path| Ok(inner.stat(path)?.modified))
     }
 
+    /// Only for folders. Servers that keep the path as it was typed give that back.
+    fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
+        let real = self.with(location, |inner, path| {
+            let real = inner.session.real_path(path);
+            // No other command depends on it, but a server may keep a folder in use from removal.
+            let _ = inner.session.pwd_of("/");
+            real
+        })?;
+        match real {
+            Some(path) if path.starts_with('/') => Ok(Location::Remote {
+                profile_id: self.profile_id.clone(),
+                path: path.into(),
+            }),
+            _ => Err(BackendError::Unsupported),
+        }
+    }
+
     fn open_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
         self.with(location, |inner, path| {
             inner
@@ -890,14 +1143,49 @@ impl Backend for FtpBackend {
         })
     }
 
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        self.with(location, |inner, path| {
+            let removed = inner.session.rmdir(path);
+            removed.map_err(|err| not_deleted(path, err))
+        })
+    }
+
+    fn remove_links(
+        &self,
+        folder: &Location,
+        names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        let removed = self.with(folder, |inner, dir| inner.remove_links(dir, &names))?;
+        Ok(removed.into_iter().map(OsString::from).collect())
+    }
+
     fn delete_permanently(
         &self,
         location: &Location,
         _confirmed: Confirmed,
     ) -> Result<(), BackendError> {
-        self.with(location, |inner, path| match inner.stat(path)?.kind {
-            EntryKind::Dir => inner.delete_tree(path),
-            EntryKind::File | EntryKind::Symlink => inner.session.rm(path).map_err(ftp_error),
+        self.with(location, |inner, path| {
+            let entry = match inner.stat(path) {
+                // MLSD leaves out a link once what it leads to is gone.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return inner.session.rm(path).map_err(|_| err);
+                }
+                entry => entry?,
+            };
+            if entry.kind != EntryKind::Dir {
+                let removed = inner.session.rm(path);
+                return removed.map_err(|err| not_deleted(path, err));
+            }
+            if let Some((dir, name)) = split_parent(path) {
+                if !inner.remove_links(dir, &[name.to_owned()])?.is_empty() {
+                    return Ok(());
+                }
+            }
+            inner.delete_tree(path)
         })
     }
 }
@@ -1232,6 +1520,66 @@ mod tests {
     }
 
     #[test]
+    fn a_list_line_tells_the_kind_of_a_name_with_any_owner() {
+        for (line, name, kind) in [
+            (
+                "drwxr-xr-x 2 me   domain users     4096 Jan  1 15:16  lead",
+                " lead",
+                EntryKind::Dir,
+            ),
+            (
+                "drwxrwx---+   1 DOM\\may chen  root 0 dec 31  2026 a may 1 2020 b",
+                "a may 1 2020 b",
+                EntryKind::Dir,
+            ),
+            (
+                "lrwxrwxrwx 1 me domain users 4 Jan 01 10:00 a b -> ../c d",
+                "a b",
+                EntryKind::Symlink,
+            ),
+            (
+                "-rw-r--r-- 1 me users 4 Jan 01 10:00 d -> e",
+                "d -> e",
+                EntryKind::File,
+            ),
+            ("01-31-26  10:00AM  <DIR>  docs", "docs", EntryKind::Dir),
+        ] {
+            assert_eq!(listed_kind(line), Some((name.to_owned(), kind)), "{line}");
+        }
+        for line in ["total 4", "", "d", "drwxr-xr-x 2 me users 4096 what ever"] {
+            assert_eq!(listed_kind(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_list_line_keeps_the_space_that_a_name_starts_with() {
+        let mut pads = true;
+        let mut names = |lines: &[&str]| {
+            let entries = parse_listing(&self::lines(lines), false, &mut pads);
+            entries.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        let link = "lrwxrwxrwx 1 1000 1000 4 Jan 01 10:00  a -> /keep";
+        let file = "-rw-r--r-- 1 1000 1000 4 Jan 01 10:00 a";
+        // Nothing tells this yet from a server that puts two spaces before each name.
+        assert_eq!(names(&[link]), ["a"]);
+        assert_eq!(names(&[link, file]), [" a", "a"]);
+        assert_eq!(names(&[link]), [" a"]);
+    }
+
+    #[test]
+    fn a_name_that_list_gives_two_kinds_is_not_a_folder() {
+        let folder = "drwxr-xr-x 2 me users 4 Jan 01 10:00 a";
+        let link = "lrwxrwxrwx 1 me users 4 Jan 01 10:00 a -> b -> /keep";
+        for given in [[folder, link], [link, folder]] {
+            let kinds = listed_kinds(&given.map(str::to_owned));
+            assert_eq!(
+                kinds.into_values().collect::<Vec<_>>(),
+                [EntryKind::Symlink]
+            );
+        }
+    }
+
+    #[test]
     fn mlsd_lines_give_kinds_and_sizes_and_skip_the_dot_entries() {
         let entries = parse_listing(
             &lines(&[
@@ -1242,6 +1590,7 @@ mod tests {
                 "type=OS.unix=socket;size=0; sock",
             ]),
             true,
+            &mut true,
         );
         let mtime = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_603_120_770));
         assert_eq!(
@@ -1275,6 +1624,7 @@ mod tests {
                 "drwxr-xr-x    2 ftp      ftp          4096 Nov 05  2018 ..",
             ]),
             false,
+            &mut true,
         );
         let summary: Vec<_> = entries
             .iter()
@@ -1300,6 +1650,7 @@ mod tests {
                 "this line is in no known format",
             ]),
             false,
+            &mut true,
         );
         let summary: Vec<_> = entries
             .iter()

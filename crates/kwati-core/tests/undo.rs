@@ -126,6 +126,61 @@ fn undo_move() {
     assert_eq!(std::fs::read(&second).unwrap(), b"beta");
 }
 
+/// `/dev/shm` is a file system of its own, so the move copies.
+#[cfg(target_os = "linux")]
+#[test]
+fn undoing_a_move_across_drives_never_writes_over_what_stayed_behind() {
+    let dir = TestDir::new("undo_partial_move");
+    let other = PathBuf::from(format!(
+        "/dev/shm/kwati_undo_partial_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&other).unwrap();
+    let dest = TestDir { path: other };
+    let src = dir.path.join("docs");
+    for folder in ["a", "b"] {
+        std::fs::create_dir_all(src.join(folder)).unwrap();
+        std::fs::write(src.join(folder).join("f"), folder).unwrap();
+    }
+    let late = ["a/late", "b/late"];
+    let mut stack = UndoStack::new();
+
+    stack
+        .move_and_record(
+            std::slice::from_ref(&src),
+            &dest.path,
+            &default_copy_options(),
+            &mut |progress| {
+                if progress.bytes_done == progress.bytes_total {
+                    for path in late {
+                        std::fs::write(src.join(path), "late").unwrap();
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+    let moved = dest.path.join("docs");
+    let is_left = |path: &&str| src.join(path).exists();
+    assert!(late.iter().any(is_left));
+    assert!(late.iter().all(|p| is_left(p) || moved.join(p).exists()));
+    assert!(is_undo_refused(&stack.undo().unwrap_err()));
+    assert_eq!(stack.len(), 1);
+    for folder in ["a", "b"] {
+        let content = std::fs::read_to_string(moved.join(folder).join("f")).unwrap();
+        assert_eq!(content, folder);
+    }
+
+    std::fs::rename(&src, dir.path.join("left")).unwrap();
+    stack.undo().unwrap();
+
+    assert!(!moved.exists());
+    for folder in ["a", "b"] {
+        let content = std::fs::read_to_string(src.join(folder).join("f")).unwrap();
+        assert_eq!(content, folder);
+    }
+}
+
 #[test]
 fn undo_copy() {
     let dir = TestDir::new("undo_copy");

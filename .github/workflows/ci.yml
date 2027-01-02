@@ -85,8 +85,12 @@ jobs:
       KWATI_SMB_TEST_USER: kwati
       KWATI_SMB_TEST_PASSWORD: kwati-ci-password
       KWATI_SMB_TEST_SHARE: share
-      # alpine:3.20
+      KWATI_SMB_TEST_LINK: kwati-link
+      KWATI_SMB_TEST_SHELL: docker exec samba sh -c
+      # alpine:3.20, with Samba 4.19
       SAMBA_IMAGE: alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+      # alpine:3.23, with Samba 4.22
+      NEW_SAMBA_IMAGE: alpine@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,24 +101,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      # One server limited to SMB2+ for the tests, one limited to SMB1 for smb_refuses_smb1.
+      # Two servers limited to SMB2+ for the tests, as Samba 4.22 and later treat symlinks in another
+      # way, and one limited to SMB1 for smb_refuses_smb1.
       - name: Start Samba servers
         run: |
           start() {
-            docker run -d --name "$1" -p "$2:445" "$SAMBA_IMAGE" sh -c "
+            docker run -d --name "$1" -p "$2:445" "$4" sh -c "
               apk add --no-cache samba >/dev/null &&
               adduser -D -H $KWATI_SMB_TEST_USER &&
               printf '%s\n%s\n' '$KWATI_SMB_TEST_PASSWORD' '$KWATI_SMB_TEST_PASSWORD' | smbpasswd -a -s $KWATI_SMB_TEST_USER &&
               mkdir -p /share && chown $KWATI_SMB_TEST_USER /share &&
-              printf '[global]\n server role = standalone server\n map to guest = never\n $3\n[share]\n path = /share\n read only = no\n valid users = $KWATI_SMB_TEST_USER\n' > /etc/samba/smb.conf &&
+              ln -s kwati-linked/$KWATI_SMB_TEST_LINK /share/$KWATI_SMB_TEST_LINK &&
+              printf '[global]\n server role = standalone server\n map to guest = never\n $3\n[share]\n path = /share\n read only = no\n valid users = $KWATI_SMB_TEST_USER\n hide unreadable = yes\n' > /etc/samba/smb.conf &&
               exec smbd --foreground --no-process-group --debug-stdout"
           }
-          start samba "$KWATI_SMB_TEST_PORT" "server min protocol = SMB2_02"
-          start samba1 "$KWATI_SMB_TEST_SMB1_PORT" "server min protocol = NT1\n server max protocol = NT1"
+          start samba "$KWATI_SMB_TEST_PORT" "server min protocol = SMB2_02" "$SAMBA_IMAGE"
+          start samba-new 1447 "server min protocol = SMB2_02" "$NEW_SAMBA_IMAGE"
+          start samba1 "$KWATI_SMB_TEST_SMB1_PORT" "server min protocol = NT1\n server max protocol = NT1" "$SAMBA_IMAGE"
           # The published port accepts connections before smbd listens, so wait inside.
-          for name in samba samba1; do
+          for name in samba samba-new samba1; do
             timeout 180 sh -c "until docker exec $name netstat -ltn 2>/dev/null | grep -q ':445 '; do sleep 1; done"
           done
 
       - name: Run SMB tests
+        run: cargo test -p kwati-core --features remote-tests --locked --test smb
+
+      - name: Run SMB tests on a newer Samba
+        env:
+          KWATI_SMB_TEST_PORT: "1447"
+          KWATI_SMB_TEST_SHELL: docker exec samba-new sh -c
         run: cargo test -p kwati-core --features remote-tests --locked --test smb

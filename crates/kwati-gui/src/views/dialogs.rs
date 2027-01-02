@@ -17,7 +17,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 use kwati_core::{
-    is_already_in, suggested_archive_name, ArchiveFormat, Backend, Confirmed, ConflictPolicy,
+    suggested_archive_name, AlreadyIn, ArchiveFormat, Backend, Confirmed, ConflictPolicy,
     ExecutableOpenPolicy, Location, TrashItem,
 };
 
@@ -34,9 +34,9 @@ use crate::actions::operations::{
     apply_create_file_result, apply_create_folder_result, apply_delete_report,
     apply_empty_trash_result, apply_rename_result, apply_trash_report, check_paste_conflict_at,
     create_file_on_backend, create_folder_on_backend, delete_locations_permanently_with_backends,
-    format_restore_conflict_message, location_display_name, purge_trash_items_op,
-    rename_location_on_backend, start_transfer, trash_locations_on_backends, validate_entry_name,
-    Transfer, TrashOutcome,
+    describe_backend_error, format_restore_conflict_message, location_display_name,
+    purge_trash_items_op, rename_location_on_backend, start_transfer, trash_locations_on_backends,
+    validate_entry_name, Transfer, TrashOutcome,
 };
 use crate::components::thumbnails::{render_app_icon_slot, AppIconCache};
 use crate::components::{
@@ -44,6 +44,7 @@ use crate::components::{
     reveal_list_row, ui_button, ui_icon_button, ui_option_pill, variable_list_scrollbar,
     wrap_modal_card_entrance, IconMotion, IconName, ScrollbarDrag, TextInput, UiButtonTone,
 };
+use crate::diagnostics::{save_report, SavedReport};
 use crate::motion::{
     is_reduced_motion, request_frame_if_active, Curve, MotionKind, MotionTracker, QUICK, SETTLE,
 };
@@ -121,6 +122,11 @@ pub enum DialogKind {
         select_target: Option<PathBuf>,
         error: Option<String>,
     },
+    /// `report` is `None` while it is being written.
+    ReportProblem {
+        report: Option<SavedReport>,
+        error: Option<String>,
+    },
 }
 
 const DIALOG_COMPRESS_FORMATS: &[ArchiveFormat] = &[
@@ -186,6 +192,7 @@ enum DialogFocusKey {
     OpenWithBtn,
     RunInTerminal,
     RunExec,
+    ReviewReport,
     CompressFormat(usize),
     Cancel,
     Skip,
@@ -700,12 +707,23 @@ impl DialogsView {
         }
     }
 
+    fn reveal_focused_app(&self, window: &Window) {
+        let Some(rows) = &self.open_with_rows else {
+            return;
+        };
+        let focused = rows.focus_handles.iter().position(|h| h.is_focused(window));
+        if let Some(row_ix) = focused.and_then(|app_ix| rows.row_of_app(app_ix)) {
+            reveal_list_row(&self.open_with_list, &rows.row_tops, row_ix);
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         match key {
             "tab" => {
                 cx.stop_propagation();
                 cycle_focus_handles(&self.focus_order, event.keystroke.modifiers.shift, window);
+                self.reveal_focused_app(window);
                 cx.notify();
             }
             "escape" => {
@@ -725,6 +743,7 @@ impl DialogsView {
                         | DialogKind::ConfirmEmptyTrash { .. }
                         | DialogKind::ConflictResolution { .. }
                         | DialogKind::ConfirmExecutable { .. }
+                        | DialogKind::ReportProblem { .. }
                 ) =>
             {
                 cx.stop_propagation();
@@ -755,6 +774,59 @@ impl DialogsView {
         self.focus_order.clear();
         self.current_dialog = DialogKind::None;
         cx.notify();
+    }
+
+    /// Saves a report beside the log at `log_path` and offers to review it and to open an issue.
+    pub fn open_report_problem(&mut self, log_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.show(
+            DialogKind::ReportProblem {
+                report: None,
+                error: None,
+            },
+            cx,
+        );
+        let gen = self.op_generation;
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let log_path = log_path.ok_or("pasta de dados não encontrada")?;
+                    save_report(&log_path).map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.op_generation != gen {
+                    return;
+                }
+                let (report, error) = match saved {
+                    Ok(report) => (Some(report), None),
+                    Err(err) => (None, Some(format!("Falha ao salvar o relatório: {err}"))),
+                };
+                this.current_dialog = DialogKind::ReportProblem { report, error };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn review_report(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let open = self.app_state.read(cx).local_opener();
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move { open(&path) })
+                .await;
+            let Err(err) = opened else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let DialogKind::ReportProblem { error, .. } = &mut this.current_dialog {
+                    *error = Some(format!("Falha ao abrir o relatório: {err}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens the Compress dialog for local `sources`, writing the archive under `dest_dir`.
@@ -987,7 +1059,7 @@ impl DialogsView {
                     Ok(available) => available,
                     Err(_) => {
                         this.app_state.update(cx, |state, cx| {
-                            state.set_status("O volume destes itens não responde");
+                            state.set_error("O volume destes itens não responde");
                             cx.notify();
                         });
                         this.close(cx);
@@ -1053,7 +1125,7 @@ impl DialogsView {
 
         let Some(dest_backend) = self.app_state.read(cx).backend_for(&dest_dir) else {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Servidor de destino não está conectado");
+                state.set_error("Servidor de destino não está conectado");
             });
             return;
         };
@@ -1063,9 +1135,14 @@ impl DialogsView {
             let (sources, nothing_to_do, conflict_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut arriving = sources.clone();
-                    if is_cut {
-                        arriving.retain(|source| !is_already_in(source, &dest_check));
+                    let mut arriving = Vec::new();
+                    let mut already_in = AlreadyIn::new(&dest_check, &*dest_backend);
+                    for source in &sources {
+                        match is_cut.then(|| already_in.holds(source)).transpose() {
+                            Ok(Some(true)) => {}
+                            Ok(_) => arriving.push(source.clone()),
+                            Err(err) => return (sources, false, Err(describe_backend_error(&err))),
+                        }
                     }
                     let conflict = check_paste_conflict_at(&arriving, &dest_check, &*dest_backend);
                     (sources, arriving.is_empty(), conflict)
@@ -1098,7 +1175,7 @@ impl DialogsView {
                 }
                 Err(err) => {
                     this.app_state.update(cx, |state, _| {
-                        state.set_status(format!("Falha ao colar: {err}"));
+                        state.set_error(format!("Falha ao colar: {err}"));
                     });
                 }
             });
@@ -1325,7 +1402,7 @@ impl DialogsView {
                     Err(err) => {
                         let msg = format!("Falha ao remover aplicativo padrão: {err}");
                         this.app_state
-                            .update(cx, |state, _| state.set_status(msg.clone()));
+                            .update(cx, |state, _| state.set_error(msg.clone()));
                         if let DialogKind::OpenWith { error, .. } = &mut this.current_dialog {
                             *error = Some(msg);
                         }
@@ -1416,7 +1493,7 @@ impl DialogsView {
                 let err_msg = result.err().map(|err| err.to_string());
                 if let Some(msg) = &err_msg {
                     this.app_state
-                        .update(cx, |state, _| state.set_status(msg.clone()));
+                        .update(cx, |state, _| state.set_error(msg.clone()));
                 }
                 if this.op_generation != gen {
                     return;
@@ -1432,7 +1509,7 @@ impl DialogsView {
                                 })
                             {
                                 this.app_state
-                                    .update(cx, |state, _| state.set_status(err));
+                                    .update(cx, |state, _| state.set_error(err));
                             }
                         }
                         this.close(cx);
@@ -1498,7 +1575,7 @@ impl DialogsView {
         let confirmed = Confirmed::user_confirmed();
         let Some(items) = self.resolve_backend_items(&targets, cx) else {
             self.app_state.update(cx, |state, _| {
-                state.set_status("Falha ao excluir permanentemente: servidor não está conectado");
+                state.set_error("Falha ao excluir permanentemente: servidor não está conectado");
             });
             self.close(cx);
             return;
@@ -1516,14 +1593,15 @@ impl DialogsView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.op_generation != gen {
-                    return;
-                }
-                this.pending_op = false;
+                // The deletion goes on even if the dialog was closed meanwhile.
                 this.app_state.update(cx, |state, cx| {
                     let _ = apply_delete_report(state, report);
                     cx.notify();
                 });
+                if this.op_generation != gen {
+                    return;
+                }
+                this.pending_op = false;
                 this.close(cx);
             });
         })
@@ -1559,14 +1637,15 @@ impl DialogsView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.op_generation != gen {
-                    return;
-                }
-                this.pending_op = false;
+                // The deletion goes on even if the dialog was closed meanwhile.
                 this.app_state.update(cx, |state, cx| {
                     let _ = apply_empty_trash_result(state, report);
                     cx.notify();
                 });
+                if this.op_generation != gen {
+                    return;
+                }
+                this.pending_op = false;
                 this.close(cx);
             });
         })
@@ -1600,7 +1679,7 @@ impl DialogsView {
                 let Some(backend) = self.app_state.read(cx).backend_for(&parent) else {
                     let err = "Servidor não está conectado".to_string();
                     self.app_state
-                        .update(cx, |state, _| state.set_status(err.clone()));
+                        .update(cx, |state, _| state.set_error(err.clone()));
                     self.current_dialog = DialogKind::NewFolder {
                         parent,
                         error: Some(err),
@@ -1639,7 +1718,7 @@ impl DialogsView {
                             }
                             Err(err) => {
                                 this.app_state
-                                    .update(cx, |state, _| state.set_status(err.clone()));
+                                    .update(cx, |state, _| state.set_error(err.clone()));
                                 this.current_dialog = DialogKind::NewFolder {
                                     parent,
                                     error: Some(err),
@@ -1669,7 +1748,7 @@ impl DialogsView {
                 let Some(backend) = self.app_state.read(cx).backend_for(&parent) else {
                     let err = "Servidor não está conectado".to_string();
                     self.app_state
-                        .update(cx, |state, _| state.set_status(err.clone()));
+                        .update(cx, |state, _| state.set_error(err.clone()));
                     self.current_dialog = DialogKind::NewFile {
                         parent,
                         error: Some(err),
@@ -1708,7 +1787,7 @@ impl DialogsView {
                             }
                             Err(err) => {
                                 this.app_state
-                                    .update(cx, |state, _| state.set_status(err.clone()));
+                                    .update(cx, |state, _| state.set_error(err.clone()));
                                 this.current_dialog = DialogKind::NewFile {
                                     parent,
                                     error: Some(err),
@@ -1744,7 +1823,7 @@ impl DialogsView {
                 let Some(backend) = self.app_state.read(cx).backend_for(&source) else {
                     let err = "Servidor não está conectado".to_string();
                     self.app_state
-                        .update(cx, |state, _| state.set_status(err.clone()));
+                        .update(cx, |state, _| state.set_error(err.clone()));
                     self.current_dialog = DialogKind::Rename {
                         source,
                         current_name: original_name,
@@ -1784,7 +1863,7 @@ impl DialogsView {
                             }
                             Err(err) => {
                                 this.app_state
-                                    .update(cx, |state, _| state.set_status(err.clone()));
+                                    .update(cx, |state, _| state.set_error(err.clone()));
                                 this.current_dialog = DialogKind::Rename {
                                     source,
                                     current_name: original_name,
@@ -1807,7 +1886,7 @@ impl DialogsView {
 
                 let Some(items) = self.resolve_backend_items(&targets, cx) else {
                     self.app_state.update(cx, |state, _| {
-                        state.set_status(
+                        state.set_error(
                             "Falha ao mover para a lixeira: servidor não está conectado",
                         );
                     });
@@ -1939,7 +2018,7 @@ impl DialogsView {
                         // The status bar still reports a failed launch after the dialog closed.
                         if let Some(msg) = &err_msg {
                             this.app_state
-                                .update(cx, |state, _| state.set_status(msg.clone()));
+                                .update(cx, |state, _| state.set_error(msg.clone()));
                         }
                         if this.op_generation != gen {
                             return;
@@ -2065,7 +2144,9 @@ impl DialogsView {
                 });
                 self.close(cx);
             }
-            DialogKind::CheckingTrash { .. } | DialogKind::None => {}
+            DialogKind::CheckingTrash { .. }
+            | DialogKind::ReportProblem { .. }
+            | DialogKind::None => {}
         }
     }
 }
@@ -2378,6 +2459,7 @@ impl Render for DialogsView {
         let is_confirm_exec = matches!(self.current_dialog, DialogKind::ConfirmExecutable { .. });
         let is_compress_dialog = matches!(self.current_dialog, DialogKind::Compress { .. });
         let is_archive_password = matches!(self.current_dialog, DialogKind::ArchivePassword { .. });
+        let is_report_problem = matches!(self.current_dialog, DialogKind::ReportProblem { .. });
         let is_destructive_dialog = is_delete_dialog || is_empty_trash_dialog;
 
         let (title, error_msg, is_input_dialog, prompt_text) = match &self.current_dialog {
@@ -2442,6 +2524,20 @@ impl Render for DialogsView {
                     file_name
                 );
                 ("Executar arquivo?", None, false, Some(msg))
+            }
+            DialogKind::ReportProblem { report, error } => {
+                let msg = match (report, error) {
+                    (_, Some(err)) => err.clone(),
+                    (Some(report), None) => format!(
+                        "O relatório foi salvo em {} com a versão, os dados do sistema e o fim do \
+                         log. Servidores salvos e o seu usuário foram ocultados, mas nomes de \
+                         arquivos podem aparecer. Revise-o e depois anexe-o à issue: nada é \
+                         enviado automaticamente.",
+                        report.path.display()
+                    ),
+                    (None, None) => "Preparando o relatório…".to_string(),
+                };
+                ("Relatar problema", None, false, Some(msg))
             }
             DialogKind::Compress {
                 sources,
@@ -3177,6 +3273,64 @@ impl Render for DialogsView {
                     )
                     .debug_selector(|| "dialog-exec-run".into()),
                 )
+        } else if let DialogKind::ReportProblem { report, .. } = &self.current_dialog {
+            let report = report.clone();
+            let close_h = self.ensure_focus_handle(DialogFocusKey::Cancel, cx);
+            self.register_focus(&close_h);
+            let review_h = self.ensure_focus_handle(DialogFocusKey::ReviewReport, cx);
+            let issue_h = self.ensure_focus_handle(DialogFocusKey::Confirm, cx);
+            if report.is_some() {
+                self.register_focus(&review_h);
+                self.register_focus(&issue_h);
+            }
+            let e_close = cx.entity();
+            let e_review = cx.entity();
+
+            div()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .gap(space::S8)
+                .child(ui_button(
+                    "dialog-report-close",
+                    "Fechar",
+                    UiButtonTone::Ghost,
+                    &close_h,
+                    close_h.is_focused(window),
+                    &theme,
+                    move |_, cx| {
+                        e_close.update(cx, |this, cx| this.close(cx));
+                    },
+                ))
+                .when_some(report, |row, SavedReport { path, issue_url }| {
+                    row.child(
+                        ui_button(
+                            "dialog-report-review",
+                            "Revisar relatório",
+                            UiButtonTone::Secondary,
+                            &review_h,
+                            review_h.is_focused(window),
+                            &theme,
+                            move |_, cx| {
+                                let path = path.clone();
+                                e_review.update(cx, |this, cx| this.review_report(path, cx));
+                            },
+                        )
+                        .debug_selector(|| "dialog-report-review".into()),
+                    )
+                    .child(
+                        ui_button(
+                            "dialog-report-issue",
+                            "Abrir issue no GitHub",
+                            UiButtonTone::Primary,
+                            &issue_h,
+                            issue_h.is_focused(window),
+                            &theme,
+                            move |_, cx| cx.open_url(&issue_url),
+                        )
+                        .debug_selector(|| "dialog-report-issue".into()),
+                    )
+                })
         } else {
             let cancel_h = if !is_restore_conflict_dialog {
                 let h = self.ensure_focus_handle(DialogFocusKey::Cancel, cx);
@@ -3276,7 +3430,7 @@ impl Render for DialogsView {
 
         let card_width = if is_confirm_exec {
             px(520.)
-        } else if is_open_with || is_compress_dialog {
+        } else if is_open_with || is_compress_dialog || is_report_problem {
             px(480.)
         } else if is_conflict_dialog {
             px(460.)

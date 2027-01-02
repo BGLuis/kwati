@@ -722,6 +722,13 @@ impl VisualTestContext {
         self.cx.simulate_input(self.window, input)
     }
 
+    /// Simulates the platform committing text to the focused input, such as from an input method.
+    /// Automatically runs until parked.
+    pub fn simulate_ime_commit(&mut self, text: &str) {
+        self.test_window(self.window).simulate_ime_commit(text);
+        self.background_executor.run_until_parked();
+    }
+
     /// Simulate a mouse move event to the given point
     pub fn simulate_mouse_move(
         &mut self,

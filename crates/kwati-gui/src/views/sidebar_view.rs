@@ -662,6 +662,7 @@ pub struct SidebarView {
     motion: MotionTracker<SidebarMotionKey>,
     resolved_icon_cache: HashMap<(IconName, u16), ResolvedIcon>,
     cached_icon_prefs: IconPreferences,
+    cached_icon_generation: u64,
     _state_sub: Subscription,
     _device_poll: Task<()>,
     _place_poll: Task<()>,
@@ -768,6 +769,7 @@ impl SidebarView {
             motion: MotionTracker::new(),
             resolved_icon_cache: HashMap::new(),
             cached_icon_prefs: initial_icon_prefs,
+            cached_icon_generation: 0,
             _state_sub: state_sub,
             _device_poll: device_poll,
             _place_poll: place_poll,
@@ -784,8 +786,10 @@ impl SidebarView {
         prefs: &IconPreferences,
         resolver: &IconResolver,
     ) -> ResolvedIcon {
-        if *prefs != self.cached_icon_prefs {
+        let generation = resolver.generation();
+        if *prefs != self.cached_icon_prefs || generation != self.cached_icon_generation {
             self.cached_icon_prefs = prefs.clone();
+            self.cached_icon_generation = generation;
             self.resolved_icon_cache.clear();
         }
         let size_px = (icon_size / px(1.0)).round().max(1.0) as u16;
@@ -1181,7 +1185,7 @@ impl SidebarView {
         if let Some((path, _)) = dragged.single_local_folder() {
             if let Err(err) = self.pin_folder(path.to_path_buf(), cx) {
                 self.app_state.update(cx, |state, _| {
-                    state.set_status(err);
+                    state.set_error(err);
                 });
             }
         } else if !dragged.is_empty() {
@@ -1315,7 +1319,7 @@ impl SidebarView {
                         let now = cx.background_executor().now();
                         this.mark_volume_busy(&mount_point, reason.clone(), now);
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
                         });
@@ -1324,7 +1328,7 @@ impl SidebarView {
                     Err(DriveError::NotFound(reason)) => {
                         this.busy_volumes.remove(&mount_point);
                         this.app_state.update(cx, |state, cx| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível ejetar {volume_name}: {reason}"
                             ));
                             cx.notify();
@@ -1334,9 +1338,8 @@ impl SidebarView {
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
-                                "Não foi possível ejetar {volume_name}: {err}"
-                            ));
+                            state
+                                .set_error(format!("Não foi possível ejetar {volume_name}: {err}"));
                         });
                         cx.notify();
                     }
@@ -1381,7 +1384,7 @@ impl SidebarView {
                     }
                     Err(err) => {
                         this.app_state.update(cx, |state, _| {
-                            state.set_status(format!(
+                            state.set_error(format!(
                                 "Não foi possível montar {}: {err}",
                                 drive.name
                             ));
@@ -1420,7 +1423,7 @@ impl SidebarView {
             });
         } else if let Err(err) = open_system() {
             self.app_state.update(cx, |state, _| {
-                state.set_status(format!(
+                state.set_error(format!(
                     "Não foi possível abrir a lixeira do sistema: {err}"
                 ));
             });

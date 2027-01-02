@@ -200,7 +200,14 @@ sentence and, where it helps, one action.
 - **Jobs panel:** a 2 px progress bar in `accent`, turning `secondary` on
   completion and `danger` on failure, each with its text status.
 - **Dialogs:** `surface` background, 12 px radius, title in `title`, actions
-  right-aligned with the primary action last.
+  right-aligned with the primary action last. A dialog is modal: it lies over
+  its window behind a scrim, and the window takes no input until it closes.
+- **Settings window:** Settings are not a dialog but a window of the system, one
+  at most, with the same decorations as the explorer. It is not modal: there is
+  no scrim, the explorer stays usable, and every change shows in it at once.
+  The content fills the window on an opaque `surface`, square to its edges.
+  Opening it again brings it to the front; Escape or "Fechar" closes it, and so
+  does closing the last explorer.
 
 ## Writing
 
@@ -244,6 +251,7 @@ Responses by interaction:
 | Drag | Dragged rows lift and dim, a preview follows the pointer, and the drop target pulses with an `accent` outline |
 | Menu or tooltip | Springs open from 0.6 at the point it was opened from; menu items cascade 45 ms apart (`quick`) |
 | Dialog | Rises 28 px and springs from 0.72 while the window behind dims (`settle`) |
+| Settings window | None of its own: the system animates its windows |
 | Panel or sidebar open and close | Width or height springs and the neighbouring pane resizes with it (`settle`) |
 | Toggle or checkbox | The knob or check mark springs between states (`quick`) |
 | Copy, move, or transfer progress | A 4 px bar springs between updates; on completion it turns `secondary`, pulses once, and the status text pops in |

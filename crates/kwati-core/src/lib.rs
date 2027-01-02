@@ -8,11 +8,13 @@ mod delete;
 pub mod drag_preview;
 pub mod drive_health;
 pub mod drives;
+mod folder_ids;
 pub mod folder_preview;
 mod format;
 mod ftp;
 pub mod grouping;
 pub mod icons;
+mod memory;
 mod move_entry;
 pub mod open_with;
 pub mod places;
@@ -64,6 +66,7 @@ pub use drive_health::{
     BenchmarkSize, DriveHealthReport, DriveHealthStatus, SmartAttrStatus, SmartAttribute,
 };
 pub use drives::{eject, mount, unmounted_drives, DriveError, UnmountedDrive};
+pub use folder_ids::FolderId;
 pub use folder_preview::{
     inspect_folder_preview, load_folder_preview_thumbnails, render_folder_pile_preview,
     FolderPreviewItem, FolderPreviewItemKind, FolderPreviewPalette, FolderPreviewSummary,
@@ -78,6 +81,7 @@ pub use icons::{
     IconColor, IconConfig, IconGroup, IconPreferences, IconResolver, IconSource, IconTypeSpec,
     ResolvedIcon, ICON_TYPE_SPECS,
 };
+pub use memory::release_freed_memory;
 pub use move_entry::{move_entry, move_entry_with};
 pub use open_with::{
     add_association, all_applications, applications_for, applications_for_mime,
@@ -114,7 +118,7 @@ pub use remote_edit::{
     content_digest, PrepareOutcome, RemoteEditWatcher, RemoteFileCache, SyncOutcome,
 };
 pub use remote_poll::{RemotePoller, MIN_POLL_INTERVAL};
-pub use same_dir::is_already_in;
+pub use same_dir::AlreadyIn;
 pub use search::{RemoteSearchOptions, SearchHandle, SearchHit, SearchOptions, Searcher};
 pub use secrets::{KeyringSecrets, Secrets, SecretsError};
 pub use settings::{
@@ -1019,6 +1023,19 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// The path the server itself gives to the existing `location`, with the symlinks on the way
+    /// resolved when the protocol can tell.
+    fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Recognises a folder however its path is spelled, for a protocol that follows symlinks
+    /// without telling where they lead. `None` when `location` is not a folder or has no id; an id
+    /// that cannot be read is an error, because the folder may be any other.
+    fn folder_id(&self, _location: &Location) -> Result<Option<FolderId>, BackendError> {
+        Ok(None)
+    }
+
     /// Creates the file, or truncates it if it exists.
     fn open_write(&self, _location: &Location) -> Result<Box<dyn io::Write + Send>, BackendError> {
         Err(BackendError::Unsupported)
@@ -1050,7 +1067,27 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    /// Deletes a file, a symlink (never followed) or a folder with its contents.
+    /// Removes an empty folder. Fails, without deleting anything, when it holds an entry.
+    fn remove_dir(&self, _location: &Location) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Removes those of `names`, which [`Backend::list`] shows as folders in `folder`, that are
+    /// links to one, and returns them. What they lead to stays as it is. Fails when the server does
+    /// not tell or refuses.
+    ///
+    /// A move calls this before it empties a folder, and enters what is not returned. Return
+    /// nothing only when [`Backend::stat`] calls every link [`EntryKind::Symlink`].
+    fn remove_links(
+        &self,
+        _folder: &Location,
+        _names: &[OsString],
+    ) -> Result<Vec<OsString>, BackendError> {
+        Err(BackendError::Unsupported)
+    }
+
+    /// Deletes a file, a symlink (never followed) or a folder with its contents. Fails, naming it,
+    /// at a link that the server does not let be removed or does not tell from a folder.
     fn delete_permanently(
         &self,
         _location: &Location,
@@ -1184,6 +1221,14 @@ impl Backend for LocalBackend {
 
     fn create_file(&self, location: &Location) -> Result<(), BackendError> {
         Ok(create_file(local_path(location)?)?)
+    }
+
+    fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
+        Ok(delete::remove_dir(local_path(location)?)?)
+    }
+
+    fn remove_links(&self, _: &Location, _: &[OsString]) -> Result<Vec<OsString>, BackendError> {
+        Ok(Vec::new())
     }
 
     fn delete_permanently(

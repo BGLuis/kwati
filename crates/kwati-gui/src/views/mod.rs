@@ -38,8 +38,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     canvas, div, img, point, prelude::*, px, AnyElement, AnyView, App, Bounds, Context,
-    CursorStyle, DragMoveEvent, EmptyView, Entity, MouseDownEvent, ObjectFit, PathBuilder, Pixels,
-    Rgba, SharedString, StyleRefinement, Task, Window, WindowBackgroundAppearance,
+    CursorStyle, DragMoveEvent, EmptyView, Entity, KeyDownEvent, MouseDownEvent, ObjectFit,
+    PathBuilder, Pixels, Rgba, SharedString, StyleRefinement, Task, Window,
+    WindowBackgroundAppearance,
 };
 use kwati_core::{
     format_date_long, format_size, is_archive_path, suggested_extract_dir, time_until_next_day,
@@ -62,12 +63,13 @@ use crate::actions::operations::{
 use crate::actions::remote_sync::RemotePollerHost;
 use crate::actions::{
     DisconnectRemote, ManageServers, OpenProperties, OpenSettings, ReconnectRemote, RefreshListing,
-    TogglePreview, ToggleSidebar,
+    ReportProblem, TogglePreview, ToggleSidebar,
 };
-use crate::components::{Ellipsize, Tooltip};
+use crate::components::{cycle_focus_handles, Ellipsize, Tooltip};
 use crate::layout::{
     sheet_left_margin, PanelLayout, PREVIEW_DEFAULT, SHEET_BORDER, SHEET_MARGIN, SIDEBAR_DEFAULT,
 };
+use crate::logging;
 use crate::motion::{
     color_lerp, is_reduced_motion, lerp_f32, request_frame_if_active, Curve, MotionKind,
     ScalarTransition, SETTLE, STATUS_POP_START_SCALE,
@@ -77,6 +79,7 @@ use crate::theme::Theme;
 use crate::tokens::{radius, size, space, Fonts, TextRole};
 use crate::views::network_view::ROW_HEIGHT;
 use crate::views::search_view::ToggleSearch;
+use crate::windows::WindowRegistry;
 
 #[derive(Clone, PartialEq, Eq)]
 struct StatusSummaryKey {
@@ -111,7 +114,6 @@ pub struct MainView {
     pub dialogs: Entity<DialogsView>,
     pub properties: Entity<PropertiesView>,
     pub remote_dialogs: Entity<RemoteDialogsView>,
-    pub settings: Entity<SettingsView>,
     pub context_menu: Entity<ContextMenuView>,
     pub remote_sync: Entity<RemotePollerHost>,
     panel_initialized: bool,
@@ -145,7 +147,6 @@ impl MainView {
         let dialogs = cx.new(|cx| DialogsView::new(app_state.clone(), cx));
         let properties = cx.new(|cx| PropertiesView::new(app_state.clone(), cx));
         let remote_dialogs = cx.new(|cx| RemoteDialogsView::new(app_state.clone(), cx));
-        let settings = cx.new(|cx| SettingsView::new(app_state.clone(), cx));
         let context_menu = cx.new(|cx| ContextMenuView::new(app_state.clone(), cx));
         let remote_sync = cx.new(|cx| RemotePollerHost::new(app_state.clone(), cx));
 
@@ -221,17 +222,6 @@ impl MainView {
                 this.focus_active_content(window, cx);
             }
             remote_was_open = now_open;
-            cx.notify();
-        })
-        .detach();
-
-        let mut settings_was_open = false;
-        cx.observe_in(&settings, window, move |this, settings, window, cx| {
-            let now_open = settings.read(cx).is_open(cx);
-            if settings_was_open && !now_open && !this.any_modal_or_search_open(cx) {
-                this.focus_active_content(window, cx);
-            }
-            settings_was_open = now_open;
             cx.notify();
         })
         .detach();
@@ -514,7 +504,6 @@ impl MainView {
             dialogs,
             properties,
             remote_dialogs,
-            settings,
             context_menu,
             remote_sync,
             panel_initialized: false,
@@ -551,11 +540,35 @@ impl MainView {
         }
     }
 
+    /// Takes `Tab` to the buttons of the connection row, which are beside the listing and the
+    /// trash and not in them.
+    fn on_sheet_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let buttons = self.network.read(cx).tab_order(cx);
+        if event.keystroke.key != "tab" || buttons.is_empty() {
+            return;
+        }
+        let mut handles = if self.app_state.read(cx).trash_active {
+            self.trash.read(cx).tab_order(cx)
+        } else {
+            vec![self.list.read(cx).focus_handle.clone()]
+        };
+        handles.extend(buttons);
+        // The field of a rename in progress keeps the keyboard.
+        if handles.iter().any(|handle| handle.is_focused(window)) {
+            cx.stop_propagation();
+            cycle_focus_handles(&handles, event.keystroke.modifiers.shift, window);
+        }
+    }
+
     fn any_blocking_modal_open(&self, cx: &App) -> bool {
         self.dialogs.read(cx).current_dialog != DialogKind::None
             || self.properties.read(cx).is_open()
             || self.remote_dialogs.read(cx).is_open(cx)
-            || self.settings.read(cx).is_open(cx)
     }
 
     fn any_modal_or_search_open(&self, cx: &App) -> bool {
@@ -649,6 +662,12 @@ impl MainView {
     fn set_status(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.app_state
             .update(cx, |state, _| state.set_status(message));
+        cx.notify();
+    }
+
+    fn set_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.app_state
+            .update(cx, |state, _| state.set_error(message));
         cx.notify();
     }
 
@@ -894,7 +913,7 @@ impl MainView {
                     dialogs.open_confirm_executable(path, kind, true, cx)
                 }),
                 Err(err) => {
-                    this.set_status(format!("Falha ao executar {display_name}: {err}"), cx);
+                    this.set_error(format!("Falha ao executar {display_name}: {err}"), cx);
                 }
             });
         })
@@ -943,10 +962,7 @@ impl MainView {
                             .await;
                         if let Err(err) = result {
                             let _ = this.update(cx, |this, cx| {
-                                this.set_status(
-                                    format!("Falha ao abrir com {app_name}: {err}"),
-                                    cx,
-                                );
+                                this.set_error(format!("Falha ao abrir com {app_name}: {err}"), cx);
                             });
                         }
                     })
@@ -977,7 +993,7 @@ impl MainView {
                         Ok(Ok(None)) => return,
                         Ok(Err(err)) => {
                             let _ = this.update(cx, |this, cx| {
-                                this.set_status(format!("Falha ao escolher aplicativo: {err}"), cx);
+                                this.set_error(format!("Falha ao escolher aplicativo: {err}"), cx);
                             });
                             return;
                         }
@@ -992,7 +1008,7 @@ impl MainView {
                         .await;
                     if let Err(err) = result {
                         let _ = this.update(cx, |this, cx| {
-                            this.set_status(format!("Falha ao abrir aplicativo: {err}"), cx);
+                            this.set_error(format!("Falha ao abrir aplicativo: {err}"), cx);
                         });
                     }
                 })
@@ -1100,7 +1116,7 @@ impl MainView {
                         .sidebar
                         .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
                     if let Err(err) = res {
-                        self.set_status(err, cx);
+                        self.set_error(err, cx);
                     }
                 }
                 self.list.read(cx).focus_handle.focus(window);
@@ -1170,7 +1186,7 @@ impl MainView {
                     .sidebar
                     .update(cx, |sidebar, cx| sidebar.remove_place_in_state(index, cx));
                 if let Err(err) = res {
-                    self.set_status(err, cx);
+                    self.set_error(err, cx);
                 }
                 self.focus_active_content(window, cx);
             }
@@ -1223,7 +1239,7 @@ impl MainView {
                         .sidebar
                         .update(cx, |sidebar, cx| sidebar.pin_folder(path, cx));
                     if let Err(err) = res {
-                        self.set_status(err, cx);
+                        self.set_error(err, cx);
                     }
                 }
                 self.focus_active_content(window, cx);
@@ -1423,15 +1439,22 @@ impl MainView {
         .detach();
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        let is_open = self.settings.read(cx).is_open(cx);
-        self.settings.update(cx, |settings, cx| {
-            if is_open {
-                settings.close(cx);
-            } else {
-                settings.open(cx);
-                settings.focus(window, cx);
-            }
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = WindowRegistry::open_settings(self.app_state.clone(), cx) {
+            self.set_error(err, cx);
+        }
+    }
+
+    fn on_report_problem(
+        &mut self,
+        _: &ReportProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Drawn above the dialogs.
+        self.context_menu.update(cx, |menu, cx| menu.close(cx));
+        self.open_dialog(window, cx, |dialogs, cx| {
+            dialogs.open_report_problem(logging::default_path(), cx)
         });
     }
 
@@ -1787,6 +1810,9 @@ impl Render for MainView {
         self.list.update(cx, |list, _| {
             list.set_expected_list_width(expected_list_width)
         });
+        if self.network.read(cx).is_focus_on_gone_button(window, cx) {
+            self.focus_active_content(window, cx);
+        }
         let network = self.network.read(cx);
         let is_network_above_listing = network.is_above_listing(cx);
         let is_network_over_listing = network.is_over_listing(cx);
@@ -1816,6 +1842,7 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .capture_key_down(cx.listener(Self::on_sheet_key_down))
                     .when(is_network_above_listing, |column| {
                         column.child(
                             div()
@@ -1937,6 +1964,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::on_new_folder))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_report_problem))
             .on_action(cx.listener(Self::on_open_properties))
             .on_action(cx.listener(Self::on_manage_servers))
             .on_action(cx.listener(Self::on_toggle_search))
@@ -2169,7 +2197,6 @@ impl Render for MainView {
             .child(self.properties.clone())
             .child(self.dialogs.clone())
             .child(self.remote_dialogs.clone())
-            .child(self.settings.clone())
             .child(self.context_menu.clone())
     }
 }

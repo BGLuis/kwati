@@ -1,6 +1,9 @@
 pub mod actions;
 pub mod components;
+pub mod diagnostics;
+pub mod hang;
 pub mod layout;
+pub mod logging;
 pub mod motion;
 pub mod remote;
 pub mod state;
@@ -9,6 +12,7 @@ pub mod tokens;
 pub mod views;
 pub mod volume;
 pub mod watch;
+pub mod windows;
 
 pub use actions::*;
 pub use components::*;
