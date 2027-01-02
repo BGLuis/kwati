@@ -974,6 +974,7 @@ impl Job<'_> {
             };
             let name = to.file_name().unwrap_or_default();
             if self.options.policy == ConflictPolicy::Skip
+                && to == target.wanted
                 && !(self.arrivals.may_have_taken(parent, name)
                     && stat_if_exists(self.dst, &to)?.is_none())
             {

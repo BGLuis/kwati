@@ -712,7 +712,7 @@ impl Job<'_> {
             if err.kind() != io::ErrorKind::AlreadyExists {
                 return Err(err);
             }
-            if self.options.policy == ConflictPolicy::Skip {
+            if self.options.policy == ConflictPolicy::Skip && dst == target.wanted {
                 return Ok(None);
             }
             let free = unique_name(&target.wanted);

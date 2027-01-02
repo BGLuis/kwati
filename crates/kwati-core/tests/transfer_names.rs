@@ -312,13 +312,16 @@ fn an_entry_whose_name_the_job_has_taken_is_not_skipped_in_silence() {
             }
             nodes.push((&second, Some("two")));
             let src = Server::new(exact, &nodes);
-            let mut dst = Server::new(without_case_and_form, &[]);
+            // Nor does it show the first number that is tried.
+            let numbered = format!("/t/{one} (1)");
+            let old = [("/t", None), (&*numbered, Some("old"))];
+            let mut dst = Server::new(without_case_and_form, &old);
             dst.stats_by_listing = true;
 
             transfer(false, &src, &dst, ConflictPolicy::Skip).unwrap();
 
             let case = format!("{one:?} {is_folder}");
-            assert_eq!(dst.contents(), ["one", "two"], "{case}");
+            assert_eq!(dst.contents(), ["old", "one", "two"], "{case}");
         }
     }
 }
