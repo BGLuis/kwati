@@ -1,5 +1,6 @@
-use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Progress};
+use crate::copy::{copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress};
 use crate::delete::remove_dir;
+use crate::rename_noreplace;
 use crate::same_dir::is_local_already_in;
 use std::collections::HashMap;
 use std::fs;
@@ -11,7 +12,8 @@ use std::time::SystemTime;
 ///
 /// Tries a plain rename first. If the target already exists, or the rename fails with
 /// [`io::ErrorKind::CrossesDevices`], falls back to [`crate::copy_entry`] (so `options` and
-/// `on_progress` behave as there) and removes `src` only after the copy completed. A failed or
+/// `on_progress` behave as there) and removes `src` only after the copy completed and the system
+/// wrote it to the disk, which comes after the last progress and cannot be cancelled. A failed or
 /// cancelled copy leaves `src` intact. Only what was copied is removed: entries skipped under
 /// `Skip`, those that appeared in `src` during the move, and files that changed since they were
 /// copied stay there, and so do the folders that hold them. The outcome is `Completed` all the
@@ -23,9 +25,7 @@ pub fn move_entry(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
 ) -> io::Result<CopyOutcome> {
-    move_entry_with(src, dest_dir, options, on_progress, &|from, to| {
-        fs::rename(from, to)
-    })
+    move_entry_with(src, dest_dir, options, on_progress, &rename_noreplace)
 }
 
 /// [`move_entry`] with the rename operation supplied, so callers can simulate a failure.
@@ -36,6 +36,17 @@ pub fn move_entry_with(
     options: &CopyOptions,
     on_progress: &mut dyn FnMut(Progress),
     rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<CopyOutcome> {
+    move_entry_on(src, dest_dir, options, on_progress, rename, &Disk::REAL)
+}
+
+fn move_entry_on(
+    src: &Path,
+    dest_dir: &Path,
+    options: &CopyOptions,
+    on_progress: &mut dyn FnMut(Progress),
+    rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    disk: &Disk,
 ) -> io::Result<CopyOutcome> {
     let name = src
         .file_name()
@@ -48,14 +59,20 @@ pub fn move_entry_with(
     if fs::symlink_metadata(&target).is_err() {
         match rename(src, &target) {
             Ok(()) => return Ok(CopyOutcome::Completed),
-            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::CrossesDevices | io::ErrorKind::AlreadyExists
+                ) => {}
             Err(err) => return Err(err),
         }
     }
     let mut copied = HashMap::new();
-    let outcome = copy_entry_with(src, dest_dir, options, on_progress, &mut |path, meta| {
+    let mut on_entry = |path: &Path, meta: &fs::Metadata| {
         copied.insert(path.to_path_buf(), Version::of(meta));
-    })?;
+    };
+    let on_entry: OnEntry = &mut on_entry;
+    let outcome = copy_entry_with(src, dest_dir, options, on_progress, Some(on_entry), disk)?;
     if outcome == CopyOutcome::Completed {
         remove_copied(src, &copied)?;
     }
@@ -105,5 +122,117 @@ fn remove_copied(path: &Path, copied: &HashMap<PathBuf, Version>) -> io::Result<
         // Something appeared in it after it was read.
         Err(_) if fs::read_dir(path).is_ok_and(|mut left| left.next().is_some()) => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::copy::ConflictPolicy;
+
+    fn full(_: &fs::File) -> io::Result<()> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    /// Moves a folder, and a file alone, to a disk that fails as `disk` does.
+    fn move_to_failing_disk(name: &str, disk: &Disk) {
+        let root = std::env::temp_dir().join(format!("kwati_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let files = [src.join("a.txt"), src.join("sub/b.txt")];
+        for file in &files {
+            fs::write(file, "content").unwrap();
+        }
+        let options = CopyOptions::new(ConflictPolicy::Replace, Default::default());
+
+        let results = [&src, &files[0]].map(|moved| {
+            move_entry_on(
+                moved,
+                &dest,
+                &options,
+                &mut |_| {},
+                &|_, _| Err(io::ErrorKind::CrossesDevices.into()),
+                disk,
+            )
+        });
+
+        let arrived = fs::read_dir(&dest).unwrap().count();
+        let kept = files.map(|file| fs::read(file).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+        for result in results {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        }
+        assert_eq!(kept, [true, true]);
+        assert_eq!(arrived, 0);
+    }
+
+    #[test]
+    fn a_disk_found_full_when_a_file_is_closed_keeps_the_source() {
+        let mut disk = Disk::REAL;
+        disk.close = |_| Err(io::ErrorKind::StorageFull.into());
+        move_to_failing_disk("close_full", &disk);
+    }
+
+    /// The name of a file alone is written with its folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_written_keeps_the_source_of_a_file() {
+        let mut disk = Disk::REAL;
+        disk.sync = |file| match file.metadata()?.is_dir() {
+            true => full(file),
+            false => Ok(()),
+        };
+        disk.sync_file_system = full;
+        move_to_failing_disk("folder_full", &disk);
+    }
+
+    /// A folder to merge into may be on a file system of its own, so each has to be looked at. One
+    /// that cannot be opened for that has its files synced one by one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_is_merged_into_is_synced_too() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("kwati_merged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        let merged = dest.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&merged).unwrap();
+        fs::write(src.join("a.txt"), "content").unwrap();
+        fs::set_permissions(&merged, fs::Permissions::from_mode(0o300)).unwrap();
+        let is_root = fs::read_dir(&merged).is_ok();
+        let mut disk = Disk::REAL;
+        disk.sync = full;
+        let options = CopyOptions::new(ConflictPolicy::Replace, Default::default());
+
+        let result = move_entry_on(
+            &src,
+            &dest,
+            &options,
+            &mut |_| {},
+            &|_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            &disk,
+        );
+
+        let kept = src.join("a.txt").exists();
+        fs::set_permissions(&merged, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        if is_root {
+            eprintln!("skipped: root can open every folder");
+            return;
+        }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(kept);
+    }
+
+    #[test]
+    fn a_disk_found_full_when_the_copy_is_synced_keeps_the_source() {
+        let mut disk = Disk::REAL;
+        disk.sync = full;
+        disk.sync_file_system = full;
+        move_to_failing_disk("sync_full", &disk);
     }
 }
