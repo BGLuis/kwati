@@ -126,8 +126,6 @@ fn undo_move() {
     assert_eq!(std::fs::read(&second).unwrap(), b"beta");
 }
 
-/// `/dev/shm` is a file system of its own, so the move copies.
-#[cfg(target_os = "linux")]
 /// Two spellings of one folder give the two items the same place to go back to, which shows once the
 /// first is there.
 #[cfg(unix)]
@@ -153,6 +151,8 @@ fn undoing_a_move_never_writes_over_what_came_to_the_original_path_meanwhile() {
     assert_eq!(std::fs::read(dir.path.join("two")).unwrap(), b"two");
 }
 
+/// `/dev/shm` is a file system of its own, so the move copies.
+#[cfg(target_os = "linux")]
 #[test]
 fn undoing_a_move_across_drives_never_writes_over_what_stayed_behind() {
     let dir = TestDir::new("undo_partial_move");

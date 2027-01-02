@@ -46,6 +46,12 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').unwrap().0
 }
 
+/// Windows joins the names with a backslash.
+fn path_of(location: &Location) -> String {
+    let path = location.path().to_str().unwrap();
+    path.replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn at(server: &str, path: &str) -> Location {
     Location::Remote {
         profile_id: server.into(),
@@ -68,7 +74,7 @@ impl Server {
     }
 
     fn key(&self, location: &Location) -> String {
-        (self.fold)(location.path().to_str().unwrap().trim_end_matches('/'))
+        (self.fold)(path_of(location).trim_end_matches('/'))
     }
 
     /// Fails as a request on a lost connection does.
@@ -166,7 +172,7 @@ impl Backend for Server {
     }
 
     fn create_write(&self, location: &Location) -> Result<Box<dyn Write + Send>, BackendError> {
-        let key = self.add(location.path().to_str().unwrap(), Some(Vec::new()))?;
+        let key = self.add(&path_of(location), Some(Vec::new()))?;
         Ok(Box::new(Writer(self.clone(), key)))
     }
 
@@ -188,13 +194,13 @@ impl Backend for Server {
 
     fn rename_new(&self, from: &Location, to: &Location) -> Result<(), BackendError> {
         let (_, content) = self.node(&self.key(from))?;
-        self.add(to.path().to_str().unwrap(), content)?;
+        self.add(&path_of(to), content)?;
         self.nodes.lock().unwrap().remove(&self.key(from));
         Ok(())
     }
 
     fn create_dir(&self, location: &Location) -> Result<(), BackendError> {
-        self.add(location.path().to_str().unwrap(), None).map(drop)
+        self.add(&path_of(location), None).map(drop)
     }
 
     fn remove_dir(&self, location: &Location) -> Result<(), BackendError> {
