@@ -764,6 +764,15 @@ fn validate_symlinks_in_staging(root: &Path, dir: &Path) -> Result<(), ArchiveEr
     Ok(())
 }
 
+/// Creating a file or changing a mode follows a link, so a name an archive repeats could reach
+/// outside the staging directory through the link an earlier entry left there.
+fn remove_existing_symlink(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Verifies that no existing ancestor component of `rel` inside `root` is a symlink.
 fn ensure_no_symlink_parents(root: &Path, rel: &Path) -> Result<(), ArchiveError> {
     let mut cur = root.to_path_buf();
@@ -1540,6 +1549,7 @@ fn extract_zip(
 
         ensure_no_symlink_parents(staging, &rel)?;
         let out_path = staging.join(&rel);
+        remove_existing_symlink(&out_path)?;
         let unix_mode = zfile.unix_mode();
 
         if zfile.is_dir() {
@@ -1757,6 +1767,7 @@ fn extract_tar<R: Read>(
         ensure_no_symlink_parents(staging, &rel)?;
 
         let out_path = staging.join(&rel);
+        remove_existing_symlink(&out_path)?;
         let raw_mode = entry.header().mode().ok();
 
         if entry_type.is_dir() {
