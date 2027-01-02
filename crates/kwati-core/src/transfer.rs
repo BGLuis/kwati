@@ -13,8 +13,9 @@ use crate::same_dir::{
     FILES_PER_CHECK,
 };
 use crate::{
-    is_plain_name, not_plain, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
-    CopyOutcome, EntryKind, EntryMeta, EntryVersion, ListOptions, Listing, Location, Progress,
+    is_dropped_connection, is_plain_name, not_plain, Backend, BackendError, Confirmed,
+    ConflictPolicy, CopyOptions, CopyOutcome, EntryKind, EntryMeta, EntryVersion, ListOptions,
+    Listing, Location, Progress,
 };
 
 /// Copies `from` (file or folder) on `src` into `dest_dir` on `dst` under its own name,
@@ -704,7 +705,7 @@ impl Job<'_> {
     fn rollback(&self) {
         // Everything listed was created by this job, so no user confirmation is involved.
         for (location, kind) in self.created.iter().rev() {
-            let _ = match kind {
+            let remove = || match kind {
                 // Others may have put something in it since.
                 EntryKind::Dir => self.dst.remove_dir(location),
                 _ => {
@@ -712,6 +713,15 @@ impl Job<'_> {
                     self.dst.delete_permanently(location, confirmed)
                 }
             };
+            let mut removed = remove();
+            // The first request after a lost connection fails, and the next opens another one.
+            if removed.as_ref().is_err_and(is_dropped_connection) {
+                removed = remove();
+            }
+            // Each of the others would wait for the server too.
+            if removed.is_err_and(|err| is_dropped_connection(&err) || !self.dst.is_connected()) {
+                return;
+            }
         }
     }
 

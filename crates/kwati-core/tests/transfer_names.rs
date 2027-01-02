@@ -3,15 +3,19 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Cursor, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use kwati_core::{
     copy_between, move_between, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
-    CopyOutcome, Entry, EntryKind, EntryMeta, Listing, Location,
+    CopyOutcome, Entry, EntryKind, EntryMeta, Listing, Location, ReconnectingBackend, RetryPolicy,
 };
 
 const COMPOSED: &str = "\u{e9}";
 const DECOMPOSED: &str = "e\u{301}";
+/// The connection is lost when this is written.
+const LOST: &[u8] = b"lost";
 
 /// The name in the listing and the content, which a folder has not.
 type Node = (String, Option<Vec<u8>>);
@@ -23,6 +27,7 @@ struct Server {
     fold: fn(&str) -> String,
     /// As FTP does: `stat` looks for the exact name in the listing of the parent.
     stats_by_listing: bool,
+    is_lost: Arc<AtomicBool>,
 }
 
 fn exact(path: &str) -> String {
@@ -54,6 +59,7 @@ impl Server {
             nodes: Arc::new(Mutex::new([(String::new(), (String::new(), None))].into())),
             fold,
             stats_by_listing: false,
+            is_lost: Arc::default(),
         };
         for (path, content) in nodes {
             server.add(path, content.map(Into::into)).unwrap();
@@ -65,7 +71,11 @@ impl Server {
         (self.fold)(location.path().to_str().unwrap().trim_end_matches('/'))
     }
 
+    /// Fails as a request on a lost connection does.
     fn node(&self, key: &str) -> Result<Node, BackendError> {
+        if self.is_lost.load(Ordering::Relaxed) {
+            return Err(error(io::ErrorKind::BrokenPipe));
+        }
         let node = self.nodes.lock().unwrap().get(key).cloned();
         node.ok_or_else(|| error(io::ErrorKind::NotFound))
     }
@@ -100,6 +110,10 @@ struct Writer(Server, String);
 
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes == LOST {
+            self.0.is_lost.store(true, Ordering::Relaxed);
+            return Err(io::ErrorKind::ConnectionReset.into());
+        }
         let mut nodes = self.0.nodes.lock().unwrap();
         let content = nodes.get_mut(&self.1).and_then(|node| node.1.as_mut());
         content.unwrap().extend_from_slice(bytes);
@@ -278,6 +292,46 @@ fn what_took_the_place_of_another_kind_is_not_replaced_by_its_second_name() {
             }
         }
     }
+}
+
+/// Opens a new connection each time, as often as `allowed`.
+fn reconnecting(server: &Server, allowed: usize) -> (ReconnectingBackend, Arc<AtomicUsize>) {
+    let (server, opened) = (server.clone(), Arc::new(AtomicUsize::new(0)));
+    let count = opened.clone();
+    let connect = move || -> Result<Box<dyn Backend>, BackendError> {
+        if count.fetch_add(1, Ordering::Relaxed) >= allowed {
+            return Err(error(io::ErrorKind::ConnectionRefused));
+        }
+        Ok(Box::new(Server {
+            is_lost: Arc::default(),
+            ..server.clone()
+        }))
+    };
+    let policy = RetryPolicy::new(Duration::ZERO, 2);
+    (ReconnectingBackend::new(connect, policy).unwrap(), opened)
+}
+
+#[test]
+fn a_lost_connection_leaves_no_part_of_a_transfer_behind() {
+    let lost = std::str::from_utf8(LOST).unwrap();
+    let nodes = [
+        ("/t", None),
+        ("/t/a", Some("a")),
+        ("/t/b", Some("b")),
+        ("/t/c", Some(lost)),
+    ];
+    let src = Server::new(exact, &nodes);
+    let dst = Server::new(exact, &[]);
+
+    let (backend, _) = reconnecting(&dst, usize::MAX);
+    transfer(true, &src, &backend, ConflictPolicy::Skip).unwrap_err();
+    assert_eq!(dst.paths(), [""]);
+
+    // Each of the others would wait for the server too.
+    let (backend, opened) = reconnecting(&dst, 1);
+    transfer(true, &src, &backend, ConflictPolicy::Skip).unwrap_err();
+    assert_eq!(opened.load(Ordering::Relaxed), 2);
+    assert_eq!(src.contents(), ["a", "b", lost]);
 }
 
 struct Random(u64);
