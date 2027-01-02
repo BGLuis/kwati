@@ -646,9 +646,11 @@ fn run_transfer(
         Ok(CopyOutcome::Cancelled) => report.outcome = CopyOutcome::Cancelled,
         Ok(CopyOutcome::Completed) => {}
         Err(err) => {
-            report
-                .error
-                .get_or_insert_with(|| describe_backend_error(&err));
+            let err = describe_backend_error(&err);
+            report.error = Some(match report.error.take() {
+                Some(first) if first != err => format!("{first}; {err}"),
+                _ => err,
+            });
         }
     }
     report.left = batch.left().to_vec();

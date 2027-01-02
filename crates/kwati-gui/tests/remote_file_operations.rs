@@ -1140,6 +1140,30 @@ fn a_connection_lost_at_the_end_of_a_move_is_not_opened_again_for_each_source() 
 }
 
 #[test]
+fn a_move_tells_the_error_of_an_item_and_that_of_removing_the_others() {
+    for (second, told) in [
+        ("locked", "not found; locked; 'a' and"),
+        ("not found", "failed: not found; 'a' and"),
+    ] {
+        let dest = temp_dir("two_errors");
+        let (files, mut transfer) = three_to_move(&dest);
+        transfer.sources.push(Location::Remote {
+            profile_id: "srv".into(),
+            path: "/missing".into(),
+        });
+        files.state.lock().unwrap().on_delete =
+            Some(Box::new(move || Err(io::Error::other(second))));
+        let transfer = transfer.with_source_backend(Some("srv".into()), Arc::new(files));
+        let mut state = AppState::new(Location::Local(dest.clone()));
+
+        let err = execute_transfer(&mut state, transfer).unwrap_err();
+
+        assert!(err.contains(told), "{err}");
+        let _ = fs::remove_dir_all(dest);
+    }
+}
+
+#[test]
 fn a_cancel_at_the_end_of_a_move_tells_what_was_not_removed() {
     let dest = temp_dir("cancel_at_the_end");
     let (files, transfer) = three_to_move(&dest);
