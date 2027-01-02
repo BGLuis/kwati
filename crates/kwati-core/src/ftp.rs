@@ -267,7 +267,8 @@ impl Remote {
 /// more than one space before every name, which ends with the first name that has none.
 fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
     if mlsd {
-        let files = lines.iter().filter_map(|l| ListParser::parse_mlsd(l).ok());
+        let lines = lines.iter().filter(|line| !is_folder_or_parent(line));
+        let files = lines.filter_map(|l| ListParser::parse_mlsd(l).ok());
         return files.filter_map(remote_entry).collect();
     }
     let raw: Vec<_> = lines.iter().map(|line| listed_kind(line)).collect();
@@ -282,6 +283,18 @@ fn parse_listing(lines: &[String], mlsd: bool, pads: &mut bool) -> Vec<Remote> {
         Some(entry)
     };
     lines.iter().zip(raw).filter_map(entry).collect()
+}
+
+/// Whether a line of an `MLSD` reply is for the listed folder or for its parent, which may go by any
+/// name, such as their full paths. The parser takes them for folders like the others.
+fn is_folder_or_parent(line: &str) -> bool {
+    let facts = line.split_once("; ").map_or("", |(facts, _)| facts);
+    facts.split(';').any(|fact| {
+        fact.split_once('=').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("type")
+                && matches!(&*value.to_ascii_lowercase(), "cdir" | "pdir")
+        })
+    })
 }
 
 fn remote_entry(file: File) -> Option<Remote> {
@@ -1741,6 +1754,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The first two are from the examples in RFC 3659.
+    #[test]
+    fn mlsd_lines_of_the_folder_itself_and_its_parent_are_skipped_by_any_name() {
+        let entries = parse_listing(
+            &lines(&[
+                "Type=cdir;Modify=19981107085215;Perm=el; /tmp",
+                "Type=pdir;Modify=19990112030508;Perm=el; /",
+                "modify=19990112030508;TYPE=CDIR; tmp",
+                "type=dir;perm=el; /etc",
+                "type=file;size=1; type=cdir; a",
+            ]),
+            true,
+            &mut true,
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["/etc", "type=cdir; a"]);
     }
 
     #[test]

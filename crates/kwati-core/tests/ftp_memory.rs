@@ -54,6 +54,8 @@ struct Server {
     loses: Option<Loses>,
     /// A file in the listing of `/t` with MLSD, and a link in that with LIST.
     lists_in_t: Option<&'static str>,
+    /// MLSD also gives the folder itself and the one that holds it, by their full paths.
+    lists_itself: bool,
     links_in_t: Option<&'static str>,
     /// The path that the entry is kept at.
     resolve: fn(&str) -> String,
@@ -79,6 +81,7 @@ impl Server {
             tells_sizes: true,
             loses: None,
             lists_in_t: None,
+            lists_itself: false,
             links_in_t: None,
             resolve,
             pwd,
@@ -203,6 +206,11 @@ impl Server {
                 }
                 ("MLSD", Some(None)) => {
                     let mut listed = self.mlsd(&path);
+                    if self.lists_itself {
+                        let parent = path.parent().unwrap_or(&path).display();
+                        listed += &format!("type=cdir; {}\r\n", path.display());
+                        listed += &format!("Type=PDir; {parent}\r\n");
+                    }
                     if let Some(name) = self.lists_in_t.filter(|_| typed == Path::new("/t")) {
                         listed += &format!("type=file;size=1; {name}\r\n");
                     }
@@ -758,6 +766,29 @@ fn a_listed_name_that_leads_out_of_its_folder_is_not_followed() {
         assert!(!transfer(&server, moves, "/t", "/dest"));
     }
     assert_eq!(server.nodes(), before);
+}
+
+#[test]
+fn a_listing_may_name_the_folder_itself_by_its_full_path() {
+    let nodes = [
+        ("/t", None),
+        ("/t/sub", None),
+        ("/t/sub/f", Some("f")),
+        ("/copied", None),
+        ("/moved", None),
+    ];
+    let mut server = Server::with_links(Links::Told, &nodes, &[]);
+    server.lists_itself = true;
+
+    let listing = server.connect().list(&remote("/t")).unwrap();
+    assert_eq!(listing.len(), 1);
+    assert_eq!(listing.left_out, None);
+
+    assert!(transfer(&server, false, "/t", "/copied"));
+    assert!(transfer(&server, true, "/t", "/moved"));
+    delete(&server, "/copied").unwrap();
+    let left = ["/", "/moved", "/moved/t", "/moved/t/sub", "/moved/t/sub/f"];
+    assert!(server.nodes().keys().eq(left.map(Path::new)));
 }
 
 /// MLSD leaves out what is then looked for with LIST.
