@@ -672,7 +672,7 @@ impl Job<'_> {
         let name = to.file_name().unwrap_or_default();
         let is_written = if existing_is_dir {
             let entry = identity_of(to, None);
-            self.arrivals.known_folder(parent, name, entry).is_some()
+            self.arrivals.may_have_folder(parent, name, entry)
         } else {
             let entry = identity_of(to, Some(existing.len));
             self.arrivals.has_written(parent, name, entry)

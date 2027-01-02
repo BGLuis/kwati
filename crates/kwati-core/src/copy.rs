@@ -505,7 +505,7 @@ impl Job<'_> {
         }
         let entry = Identity::of(&existing);
         let is_written = if existing.is_dir() {
-            self.arrivals.known_folder(parent, name, entry).is_some()
+            self.arrivals.may_have_folder(parent, name, entry)
         } else {
             self.arrivals.has_written(parent, name, entry)
         };

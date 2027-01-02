@@ -137,6 +137,14 @@ impl Arrivals {
         })
     }
 
+    /// Whether the job may have created the folder that exists as `name` in `parent`, or merged into
+    /// it. Unlike [`Arrivals::known_folder`], doubt counts.
+    pub(crate) fn may_have_folder(&self, parent: usize, name: &OsStr, entry: Identity) -> bool {
+        let holder = &self.folders[parent];
+        self.known_folder(parent, name, entry).is_some()
+            || entry.inode.is_none() && (holder.is_unsure || holder.may_have_made(name))
+    }
+
     /// Adds a folder that is not known yet and gives its index. `listed` holds the names in it when
     /// the job merges into it, which is `None` when the job created it.
     pub(crate) fn add_folder(

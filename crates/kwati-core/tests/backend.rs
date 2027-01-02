@@ -1450,3 +1450,31 @@ fn a_cancelled_transfer_keeps_what_others_put_in_its_folders() {
     assert!(dst.get("/b/d/theirs").is_some());
     assert_eq!(dst.nodes().len(), 4);
 }
+
+/// The server may take two names for one that differ in more than letter case, as the two forms of
+/// an accented letter.
+#[test]
+fn a_file_does_not_replace_a_folder_of_the_job_under_another_name() {
+    let src = MemBackend::with(&[
+        ("/docs", None),
+        ("/docs/caf\u{e9}", None),
+        ("/docs/caf\u{e9}/f", Some("in folder")),
+        ("/docs/cafe\u{301}", Some("file")),
+    ]);
+    let composed = |path: &Path| path.to_string_lossy().replace("e\u{301}", "\u{e9}").into();
+    let dst = AliasingBackend::new(&[("/b", None)], composed, Tells::Nothing);
+
+    move_between(
+        &src,
+        &remote("/docs"),
+        &dst,
+        &remote("/b"),
+        &options(ConflictPolicy::Replace),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let content = |path: &str| dst.files.get(path).flatten();
+    assert_eq!(content("/b/docs/caf\u{e9}/f"), Some(b"in folder".to_vec()));
+    assert_eq!(content("/b/docs/caf\u{e9} (1)"), Some(b"file".to_vec()));
+}
