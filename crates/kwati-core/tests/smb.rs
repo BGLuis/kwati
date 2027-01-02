@@ -958,3 +958,51 @@ fn smb_a_name_in_use_is_neither_written_nor_renamed_onto() {
     drop(file);
     assert_eq!((s.get("a"), s.get("c")), (b"new".into(), b"mine".into()));
 }
+
+#[test]
+fn smb_a_file_that_changed_during_a_move_stays() {
+    let s = Server::new();
+    let local = TempDir::new("changed");
+    s.backend.create_dir(&s.at("t")).unwrap();
+    s.put("t/a", b"one");
+    s.put("t/b", b"two");
+
+    let moved = move_between(
+        &s.backend,
+        &s.at("t"),
+        &LocalBackend::default(),
+        &Location::Local(local.0.clone()),
+        &CopyOptions::new(ConflictPolicy::Skip, Default::default()),
+        &mut |progress| {
+            if progress.bytes_done == 6 {
+                let mut file = s.backend.open_write(&s.at("t/a")).unwrap();
+                file.write_all(b"changed").unwrap();
+                file.flush().unwrap();
+            }
+        },
+    );
+
+    let err = moved.unwrap_err().to_string();
+    assert!(err.contains("t/a changed during the move"), "{err}");
+    assert_eq!(s.get("t/a"), b"changed");
+    assert!(s.backend.stat(&s.at("t/b")).is_err());
+    for (name, content) in [("t/a", b"one"), ("t/b", b"two")] {
+        assert_eq!(fs::read(local.0.join(name)).unwrap(), content);
+    }
+}
+
+#[test]
+fn smb_a_moved_link_to_a_file_that_moves_with_it_goes_too() {
+    let script = "mkdir -p t/a t/b dest && printf f > t/a/f && ln -s ../a/f t/b/link";
+    let Some(linked) = Linked::with_script(script) else {
+        return;
+    };
+    if !linked.removes_links() {
+        return;
+    }
+
+    linked.move_to_dest("t").unwrap();
+
+    assert_eq!(linked.entries("t*"), "");
+    assert_eq!(linked.server.get("dest/t/b/link"), b"f");
+}

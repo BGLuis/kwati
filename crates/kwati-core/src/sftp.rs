@@ -20,9 +20,9 @@ use tokio::task::JoinSet;
 use crate::chunking::split_range;
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_plain_name, not_plain, AuthMethod, AuthenticationFailed, Backend,
-    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, Listing, Location,
-    Protocol, RangeSource, ReadSeek, Secrets,
+    already_exists, is_changed, is_plain_name, not_plain, AuthMethod, AuthenticationFailed,
+    Backend, BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion,
+    Listing, Location, Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const SFTP_MAX_READ_CHUNK: u32 = 256 * 1024 - 4096;
@@ -625,6 +625,10 @@ impl Backend for SftpBackend {
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let meta = self.block(self.sftp.symlink_metadata(self.path(location)?))?;
         let kind = match meta.file_type() {
             FileType::Dir => EntryKind::Dir,
@@ -636,7 +640,10 @@ impl Backend for SftpBackend {
         } else {
             0
         };
-        Ok(EntryMeta { kind, len })
+        Ok(EntryVersion {
+            meta: EntryMeta { kind, len },
+            modified: meta.modified().ok(),
+        })
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -673,8 +680,7 @@ impl Backend for SftpBackend {
         &self,
         location: &Location,
     ) -> Result<Option<std::time::SystemTime>, BackendError> {
-        let meta = self.block(self.sftp.symlink_metadata(self.path(location)?))?;
-        Ok(meta.modified().ok())
+        self.version(location).map(|version| version.modified)
     }
 
     fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
@@ -794,6 +800,19 @@ impl Backend for SftpBackend {
             return Err(replaced(&path));
         }
         self.delete_listed(&path, entries, real)
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.block(self.sftp.remove_file(self.path(location)?))?;
+        Ok(true)
     }
 }
 

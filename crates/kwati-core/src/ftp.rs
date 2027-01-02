@@ -20,9 +20,9 @@ use suppaftp::{
 
 use crate::same_dir::{link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    already_exists, is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError,
-    Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, Listing, Location, Protocol,
-    RangeSource, Secrets,
+    already_exists, is_changed, is_plain_name, not_plain, AuthenticationFailed, Backend,
+    BackendError, Confirmed, ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion, Listing,
+    Location, Protocol, RangeSource, Secrets,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -237,6 +237,18 @@ struct Remote {
     kind: EntryKind,
     len: u64,
     modified: Option<SystemTime>,
+}
+
+impl Remote {
+    fn version(&self) -> EntryVersion {
+        EntryVersion {
+            meta: EntryMeta {
+                kind: self.kind,
+                len: self.len,
+            },
+            modified: self.modified,
+        }
+    }
 }
 
 /// Turns the lines of an `MLSD` or `LIST` reply into entries. `LIST` has no standard format, so
@@ -1075,13 +1087,11 @@ impl Backend for FtpBackend {
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
-        self.with(location, |inner, path| {
-            let entry = inner.stat(path)?;
-            Ok(EntryMeta {
-                kind: entry.kind,
-                len: entry.len,
-            })
-        })
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        self.with(location, |inner, path| Ok(inner.stat(path)?.version()))
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -1107,7 +1117,7 @@ impl Backend for FtpBackend {
     }
 
     fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
-        self.with(location, |inner, path| Ok(inner.stat(path)?.modified))
+        self.version(location).map(|version| version.modified)
     }
 
     /// Only for folders. Servers that keep the path as it was typed give that back.
@@ -1234,6 +1244,22 @@ impl Backend for FtpBackend {
                 }
             }
             inner.delete_tree(path)
+        })
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.with(location, |inner, path| {
+            let removed = inner.session.rm(path);
+            removed.map_err(|err| not_deleted(path, err))?;
+            Ok(true)
         })
     }
 }

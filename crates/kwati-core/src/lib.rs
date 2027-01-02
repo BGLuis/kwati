@@ -961,6 +961,26 @@ pub struct EntryMeta {
     pub len: u64,
 }
 
+/// What tells that an entry changed, as far as the server tells it: some give the time to the minute
+/// or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryVersion {
+    pub meta: EntryMeta,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// Whether the file is not as `version` says. One that is not found is a link, if it can be deleted:
+/// what it led to may have gone first in the same move.
+fn is_changed(
+    now: Result<EntryVersion, BackendError>,
+    version: &EntryVersion,
+) -> Result<bool, BackendError> {
+    match now {
+        Err(BackendError::Io(err)) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        now => Ok(now? != *version),
+    }
+}
+
 /// Whether `name`, as a server lists it, leads to an entry of the listed folder and not elsewhere.
 fn is_plain_name(name: impl AsRef<OsStr>) -> bool {
     let name = name.as_ref();
@@ -1058,6 +1078,14 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// [`Backend::stat`] and [`Backend::stat_modified`] in one, for no more than the first costs.
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        Ok(EntryVersion {
+            meta: self.stat(location)?,
+            modified: self.stat_modified(location)?,
+        })
+    }
+
     /// The path the server itself gives to the existing `location`, with the symlinks on the way
     /// resolved when the protocol can tell.
     fn canonicalize(&self, _location: &Location) -> Result<Location, BackendError> {
@@ -1143,6 +1171,20 @@ pub trait Backend: Send + Sync {
         )
         .into())
     }
+
+    /// Deletes the file at `location` unless it is no longer as `version` says, and returns whether
+    /// it did. What changes just before the delete may go unnoticed.
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        if is_changed(self.version(location), version)? {
+            return Ok(false);
+        }
+        self.delete_permanently(location, confirmed).map(|()| true)
+    }
 }
 
 /// The local filesystem backend.
@@ -1214,6 +1256,10 @@ impl Backend for LocalBackend {
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let meta = fs::symlink_metadata(local_path(location)?)?;
         let kind = if meta.is_dir() {
             EntryKind::Dir
@@ -1227,7 +1273,10 @@ impl Backend for LocalBackend {
         } else {
             0
         };
-        Ok(EntryMeta { kind, len })
+        Ok(EntryVersion {
+            meta: EntryMeta { kind, len },
+            modified: meta.modified().ok(),
+        })
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn io::Read + Send>, BackendError> {

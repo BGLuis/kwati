@@ -1535,3 +1535,40 @@ fn nothing_is_written_out_of_the_local_target() {
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 0, "{name}");
     }
 }
+
+/// With the same size, only the time tells.
+#[test]
+fn a_move_keeps_a_file_that_changed_after_it_was_copied() {
+    let dir = TestDir::new("changed");
+    let docs = dir.path.join("docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("a"), "old").unwrap();
+    fs::write(docs.join("b"), "b").unwrap();
+    let dst = MemBackend::with(&[("/b", None)]);
+    let change = |progress: Progress| {
+        if progress.bytes_done == progress.bytes_total {
+            fs::write(docs.join("a"), "new").unwrap();
+            let file = fs::File::options()
+                .write(true)
+                .open(docs.join("a"))
+                .unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+                .unwrap();
+        }
+    };
+
+    let result = move_between(
+        &LocalBackend::new(),
+        &Location::Local(docs.clone()),
+        &dst,
+        &remote("/b"),
+        &options(ConflictPolicy::Skip),
+        &mut { change },
+    );
+
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("changed during the move"), "{err}");
+    assert_eq!(fs::read(docs.join("a")).unwrap(), b"new");
+    assert!(!docs.join("b").exists());
+    assert_eq!(dst.get("/b/docs/a"), Some(Some(b"old".to_vec())));
+}

@@ -14,7 +14,7 @@ use crate::same_dir::{
 };
 use crate::{
     is_plain_name, not_plain, Backend, BackendError, Confirmed, ConflictPolicy, CopyOptions,
-    CopyOutcome, EntryKind, EntryMeta, ListOptions, Listing, Location, Progress,
+    CopyOutcome, EntryKind, EntryMeta, EntryVersion, ListOptions, Listing, Location, Progress,
 };
 
 /// Copies `from` (file or folder) on `src` into `dest_dir` on `dst` under its own name,
@@ -40,7 +40,8 @@ pub fn copy_between(
 /// [`ConflictPolicy::Skip`] stay on `src`, as does what appeared there during the move, and so do
 /// the folders that still hold them. A failed or cancelled copy leaves the source intact, and an
 /// entry already in `dest_dir` is left alone. Fails, keeping the source, when what is in the target
-/// turns out to be the source itself.
+/// turns out to be the source itself. Also fails, after removing the rest, when a source file changed
+/// since it was copied: it stays, with the folders that hold it.
 pub fn move_between(
     src: &dyn Backend,
     from: &Location,
@@ -60,7 +61,7 @@ pub fn move_between(
         return Ok(CopyOutcome::Completed);
     }
     let (outcome, done) = run(src, from, dst, dest_dir, &known, options, on_progress)?;
-    if outcome == CopyOutcome::Completed && done.moved.contains(from) {
+    if outcome == CopyOutcome::Completed && done.moved.contains_key(from) {
         refuse_removing_written(src, from, dst, dest_dir, &done)?;
         let is_link = match (from.parent(), from.file_name()) {
             (Some(dir), Some(name)) if !done.folders.is_empty() => {
@@ -69,7 +70,16 @@ pub fn move_between(
             _ => false,
         };
         if !is_link {
-            remove_moved(src, from, &done.moved, &known.ids)?;
+            let mut kept = Vec::new();
+            remove_moved(src, from, &done.moved, &known.ids, &mut kept)?;
+            if let Some(first) = kept.first() {
+                let message = format!(
+                    "{} changed during the move, so it was kept there too ({} in all)",
+                    first.path().display(),
+                    kept.len()
+                );
+                return Err(io::Error::other(message).into());
+            }
         }
     }
     Ok(outcome)
@@ -168,7 +178,7 @@ fn run(
         folders,
         created: Vec::new(),
         merged: HashMap::new(),
-        moved: HashSet::new(),
+        moved: HashMap::new(),
         arrivals: Arrivals::new(),
         buf: Vec::new(),
     };
@@ -201,8 +211,9 @@ struct Done {
     /// The folders in the target that were there before, and whether something was put directly in
     /// them.
     merged: HashMap<Location, bool>,
-    /// Every entry of the source but those that were skipped or not seen.
-    moved: HashSet<Location>,
+    /// Every entry of the source but those that were skipped or not seen, as it was before it was
+    /// read.
+    moved: HashMap<Location, EntryVersion>,
 }
 
 /// The last check before the source is removed, which trusts neither the paths nor the ids: an
@@ -291,25 +302,45 @@ fn refuse_removing_written(
 }
 
 /// Removes only what is in `moved`: a symlink that led nowhere before the move may now show what
-/// has just arrived, and others may add to the source. `location` is no link to a folder unless the
-/// server tells so.
+/// has just arrived, and others may add to the source. What they changed since goes to `kept`.
+/// `location` is no link to a folder unless the server tells so.
 fn remove_moved(
     src: &dyn Backend,
     location: &Location,
-    moved: &HashSet<Location>,
+    moved: &HashMap<Location, EntryVersion>,
     ids: &FolderIds,
+    kept: &mut Vec<Location>,
 ) -> Result<(), BackendError> {
-    if src.stat(location)?.kind != EntryKind::Dir {
-        return src.delete_permanently(location, Confirmed::user_confirmed());
+    let version = &moved[location];
+    if version.meta.kind != EntryKind::Dir {
+        return remove_entry(src, location, version, kept).map(drop);
     }
-    let folder = MovedFolder::survey(src, location, moved, ids)?;
-    folder.remove(src, ids).map(drop)
+    let folder = MovedFolder::survey(src, location, moved, ids, kept)?;
+    folder.remove(src, ids, kept).map(drop)
+}
+
+/// Returns whether the file or link was removed.
+fn remove_entry(
+    src: &dyn Backend,
+    location: &Location,
+    version: &EntryVersion,
+    kept: &mut Vec<Location>,
+) -> Result<bool, BackendError> {
+    let confirmed = Confirmed::user_confirmed();
+    let removed = match version.meta.kind {
+        EntryKind::File => src.delete_unchanged(location, version, confirmed)?,
+        _ => src.delete_permanently(location, confirmed).map(|()| true)?,
+    };
+    if !removed {
+        kept.push(location.clone());
+    }
+    Ok(removed)
 }
 
 /// A folder of the source, with what the move takes from it.
 struct MovedFolder {
     location: Location,
-    files: Vec<Location>,
+    files: Vec<(Location, EntryVersion)>,
     folders: Vec<MovedFolder>,
     goes: bool,
 }
@@ -320,13 +351,14 @@ impl MovedFolder {
     fn survey(
         src: &dyn Backend,
         location: &Location,
-        moved: &HashSet<Location>,
+        moved: &HashMap<Location, EntryVersion>,
         ids: &FolderIds,
+        kept: &mut Vec<Location>,
     ) -> Result<Self, BackendError> {
         let entries = list_source(src, location)?;
         let folders: Vec<_> = entries
             .iter()
-            .filter(|entry| entry.is_dir() && moved.contains(&location.join(entry.name())))
+            .filter(|entry| entry.is_dir() && moved.contains_key(&location.join(entry.name())))
             .map(|entry| entry.name.clone())
             .collect();
         let links = match folders.as_slice() {
@@ -344,32 +376,48 @@ impl MovedFolder {
         };
         for entry in entries.iter().filter(|entry| !links.contains(&entry.name)) {
             let child = location.join(entry.name());
-            if !moved.contains(&child) {
+            let Some(version) = moved.get(&child) else {
                 folder.goes = false;
+                continue;
+            };
             // A listing shows a symlink to a folder as a folder.
-            } else if entry.is_dir() && src.stat(&child)?.kind == EntryKind::Dir {
-                folder.folders.push(Self::survey(src, &child, moved, ids)?);
-            } else {
-                folder.files.push(child);
+            let is_dir = entry.is_dir() && src.stat(&child)?.kind == EntryKind::Dir;
+            match (version.meta.kind, is_dir) {
+                (EntryKind::Dir, true) => {
+                    let inner = Self::survey(src, &child, moved, ids, kept)?;
+                    folder.folders.push(inner);
+                }
+                (EntryKind::File | EntryKind::Symlink, false) => {
+                    folder.files.push((child, *version));
+                }
+                _ => {
+                    folder.goes = false;
+                    kept.push(child);
+                }
             }
         }
         Ok(folder)
     }
 
     /// Returns whether the folder itself was removed too.
-    fn remove(&self, src: &dyn Backend, ids: &FolderIds) -> Result<bool, BackendError> {
+    fn remove(
+        &self,
+        src: &dyn Backend,
+        ids: &FolderIds,
+        kept: &mut Vec<Location>,
+    ) -> Result<bool, BackendError> {
         if !self.files.is_empty() || !self.folders.is_empty() {
             refuse_replaced(src, &self.location, ids)?;
         }
-        for (n, file) in (1..).zip(&self.files) {
-            src.delete_permanently(file, Confirmed::user_confirmed())?;
+        let mut emptied = self.goes;
+        for (n, (file, version)) in (1..).zip(&self.files) {
+            emptied &= remove_entry(src, file, version, kept)?;
             if n % FILES_PER_CHECK == 0 {
                 refuse_replaced(src, &self.location, ids)?;
             }
         }
-        let mut emptied = self.goes;
         for folder in &self.folders {
-            emptied &= folder.remove(src, ids)?;
+            emptied &= folder.remove(src, ids, kept)?;
         }
         if !emptied {
             return Ok(false);
@@ -547,7 +595,7 @@ struct Job<'a> {
     scanned: HashSet<Location>,
     created: Vec<(Location, EntryKind)>,
     merged: HashMap<Location, bool>,
-    moved: HashSet<Location>,
+    moved: HashMap<Location, EntryVersion>,
     /// Stays empty under `KeepBoth`, which never replaces anything.
     arrivals: Arrivals,
     buf: Vec<u8>,
@@ -629,9 +677,10 @@ impl Job<'_> {
         if self.cancelled() {
             return Ok(false);
         }
-        let meta = self.src.stat(from)?;
+        let version = self.src.version(from)?;
+        let meta = version.meta;
         if meta.kind == EntryKind::Symlink {
-            self.moved.insert(from.clone());
+            self.moved.insert(from.clone(), version);
             return Ok(true);
         }
         // One that was not there at the start may be the copy itself, which would nest without end.
@@ -644,9 +693,9 @@ impl Job<'_> {
             return Ok(true);
         };
         if meta.kind != EntryKind::Dir {
-            return self.file(from, &target, parent);
+            return self.file(from, version, &target, parent);
         }
-        self.moved.insert(from.clone());
+        self.moved.insert(from.clone(), version);
 
         let to = target.path;
         if target.existed {
@@ -750,6 +799,7 @@ impl Job<'_> {
     fn file(
         &mut self,
         from: &Location,
+        version: EntryVersion,
         target: &Target<Location>,
         parent: usize,
     ) -> Result<bool, BackendError> {
@@ -788,7 +838,7 @@ impl Job<'_> {
         if !target.replaces {
             self.created.push((to, EntryKind::File));
         }
-        self.moved.insert(from.clone());
+        self.moved.insert(from.clone(), version);
         Ok(true)
     }
 

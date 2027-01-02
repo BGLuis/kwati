@@ -9,16 +9,16 @@ use smb::{
     Client, ClientConfig, ConnectionConfig, CreateOptions, Dialect, DirAccessMask, Directory,
     FileAccessMask, FileAllInformation, FileAttributes, FileBasicInformation, FileCreateArgs,
     FileDispositionInformation, FileFsAttributeInformation, FileIdBothDirectoryInformation,
-    FileInternalInformation, FileRenameInformation, FileStandardInformation, GetLen, Resource,
-    ResourceHandle, Status, UncPath,
+    FileInternalInformation, FileRenameInformation, GetLen, Resource, ResourceHandle, Status,
+    UncPath,
 };
 
 use crate::chunking::split_range;
 use crate::same_dir::{is_unsupported, link_kept, link_unknown, FILES_PER_CHECK};
 use crate::{
-    is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError, Confirmed,
-    ConnectionProfile, Entry, EntryKind, EntryMeta, FolderId, Listing, Location, Protocol,
-    RangeSource, ReadSeek, Secrets,
+    is_changed, is_plain_name, not_plain, AuthenticationFailed, Backend, BackendError, Confirmed,
+    ConnectionProfile, Entry, EntryKind, EntryMeta, EntryVersion, FolderId, Listing, Location,
+    Protocol, RangeSource, ReadSeek, Secrets,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -471,6 +471,19 @@ impl SmbBackend {
         is_link: bool,
         is_entry: impl FnOnce(&Opened) -> Result<bool, BackendError>,
     ) -> Result<(), BackendError> {
+        self.delete_if(location, options, is_link, is_entry, |_| Ok(true))
+            .map(drop)
+    }
+
+    /// Returns whether `is_due` let it be deleted.
+    fn delete_if(
+        &self,
+        location: &Location,
+        options: CreateOptions,
+        is_link: bool,
+        is_entry: impl FnOnce(&Opened) -> Result<bool, BackendError>,
+        is_due: impl FnOnce(&Handle) -> Result<bool, BackendError>,
+    ) -> Result<bool, BackendError> {
         let dir = location.parent().ok_or(BackendError::Unsupported)?;
         let deleted = (|| {
             let access = FileAccessMask::new()
@@ -481,6 +494,9 @@ impl SmbBackend {
                 ..FileCreateArgs::make_open_existing(access)
             };
             let handle = self.open(location, &args)?;
+            if !is_due(&handle)? {
+                return Ok(Ok(false));
+            }
             if !self.shows_links(&dir)? {
                 let opened = opened(handle_of(handle.resource())).map_err(smb_error)?;
                 if !is_entry(&opened)? {
@@ -492,7 +508,7 @@ impl SmbBackend {
             handle.with(|resource| {
                 handle_of(resource).set_info(FileDispositionInformation::default())
             })?;
-            Ok(Ok(()))
+            Ok(Ok(true))
         })();
         match deleted {
             Ok(done) => done,
@@ -785,6 +801,20 @@ fn opened(handle: &ResourceHandle) -> smb::Result<Opened> {
     })
 }
 
+/// From what the server told when it opened `resource`, without another request.
+fn version_of(resource: &Resource) -> smb::Result<EntryVersion> {
+    let (kind, len) = match resource {
+        Resource::File(file) => (EntryKind::File, file.get_len()?),
+        _ => (EntryKind::Dir, 0),
+    };
+    let modified = handle_of(resource).modified();
+    // A server without the time sends zero, which is in this year.
+    Ok(EntryVersion {
+        meta: EntryMeta { kind, len },
+        modified: (modified.year() > 1601).then(|| modified.assume_utc().into()),
+    })
+}
+
 /// An open file or folder that is closed when dropped: the `smb` client only closes handles on
 /// request in its blocking mode, and a handle left open keeps the file locked on the server.
 struct Handle(Option<Resource>);
@@ -1047,21 +1077,13 @@ impl Backend for SmbBackend {
     }
 
     fn stat(&self, location: &Location) -> Result<EntryMeta, BackendError> {
+        self.version(location).map(|version| version.meta)
+    }
+
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let access = FileAccessMask::new().with_file_read_attributes(true);
-        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
-        let info =
-            handle.with(|resource| handle_of(resource).query_info::<FileStandardInformation>())?;
-        Ok(if bool::from(info.directory) {
-            EntryMeta {
-                kind: EntryKind::Dir,
-                len: 0,
-            }
-        } else {
-            EntryMeta {
-                kind: EntryKind::File,
-                len: info.end_of_file,
-            }
-        })
+        self.open(location, &FileCreateArgs::make_open_existing(access))?
+            .with(version_of)
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn Read + Send>, BackendError> {
@@ -1098,11 +1120,7 @@ impl Backend for SmbBackend {
     }
 
     fn stat_modified(&self, location: &Location) -> Result<Option<SystemTime>, BackendError> {
-        let access = FileAccessMask::new().with_file_read_attributes(true);
-        let handle = self.open(location, &FileCreateArgs::make_open_existing(access))?;
-        let info =
-            handle.with(|resource| handle_of(resource).query_info::<FileBasicInformation>())?;
-        Ok((!info.last_write_time.is_zero()).then(|| SystemTime::from(info.last_write_time)))
+        self.version(location).map(|version| version.modified)
     }
 
     /// The server resolves the symlinks on the way, so the id is that of the folder they lead to.
@@ -1223,6 +1241,25 @@ impl Backend for SmbBackend {
         }
         let is_link = matches!(node, Node::Link);
         self.delete_chosen(&location, CreateOptions::new(), is_link)
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        _confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.delete_if(
+            location,
+            CreateOptions::new(),
+            false,
+            |opened| self.is_entry(opened, location),
+            |handle| {
+                let now = version_of(handle.resource()).map_err(smb_error)?;
+                // A link that is opened itself has another size and time than what was copied.
+                Ok(now == *version || !is_changed(self.version(location), version)?)
+            },
+        )
     }
 }
 

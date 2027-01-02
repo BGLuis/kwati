@@ -1,5 +1,6 @@
 use crate::{
-    Backend, BackendError, Confirmed, EntryMeta, FolderId, Listing, Location, RangeSource, ReadSeek,
+    Backend, BackendError, Confirmed, EntryMeta, EntryVersion, FolderId, Listing, Location,
+    RangeSource, ReadSeek,
 };
 use std::ffi::OsString;
 use std::io;
@@ -184,6 +185,10 @@ impl Backend for ReconnectingBackend {
         self.read(|b| b.stat_modified(location))
     }
 
+    fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
+        self.read(|b| b.version(location))
+    }
+
     fn canonicalize(&self, location: &Location) -> Result<Location, BackendError> {
         self.read(|b| b.canonicalize(location))
     }
@@ -234,6 +239,15 @@ impl Backend for ReconnectingBackend {
         confirmed: Confirmed,
     ) -> Result<(), BackendError> {
         self.write(|b| b.delete_permanently(location, confirmed))
+    }
+
+    fn delete_unchanged(
+        &self,
+        location: &Location,
+        version: &EntryVersion,
+        confirmed: Confirmed,
+    ) -> Result<bool, BackendError> {
+        self.write(|b| b.delete_unchanged(location, version, confirmed))
     }
 
     fn trash(&self, location: &Location) -> Result<(), BackendError> {
