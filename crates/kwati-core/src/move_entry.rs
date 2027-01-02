@@ -273,4 +273,42 @@ mod tests {
         disk.sync_file_system = full;
         move_to_failing_disk("sync_full", &disk);
     }
+
+    /// As `rsync -a` or `cp -a` do with a link that they update.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_after_it_was_copied_stays_even_with_its_old_time() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("kwati_moved_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("src"), root.join("dest"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let link = src.join("link");
+        let set_link = |target: &str| {
+            let _ = fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let touch = ["-h", "-t", "202401010000"];
+            let status = std::process::Command::new("touch")
+                .args(touch)
+                .arg(&link)
+                .status();
+            assert!(status.unwrap().success());
+        };
+        set_link("old");
+        let syncs = &mut Syncs::new(Disk::REAL, false);
+        let crosses = |_: &Path, _: &Path| Err(io::ErrorKind::CrossesDevices.into());
+        let options = CopyOptions::new(ConflictPolicy::Replace, Default::default());
+
+        let (_, copied) =
+            copy_to_move(&src, &dest, &options, &mut |_| {}, &crosses, syncs).unwrap();
+        set_link("another");
+        copied.unwrap().remove_source().unwrap();
+
+        let left = fs::read_link(&link);
+        let arrived = fs::read_link(dest.join("src/link"));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(left.unwrap(), Path::new("another"));
+        assert_eq!(arrived.unwrap(), Path::new("old"));
+    }
 }

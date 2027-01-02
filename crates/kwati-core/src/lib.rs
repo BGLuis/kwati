@@ -960,7 +960,7 @@ pub enum EntryKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryMeta {
     pub kind: EntryKind,
-    /// Size in bytes for files; 0 for the other kinds.
+    /// Size in bytes for files; 0 for the other kinds, but a local link has the length of its path.
     pub len: u64,
 }
 
@@ -979,7 +979,7 @@ impl EntryVersion {
         } else if meta.is_file() {
             (EntryKind::File, meta.len())
         } else {
-            (EntryKind::Symlink, 0)
+            (EntryKind::Symlink, meta.len())
         };
         Self {
             meta: EntryMeta { kind, len },
