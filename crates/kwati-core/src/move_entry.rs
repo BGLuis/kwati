@@ -2,13 +2,12 @@ use crate::copy::{
     copy_entry_with, CopyOptions, CopyOutcome, Disk, OnEntry, Progress, Syncs, Transferred,
 };
 use crate::delete::remove_dir;
-use crate::rename_noreplace;
 use crate::same_dir::is_local_already_in;
+use crate::{rename_noreplace, EntryVersion};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// Moves `src` into `dest_dir` under its own name.
 ///
@@ -105,7 +104,7 @@ pub(crate) fn copy_to_move(
     }
     let mut versions = HashMap::new();
     let mut on_entry = |path: &Path, meta: &fs::Metadata| {
-        versions.insert(path.to_path_buf(), Version::of(meta));
+        versions.insert(path.to_path_buf(), EntryVersion::of(meta));
     };
     let moving: (OnEntry, _) = (&mut on_entry, syncs);
     let moved = copy_entry_with(src, dest_dir, options, on_progress, Some(moving))?;
@@ -119,7 +118,7 @@ pub(crate) fn copy_to_move(
 /// The source of a move whose copy is complete.
 pub(crate) struct Copied {
     src: PathBuf,
-    versions: HashMap<PathBuf, Version>,
+    versions: HashMap<PathBuf, EntryVersion>,
 }
 
 impl Copied {
@@ -128,31 +127,21 @@ impl Copied {
     }
 }
 
-/// Tells whether an entry is still the one that was copied.
-#[derive(PartialEq)]
-struct Version {
-    file_type: fs::FileType,
-    /// Length and modification time. `None` for a folder, which changes as it is emptied.
-    content: Option<(u64, Option<SystemTime>)>,
-}
-
-impl Version {
-    fn of(meta: &fs::Metadata) -> Self {
-        Self {
-            file_type: meta.file_type(),
-            content: (!meta.is_dir()).then(|| (meta.len(), meta.modified().ok())),
-        }
-    }
-}
-
 /// Removes what is in `copied` and did not change since, then the folders left empty, bottom-up.
 /// Returns whether `path` was removed.
-fn remove_copied(path: &Path, copied: &HashMap<PathBuf, Version>) -> io::Result<bool> {
+fn remove_copied(path: &Path, copied: &HashMap<PathBuf, EntryVersion>) -> io::Result<bool> {
     let Some(version) = copied.get(path) else {
         return Ok(false);
     };
     let meta = fs::symlink_metadata(path)?;
-    if Version::of(&meta) != *version {
+    let now = EntryVersion::of(&meta);
+    // A folder gets another time as it is emptied.
+    let is_same = if meta.is_dir() {
+        now.meta == version.meta
+    } else {
+        now == *version
+    };
+    if !is_same {
         return Ok(false);
     }
     if !meta.is_dir() {

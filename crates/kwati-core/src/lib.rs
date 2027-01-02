@@ -972,6 +972,22 @@ pub struct EntryVersion {
     pub modified: Option<std::time::SystemTime>,
 }
 
+impl EntryVersion {
+    fn of(meta: &fs::Metadata) -> Self {
+        let (kind, len) = if meta.is_dir() {
+            (EntryKind::Dir, 0)
+        } else if meta.is_file() {
+            (EntryKind::File, meta.len())
+        } else {
+            (EntryKind::Symlink, 0)
+        };
+        Self {
+            meta: EntryMeta { kind, len },
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
 /// Fails when a server holds another size than what was `written` to the file, if it tells.
 fn check_written(written: u64, held: Option<u64>) -> io::Result<()> {
     match held {
@@ -1302,22 +1318,7 @@ impl Backend for LocalBackend {
 
     fn version(&self, location: &Location) -> Result<EntryVersion, BackendError> {
         let meta = fs::symlink_metadata(local_path(location)?)?;
-        let kind = if meta.is_dir() {
-            EntryKind::Dir
-        } else if meta.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Symlink
-        };
-        let len = if kind == EntryKind::File {
-            meta.len()
-        } else {
-            0
-        };
-        Ok(EntryVersion {
-            meta: EntryMeta { kind, len },
-            modified: meta.modified().ok(),
-        })
+        Ok(EntryVersion::of(&meta))
     }
 
     fn open_read(&self, location: &Location) -> Result<Box<dyn io::Read + Send>, BackendError> {
